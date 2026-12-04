@@ -1,6 +1,11 @@
 import type { AcpDiscoveredModel } from "./acp-client.js";
 import type { McpForwardOptions } from "./code-mode-config.js";
-import { DelegationBroker } from "./delegate-broker.js";
+import {
+  DELEGATE_DEFAULT_MODEL,
+  DelegationBroker,
+  normalizeDelegateOptions,
+  type DelegateModel,
+} from "./delegate-broker.js";
 import {
   AGY_TOOL_SCHEMA,
   HeadlessAgyError,
@@ -15,6 +20,76 @@ import {
   summarizeTitleFromMessages,
 } from "./prompt-guard.js";
 import { AgySessionBridge } from "./session-bridge.js";
+
+/**
+ * Validates and resolves the optional non-Antigravity model used for session title generation.
+ */
+export function resolveTitleModel(
+  rawTitleModel: unknown,
+  fallbackModel?: DelegateModel,
+): DelegateModel | undefined {
+  if (rawTitleModel === false) return undefined;
+  if (rawTitleModel === undefined) {
+    if (!fallbackModel || fallbackModel.providerID === ACP_PROVIDER_ID) return undefined;
+    return fallbackModel;
+  }
+  if (!rawTitleModel || typeof rawTitleModel !== "object" || Array.isArray(rawTitleModel)) {
+    throw new TypeError("titleModel must be false or an object with providerID and id");
+  }
+  const obj = rawTitleModel as Record<string, unknown>;
+  const providerID = typeof obj.providerID === "string" ? obj.providerID.trim() : "";
+  const id = typeof obj.id === "string" ? obj.id.trim() : "";
+  if (!providerID || !id) {
+    throw new TypeError("titleModel must specify non-empty providerID and id");
+  }
+  if (providerID === ACP_PROVIDER_ID) {
+    throw new TypeError(`titleModel cannot use ${ACP_PROVIDER_ID}`);
+  }
+  if (obj.variant !== undefined && typeof obj.variant !== "string") {
+    throw new TypeError("titleModel.variant must be a string");
+  }
+  const variant = typeof obj.variant === "string" ? obj.variant.trim() : "";
+  return variant ? { providerID, id, variant } : { providerID, id };
+}
+
+function extractFirstUserMessageSnippet(messages: readonly any[]): string | undefined {
+  for (const msg of messages) {
+    if (msg?.role !== "user" || !Array.isArray(msg.content)) continue;
+    let text = msg.content
+      .filter((p: any) => p?.type === "text" && typeof p.text === "string")
+      .map((p: any) => p.text)
+      .join(" ");
+    const wrapped = /<message>([\s\S]*?)<\/message>/i.exec(text);
+    if (wrapped) {
+      text = wrapped[1];
+    } else {
+      text = text
+        .replace(/^\s*Here is the first message of the conversation:\s*(?:<message>\s*)?/i, "")
+        .replace(/<\/message>\s*$/i, "");
+    }
+    text = text.replace(/\s+/g, " ").trim();
+    if (!text) continue;
+    return text.slice(0, 1_000);
+  }
+  return undefined;
+}
+
+function sanitizeGeneratedTitle(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const firstLine =
+    raw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => l.length > 0) ?? "";
+  if (!firstLine) return undefined;
+  const cleaned = firstLine
+    .replace(/^[#*\s]+/, "")
+    .replace(/^["'`]+|["'`]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return undefined;
+  return cleaned.length > 80 ? cleaned.slice(0, 80).trim() : cleaned;
+}
 
 function buildModelEntries(
   models: readonly AcpDiscoveredModel[],
@@ -87,6 +162,16 @@ export default {
       );
     } catch (error) {
       delegateWarning = error instanceof Error ? error.message : String(error);
+    }
+    const fallbackTitleModel =
+      delegateBroker && rawDelegate && typeof rawDelegate === "object"
+        ? normalizeDelegateOptions(rawDelegate).model
+        : DELEGATE_DEFAULT_MODEL;
+    let titleModel: DelegateModel | undefined;
+    try {
+      titleModel = resolveTitleModel(rawOpts.titleModel, fallbackTitleModel);
+    } catch {
+      titleModel = undefined;
     }
     const bridge = new AgySessionBridge(ctx, ctx.location.directory, {
       idleTimeoutMs:
@@ -170,10 +255,42 @@ export default {
 
     await ctx.session.hook(
       "title",
-      (input: any) => {
+      async (input: any) => {
         if (input.result) return;
-        const derived = summarizeTitleFromMessages(input.messages);
-        if (derived) input.result = derived;
+        const localFallback = summarizeTitleFromMessages(input.messages);
+        if (
+          titleModel &&
+          typeof ctx.experimental?.generate?.text === "function" &&
+          localFallback
+        ) {
+          const snippet = extractFirstUserMessageSnippet(input.messages);
+          if (snippet) {
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            try {
+              const generated = await Promise.race([
+                ctx.experimental.generate.text({
+                  model: titleModel,
+                  prompt:
+                    "Generate a concise 3-6 word session title (plain text, no quotes or punctuation) for this user request:\n\n" +
+                    snippet,
+                }),
+                new Promise<undefined>((resolve) => {
+                  timer = setTimeout(() => resolve(undefined), 5_000);
+                  timer.unref?.();
+                }),
+              ]);
+              const cleaned = sanitizeGeneratedTitle(generated?.text);
+              if (cleaned) {
+                input.result = cleaned;
+                return;
+              }
+            } catch {
+            } finally {
+              if (timer) clearTimeout(timer);
+            }
+          }
+        }
+        if (localFallback) input.result = localFallback;
       },
       { providerID: ACP_PROVIDER_ID },
     );
@@ -314,7 +431,11 @@ export default {
           name: "agy-status",
           description: "Show opencode-agy-client ACP session, process, model catalog, and cooldown status.",
           execute: async (input: any) => {
-            await emitCommandOutput(input?.sessionID, "agy-status", bridge.getStatusSummary());
+            await emitCommandOutput(
+              input?.sessionID,
+              "agy-status",
+              bridge.getStatusSummary(input?.sessionID),
+            );
           },
         });
         editor.add({
@@ -335,28 +456,18 @@ export default {
           },
         });
         editor.add({
-          name: "agy-refresh",
-          description: "Refresh the opencode-agy-client model catalog from agy acp.",
-          execute: async (input: any) => {
-            await bridge.refreshModelsInBackground(true);
-            await emitCommandOutput(
-              input?.sessionID,
-              "agy-refresh",
-              `opencode-agy-client model catalog refreshed (${bridge.getModels().length} models).`,
-            );
-          },
-        });
-        editor.add({
           name: "agy-reset",
-          description: "Reset the current session's Antigravity ACP process and stored ACP session ID.",
+          description:
+            "Reset the current session's Antigravity ACP process, stored ACP session ID, and refresh the model catalog.",
           execute: async (input: any) => {
             if (input?.sessionID) {
               await bridge.resetSession(input.sessionID, { reason: "Reset by /agy-reset" });
             }
+            await bridge.refreshModelsInBackground(true);
             await emitCommandOutput(
               input?.sessionID,
               "agy-reset",
-              "Antigravity ACP session reset. The next message will start a new ACP session.",
+              `Antigravity ACP session reset and model catalog refreshed (${bridge.getModels().length} models). The next message will start a new ACP session.`,
             );
           },
         });
@@ -399,7 +510,6 @@ export default {
                 "session.deleted",
                 "session.archived",
                 "session.model.selected",
-                "session.agent.selected",
                 "session.renamed",
                 "session.revert.staged",
                 "session.revert.cleared",

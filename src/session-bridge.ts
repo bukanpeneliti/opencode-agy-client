@@ -90,7 +90,6 @@ interface ActiveTurn {
   openReasoningId?: string;
   partSeq: number;
   readonly activeNativeTools: Map<string, ActiveNativeToolState>;
-  lastPlanKey?: string;
   hasStreamedContent: boolean;
   promptPromise?: Promise<void>;
   abortedOnApiError?: boolean;
@@ -311,8 +310,71 @@ function deriveToolTitle(update: AcpSessionUpdate, fallbackName: string): string
   return fallbackName;
 }
 
+function normalizeToolInput(raw: unknown): unknown {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
+  const obj = raw as Record<string, unknown>;
+  const out: Record<string, unknown> = { ...obj };
+  if (out.command === undefined && obj.CommandLine !== undefined) {
+    out.command = obj.CommandLine;
+  }
+  if (out.path === undefined) {
+    if (obj.Path !== undefined) out.path = obj.Path;
+    else if (obj.TargetFile !== undefined) out.path = obj.TargetFile;
+    else if (obj.AbsolutePath !== undefined) out.path = obj.AbsolutePath;
+  }
+  if (out.query === undefined && obj.Query !== undefined) {
+    out.query = obj.Query;
+  }
+  if (out.url === undefined && obj.Url !== undefined) {
+    out.url = obj.Url;
+  }
+  return out;
+}
+
+function formatExitCodeSuffix(obj: Record<string, unknown>): string {
+  const code = obj.exit_code ?? obj.exitCode;
+  if (typeof code === "number" && Number.isFinite(code) && code !== 0) {
+    return `\n[exit code: ${code}]`;
+  }
+  return "";
+}
+
+function unwrapStructuredToolOutput(value: unknown): unknown {
+  let obj: Record<string, unknown> | undefined;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return value;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return value;
+      obj = parsed as Record<string, unknown>;
+    } catch {
+      return value;
+    }
+  } else if (value && typeof value === "object" && !Array.isArray(value)) {
+    obj = value as Record<string, unknown>;
+  } else {
+    return value;
+  }
+
+  if (typeof obj.output === "string") {
+    return `${obj.output.trimEnd()}${formatExitCodeSuffix(obj)}`;
+  }
+  if (typeof obj.stdout === "string" || typeof obj.stderr === "string") {
+    const parts: string[] = [];
+    if (typeof obj.stdout === "string" && obj.stdout.trimEnd().length > 0) {
+      parts.push(obj.stdout.trimEnd());
+    }
+    if (typeof obj.stderr === "string" && obj.stderr.trimEnd().length > 0) {
+      parts.push(obj.stderr.trimEnd());
+    }
+    return `${parts.join("\n")}${formatExitCodeSuffix(obj)}`;
+  }
+  return value;
+}
+
 function extractToolContentText(update: AcpSessionUpdate): unknown {
-  if (update.rawOutput !== undefined) return update.rawOutput;
+  if (update.rawOutput !== undefined) return unwrapStructuredToolOutput(update.rawOutput);
   if (Array.isArray(update.content)) {
     const texts: string[] = [];
     for (const block of update.content as any[]) {
@@ -341,7 +403,15 @@ function extractToolContentText(update: AcpSessionUpdate): unknown {
         texts.push(JSON.stringify(block));
       }
     }
-    if (texts.length > 0) return texts.join("\n");
+    if (texts.length === 1) return unwrapStructuredToolOutput(texts[0]);
+    if (texts.length > 1) {
+      return texts
+        .map((t) => {
+          const u = unwrapStructuredToolOutput(t);
+          return typeof u === "string" ? u : JSON.stringify(u);
+        })
+        .join("\n");
+    }
   }
   return { status: update.status ?? "completed", title: update.title };
 }
@@ -382,7 +452,6 @@ export class AgySessionBridge {
     this.bridgeOptions = options ?? {};
     this.delegateWarning = options?.delegateWarning;
     this.agentModeMap = {
-      plan: "plan",
       build: "default",
       ...(options?.agentModeMap ?? {}),
     };
@@ -525,7 +594,7 @@ export class AgySessionBridge {
     this.tripCircuitBreaker(message, bucket);
   }
 
-  getStatusSummary(): string {
+  getStatusSummary(sessionID?: string): string {
     const now = Date.now();
     const lines = [
       `opencode-agy-client status: ${this.sessions.size} tracked session(s), ${this.activeProcs.size} live ACP process(es), ${this.catalog.length} model(s).`,
@@ -536,6 +605,33 @@ export class AgySessionBridge {
         ? [`ACP native commands: ${this.lastKnownCommandCount} discovered.`]
         : []),
     ];
+    const targetSession =
+      typeof sessionID === "string" && sessionID.length > 0
+        ? this.sessions.get(sessionID)
+        : this.sessions.size === 1
+          ? [...this.sessions.values()][0]
+          : undefined;
+    if (targetSession) {
+      const parts = [
+        `Session ${targetSession.sessionID}`,
+        `agent: ${targetSession.agent}`,
+        `mode: ${targetSession.lastModeId ?? "unknown"}`,
+        `model: ${targetSession.lastModelId ?? "unknown"}`,
+      ];
+      if (typeof targetSession.lastContextUsed === "number") {
+        if (typeof targetSession.lastContextSize === "number" && targetSession.lastContextSize > 0) {
+          const pct = Math.round(
+            (targetSession.lastContextUsed / targetSession.lastContextSize) * 100,
+          );
+          parts.push(
+            `context: ${targetSession.lastContextUsed.toLocaleString("en-US")} / ${targetSession.lastContextSize.toLocaleString("en-US")} (${pct}%)`,
+          );
+        } else {
+          parts.push(`context: ${targetSession.lastContextUsed.toLocaleString("en-US")} tokens`);
+        }
+      }
+      lines.push(`${parts.join(", ")}.`);
+    }
     for (const s of this.sessions.values()) {
       if (s.delegateWarning && s.delegateWarning !== this.delegateWarning) {
         lines.push(`delegation warning [${s.sessionID}]: ${s.delegateWarning}`);
@@ -1325,61 +1421,6 @@ export class AgySessionBridge {
     const turn = s.activeTurn;
     if (!turn || s.activeTurn !== turn || turn.abortedOnApiError) return;
 
-    if (kind === "plan") {
-      const entries = Array.isArray((update as any).entries) ? (update as any).entries : [];
-      if (entries.length === 0) return;
-      const planKey = JSON.stringify(entries.map((e: any) => [e?.status, e?.content]));
-      if (turn.lastPlanKey === planKey) return;
-      turn.lastPlanKey = planKey;
-      const lines = entries
-        .map((e: any) => {
-          const st = String(e?.status ?? "");
-          const mark = st === "completed" ? "[x]" : st === "in_progress" ? "[-]" : "[ ]";
-          const content = String(e?.content ?? "").trim();
-          return content ? `${mark} ${content}` : "";
-        })
-        .filter(Boolean);
-      if (lines.length === 0) return;
-      turn.hasStreamedContent = true;
-      this.closeOpenBlocks(turn);
-      const callId = `plan_${++turn.partSeq}`;
-      const jsonInput = JSON.stringify({ entries });
-      this.emitPart(turn, {
-        type: "tool-input-start",
-        id: callId,
-        toolName: "acp_plan",
-        providerExecuted: true,
-        title: "Plan",
-      });
-      this.emitPart(turn, {
-        type: "tool-input-delta",
-        id: callId,
-        delta: jsonInput,
-      });
-      this.emitPart(turn, {
-        type: "tool-input-end",
-        id: callId,
-      });
-      this.emitPart(turn, {
-        type: "tool-call",
-        toolCallId: callId,
-        toolName: "acp_plan",
-        input: jsonInput,
-        providerExecuted: true,
-        dynamic: true,
-        providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-      });
-      this.emitPart(turn, {
-        type: "tool-result",
-        toolCallId: callId,
-        toolName: "acp_plan",
-        result: lines.join("\n"),
-        isError: false,
-        providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-      });
-      return;
-    }
-
     if (kind === "agent_thought_chunk") {
       const text = (update.content as any)?.text;
       if (typeof text !== "string" || text.length === 0) return;
@@ -1498,7 +1539,7 @@ export class AgySessionBridge {
         const title = deriveToolTitle(update, displayName);
         toolState = { displayName, title, chunks: [], chunkChars: 0 };
         turn.activeNativeTools.set(callId, toolState);
-        const rawJsonInput = JSON.stringify(update.rawInput ?? update.args ?? {});
+        const rawJsonInput = JSON.stringify(normalizeToolInput(update.rawInput ?? update.args ?? {}));
         const jsonInput = isCodeModeToolName(displayName)
           ? scrubSecrets(rawJsonInput).slice(0, 8_000)
           : rawJsonInput;

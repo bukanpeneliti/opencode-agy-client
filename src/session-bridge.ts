@@ -56,6 +56,13 @@ export interface BridgeContext {
       readonly resources: readonly string[];
       readonly metadata?: Record<string, unknown>;
     }): Promise<void>;
+    list?(input: { readonly sessionID: string }): Promise<ReadonlyArray<any>>;
+    reply?(input: {
+      readonly sessionID: string;
+      readonly requestID: string;
+      readonly decision: "once" | "always" | "reject";
+      readonly message?: string;
+    }): Promise<void>;
   };
   readonly provider: {
     reload(): Promise<void>;
@@ -253,7 +260,7 @@ export function buildUsage(raw?: AcpPromptResult["usage"], activeContextUsed?: n
   };
 }
 
-function extractDelegatedBackgroundChildId(prompt: readonly any[]): string | undefined {
+function extractDelegatedBackgroundChildIds(prompt: readonly any[]): string[] | undefined {
   const nonSystem = prompt.filter((m) => m?.role !== "system");
   let firstTrailingUserIdx = nonSystem.length;
   while (firstTrailingUserIdx > 0 && nonSystem[firstTrailingUserIdx - 1]?.role === "user") {
@@ -275,12 +282,23 @@ function extractDelegatedBackgroundChildId(prompt: readonly any[]): string | und
     }
   }
   if (texts.length === 0) return undefined;
-  const combined = texts.join("\n");
-  const match =
-    /^\s*<background-result\b[^>]*\bkind="subagent"[^>]*\bsessionID="([^"]+)"[^>]*>[\s\S]*<\/background-result>\s*$/.exec(
-      combined,
-    );
-  return match?.[1];
+  const combined = texts.join("\n").trim();
+  if (!combined) return undefined;
+
+  const blockRe =
+    /<background-result\b[^>]*\bkind="subagent"[^>]*\bsessionID="([^"]+)"[^>]*>[\s\S]*?<\/background-result>/g;
+  const ids: string[] = [];
+  let lastIdx = 0;
+  for (const match of combined.matchAll(blockRe)) {
+    const between = combined.slice(lastIdx, match.index ?? 0).trim();
+    if (between.length > 0) return undefined;
+    const id = match[1]?.trim();
+    if (!id) return undefined;
+    ids.push(id);
+    lastIdx = (match.index ?? 0) + match[0].length;
+  }
+  if (ids.length === 0 || combined.slice(lastIdx).trim().length > 0) return undefined;
+  return ids;
 }
 
 function isCodeModeToolName(name: string): boolean {
@@ -969,21 +987,69 @@ export class AgySessionBridge {
     if (s.proc === proc) s.proc = undefined;
   }
 
+  private async rejectPendingPermissions(sessionID: string, reason: string): Promise<void> {
+    if (
+      typeof this.ctx.permission?.list !== "function" ||
+      typeof this.ctx.permission?.reply !== "function"
+    ) {
+      return;
+    }
+    try {
+      const pending = await this.ctx.permission.list({ sessionID });
+      for (const req of Array.isArray(pending) ? pending : []) {
+        if (req?.id) {
+          await this.ctx.permission
+            .reply({
+              sessionID,
+              requestID: req.id,
+              decision: "reject",
+              message: reason,
+            })
+            .catch(() => {});
+        }
+      }
+    } catch {}
+  }
+
   async handleInterrupt(sessionID: string, reason = "Cancelled"): Promise<void> {
     const s = this.sessions.get(sessionID);
+    await this.rejectPendingPermissions(sessionID, reason);
     if (!s?.activeTurn) return;
     const turn = s.activeTurn;
+    const activeProc = s.proc;
     const promptPromise = turn.promptPromise;
     s.activeTurn = undefined;
     if (s.proc && !s.proc.isClosed && s.acpSessionId) {
       await s.proc.cancel(s.acpSessionId).catch(() => {});
     }
+    this.closeOpenBlocks(turn);
     this.finishControllerWithError(turn, new Error(reason));
     if (promptPromise) {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([
-        promptPromise,
-        new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+        promptPromise.then(
+          () => {
+            settled = true;
+          },
+          () => {
+            settled = true;
+          },
+        ),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, 2_000);
+        }),
       ]);
+      if (timer) clearTimeout(timer);
+      if (!settled && activeProc && s.proc === activeProc) {
+        this.intentionallyDisposed.add(activeProc);
+        this.activeProcs.delete(activeProc);
+        s.proc = undefined;
+        s.acpSessionId = undefined;
+        s.lastModelId = undefined;
+        s.lastModeId = undefined;
+        await activeProc.dispose().catch(() => {});
+      }
     }
   }
 
@@ -1627,7 +1693,7 @@ export class AgySessionBridge {
     }
   }
 
-  private createImmediateEmptyStream(rawFinish: string): ReadableStream<any> {
+  private createImmediateEmptyStream(rawFinish: string, contextUsed?: number): ReadableStream<any> {
     const localMeta = { providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } } };
     return new ReadableStream({
       start: (controller) => {
@@ -1635,7 +1701,7 @@ export class AgySessionBridge {
         controller.enqueue({
           type: "finish",
           finishReason: { unified: "stop", raw: rawFinish },
-          usage: buildUsage(),
+          usage: buildUsage(undefined, contextUsed),
           ...localMeta,
         });
         controller.close();
@@ -1643,7 +1709,21 @@ export class AgySessionBridge {
     });
   }
 
-  private createImmediateTextStream(text: string, rawFinish: string): ReadableStream<any> {
+  private createImmediateErrorStream(error: Error): ReadableStream<any> {
+    return new ReadableStream({
+      start: (controller) => {
+        controller.enqueue({ type: "stream-start", warnings: [] });
+        controller.enqueue({ type: "error", error });
+        controller.close();
+      },
+    });
+  }
+
+  private createImmediateTextStream(
+    text: string,
+    rawFinish: string,
+    contextUsed?: number,
+  ): ReadableStream<any> {
     const id = "t_1";
     const localMeta = { providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } } };
     return new ReadableStream({
@@ -1655,7 +1735,7 @@ export class AgySessionBridge {
         controller.enqueue({
           type: "finish",
           finishReason: { unified: "stop", raw: rawFinish },
-          usage: buildUsage(),
+          usage: buildUsage(undefined, contextUsed),
           ...localMeta,
         });
         controller.close();
@@ -1825,17 +1905,33 @@ export class AgySessionBridge {
           };
         }
 
+        const prevContextUsed = bridge.sessions.get(sessionID)?.lastContextUsed;
+
         const pendingReply = bridge.consumePendingCommandReply(sessionID);
         if (pendingReply !== undefined) {
           return {
-            stream: bridge.createImmediateTextStream(pendingReply, "local_command"),
+            stream: bridge.createImmediateTextStream(
+              pendingReply,
+              "local_command",
+              prevContextUsed,
+            ),
           };
         }
 
-        const bgChildId = extractDelegatedBackgroundChildId(options?.prompt ?? []);
-        if (bgChildId && bridge.bridgeOptions.delegateBroker?.consumeSettledChildNotice(bgChildId)) {
+        const bgChildIds = extractDelegatedBackgroundChildIds(options?.prompt ?? []);
+        const broker = bridge.bridgeOptions.delegateBroker;
+        if (
+          bgChildIds &&
+          broker &&
+          (typeof broker.consumeSettledChildNotices === "function"
+            ? broker.consumeSettledChildNotices(bgChildIds)
+            : bgChildIds.length === 1 && broker.consumeSettledChildNotice(bgChildIds[0]))
+        ) {
           return {
-            stream: bridge.createImmediateEmptyStream("delegate_background_suppressed"),
+            stream: bridge.createImmediateEmptyStream(
+              "delegate_background_suppressed",
+              prevContextUsed,
+            ),
           };
         }
 
@@ -1849,7 +1945,15 @@ export class AgySessionBridge {
             stream: bridge.createImmediateTextStream(
               `Antigravity cooldown active (${secs}s remaining) after upstream API error (${activeCooldown.reason}).`,
               "circuit_open",
+              prevContextUsed,
             ),
+          };
+        }
+
+        const abortSignal: AbortSignal | undefined = options?.abortSignal;
+        if (abortSignal?.aborted) {
+          return {
+            stream: bridge.createImmediateErrorStream(new Error("Aborted")),
           };
         }
 
@@ -1866,14 +1970,41 @@ export class AgySessionBridge {
           });
         }
 
+        const raceAbort = <T>(promise: Promise<T>): Promise<T> => {
+          if (!abortSignal) return promise;
+          if (abortSignal.aborted) return Promise.reject(new Error("Aborted"));
+          return new Promise<T>((resolve, reject) => {
+            const onAbort = () => {
+              abortSignal.removeEventListener("abort", onAbort);
+              reject(new Error("Aborted"));
+            };
+            abortSignal.addEventListener("abort", onAbort, { once: true });
+            promise.then(
+              (v) => {
+                abortSignal.removeEventListener("abort", onAbort);
+                resolve(v);
+              },
+              (e) => {
+                abortSignal.removeEventListener("abort", onAbort);
+                reject(e);
+              },
+            );
+          });
+        };
+
         let ensured: {
           proc: AcpProcess;
           acpSessionId: string;
           sessionState: "live" | "resumed" | "fresh";
         };
         try {
-          ensured = await bridge.ensureAcpSession(s);
+          ensured = await raceAbort(bridge.ensureAcpSession(s));
         } catch (err) {
+          if (abortSignal?.aborted) {
+            return {
+              stream: bridge.createImmediateErrorStream(new Error("Aborted")),
+            };
+          }
           if (err instanceof AgyNotFoundError || (err as NodeJS.ErrnoException)?.code === "ENOENT") {
             const msg = err instanceof Error ? err.message : String(err);
             s.lastError = msg;
@@ -1883,21 +2014,38 @@ export class AgySessionBridge {
           }
           throw err;
         }
+        if (abortSignal?.aborted) {
+          return {
+            stream: bridge.createImmediateErrorStream(new Error("Aborted")),
+          };
+        }
 
         const { proc, acpSessionId, sessionState } = ensured;
         const target = resolveAcpModelTarget(bridge.catalog, modelID, variant);
         if (s.lastModelId !== target.acpModelId) {
           try {
-            await proc.setModel(acpSessionId, target.acpModelId);
+            await raceAbort(proc.setModel(acpSessionId, target.acpModelId));
             s.lastModelId = target.acpModelId;
           } catch (setModelErr) {
+            if (abortSignal?.aborted) {
+              return {
+                stream: bridge.createImmediateErrorStream(new Error("Aborted")),
+              };
+            }
             try {
-              await proc.setConfigOption(acpSessionId, "model", target.baseModelId);
+              await raceAbort(proc.setConfigOption(acpSessionId, "model", target.baseModelId));
               if (target.thoughtLevel) {
-                await proc.setConfigOption(acpSessionId, "thought_level", target.thoughtLevel);
+                await raceAbort(
+                  proc.setConfigOption(acpSessionId, "thought_level", target.thoughtLevel),
+                );
               }
               s.lastModelId = target.acpModelId;
             } catch (cfgErr) {
+              if (abortSignal?.aborted) {
+                return {
+                  stream: bridge.createImmediateErrorStream(new Error("Aborted")),
+                };
+              }
               const err = cfgErr ?? setModelErr;
               const msg = err instanceof Error ? err.message : String(err);
               s.lastError = msg;
@@ -1909,6 +2057,11 @@ export class AgySessionBridge {
               };
             }
           }
+        }
+        if (abortSignal?.aborted) {
+          return {
+            stream: bridge.createImmediateErrorStream(new Error("Aborted")),
+          };
         }
 
         let promptBlocks = buildThinPromptBlocks(options?.prompt ?? [], {
@@ -1943,9 +2096,14 @@ export class AgySessionBridge {
           s.lastModeId !== desiredMode
         ) {
           try {
-            await proc.setMode(acpSessionId, desiredMode);
+            await raceAbort(proc.setMode(acpSessionId, desiredMode));
             s.lastModeId = desiredMode;
           } catch {}
+        }
+        if (abortSignal?.aborted) {
+          return {
+            stream: bridge.createImmediateErrorStream(new Error("Aborted")),
+          };
         }
 
         const turn: ActiveTurn = {
@@ -1961,7 +2119,6 @@ export class AgySessionBridge {
         const stream = new ReadableStream({
           start: (controller) => {
             turn.controller = controller;
-            const abortSignal: AbortSignal | undefined = options?.abortSignal;
             if (abortSignal) {
               const onAbort = () => {
                 if (s.activeTurn === turn) {

@@ -3,9 +3,12 @@ import { fileURLToPath } from "node:url";
 
 const DELEGATE_SERVER_NAME = "opencode-delegate";
 const DELEGATE_TOOL_NAME = "opencode_delegate";
-const SERVER_VERSION = "0.1.0";
+const DELEGATE_STATUS_TOOL_NAME = "opencode_delegate_status";
+const DELEGATE_CANCEL_TOOL_NAME = "opencode_delegate_cancel";
+const SERVER_VERSION = "0.2.0";
 const SUPPORTED_MCP_VERSIONS = ["2026-07-28"];
-const DELEGATE_DEFAULT_TIMEOUT_MS = 120_000;
+const DELEGATE_DEFAULT_TIMEOUT_MS = 295_000;
+const DELEGATE_MAX_TIMEOUT_MS = 1_800_000;
 const DELEGATE_MAX_OUTPUT_BYTES = 32_768;
 const DELEGATE_MAX_PROMPT_BYTES = 16_384;
 const MAX_MCP_INPUT_BYTES = 4 * 1024 * 1024;
@@ -14,11 +17,13 @@ const ENDPOINT_ENV = "OPENCODE_AGY_CLIENT_DELEGATE_ENDPOINT";
 const TOKEN_ENV = "OPENCODE_AGY_CLIENT_DELEGATE_TOKEN";
 const TIMEOUT_ENV = "OPENCODE_AGY_CLIENT_DELEGATE_TIMEOUT_MS";
 const AGENTS_ENV = "OPENCODE_AGY_CLIENT_DELEGATE_AGENTS";
+const AGENT_META_ENV = "OPENCODE_AGY_CLIENT_DELEGATE_AGENT_META";
 const SAFE_ENV_KEYS = new Set([
   ENDPOINT_ENV,
   TOKEN_ENV,
   TIMEOUT_ENV,
   AGENTS_ENV,
+  AGENT_META_ENV,
   "COMSPEC",
   "HOME",
   "LANG",
@@ -35,7 +40,29 @@ const SAFE_ENV_KEYS = new Set([
   "WINDIR",
 ]);
 
-function readAvailableAgents(env = process.env) {
+function readAvailableAgentMeta(env = process.env) {
+  const rawMeta = env[AGENT_META_ENV];
+  if (typeof rawMeta === "string" && rawMeta.trim()) {
+    try {
+      const parsed = JSON.parse(rawMeta);
+      if (Array.isArray(parsed)) {
+        const items = [];
+        const seen = new Set();
+        for (const item of parsed) {
+          const id = typeof item?.id === "string" ? item.id.trim() : "";
+          if (!id || !/^[A-Za-z0-9._-]+$/.test(id) || seen.has(id)) continue;
+          seen.add(id);
+          items.push({
+            id,
+            readOnly: item?.readOnly === true,
+            description: typeof item?.description === "string" ? item.description.trim() : "",
+          });
+        }
+        if (items.length > 0) return items;
+      }
+    } catch {}
+  }
+
   const raw = env[AGENTS_ENV];
   if (typeof raw === "string" && raw.trim()) {
     const parsed = [
@@ -46,66 +73,143 @@ function readAvailableAgents(env = process.env) {
           .filter((item) => /^[A-Za-z0-9._-]+$/.test(item)),
       ),
     ];
-    if (parsed.length > 0) return parsed;
+    if (parsed.length > 0) {
+      return parsed.map((id) => ({ id, readOnly: id === "explore", description: "" }));
+    }
   }
-  return ["explore"];
+  return [{ id: "explore", readOnly: true, description: "" }];
 }
 
-function buildInstructions(agents) {
+function formatAgentListSummary(agentMeta) {
+  return agentMeta
+    .map((a) => {
+      const tag = a.readOnly ? " [read-only]" : "";
+      const desc = a.description ? `: ${a.description}` : "";
+      return `- ${a.id}${tag}${desc}`;
+    })
+    .join("\n");
+}
+
+function buildInstructions(agentMeta) {
+  const agentIds = agentMeta.map((a) => a.id);
   return (
-    "Delegate scoped tasks to an OpenCode subagent. When the user addresses an OpenCode subagent " +
+    "Delegate scoped tasks to OpenCode subagents. When the user addresses an OpenCode subagent " +
     "with @<agent-name> (for example, @explore or @deepseek-flash), invoke opencode_delegate with " +
-    `agent set to that name (without @) and a self-contained prompt. Available subagents: ${agents.join(", ")}. ` +
-    "Returns the subagent's final text response."
+    'agent set to that name (without @) and a self-contained prompt. Multiple independent calls can ' +
+    "run concurrently up to the broker concurrency limit. Pass background: true to launch a " +
+    "subagent asynchronously, sessionID to continue a previous subagent session, and use " +
+    "opencode_delegate_status / opencode_delegate_cancel to check or cancel active subagents.\n\n" +
+    `Available subagents (${agentIds.join(", ")}):\n${formatAgentListSummary(agentMeta)}`
   );
 }
 
-function buildToolDefinition(agents) {
-  return {
-    name: DELEGATE_TOOL_NAME,
-    title: "OpenCode Delegate",
-    description:
-      "Delegate a scoped task to an OpenCode subagent. Map @<agent-name> mentions in user prompts " +
-      'to the "agent" parameter (without @). The prompt must be self-contained. Returns the ' +
-      "subagent's final text response.",
-    inputSchema: {
-      $schema: "https://json-schema.org/draft/2020-12/schema",
-      type: "object",
-      properties: {
-        description: {
-          type: "string",
-          minLength: 1,
-          maxLength: 200,
-          description: "Short label for the delegated task, at most 200 characters.",
+function buildToolDefinitions(agentMeta) {
+  const agents = agentMeta.map((a) => a.id);
+  return [
+    {
+      name: DELEGATE_TOOL_NAME,
+      title: "OpenCode Delegate",
+      description:
+        "Delegate a scoped task to an OpenCode subagent, continue an existing subagent session via sessionID, " +
+        'or launch a background subagent with background: true. Map @<agent-name> mentions in user prompts ' +
+        'to the "agent" parameter (without @). The prompt must be self-contained.',
+      inputSchema: {
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        type: "object",
+        properties: {
+          description: {
+            type: "string",
+            minLength: 1,
+            maxLength: 200,
+            description: "Short label for the delegated task, at most 200 characters.",
+          },
+          prompt: {
+            type: "string",
+            minLength: 1,
+            maxLength: DELEGATE_MAX_PROMPT_BYTES,
+            description:
+              "Self-contained task or follow-up prompt for the subagent. Maximum 16384 UTF-8 bytes.",
+          },
+          agent: {
+            type: "string",
+            ...(agents.length > 0 ? { enum: agents } : {}),
+            description:
+              `OpenCode subagent to run (available: ${agents.join(", ")}). ` +
+              'Strip any leading "@" from @<agent-name> mentions. When omitted on a new session, the broker default runs; when continuing via sessionID, it defaults to that session\'s agent.',
+          },
+          sessionID: {
+            type: "string",
+            minLength: 1,
+            maxLength: 128,
+            description: "Optional child session ID returned by an earlier opencode_delegate call to continue that subagent conversation.",
+          },
+          background: {
+            type: "boolean",
+            description: "When true, starts the subagent in the background and returns immediately with its sessionID; completion wakes this session.",
+          },
         },
-        prompt: {
-          type: "string",
-          minLength: 1,
-          maxLength: DELEGATE_MAX_PROMPT_BYTES,
-          description:
-            "Self-contained task or question for the subagent. Maximum 16384 UTF-8 bytes.",
-        },
-        agent: {
-          type: "string",
-          ...(agents.length > 0 ? { enum: agents } : {}),
-          description:
-            `OpenCode subagent to run (available: ${agents.join(", ")}). ` +
-            'Strip any leading "@" from @<agent-name> mentions. When omitted, the broker default runs.',
-        },
+        required: ["description", "prompt"],
+        additionalProperties: false,
       },
-      required: ["description", "prompt"],
-      additionalProperties: false,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
     },
-    annotations: {
-      readOnlyHint: false,
-      destructiveHint: true,
-      idempotentHint: false,
-      openWorldHint: false,
+    {
+      name: DELEGATE_STATUS_TOOL_NAME,
+      title: "OpenCode Delegate Status",
+      description: "Check active and recently completed OpenCode subagent delegations for this session.",
+      inputSchema: {
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        type: "object",
+        properties: {
+          sessionID: {
+            type: "string",
+            minLength: 1,
+            maxLength: 128,
+            description: "Optional child session ID to filter status.",
+          },
+        },
+        additionalProperties: false,
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
     },
-  };
+    {
+      name: DELEGATE_CANCEL_TOOL_NAME,
+      title: "OpenCode Delegate Cancel",
+      description: "Cancel one running OpenCode subagent by child sessionID, or all active delegations when omitted.",
+      inputSchema: {
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        type: "object",
+        properties: {
+          sessionID: {
+            type: "string",
+            minLength: 1,
+            maxLength: 128,
+            description: "Optional child session ID to cancel; omit to cancel all active delegations.",
+          },
+        },
+        additionalProperties: false,
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+  ];
 }
 
-let activeCall = null;
+const activeCalls = new Map();
 const cancelledRequests = new Set();
 
 class RpcError extends Error {
@@ -172,9 +276,9 @@ function readToken(env) {
 function readTimeout(env) {
   const value = Number(env[TIMEOUT_ENV]);
   if (!Number.isFinite(value) || env[TIMEOUT_ENV] === undefined || String(env[TIMEOUT_ENV]).trim() === "") {
-    return 115_000;
+    return DELEGATE_DEFAULT_TIMEOUT_MS;
   }
-  return Math.min(DELEGATE_DEFAULT_TIMEOUT_MS - 1_000, Math.max(100, Math.floor(value)));
+  return Math.min(DELEGATE_MAX_TIMEOUT_MS, Math.max(100, Math.floor(value)));
 }
 
 function redactToken(text, token = process.env[TOKEN_ENV]) {
@@ -278,8 +382,8 @@ async function handleRequest(message) {
   const { method, params = {} } = message;
   const requested = params?._meta?.["io.modelcontextprotocol/protocolVersion"];
   const modern = typeof requested === "string";
-  const agents = readAvailableAgents(process.env);
-  const instructions = buildInstructions(agents);
+  const agentMeta = readAvailableAgentMeta(process.env);
+  const instructions = buildInstructions(agentMeta);
 
   if (method === "shutdown" || method === "exit" || method === "ping") {
     return modern ? completeResult({}) : {};
@@ -309,35 +413,69 @@ async function handleRequest(message) {
     };
   }
   if (method === "tools/list") {
-    const tool = buildToolDefinition(agents);
+    const tools = buildToolDefinitions(agentMeta);
     const payload = modern
-      ? { ttlMs: 0, cacheScope: "private", tools: [tool] }
-      : { tools: [tool] };
+      ? { ttlMs: 0, cacheScope: "private", tools }
+      : { tools };
     return modern ? completeResult(payload) : payload;
   }
   if (method === "tools/call") {
-    if (params.name !== DELEGATE_TOOL_NAME) {
-      throw new RpcError(-32602, `Unknown tool: ${String(params.name)}`);
+    const toolName = params.name;
+    if (
+      toolName !== DELEGATE_TOOL_NAME &&
+      toolName !== DELEGATE_STATUS_TOOL_NAME &&
+      toolName !== DELEGATE_CANCEL_TOOL_NAME
+    ) {
+      throw new RpcError(-32602, `Unknown tool: ${String(toolName)}`);
     }
     if (cancelledRequests.delete(message.id)) {
       return errorResult("cancelled", "Delegation was cancelled");
     }
-    if (activeCall) {
-      return errorResult("delegate_busy", "Another delegation is already in progress");
+    if (activeCalls.has(message.id)) {
+      return errorResult("delegate_busy", "Duplicate active request ID");
     }
     const controller = new AbortController();
-    const call = { requestId: message.id, controller };
-    activeCall = call;
+    activeCalls.set(message.id, controller);
     let payload;
     try {
-      const result = await executeDelegate(params.arguments, process.env, controller.signal);
-      payload = { content: [{ type: "text", text: result.content }], isError: false };
+      let forwardArgs;
+      if (toolName === DELEGATE_TOOL_NAME) {
+        forwardArgs = params.arguments;
+      } else {
+        const argsObj =
+          params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
+            ? params.arguments
+            : {};
+        forwardArgs = {
+          action: toolName === DELEGATE_STATUS_TOOL_NAME ? "status" : "cancel",
+          ...argsObj,
+        };
+      }
+      const result = await executeDelegate(forwardArgs, process.env, controller.signal);
+      let text = result.content;
+      if (
+        toolName === DELEGATE_TOOL_NAME &&
+        result.metadata &&
+        typeof result.metadata.childSessionID === "string" &&
+        result.metadata.childSessionID
+      ) {
+        const agentLabel =
+          typeof result.metadata.agent === "string" && result.metadata.agent
+            ? result.metadata.agent
+            : "unknown";
+        const statusLabel =
+          typeof result.metadata.status === "string" && result.metadata.status
+            ? result.metadata.status
+            : "completed";
+        text += `\n\n[subagent session: ${result.metadata.childSessionID} | agent: ${agentLabel} | status: ${statusLabel}]`;
+      }
+      payload = { content: [{ type: "text", text }], isError: false };
     } catch (error) {
       const code = error instanceof DelegateError ? error.code : "delegate_failed";
       const msg = error instanceof Error ? error.message : String(error);
       payload = errorResult(code, msg);
     } finally {
-      if (activeCall === call) activeCall = null;
+      if (activeCalls.get(message.id) === controller) activeCalls.delete(message.id);
       cancelledRequests.delete(message.id);
     }
     return modern ? completeResult(payload) : payload;
@@ -367,10 +505,11 @@ async function handleLine(line) {
       if (requestId !== undefined) {
         cancelledRequests.add(requestId);
         setTimeout(() => cancelledRequests.delete(requestId), 60_000).unref?.();
-        if (activeCall?.requestId === requestId) activeCall.controller.abort();
+        const ctrl = activeCalls.get(requestId);
+        if (ctrl) ctrl.abort();
       }
     } else if (message.method === "exit" || message.method === "shutdown") {
-      activeCall?.controller.abort();
+      for (const ctrl of activeCalls.values()) ctrl.abort();
       process.exit(0);
     }
     return;
@@ -379,7 +518,7 @@ async function handleLine(line) {
     const result = await handleRequest(message);
     writeJsonRpc({ id: message.id, result });
     if (message.method === "exit") {
-      activeCall?.controller.abort();
+      for (const ctrl of activeCalls.values()) ctrl.abort();
       process.exit(0);
     }
   } catch (error) {
@@ -408,7 +547,7 @@ export function startDelegateMcpServer() {
   const decoder = new TextDecoder("utf8");
   let buffer = "";
   const shutdown = () => {
-    activeCall?.controller.abort();
+    for (const ctrl of activeCalls.values()) ctrl.abort();
     process.exit(0);
   };
   process.once("SIGINT", shutdown);

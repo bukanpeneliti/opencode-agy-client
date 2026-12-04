@@ -11,12 +11,12 @@
 
 - `src/index.ts`: Registers the `opencode-agy-client` provider, session hooks, `agy` headless tool, and local utility commands (`/agy-status`, `/agy-quota`, `/agy-refresh`, `/agy-reset`).
 - `src/acp-client.ts`: Spawns and communicates with `agy acp --stdio` over NDJSON JSON-RPC and passes MCP servers on session creation, resume, and fork.
-- `src/code-mode-config.ts`: Builds the ACP stdio MCP server entry and validates Code Mode options.
+- `src/code-mode-config.ts`: Builds the ACP stdio MCP server entry, validates Code Mode options, and converts opt-in OpenCode MCP servers to ACP entries.
 - `src/code-mode-mcp.mjs`: Implements the standalone MCP server and isolated read-only Code Mode worker.
 - `src/delegate-mcp.mjs`: Implements the `opencode-delegate` stdio MCP shim.
 - `src/delegate-broker.ts`: Validates delegation options, builds per-session ACP MCP entries, serves local HTTP IPC, and owns capabilities, permission gates, child sessions, security hooks, and cleanup.
-- `src/session-bridge.ts`: Implements AI SDK v3 `LanguageModelV3`, native tool event streaming, permission forwarding, and cooldown circuit breakers.
-- `src/prompt-guard.ts`: Enforces thin prompt extraction, local title derivation, cross-model history checks, and capped plain-text handoff formatting.
+- `src/session-bridge.ts`: Implements AI SDK v3 `LanguageModelV3`, native tool/plan event streaming, permission forwarding, session pre-warming, native compaction, and cooldown circuit breakers.
+- `src/prompt-guard.ts`: Enforces thin prompt extraction (including image, PDF, and file link attachments), local title derivation, cross-model history checks, and capped plain-text handoff formatting.
 - `src/headless-runner.ts`: Validates arguments and runs `agy --input-format stream-json --output-format stream-json` for delegated subagent tasks.
 - `src/binary.ts`: Resolves the `agy` binary path, prepares child environment variables, and terminates process trees.
 

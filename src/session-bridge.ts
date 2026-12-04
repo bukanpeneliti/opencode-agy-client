@@ -12,7 +12,13 @@ import {
   type AcpSessionUpdate,
 } from "./acp-client.js";
 import { AgyNotFoundError, resolveExplicitAcpAuthMethod, scrubSecrets } from "./binary.js";
-import { buildCodeModeMcpServer, type AcpMcpServer, type CodeModeOptions } from "./code-mode-config.js";
+import {
+  buildCodeModeMcpServer,
+  buildForwardedMcpServers,
+  type AcpMcpServer,
+  type CodeModeOptions,
+  type McpForwardOptions,
+} from "./code-mode-config.js";
 import type { DelegationBroker } from "./delegate-broker.js";
 import {
   ACP_PROVIDER_ID,
@@ -62,8 +68,18 @@ export interface AgyBridgeOptions {
   readonly permissionMode?: "canonical" | "namespaced";
   readonly agentModeMap?: Readonly<Record<string, string>>;
   readonly codeMode?: CodeModeOptions;
+  readonly mcpForward?: McpForwardOptions;
+  readonly getOpenCodeMcpServers?: () => ReadonlyArray<readonly [string, any]>;
+  readonly prewarm?: boolean;
   readonly delegateBroker?: DelegationBroker;
   readonly delegateWarning?: string;
+}
+
+interface ActiveNativeToolState {
+  readonly displayName: string;
+  title?: string;
+  readonly chunks: string[];
+  chunkChars: number;
 }
 
 interface ActiveTurn {
@@ -73,7 +89,8 @@ interface ActiveTurn {
   openTextId?: string;
   openReasoningId?: string;
   partSeq: number;
-  readonly activeNativeTools: Map<string, string>;
+  readonly activeNativeTools: Map<string, ActiveNativeToolState>;
+  lastPlanKey?: string;
   hasStreamedContent: boolean;
   promptPromise?: Promise<void>;
   abortedOnApiError?: boolean;
@@ -90,6 +107,7 @@ interface BridgeSession {
   lastModelId?: string;
   lastModeId?: string;
   availableModes?: readonly string[];
+  availableCommands?: ReadonlySet<string>;
   supportsEmbeddedContext?: boolean;
   supportsFork?: boolean;
   lastError: string | null;
@@ -97,6 +115,8 @@ interface BridgeSession {
   userRenamedTitle?: string;
   resumeFallbackWarning?: string;
   delegateWarning?: string;
+  revertStaged?: boolean;
+  compactCapture?: string[];
   activeTurn?: ActiveTurn;
   startLock?: Promise<void>;
   lastContextUsed?: number;
@@ -268,6 +288,29 @@ function isCodeModeToolName(name: string): boolean {
   return /opencode[_-]execute|opencode-code-mode/i.test(name);
 }
 
+function deriveToolTitle(update: AcpSessionUpdate, fallbackName: string): string {
+  if (typeof update.title === "string" && update.title.trim().length > 0) {
+    return scrubSecrets(update.title.trim()).slice(0, 120);
+  }
+  const raw = update.rawInput ?? update.args;
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    for (const key of ["CommandLine", "command", "TargetFile", "AbsolutePath", "path", "Query", "url"]) {
+      const val = obj[key];
+      if (typeof val === "string" && val.trim().length > 0) {
+        return scrubSecrets(val.trim()).slice(0, 120);
+      }
+    }
+  }
+  if (Array.isArray(update.locations)) {
+    const first = update.locations[0] as { readonly path?: unknown } | undefined;
+    if (typeof first?.path === "string" && first.path.trim().length > 0) {
+      return scrubSecrets(first.path.trim()).slice(0, 120);
+    }
+  }
+  return fallbackName;
+}
+
 function extractToolContentText(update: AcpSessionUpdate): unknown {
   if (update.rawOutput !== undefined) return update.rawOutput;
   if (Array.isArray(update.content)) {
@@ -320,6 +363,8 @@ export class AgySessionBridge {
   private pendingCommandReplies = new Map<string, string>();
   private codeModeWarning?: string;
   private delegateWarning?: string;
+  private forwardedMcpNames: string[] = [];
+  private lastKnownCommandCount?: number;
   private readonly bridgeOptions: AgyBridgeOptions;
   private readonly agentModeMap: Readonly<Record<string, string>>;
   private readonly idleTimeoutMs: number;
@@ -450,6 +495,16 @@ export class AgySessionBridge {
         await this.bridgeOptions.delegateBroker.revokeSession(sessionID).catch(() => {});
       }
     }
+    if (this.bridgeOptions.getOpenCodeMcpServers) {
+      const forwarded = buildForwardedMcpServers(
+        this.bridgeOptions.getOpenCodeMcpServers(),
+        this.bridgeOptions.mcpForward,
+      );
+      servers.push(...forwarded.servers);
+      this.forwardedMcpNames = forwarded.names;
+    } else {
+      this.forwardedMcpNames = [];
+    }
     return { servers, delegateWarning };
   }
 
@@ -476,6 +531,10 @@ export class AgySessionBridge {
       `opencode-agy-client status: ${this.sessions.size} tracked session(s), ${this.activeProcs.size} live ACP process(es), ${this.catalog.length} model(s).`,
       `Code Mode: ${this.bridgeOptions.codeMode?.enabled === false ? "disabled" : this.codeModeWarning ? `unavailable (${this.codeModeWarning})` : "enabled (read-only MCP)"}.`,
       `Delegation: ${this.delegateWarning ? `unavailable (${this.delegateWarning})` : this.bridgeOptions.delegateBroker ? this.bridgeOptions.delegateBroker.getStatusSummary() : "disabled"}.`,
+      `Forwarded MCP: ${this.forwardedMcpNames.length > 0 ? this.forwardedMcpNames.join(", ") : "disabled (opt-in via mcpForward)"}.`,
+      ...(typeof this.lastKnownCommandCount === "number"
+        ? [`ACP native commands: ${this.lastKnownCommandCount} discovered.`]
+        : []),
     ];
     for (const s of this.sessions.values()) {
       if (s.delegateWarning && s.delegateWarning !== this.delegateWarning) {
@@ -832,6 +891,69 @@ export class AgySessionBridge {
     }
   }
 
+  async warmSession(sessionID: string): Promise<void> {
+    if (this.disposed || this.bridgeOptions.prewarm === false || !sessionID) return;
+    await this.loadPersistedCooldown();
+    const g = this.cooldownsByBucket.get("global");
+    if (g && g.until > Date.now()) return;
+    const s = this.getOrCreateSession(sessionID);
+    if ((s.proc && !s.proc.isClosed && s.acpSessionId) || s.startLock || this.activeProcs.size >= 2) {
+      return;
+    }
+    await this.ensureAcpSession(s).catch(() => {});
+  }
+
+  async compactSession(sessionID: string): Promise<{ compacted: boolean; summary: string }> {
+    if (this.disposed || !sessionID) return { compacted: false, summary: "" };
+    await this.loadPersistedCooldown();
+    const g = this.cooldownsByBucket.get("global");
+    if (g && g.until > Date.now()) return { compacted: false, summary: "" };
+    const existing = this.sessions.get(sessionID);
+    const hasAcpId =
+      typeof existing?.acpSessionId === "string" && existing.acpSessionId.length > 0
+        ? true
+        : typeof (await this.ctx.storage.get(`${STORAGE_KEY_PREFIX}${sessionID}`).catch(() => undefined)) ===
+            "string";
+    if (!hasAcpId) return { compacted: false, summary: "" };
+    const s = this.getOrCreateSession(sessionID);
+    if (s.activeTurn) return { compacted: false, summary: "" };
+    try {
+      const { proc, acpSessionId } = await this.ensureAcpSession(s);
+      if (s.availableCommands && !s.availableCommands.has("compact")) {
+        return { compacted: false, summary: "" };
+      }
+      const capture: string[] = [];
+      s.compactCapture = capture;
+      try {
+        await proc.prompt(acpSessionId, [{ type: "text", text: "/compact" }]);
+      } finally {
+        if (s.compactCapture === capture) {
+          s.compactCapture = undefined;
+        }
+      }
+      const summary = capture.join("").trim();
+      if (summary && ACP_STREAM_API_ERROR_NOTICE_PATTERN.test(summary)) {
+        return { compacted: false, summary: "" };
+      }
+      return {
+        compacted: true,
+        summary: summary || "Antigravity natively compacted the ACP session.",
+      };
+    } catch {
+      return { compacted: false, summary: "" };
+    }
+  }
+
+  markRevertStaged(sessionID: string, staged: boolean): void {
+    if (!sessionID) return;
+    if (staged) {
+      this.getOrCreateSession(sessionID).revertStaged = true;
+    } else {
+      const s = this.sessions.get(sessionID);
+      if (s) s.revertStaged = false;
+    }
+  }
+
   async resetSession(
     sessionID: string,
     options?: { readonly cwd?: string; readonly reason?: string },
@@ -856,10 +978,13 @@ export class AgySessionBridge {
       s.lastModelId = undefined;
       s.lastModeId = undefined;
       s.availableModes = undefined;
+      s.availableCommands = undefined;
       s.lastTitleSent = undefined;
       s.userRenamedTitle = undefined;
       s.resumeFallbackWarning = undefined;
       s.delegateWarning = undefined;
+      s.compactCapture = undefined;
+      s.revertStaged = false;
       s.lastContextUsed = undefined;
       s.lastContextSize = undefined;
       s.lastError = null;
@@ -1083,11 +1208,11 @@ export class AgySessionBridge {
   }
 
   private finishUnconfirmedNativeTools(turn: ActiveTurn): void {
-    for (const [toolCallId, toolName] of turn.activeNativeTools) {
+    for (const [toolCallId, state] of turn.activeNativeTools) {
       this.emitPart(turn, {
         type: "tool-result",
         toolCallId,
-        toolName,
+        toolName: state.displayName,
         result: {
           status: "unknown",
           message: "ACP did not report a final status for this tool call.",
@@ -1168,6 +1293,17 @@ export class AgySessionBridge {
       return;
     }
 
+    if (kind === "available_commands_update") {
+      const cmds = (update as any).availableCommands;
+      if (Array.isArray(cmds)) {
+        s.availableCommands = new Set(
+          cmds.map((c: any) => String(c?.name ?? "").trim()).filter(Boolean),
+        );
+        this.lastKnownCommandCount = s.availableCommands.size;
+      }
+      return;
+    }
+
     if (kind === "usage_update") {
       if (typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0) {
         s.lastContextUsed = update.used;
@@ -1178,8 +1314,71 @@ export class AgySessionBridge {
       return;
     }
 
+    if (!s.activeTurn && s.compactCapture && kind === "agent_message_chunk") {
+      const text = (update.content as any)?.text;
+      if (typeof text === "string" && text.length > 0) {
+        s.compactCapture.push(text);
+      }
+      return;
+    }
+
     const turn = s.activeTurn;
     if (!turn || s.activeTurn !== turn || turn.abortedOnApiError) return;
+
+    if (kind === "plan") {
+      const entries = Array.isArray((update as any).entries) ? (update as any).entries : [];
+      if (entries.length === 0) return;
+      const planKey = JSON.stringify(entries.map((e: any) => [e?.status, e?.content]));
+      if (turn.lastPlanKey === planKey) return;
+      turn.lastPlanKey = planKey;
+      const lines = entries
+        .map((e: any) => {
+          const st = String(e?.status ?? "");
+          const mark = st === "completed" ? "[x]" : st === "in_progress" ? "[-]" : "[ ]";
+          const content = String(e?.content ?? "").trim();
+          return content ? `${mark} ${content}` : "";
+        })
+        .filter(Boolean);
+      if (lines.length === 0) return;
+      turn.hasStreamedContent = true;
+      this.closeOpenBlocks(turn);
+      const callId = `plan_${++turn.partSeq}`;
+      const jsonInput = JSON.stringify({ entries });
+      this.emitPart(turn, {
+        type: "tool-input-start",
+        id: callId,
+        toolName: "acp_plan",
+        providerExecuted: true,
+        title: "Plan",
+      });
+      this.emitPart(turn, {
+        type: "tool-input-delta",
+        id: callId,
+        delta: jsonInput,
+      });
+      this.emitPart(turn, {
+        type: "tool-input-end",
+        id: callId,
+      });
+      this.emitPart(turn, {
+        type: "tool-call",
+        toolCallId: callId,
+        toolName: "acp_plan",
+        input: jsonInput,
+        providerExecuted: true,
+        dynamic: true,
+        providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+      });
+      this.emitPart(turn, {
+        type: "tool-result",
+        toolCallId: callId,
+        toolName: "acp_plan",
+        result: lines.join("\n"),
+        isError: false,
+        providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+      });
+      return;
+    }
 
     if (kind === "agent_thought_chunk") {
       const text = (update.content as any)?.text;
@@ -1289,14 +1488,16 @@ export class AgySessionBridge {
       const callId = String(update.toolCallId ?? "");
       if (!callId) return;
       const status = String(update.status ?? "");
-      let displayName = turn.activeNativeTools.get(callId);
-      if (displayName === undefined) {
+      let toolState = turn.activeNativeTools.get(callId);
+      if (toolState === undefined) {
         if (kind !== "tool_call") return;
         turn.hasStreamedContent = true;
         const name = String(update.name ?? update.kind ?? "tool");
         this.closeOpenBlocks(turn);
-        displayName = `acp_${name}`;
-        turn.activeNativeTools.set(callId, displayName);
+        const displayName = `acp_${name}`;
+        const title = deriveToolTitle(update, displayName);
+        toolState = { displayName, title, chunks: [], chunkChars: 0 };
+        turn.activeNativeTools.set(callId, toolState);
         const rawJsonInput = JSON.stringify(update.rawInput ?? update.args ?? {});
         const jsonInput = isCodeModeToolName(displayName)
           ? scrubSecrets(rawJsonInput).slice(0, 8_000)
@@ -1306,9 +1507,7 @@ export class AgySessionBridge {
           id: callId,
           toolName: displayName,
           providerExecuted: true,
-          ...(typeof update.title === "string" && update.title.trim()
-            ? { title: update.title.trim() }
-            : {}),
+          ...(title ? { title } : {}),
         });
         this.emitPart(turn, {
           type: "tool-input-delta",
@@ -1328,6 +1527,28 @@ export class AgySessionBridge {
           dynamic: true,
           providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
         });
+      } else {
+        if (typeof update.title === "string" && update.title.trim().length > 0) {
+          toolState.title = scrubSecrets(update.title.trim()).slice(0, 120);
+        }
+        if (
+          status !== "completed" &&
+          status !== "failed" &&
+          status !== "error" &&
+          status !== "cancelled" &&
+          Array.isArray(update.content) &&
+          update.content.length > 0 &&
+          toolState.chunkChars < 65_536
+        ) {
+          const chunk = extractToolContentText({ ...update, rawOutput: undefined });
+          const chunkStr = typeof chunk === "string" ? chunk : JSON.stringify(chunk);
+          if (chunkStr && chunkStr.length > 0) {
+            const remaining = 65_536 - toolState.chunkChars;
+            const capped = chunkStr.slice(0, remaining);
+            toolState.chunks.push(capped);
+            toolState.chunkChars += capped.length;
+          }
+        }
       }
 
       if (
@@ -1338,8 +1559,15 @@ export class AgySessionBridge {
       ) {
         turn.activeNativeTools.delete(callId);
         const isError = status !== "completed";
-        const rawResultPayload = extractToolContentText(update);
-        const resultPayload = isCodeModeToolName(displayName)
+        const hasDirectOutput =
+          update.rawOutput !== undefined ||
+          (Array.isArray(update.content) && update.content.length > 0);
+        const rawResultPayload = hasDirectOutput
+          ? extractToolContentText(update)
+          : toolState.chunks.length > 0
+            ? toolState.chunks.join("\n")
+            : { status, title: toolState.title ?? update.title };
+        const resultPayload = isCodeModeToolName(toolState.displayName)
           ? scrubSecrets(
               typeof rawResultPayload === "string"
                 ? rawResultPayload
@@ -1349,7 +1577,7 @@ export class AgySessionBridge {
         this.emitPart(turn, {
           type: "tool-result",
           toolCallId: callId,
-          toolName: displayName,
+          toolName: toolState.displayName,
           result: (resultPayload ?? { status }) as any,
           isError,
           providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
@@ -1456,6 +1684,41 @@ export class AgySessionBridge {
     return { hasExternalHistory: true, trailingExternalAssistantCount };
   }
 
+  private async loadPriorMessagesFromContext(sessionID: string): Promise<any[]> {
+    if (typeof this.ctx.session?.context !== "function") return [];
+    let raw: unknown;
+    try {
+      raw = await this.ctx.session.context({ sessionID });
+    } catch {
+      return [];
+    }
+    const list = Array.isArray(raw)
+      ? raw
+      : Array.isArray((raw as any)?.data)
+        ? (raw as any).data
+        : [];
+    const normalized: any[] = [];
+    for (const m of list) {
+      if (!m || typeof m !== "object") continue;
+      if (m.type === "user") {
+        if (typeof m.text === "string" && m.text.trim().length > 0) {
+          normalized.push({ role: "user", content: m.text });
+        }
+      } else if (m.type === "assistant") {
+        if (
+          m.native?.localStatus === true ||
+          m.metadata?.[ACP_PROVIDER_ID]?.localStatus === true
+        ) {
+          continue;
+        }
+        if (Array.isArray(m.content) && m.content.length > 0) {
+          normalized.push({ role: "assistant", content: m.content });
+        }
+      }
+    }
+    return extractPriorPromptMessages(normalized);
+  }
+
   /**
    * Creates an AI SDK v3 `LanguageModelV3` adapter backed by a pure thin-client `agy acp` session.
    */
@@ -1556,6 +1819,11 @@ export class AgySessionBridge {
         if (s.activeTurn) {
           await bridge.handleInterrupt(sessionID, "Superseded by new prompt");
         }
+        if (s.revertStaged) {
+          await bridge.resetSession(sessionID, {
+            reason: "Session reverted",
+          });
+        }
 
         let ensured: {
           proc: AcpProcess;
@@ -1605,10 +1873,14 @@ export class AgySessionBridge {
         let promptBlocks = buildThinPromptBlocks(options?.prompt ?? [], {
           embeddedContext: s.supportsEmbeddedContext === true,
         });
-        if (history.hasExternalHistory) {
+        if (sessionState === "fresh" || history.hasExternalHistory) {
           const priorPrompt = extractPriorPromptMessages(options?.prompt ?? []);
           if (sessionState === "fresh") {
-            const handoff = buildPlainTextHandoffBlock(priorPrompt, { mode: "full" });
+            let handoff = buildPlainTextHandoffBlock(priorPrompt, { mode: "full" });
+            if (!handoff) {
+              const contextPrior = await bridge.loadPriorMessagesFromContext(sessionID);
+              handoff = buildPlainTextHandoffBlock(contextPrior, { mode: "full" });
+            }
             if (handoff) {
               promptBlocks = [handoff, ...promptBlocks];
             }

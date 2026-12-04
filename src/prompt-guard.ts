@@ -1,3 +1,5 @@
+import path from "node:path";
+import { pathToFileURL } from "node:url";
 import type { AcpContentBlock } from "./acp-client.js";
 import { scrubSecrets } from "./binary.js";
 
@@ -81,6 +83,28 @@ function fileDataToBase64(data: unknown): string | undefined {
 }
 
 const MAX_EMBEDDED_TEXT_BYTES = 64 * 1024;
+const MAX_EMBEDDED_PDF_BASE64_CHARS = 14_000_000;
+
+function localPathToFileUri(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || /\r|\n/.test(trimmed)) return undefined;
+  if (trimmed.startsWith("data:") || trimmed.includes("://")) return undefined;
+  if (/^[a-zA-Z]:[\\/]/.test(trimmed)) {
+    return new URL(`file:///${path.win32.normalize(trimmed).replace(/\\/g, "/").split("/").map(encodeURIComponent).join("/").replace(/^([a-zA-Z])%3A/i, "$1:")}`).href;
+  }
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//") && !trimmed.startsWith("/9j/") && !isInlineBase64(trimmed)) {
+    if (process.platform !== "win32") {
+      return pathToFileURL(trimmed).href;
+    }
+    const encoded = trimmed
+      .split("/")
+      .map((seg, i) => (i === 0 ? "" : encodeURIComponent(seg)))
+      .join("/");
+    return `file://${encoded}`;
+  }
+  return undefined;
+}
 
 function isTextLikeMediaType(mediaType: unknown): boolean {
   if (typeof mediaType !== "string") return false;
@@ -162,14 +186,38 @@ export function buildThinPromptBlocks(
         }
       } else if (part?.type === "file") {
         const b64 = fileDataToBase64(part.data);
+        const rawMime =
+          typeof part.mediaType === "string"
+            ? part.mediaType.split(";")[0]?.trim().toLowerCase() ?? ""
+            : "";
+        const rawUri =
+          typeof part.data === "string" && part.data.startsWith("file://")
+            ? part.data
+            : typeof part.url === "string" && part.url.startsWith("file://")
+              ? part.url
+              : localPathToFileUri(part.data) ?? localPathToFileUri(part.url);
         if (typeof part.mediaType === "string" && part.mediaType.startsWith("image/") && b64) {
           blocks.push({ type: "image", data: b64, mimeType: part.mediaType });
-        } else if (allowEmbedded && typeof part.data === "string" && part.data.startsWith("file://")) {
+        } else if (allowEmbedded && rawUri) {
           blocks.push({
             type: "resource_link",
-            uri: part.data,
+            uri: rawUri,
             ...(typeof part.filename === "string" ? { name: part.filename } : {}),
             ...(typeof part.mediaType === "string" ? { mimeType: part.mediaType } : {}),
+          });
+        } else if (
+          allowEmbedded &&
+          rawMime === "application/pdf" &&
+          b64 &&
+          b64.length <= MAX_EMBEDDED_PDF_BASE64_CHARS
+        ) {
+          blocks.push({
+            type: "resource",
+            resource: {
+              uri: `file:///${encodeURIComponent(String(part.filename ?? "document.pdf"))}`,
+              mimeType: "application/pdf",
+              blob: b64,
+            },
           });
         } else if (allowEmbedded && isTextLikeMediaType(part.mediaType)) {
           const text = fileDataToText(part.data);

@@ -1,4 +1,5 @@
 import type { AcpDiscoveredModel } from "./acp-client.js";
+import type { McpForwardOptions } from "./code-mode-config.js";
 import { DelegationBroker } from "./delegate-broker.js";
 import {
   AGY_TOOL_SCHEMA,
@@ -30,7 +31,7 @@ function buildModelEntries(
     settings: { opencodeAgyClientBridgeGeneration: bridgeGeneration },
     capabilities: {
       tools: true,
-      input: ["text", "image"],
+      input: ["text", "image", "pdf"],
       output: ["text"],
     },
     variants: m.variants.map((v) => ({ id: v.id })),
@@ -62,6 +63,19 @@ export default {
         : rawCodeMode && typeof rawCodeMode === "object"
           ? rawCodeMode
           : undefined;
+    let openCodeMcpServers: ReadonlyArray<readonly [string, any]> = [];
+    if (typeof ctx.mcp?.transform === "function") {
+      await ctx.mcp.transform((editor: any) => {
+        openCodeMcpServers = editor.list();
+      });
+    }
+    const prewarm = typeof rawOpts.prewarm === "boolean" ? rawOpts.prewarm : undefined;
+    const mcpForward: McpForwardOptions | undefined =
+      rawOpts.mcpForward && typeof rawOpts.mcpForward === "object"
+        ? (rawOpts.mcpForward as McpForwardOptions)
+        : Array.isArray(rawOpts.forwardMcpServers)
+          ? { allow: rawOpts.forwardMcpServers }
+          : undefined;
     const rawDelegate = rawOpts.delegate;
     let delegateBroker: DelegationBroker | undefined;
     let delegateWarning: string | undefined;
@@ -89,6 +103,9 @@ export default {
           ? (rawOpts.agentModeMap as Record<string, string>)
           : undefined,
       codeMode,
+      mcpForward,
+      getOpenCodeMcpServers: () => openCodeMcpServers,
+      prewarm,
       delegateBroker,
       delegateWarning,
     });
@@ -163,8 +180,20 @@ export default {
 
     await ctx.session.hook(
       "compaction",
-      (input: any) => {
+      async (input: any) => {
         if (input.result) return;
+        const res = await bridge
+          .compactSession(input.sessionID)
+          .catch(() => ({ compacted: false, summary: "" }));
+        if (res.compacted) {
+          input.result = {
+            summary: res.summary,
+            metadata: {
+              [ACP_PROVIDER_ID]: { localStatus: true, nativeCompacted: true },
+            },
+          };
+          return;
+        }
         input.result = {
           summary:
             "Antigravity manages conversation context natively inside its ACP session; OpenCode local compaction was skipped.",
@@ -254,18 +283,31 @@ export default {
         }
         const info = await ctx.session.get({ sessionID }).catch(() => undefined);
         const providerID = info?.model?.providerID ?? info?.data?.model?.providerID;
-        if (providerID !== ACP_PROVIDER_ID) return;
-        bridge.setPendingCommandReply(sessionID, text);
+        if (providerID === ACP_PROVIDER_ID) {
+          bridge.setPendingCommandReply(sessionID, text);
+          await ctx.session
+            .synthetic({
+              sessionID,
+              text: `/${commandName}`,
+              description: `opencode-agy-client /${commandName}`,
+              resume: true,
+            })
+            .catch(() => {
+              bridge.consumePendingCommandReply(sessionID);
+            });
+          return;
+        }
         await ctx.session
           .synthetic({
             sessionID,
-            text: `/${commandName}`,
+            text: `/${commandName}\n\n${text}`,
             description: `opencode-agy-client /${commandName}`,
-            resume: true,
+            metadata: {
+              [ACP_PROVIDER_ID]: { localStatus: true, command: commandName },
+            },
+            resume: false,
           })
-          .catch(() => {
-            bridge.consumePendingCommandReply(sessionID);
-          });
+          .catch(() => {});
       };
       await ctx.command.transform((editor: any) => {
         editor.add({
@@ -359,6 +401,8 @@ export default {
                 "session.model.selected",
                 "session.agent.selected",
                 "session.renamed",
+                "session.revert.staged",
+                "session.revert.cleared",
                 "session.revert.committed",
                 "session.forked",
                 "session.moved",
@@ -381,9 +425,15 @@ export default {
                 } else if (evt.type === "session.model.selected") {
                   if (evt?.data?.model?.providerID !== ACP_PROVIDER_ID) {
                     await bridge.disposeSessionProcess(sid);
+                  } else {
+                    void bridge.warmSession(sid).catch(() => {});
                   }
                 } else if (evt.type === "session.renamed") {
                   bridge.handleSessionRenamed(sid, evt?.data?.title);
+                } else if (evt.type === "session.revert.staged") {
+                  bridge.markRevertStaged(sid, true);
+                } else if (evt.type === "session.revert.cleared") {
+                  bridge.markRevertStaged(sid, false);
                 } else if (evt.type === "session.revert.committed") {
                   await bridge.resetSession(sid, { reason: "Session reverted" });
                 } else if (evt.type === "session.forked") {

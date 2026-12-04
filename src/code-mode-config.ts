@@ -6,11 +6,27 @@ import { fileURLToPath } from "node:url";
 export const CODE_MODE_TOOL_NAME = "opencode_execute";
 export const CODE_MODE_SERVER_NAME = "opencode-code-mode";
 
-export interface AcpMcpServer {
+export interface AcpStdioMcpServer {
+  readonly type?: "stdio";
   readonly name: string;
   readonly command: string;
   readonly args: readonly string[];
   readonly env: readonly { readonly name: string; readonly value: string }[];
+}
+
+export interface AcpHttpMcpServer {
+  readonly type: "http";
+  readonly name: string;
+  readonly url: string;
+  readonly headers: readonly { readonly name: string; readonly value: string }[];
+}
+
+export type AcpMcpServer = AcpStdioMcpServer | AcpHttpMcpServer;
+
+export interface McpForwardOptions {
+  readonly enabled?: boolean;
+  readonly allow?: readonly string[];
+  readonly deny?: readonly string[];
 }
 
 export interface CodeModeOptions {
@@ -150,7 +166,7 @@ function boundedInteger(value: unknown, fallback: number, min: number, max: numb
 export function buildCodeModeMcpServer(
   cwd: string,
   options?: CodeModeOptions,
-): AcpMcpServer | undefined {
+): AcpStdioMcpServer | undefined {
   if (options?.enabled === false) return undefined;
   if (!fs.existsSync(SERVER_PATH)) {
     throw new Error(`opencode-agy-client Code Mode MCP server is missing: ${SERVER_PATH}`);
@@ -183,4 +199,89 @@ export function buildCodeModeMcpServer(
       },
     ],
   };
+}
+
+const RESERVED_MCP_NAMES = new Set([CODE_MODE_SERVER_NAME, "opencode-delegate"]);
+
+/**
+ * Converts opt-in OpenCode MCP server configurations into ACP stdio or HTTP server entries.
+ *
+ * @param entries Registered OpenCode MCP `[name, config]` pairs.
+ * @param options Opt-in allow/deny controls for forwarded MCP servers.
+ * @returns Forwarded ACP MCP entries and their server names.
+ */
+export function buildForwardedMcpServers(
+  entries: ReadonlyArray<readonly [string, any]>,
+  options?: McpForwardOptions,
+): { readonly servers: AcpMcpServer[]; readonly names: string[] } {
+  const allowList = Array.isArray(options?.allow)
+    ? options.allow.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+    : [];
+  if (options?.enabled !== true && allowList.length === 0) {
+    return { servers: [], names: [] };
+  }
+
+  const allowSet = allowList.length > 0 ? new Set(allowList) : undefined;
+  const denySet = new Set(
+    Array.isArray(options?.deny)
+      ? options.deny.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+      : [],
+  );
+
+  const servers: AcpMcpServer[] = [];
+  const names: string[] = [];
+
+  for (const [name, config] of entries) {
+    if (typeof name !== "string" || !name || RESERVED_MCP_NAMES.has(name)) continue;
+    if (denySet.has(name)) continue;
+    if (allowSet && !allowSet.has(name)) continue;
+    if (!config || typeof config !== "object" || config.disabled === true) continue;
+
+    if (config.type === "local") {
+      if (
+        !Array.isArray(config.command) ||
+        config.command.length === 0 ||
+        !config.command.every((arg: unknown) => typeof arg === "string" && arg.length > 0)
+      ) {
+        continue;
+      }
+      const envEntries =
+        config.environment && typeof config.environment === "object"
+          ? Object.entries(config.environment).map(([k, v]) => ({
+              name: k,
+              value: String(v),
+            }))
+          : [];
+      servers.push({
+        type: "stdio",
+        name,
+        command: config.command[0],
+        args: config.command.slice(1),
+        env: envEntries,
+      });
+      names.push(name);
+      continue;
+    }
+
+    if (config.type === "remote") {
+      if (config.oauth && config.oauth !== false) continue;
+      if (typeof config.url !== "string" || config.url.trim().length === 0) continue;
+      const headerEntries =
+        config.headers && typeof config.headers === "object"
+          ? Object.entries(config.headers).map(([k, v]) => ({
+              name: k,
+              value: String(v),
+            }))
+          : [];
+      servers.push({
+        type: "http",
+        name,
+        url: config.url.trim(),
+        headers: headerEntries,
+      });
+      names.push(name);
+    }
+  }
+
+  return { servers, names };
 }

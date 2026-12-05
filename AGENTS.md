@@ -9,17 +9,17 @@
 
 ## Module Roles
 
-- `src/index.ts`: Registers the `opencode-agy-client` provider, session hooks (including optional non-Antigravity title generation), and local utility commands (`/agy-status`, `/agy-quota`, `/agy-reset`).
+- `src/index.ts`: Registers the `opencode-agy-client` provider, session hooks, and local utility commands (`/agy-status`, `/agy-quota`, `/agy-reset`).
 - `src/acp-client.ts`: Spawns and communicates with `agy acp --stdio` over NDJSON JSON-RPC and passes MCP servers on session creation, resume, and fork.
 - `src/code-mode-config.ts`: Validates Code Mode options and MCP allow/deny lists, resolves proxied read-only MCP targets, and converts opt-in OpenCode MCP servers to ACP entries.
-- `src/code-mode-host.ts`: Serves the lazy loopback HTTP MCP server (`code`), manages isolated single-use workers and persistent read-only MCP tool catalogs, and proxies allowlisted OpenCode MCP tools host-side.
+- `src/code-mode-host.ts`: Serves the lazy loopback HTTP MCP server (`code`), manages isolated single-use workers and in-memory read-only MCP tool connections, and proxies allowlisted OpenCode stdio MCP tools host-side.
 - `src/code-mode-mcp.mjs`: Implements the isolated read-only Code Mode worker (`read`, `glob`, `grep`, `webfetch`, plus host-proxied `search` and `tools.<server>.<tool>`).
 - `src/delegate-broker.ts`: Validates delegation options, serves the separate `opencode-delegate` loopback HTTP MCP server (`run`, `status`, `cancel`), and owns capabilities, concurrent/background/continuable child sessions, permission gates, security hooks, and cleanup.
 - `src/mcp-http.ts`: Implements shared loopback HTTP MCP transport, Bearer SHA-256 authentication, base RPC dispatch, and NDJSON framing helpers.
 - `src/security.mjs`: Provides shared pure-ESM secret redaction, baseline environment filtering, workspace containment checks, and sensitive-path rules across Bun and Node workers.
-- `src/session-bridge.ts`: Implements AI SDK v3 `LanguageModelV3`, native tool event streaming, tool input/output normalization, permission forwarding, session pre-warming, native compaction, context usage preservation, batch subagent notice suppression, interrupt recovery, and cooldown circuit breakers.
+- `src/session-bridge.ts`: Implements AI SDK v3 `LanguageModelV3`, native tool event streaming, tool input/output normalization, permission forwarding, native compaction, context usage preservation, batch subagent notice suppression, interrupt recovery, and cooldown circuit breakers.
 - `src/prompt-guard.ts`: Enforces thin prompt extraction (including image, PDF, and file link attachments), local title derivation, cross-model history checks, and capped plain-text handoff formatting.
-- `src/binary.ts`: Resolves the `agy` binary path, prepares child environment variables, terminates process trees, and formats `agy usage --json` quota output.
+- `src/binary.ts`: Resolves the `agy` binary path, prepares child environment variables, terminates process trees, and formats `agy usage` quota output.
 
 ## Antigravity ToS Section 6 (Verbatim)
 

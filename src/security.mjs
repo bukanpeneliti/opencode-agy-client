@@ -1,97 +1,53 @@
 import path from "node:path";
 
-/**
- * Baseline environment variables safe to preserve for isolated child processes and workers.
- */
+/** Baseline environment variables safe to preserve for isolated child processes and workers. */
 export const SAFE_ENV_KEYS = Object.freeze(
   new Set([
-    "COMSPEC",
-    "HOME",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "PATH",
-    "PATHEXT",
-    "SystemRoot",
-    "TEMP",
-    "TMP",
-    "TMPDIR",
-    "TZ",
-    "USERPROFILE",
-    "WINDIR",
+    "COMSPEC", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "PATH", "PATHEXT",
+    "SystemRoot", "TEMP", "TMP", "TMPDIR", "TZ", "USERPROFILE", "WINDIR",
   ]),
 );
+const SAFE_ENV_KEYS_LOWER = new Set([...SAFE_ENV_KEYS].map((k) => k.toLowerCase()));
 
-const SAFE_ENV_KEYS_LOWER = new Set([...SAFE_ENV_KEYS].map((key) => key.toLowerCase()));
+function isAllowedEnvKey(key, extraLowerSet, extraSet) {
+  return process.platform === "win32"
+    ? SAFE_ENV_KEYS_LOWER.has(key.toLowerCase()) || extraLowerSet?.has(key.toLowerCase())
+    : SAFE_ENV_KEYS.has(key) || extraSet?.has(key);
+}
 
-/**
- * Returns a sanitized environment object containing only safe OS baseline variables plus `extra`.
- *
- * @param {NodeJS.ProcessEnv} [source]
- * @param {Record<string, string>} [extra]
- * @returns {Record<string, string>}
- */
+/** Returns a sanitized environment object containing only safe OS baseline variables plus `extra`. */
 export function buildSanitizedEnv(source = process.env, extra = {}) {
-  const isWin = process.platform === "win32";
-  /** @type {Record<string, string>} */
   const env = {};
   for (const [key, value] of Object.entries(source)) {
-    if (typeof value !== "string") continue;
-    if (isWin ? SAFE_ENV_KEYS_LOWER.has(key.toLowerCase()) : SAFE_ENV_KEYS.has(key)) {
-      env[key] = value;
-    }
+    if (typeof value === "string" && isAllowedEnvKey(key)) env[key] = value;
   }
   for (const [key, value] of Object.entries(extra)) {
-    if (typeof value === "string") {
-      env[key] = value;
-    }
+    if (typeof value === "string") env[key] = value;
   }
   return env;
 }
 
-/**
- * Strips non-baseline variables from `process.env` in-place while preserving `extraAllowedKeys`.
- *
- * @param {Iterable<string>} [extraAllowedKeys]
- */
+/** Strips non-baseline variables from `process.env` in-place while preserving `extraAllowedKeys`. */
 export function sanitizeProcessEnv(extraAllowedKeys = []) {
-  const isWin = process.platform === "win32";
-  const allowed = new Set(
-    isWin
-      ? [...SAFE_ENV_KEYS_LOWER, ...[...extraAllowedKeys].map((key) => key.toLowerCase())]
-      : [...SAFE_ENV_KEYS, ...extraAllowedKeys],
-  );
+  const extraSet = new Set(extraAllowedKeys);
+  const extraLowerSet = new Set([...extraSet].map((k) => k.toLowerCase()));
   for (const key of Object.keys(process.env)) {
-    const candidate = isWin ? key.toLowerCase() : key;
-    if (!allowed.has(candidate)) {
-      delete process.env[key];
-    }
+    if (!isAllowedEnvKey(key, extraLowerSet, extraSet)) delete process.env[key];
   }
 }
 
-/**
- * Redacts common credential shapes and any known exact secret values before surfacing output.
- *
- * @param {string} text
- * @param {Iterable<string>} [secrets]
- * @returns {string}
- */
+/** Redacts common credential shapes and any known exact secret values before surfacing output. */
 export function scrubSecrets(text, secrets) {
   if (!text) return text;
   let scrubbed = text;
   if (secrets) {
     const values = [...secrets]
-      .filter((value) => typeof value === "string" && value.length > 0)
+      .filter((v) => typeof v === "string" && v.length > 0)
       .sort((a, b) => b.length - a.length);
-    for (const value of values) {
-      scrubbed = scrubbed.split(value).join("[REDACTED]");
-    }
+    for (const value of values) scrubbed = scrubbed.split(value).join("[REDACTED]");
   }
   return scrubbed
-    .replace(
-      /(?:\b[A-Za-z0-9_]*key["']?\s*[:=]\s*)?["']?\s*-----BEGIN[A-Z ]*-----[\s\S]*?-----END [A-Z ]+-----["']?/gi,
-      "[REDACTED]",
-    )
+    .replace(/(?:\b[A-Za-z0-9_]*key["']?\s*[:=]\s*)?["']?\s*-----BEGIN[A-Z ]*-----[\s\S]*?-----END [A-Z ]+-----["']?/gi, "[REDACTED]")
     .replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]")
     .replace(/\b(authorization|x-api-key)\s*:\s*([^\r\n]+)/gi, (_m, h) => `${h}: [REDACTED]`)
     .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]")
@@ -105,106 +61,41 @@ export function scrubSecrets(text, secrets) {
     .replace(/\bxox[baprs]-[A-Za-z0-9-]{4,}/g, "[REDACTED]")
     .replace(
       /\b(password|passwd|pwd|token|secret|api_key|apikey|access_key|private_key|client_secret|[A-Z0-9_]+_(?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]\s*["']?[^\s"']+["']?/gi,
-      (_match, name) => `${name}=[REDACTED]`,
+      (_m, name) => `${name}=[REDACTED]`,
     );
 }
 
-/** Non-secret dotenv template filenames permitted for read access. */
 export const ENV_TEMPLATE_BASENAMES = new Set([".env.example", ".env.sample", ".env.template"]);
-
-/** Directory names that store credentials or runtime state and are never readable. */
 export const SENSITIVE_DIRECTORIES = new Set([
-  ".agy",
-  ".antigravity",
-  ".aws",
-  ".azure",
-  ".docker",
-  ".gemini",
-  ".gnupg",
-  ".kube",
-  ".secrets",
-  ".ssh",
-  "credentials",
-  "credential",
-  "secrets",
-  "gcloud",
+  ".agy", ".antigravity", ".aws", ".azure", ".docker", ".gemini", ".gnupg",
+  ".kube", ".secrets", ".ssh", "credentials", "credential", "secrets", "gcloud",
 ]);
-
-/** Specific credential filenames blocked from workspace reads and delegated access. */
 export const SENSITIVE_BASENAMES = new Set([
-  ".env",
-  ".envrc",
-  ".git-credentials",
-  ".netrc",
-  ".npmrc",
-  ".pypirc",
-  ".vault-token",
-  "application_default_credentials.json",
-  "credentials",
-  "credentials.json",
-  "id_dsa",
-  "id_ecdsa",
-  "id_ed25519",
-  "id_rsa",
-  "known_hosts",
-  "ntuser.dat",
-  "oauth_creds.json",
-  "secrets.json",
-  "service-account.json",
-  "service_account.json",
+  ".env", ".envrc", ".git-credentials", ".netrc", ".npmrc", ".pypirc", ".vault-token",
+  "application_default_credentials.json", "credentials", "credentials.json", "id_dsa",
+  "id_ecdsa", "id_ed25519", "id_rsa", "known_hosts", "ntuser.dat", "oauth_creds.json",
+  "secrets.json", "service-account.json", "service_account.json",
 ]);
-
-/** Key/certificate/secret container extensions blocked from workspace reads and delegated access. */
 export const SENSITIVE_EXTENSIONS = new Set([
-  ".jks",
-  ".kdbx",
-  ".key",
-  ".keystore",
-  ".mobileconfig",
-  ".ovpn",
-  ".p12",
-  ".pem",
-  ".pfx",
+  ".jks", ".kdbx", ".key", ".keystore", ".mobileconfig", ".ovpn", ".p12", ".pem", ".pfx",
 ]);
 
-/**
- * Checks whether `candidate` resolves within `root`.
- *
- * @param {string} root
- * @param {string} candidate
- * @returns {boolean}
- */
+/** Checks whether `candidate` resolves within `root`. */
 export function isPathInsideRoot(root, candidate) {
   const relative = path.relative(root, candidate);
-  return (
-    relative === "" ||
-    (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative))
-  );
+  return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
 }
 
-/**
- * Checks whether a workspace-relative path targets a sensitive directory or credential file.
- *
- * @param {string} relativePath
- * @param {{ readonly blockGitDir?: boolean }} [options]
- * @returns {boolean}
- */
+/** Checks whether a workspace-relative path targets a sensitive directory or credential file. */
 export function isSensitiveRelativePath(relativePath, options = {}) {
-  const normalized = String(relativePath ?? "").replaceAll("\\", "/").toLowerCase();
-  const segments = normalized.split("/").filter(Boolean);
+  const segments = String(relativePath ?? "").replaceAll("\\", "/").toLowerCase().split("/").filter(Boolean);
   if (segments.length === 0) return false;
-
-  for (const segment of segments) {
-    if (SENSITIVE_DIRECTORIES.has(segment)) return true;
-    if (options.blockGitDir && segment === ".git") return true;
-    if ((segment === ".env" || segment.startsWith(".env.")) && !ENV_TEMPLATE_BASENAMES.has(segment)) {
-      return true;
-    }
-    if (/^(?:id_rsa|id_dsa|id_ecdsa|id_ed25519)(?:\.|$)/i.test(segment)) {
-      return true;
-    }
+  for (const seg of segments) {
+    if (SENSITIVE_DIRECTORIES.has(seg)) return true;
+    if (options.blockGitDir && seg === ".git") return true;
+    if ((seg === ".env" || seg.startsWith(".env.")) && !ENV_TEMPLATE_BASENAMES.has(seg)) return true;
+    if (/^(?:id_rsa|id_dsa|id_ecdsa|id_ed25519)(?:\.|$)/i.test(seg)) return true;
   }
-
   const base = segments[segments.length - 1];
   if (SENSITIVE_BASENAMES.has(base)) return true;
   if (/^(?:service[-_]?account|token).+\.json$/i.test(base) || base === "token.json") return true;
@@ -214,23 +105,14 @@ export function isSensitiveRelativePath(relativePath, options = {}) {
   return false;
 }
 
-/**
- * Checks whether an OpenCode permission resource string references a sensitive URL, credential, or path.
- *
- * @param {string} resource
- * @returns {boolean}
- */
+/** Checks whether an OpenCode permission resource string references a sensitive URL, credential, or path. */
 export function isSensitiveResource(resource) {
   let value = String(resource ?? "").trim();
   if (!value) return false;
   if (/^https?:\/\//i.test(value)) {
     try {
       const url = new URL(value);
-      if (
-        url.username ||
-        url.password ||
-        /[?&](?:token|secret|key|password|signature)=/i.test(url.search)
-      ) {
+      if (url.username || url.password || /[?&](?:token|secret|key|password|signature)=/i.test(url.search)) {
         return true;
       }
       value = url.pathname;

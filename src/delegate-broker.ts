@@ -12,7 +12,7 @@ import {
   wrapMcpResult,
   type McpSessionCapability,
 } from "./mcp-http.js";
-import { ACP_PROVIDER_ID } from "./prompt-guard.js";
+import { ACP_PROVIDER_ID, isOrchestratorModel } from "./prompt-guard.js";
 import { isPathInsideRoot, isSensitiveResource } from "./security.mjs";
 
 export const DELEGATE_SERVER_NAME = "opencode-delegate";
@@ -61,6 +61,7 @@ interface Capability extends DelegateCapability {
 interface SessionModelRef {
   readonly providerID: string;
   readonly id: string;
+  readonly modelID?: string;
   readonly variant?: string;
 }
 
@@ -1617,6 +1618,12 @@ export class DelegationBroker {
     }
     if (info.model?.providerID !== ACP_PROVIDER_ID) {
       throw new DelegationFailure("PROVIDER_MISMATCH", `Parent session must use the ${ACP_PROVIDER_ID} provider`);
+    }
+    if (isOrchestratorModel(info.model?.id ?? info.model?.modelID)) {
+      throw new DelegationFailure(
+        "MODEL_UNSUPPORTED",
+        "OpenCode subagent delegation is disabled for Antigravity Orchestrator models",
+      );
     }
     const dir = info.location?.directory;
     if (typeof dir !== "string" || !isPathInsideRoot(this.workspaceRoot, canonicalPath(dir))) {

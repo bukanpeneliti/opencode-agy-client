@@ -30,6 +30,7 @@ import {
   extractTrailingUserMessages,
   hasNonAcpAssistantHistory,
   isGlobalBreakerError,
+  isOrchestratorModel,
   quotaBucketForModel,
   sliceDeltaMessages,
   type QuotaBucket,
@@ -111,6 +112,7 @@ interface BridgeSession {
   acpSessionId?: string;
   proc?: AcpProcess;
   lastModelId?: string;
+  delegateAttached?: boolean;
   availableCommands?: ReadonlySet<string>;
   supportsEmbeddedContext?: boolean;
   supportsFork?: boolean;
@@ -633,7 +635,11 @@ export class AgySessionBridge {
     return s;
   }
 
-  private async buildMcpServers(sessionID: string, cwd: string): Promise<BridgeMcpServers> {
+  private async buildMcpServers(
+    sessionID: string,
+    cwd: string,
+    includeDelegate = true,
+  ): Promise<BridgeMcpServers> {
     const servers: AcpMcpServer[] = [];
     let delegateWarning = this.bridgeOptions.delegateWarning;
     if (this.codeModeHost) {
@@ -648,12 +654,17 @@ export class AgySessionBridge {
     }
 
     if (this.bridgeOptions.delegateBroker) {
-      try {
-        const server = await this.bridgeOptions.delegateBroker.buildMcpServer(sessionID, cwd);
+      if (includeDelegate) {
+        try {
+          const server = await this.bridgeOptions.delegateBroker.buildMcpServer(sessionID, cwd);
+          delegateWarning = undefined;
+          if (server) servers.push(server);
+        } catch (error) {
+          delegateWarning = error instanceof Error ? error.message : String(error);
+          await this.bridgeOptions.delegateBroker.revokeSession(sessionID).catch(() => {});
+        }
+      } else {
         delegateWarning = undefined;
-        if (server) servers.push(server);
-      } catch (error) {
-        delegateWarning = error instanceof Error ? error.message : String(error);
         await this.bridgeOptions.delegateBroker.revokeSession(sessionID).catch(() => {});
       }
     }
@@ -712,6 +723,9 @@ export class AgySessionBridge {
         `agent: ${targetSession.agent}`,
         `model: ${targetSession.lastModelId ?? "unknown"}`,
       ];
+      if (targetSession.delegateAttached === false && this.isDelegateBrokerEnabled()) {
+        parts.push("delegation: omitted (orchestrator)");
+      }
       if (typeof targetSession.lastContextUsed === "number") {
         if (typeof targetSession.lastContextSize === "number" && targetSession.lastContextSize > 0) {
           const pct = Math.round(
@@ -787,141 +801,179 @@ export class AgySessionBridge {
 
   private async ensureAcpSession(
     s: BridgeSession,
+    targetModelId?: string,
   ): Promise<{ proc: AcpProcess; acpSessionId: string; sessionState: "live" | "resumed" | "fresh" }> {
-    if (this.disposed) throw new Error("Antigravity thin plugin was disposed");
-    while (s.startLock) {
+    for (;;) {
+      if (this.disposed) throw new Error("Antigravity thin plugin was disposed");
+      while (s.startLock) {
+        await s.startLock;
+      }
+      if (this.disposed) throw new Error("Antigravity thin plugin was disposed");
+
+      const knownModelId = targetModelId ?? s.lastModelId;
+      const wantDelegateKnown =
+        knownModelId !== undefined
+          ? this.isDelegateBrokerEnabled() && !isOrchestratorModel(knownModelId)
+          : undefined;
+      if (
+        s.proc &&
+        !s.proc.isClosed &&
+        s.acpSessionId &&
+        (wantDelegateKnown === undefined || s.delegateAttached === wantDelegateKnown)
+      ) {
+        return { proc: s.proc, acpSessionId: s.acpSessionId, sessionState: "live" };
+      }
+
+      let sessionState: "resumed" | "fresh" = "fresh";
+      const startPromise = (async () => {
+        let sessionInfoModelId: string | undefined;
+        try {
+          const info = await this.ctx.session.get({ sessionID: s.sessionID });
+          const dir = info?.location?.directory ?? info?.directory;
+          if (typeof dir === "string" && dir.length > 0) {
+            s.cwd = dir;
+          }
+          const rawModel = info?.model?.id ?? info?.model?.modelID;
+          if (typeof rawModel === "string" && rawModel.trim().length > 0) {
+            sessionInfoModelId = rawModel.trim();
+          }
+        } catch {}
+
+        if (
+          s.proc &&
+          !s.proc.isClosed &&
+          wantDelegateKnown !== undefined &&
+          s.delegateAttached !== wantDelegateKnown
+        ) {
+          await this.disposeSessionProcess(s.sessionID).catch(() => {});
+        }
+
+        const sessionModelId = knownModelId ?? sessionInfoModelId;
+        const includeDelegate =
+          this.isDelegateBrokerEnabled() && !isOrchestratorModel(sessionModelId);
+
+        let disposedByBridge = false;
+        let proc: AcpProcess;
+        try {
+          const mcp = await this.buildMcpServers(s.sessionID, s.cwd, includeDelegate);
+          s.delegateWarning = mcp.delegateWarning;
+          proc = this.createProcFn({
+            cwd: s.cwd,
+            authMethod: this.bridgeOptions.authMethod,
+            mcpServers: mcp.servers,
+            onUpdate: (_sid, update) => this.handleAcpUpdate(s, update),
+            onPermissionRequest: (params) => this.handlePermissionRequest(s, params),
+            onExit: (code, signal, tail) => {
+              this.handleProcExit(s, proc, code, signal, tail, disposedByBridge);
+            },
+          });
+        } catch (err) {
+          await this.codeModeHost?.revokeSession(s.sessionID).catch(() => {});
+          await this.bridgeOptions.delegateBroker?.revokeSession(s.sessionID).catch(() => {});
+          throw err;
+        }
+        this.activeProcs.add(proc);
+
+        try {
+          const initRes = await proc.initialize();
+          s.supportsEmbeddedContext = Boolean(
+            initRes?.agentCapabilities?.promptCapabilities?.embeddedContext,
+          );
+          s.supportsFork = Boolean(initRes?.agentCapabilities?.sessionCapabilities?.fork);
+
+          const authenticatedOnDemand = await proc.authenticateIfConfigured(
+            this.bridgeOptions.authMethod,
+          );
+
+          const storedId = await this.ctx.storage
+            .get(`${STORAGE_KEY_PREFIX}${s.sessionID}`)
+            .catch(() => undefined);
+          let res: any;
+          let resumeFailed = false;
+          let usedOnDemandAuth = authenticatedOnDemand;
+
+          if (typeof storedId === "string" && storedId.length > 0) {
+            try {
+              res = await proc.withAuthRetry(
+                () => proc.resumeSession(storedId, s.cwd),
+                usedOnDemandAuth,
+              );
+            } catch {
+              res = undefined;
+              resumeFailed = true;
+            }
+            if (res?.sessionId) {
+              sessionState = "resumed";
+            }
+          }
+          if (!res?.sessionId) {
+            res = await proc.withAuthRetry(() => proc.newSession(s.cwd), usedOnDemandAuth);
+            sessionState = "fresh";
+          }
+          if (this.disposed) {
+            throw new Error("Antigravity thin plugin was disposed");
+          }
+          s.proc = proc;
+          s.acpSessionId = String(res.sessionId);
+          s.delegateAttached = includeDelegate;
+          s.lastActivityAt = Date.now();
+          if (resumeFailed) {
+            s.resumeFallbackWarning =
+              "Previous Antigravity ACP session could not be resumed; started a fresh session.";
+          }
+          const currentModelId = res?.models?.currentModelId;
+          s.lastModelId =
+            typeof currentModelId === "string" && currentModelId.trim().length > 0
+              ? currentModelId.trim()
+              : undefined;
+          s.lastError = null;
+          await this.ctx.storage
+            .set(`${STORAGE_KEY_PREFIX}${s.sessionID}`, s.acpSessionId)
+            .catch(() => {});
+
+          if (res?.models?.availableModels?.length || res?.configOptions?.length) {
+            const live = normalizeCatalog(buildModelCatalog(res));
+            if (live.length > 0 && catalogSignature(live) !== catalogSignature(this.catalog)) {
+              this.catalog = live;
+              this.catalogUpdatedAt = Date.now();
+              void this.ctx.storage
+                .set(MODEL_CATALOG_STORAGE_KEY, {
+                  version: 1,
+                  updatedAt: this.catalogUpdatedAt,
+                  models: live,
+                })
+                .catch(() => {});
+              void this.ctx.provider.reload().catch(() => {});
+            }
+          }
+        } catch (err) {
+          disposedByBridge = true;
+          await this.codeModeHost?.revokeSession(s.sessionID).catch(() => {});
+          await this.bridgeOptions.delegateBroker?.revokeSession(s.sessionID).catch(() => {});
+          this.activeProcs.delete(proc);
+          this.intentionallyDisposed.add(proc);
+          if (s.proc === proc) {
+            s.proc = undefined;
+            s.acpSessionId = undefined;
+            s.delegateAttached = undefined;
+          }
+          await proc.dispose().catch(() => {});
+          throw err;
+        }
+      })();
+
+      s.startLock = startPromise.finally(() => {
+        s.startLock = undefined;
+      });
       await s.startLock;
-    }
-    if (s.proc && !s.proc.isClosed && s.acpSessionId) {
-      return { proc: s.proc, acpSessionId: s.acpSessionId, sessionState: "live" };
-    }
-
-    let sessionState: "resumed" | "fresh" = "fresh";
-    const startPromise = (async () => {
-      try {
-        const info = await this.ctx.session.get({ sessionID: s.sessionID });
-        const dir = info?.location?.directory ?? info?.directory;
-        if (typeof dir === "string" && dir.length > 0) {
-          s.cwd = dir;
-        }
-      } catch {}
-
-      let disposedByBridge = false;
-      let proc: AcpProcess;
-      try {
-        const mcp = await this.buildMcpServers(s.sessionID, s.cwd);
-        s.delegateWarning = mcp.delegateWarning;
-        proc = this.createProcFn({
-          cwd: s.cwd,
-          authMethod: this.bridgeOptions.authMethod,
-          mcpServers: mcp.servers,
-          onUpdate: (_sid, update) => this.handleAcpUpdate(s, update),
-          onPermissionRequest: (params) => this.handlePermissionRequest(s, params),
-          onExit: (code, signal, tail) => {
-            this.handleProcExit(s, proc, code, signal, tail, disposedByBridge);
-          },
-        });
-      } catch (err) {
-        await this.codeModeHost?.revokeSession(s.sessionID).catch(() => {});
-        await this.bridgeOptions.delegateBroker?.revokeSession(s.sessionID).catch(() => {});
-        throw err;
+      if (!s.proc || !s.acpSessionId) {
+        throw new Error("Failed to establish Antigravity ACP session");
       }
-      this.activeProcs.add(proc);
-
-      try {
-        const initRes = await proc.initialize();
-        s.supportsEmbeddedContext = Boolean(
-          initRes?.agentCapabilities?.promptCapabilities?.embeddedContext,
-        );
-        s.supportsFork = Boolean(initRes?.agentCapabilities?.sessionCapabilities?.fork);
-
-        const authenticatedOnDemand = await proc.authenticateIfConfigured(
-          this.bridgeOptions.authMethod,
-        );
-
-        const storedId = await this.ctx.storage
-          .get(`${STORAGE_KEY_PREFIX}${s.sessionID}`)
-          .catch(() => undefined);
-        let res: any;
-        let resumeFailed = false;
-        let usedOnDemandAuth = authenticatedOnDemand;
-
-        if (typeof storedId === "string" && storedId.length > 0) {
-          try {
-            res = await proc.withAuthRetry(
-              () => proc.resumeSession(storedId, s.cwd),
-              usedOnDemandAuth,
-            );
-          } catch {
-            res = undefined;
-            resumeFailed = true;
-          }
-          if (res?.sessionId) {
-            sessionState = "resumed";
-          }
-        }
-        if (!res?.sessionId) {
-          res = await proc.withAuthRetry(() => proc.newSession(s.cwd), usedOnDemandAuth);
-          sessionState = "fresh";
-        }
-        if (this.disposed) {
-          throw new Error("Antigravity thin plugin was disposed");
-        }
-        s.proc = proc;
-        s.acpSessionId = String(res.sessionId);
-        s.lastActivityAt = Date.now();
-        if (resumeFailed) {
-          s.resumeFallbackWarning =
-            "Previous Antigravity ACP session could not be resumed; started a fresh session.";
-        }
-        const currentModelId = res?.models?.currentModelId;
-        s.lastModelId =
-          typeof currentModelId === "string" && currentModelId.trim().length > 0
-            ? currentModelId.trim()
-            : undefined;
-        s.lastError = null;
-        await this.ctx.storage
-          .set(`${STORAGE_KEY_PREFIX}${s.sessionID}`, s.acpSessionId)
-          .catch(() => {});
-
-        if (res?.models?.availableModels?.length || res?.configOptions?.length) {
-          const live = normalizeCatalog(buildModelCatalog(res));
-          if (live.length > 0 && catalogSignature(live) !== catalogSignature(this.catalog)) {
-            this.catalog = live;
-            this.catalogUpdatedAt = Date.now();
-            void this.ctx.storage
-              .set(MODEL_CATALOG_STORAGE_KEY, {
-                version: 1,
-                updatedAt: this.catalogUpdatedAt,
-                models: live,
-              })
-              .catch(() => {});
-            void this.ctx.provider.reload().catch(() => {});
-          }
-        }
-      } catch (err) {
-        disposedByBridge = true;
-        await this.codeModeHost?.revokeSession(s.sessionID).catch(() => {});
-        await this.bridgeOptions.delegateBroker?.revokeSession(s.sessionID).catch(() => {});
-        this.activeProcs.delete(proc);
-        this.intentionallyDisposed.add(proc);
-        if (s.proc === proc) {
-          s.proc = undefined;
-          s.acpSessionId = undefined;
-        }
-        await proc.dispose().catch(() => {});
-        throw err;
+      if (wantDelegateKnown !== undefined && s.delegateAttached !== wantDelegateKnown) {
+        continue;
       }
-    })();
-
-    s.startLock = startPromise.finally(() => {
-      s.startLock = undefined;
-    });
-    await s.startLock;
-    if (!s.proc || !s.acpSessionId) {
-      throw new Error("Failed to establish Antigravity ACP session");
+      return { proc: s.proc, acpSessionId: s.acpSessionId, sessionState };
     }
-    return { proc: s.proc, acpSessionId: s.acpSessionId, sessionState };
   }
 
   private async handlePermissionRequest(
@@ -1020,6 +1072,7 @@ export class AgySessionBridge {
     s.lastError = `agy acp exited (code=${code}, signal=${signal})${tail ? `: ${tail.split("\n").at(-1)}` : ""}`;
     s.acpSessionId = undefined;
     s.lastModelId = undefined;
+    s.delegateAttached = undefined;
     void this.codeModeHost?.revokeSession(s.sessionID).catch(() => {});
     void this.bridgeOptions.delegateBroker?.revokeSession(s.sessionID).catch(() => {});
     if (s.activeTurn) {
@@ -1089,6 +1142,7 @@ export class AgySessionBridge {
         s.proc = undefined;
         s.acpSessionId = undefined;
         s.lastModelId = undefined;
+        s.delegateAttached = undefined;
         await activeProc.dispose().catch(() => {});
       }
     }
@@ -1103,12 +1157,22 @@ export class AgySessionBridge {
     const g = this.cooldownsByBucket.get("global");
     if (g && g.until > Date.now()) return;
     const s = this.getOrCreateSession(sessionID);
-    if ((s.proc && !s.proc.isClosed && s.acpSessionId) || s.startLock || this.activeProcs.size >= 2) {
+    const rawModelId = String(model?.modelID ?? model?.id ?? "").trim();
+    const wantDelegate = rawModelId
+      ? this.isDelegateBrokerEnabled() && !isOrchestratorModel(rawModelId)
+      : undefined;
+    const hasLiveSession = Boolean(s.proc && !s.proc.isClosed && s.acpSessionId);
+    const needsMcpSwitch =
+      hasLiveSession && wantDelegate !== undefined && s.delegateAttached !== wantDelegate;
+    if (
+      s.activeTurn ||
+      s.startLock ||
+      (!needsMcpSwitch && (hasLiveSession || this.activeProcs.size >= 2))
+    ) {
       return;
     }
     try {
-      const { proc, acpSessionId } = await this.ensureAcpSession(s);
-      const rawModelId = String(model?.modelID ?? model?.id ?? "").trim();
+      const { proc, acpSessionId } = await this.ensureAcpSession(s, rawModelId || undefined);
       if (rawModelId && !this.disposed && !proc.isClosed && !s.activeTurn) {
         const rawVar = typeof model?.variant === "string" ? model.variant.trim() : "";
         const variant = rawVar && rawVar.toLowerCase() !== "default" ? rawVar : undefined;
@@ -1199,6 +1263,7 @@ export class AgySessionBridge {
       }
       s.acpSessionId = undefined;
       s.lastModelId = undefined;
+      s.delegateAttached = undefined;
       s.availableCommands = undefined;
       s.lastTitleSent = undefined;
       s.userRenamedTitle = undefined;
@@ -1229,6 +1294,7 @@ export class AgySessionBridge {
     s.proc = undefined;
     s.acpSessionId = undefined;
     s.lastModelId = undefined;
+    s.delegateAttached = undefined;
     await proc.dispose().catch(() => {});
   }
 
@@ -1262,8 +1328,10 @@ export class AgySessionBridge {
       return false;
     }
     const cwd = parentSess?.cwd ?? this.defaultCwd;
+    const includeDelegate =
+      this.isDelegateBrokerEnabled() && !isOrchestratorModel(parentSess?.lastModelId);
     const canReuseParentProc = Boolean(
-      parentSess?.proc && !parentSess.proc.isClosed && !this.isDelegateBrokerEnabled(),
+      parentSess?.proc && !parentSess.proc.isClosed && !includeDelegate,
     );
     let proc = canReuseParentProc ? parentSess!.proc! : undefined;
     let ownsProc = false;
@@ -1271,7 +1339,7 @@ export class AgySessionBridge {
     let forkSucceeded = false;
     try {
       if (!proc) {
-        const mcp = await this.buildMcpServers(childSessionID, cwd);
+        const mcp = await this.buildMcpServers(childSessionID, cwd, includeDelegate);
         proc = this.createProcFn({
           cwd,
           authMethod: this.bridgeOptions.authMethod,
@@ -1360,6 +1428,7 @@ export class AgySessionBridge {
         this.activeProcs.delete(proc);
         s.proc = undefined;
         s.acpSessionId = undefined;
+        s.delegateAttached = undefined;
         if (!proc.isClosed && sid) proc.notifyCancel(sid);
         jobs.push(proc.dispose().catch(() => {}));
       }
@@ -1498,6 +1567,7 @@ export class AgySessionBridge {
       if (s.proc === proc) {
         s.proc = undefined;
         s.acpSessionId = undefined;
+        s.delegateAttached = undefined;
       }
       s.lastModelId = undefined;
       if (proc) {
@@ -2058,11 +2128,12 @@ export class AgySessionBridge {
           acpSessionId: string;
           sessionState: "live" | "resumed" | "fresh";
         };
+        const target = resolveAcpModelTarget(bridge.catalog, modelID, variant);
         let promptBlocks: any[];
         try {
           checkAborted();
           try {
-            ensured = await raceAbort(bridge.ensureAcpSession(s));
+            ensured = await raceAbort(bridge.ensureAcpSession(s, target.acpModelId));
           } catch (err) {
             if (abortSignal?.aborted) throw err;
             if (err instanceof AgyNotFoundError || (err as NodeJS.ErrnoException)?.code === "ENOENT") {
@@ -2077,7 +2148,6 @@ export class AgySessionBridge {
           checkAborted();
 
           const { proc, acpSessionId, sessionState } = ensured;
-          const target = resolveAcpModelTarget(bridge.catalog, modelID, variant);
           if (s.lastModelId !== target.acpModelId) {
             try {
               await raceAbort(proc.setModel(acpSessionId, target.acpModelId));

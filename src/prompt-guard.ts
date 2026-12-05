@@ -18,10 +18,17 @@ export function isGlobalBreakerError(message: string): boolean {
   return /\(code 403\)|PERMISSION_DENIED/i.test(message);
 }
 
+/**
+ * Returns true when the given Antigravity model ID represents an Orchestrator model.
+ */
+export function isOrchestratorModel(modelID?: string): boolean {
+  return typeof modelID === "string" && /orchestrator/i.test(modelID);
+}
+
 export function quotaBucketForModel(modelID: string): QuotaBucket {
   const id = (modelID ?? "").toLowerCase();
   if (id.includes("claude") || id.includes("gpt")) return "claude-gpt";
-  if (id.includes("gemini") || id.includes("orchestrator")) return "gemini";
+  if (id.includes("gemini") || isOrchestratorModel(id)) return "gemini";
   return "other";
 }
 

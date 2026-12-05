@@ -4,6 +4,8 @@ import {
   buildModelCatalog,
   resolveAcpModelTarget,
   type AcpDiscoveredModel,
+  type AcpElicitationOutcome,
+  type AcpElicitationRequestParams,
   type AcpPermissionOutcome,
   type AcpPermissionRequestParams,
   type AcpProcessOptions,
@@ -43,6 +45,16 @@ export interface BridgeContext {
     get(input: { readonly sessionID: string }): Promise<any>;
     update?(input: { readonly sessionID: string; readonly title?: string }): Promise<any>;
     context?(input: { readonly sessionID: string }): Promise<ReadonlyArray<any>>;
+    form?: {
+      create(input: {
+        readonly sessionID: string;
+        readonly title: string;
+        readonly fields: readonly any[];
+        readonly metadata?: Record<string, unknown>;
+      }): Promise<any>;
+      get?(input: { readonly sessionID: string; readonly formID: string }): Promise<any>;
+      cancel?(input: { readonly sessionID: string; readonly formID: string }): Promise<any>;
+    };
   };
   readonly permission: {
     assert(input: {
@@ -166,30 +178,73 @@ export function buildUsage(raw?: AcpPromptResult["usage"], activeContextUsed?: n
   };
 }
 
-function extractDelegatedBackgroundChildIds(prompt: readonly any[]): string[] | undefined {
-  const texts: string[] = [];
-  for (const msg of extractTrailingUserMessages(prompt)) {
+const SUBAGENT_BG_RESULT_RE = /<background-result\b[^>]*\bkind="subagent"[^>]*\bsessionID="([^"]+)"[^>]*>[\s\S]*?<\/background-result>/g;
+
+function filterSettledBackgroundPrompt(
+  prompt: readonly any[],
+  broker?: DelegationBroker,
+): { readonly suppressTurn: boolean; readonly prompt: readonly any[] } {
+  if (!broker || !Array.isArray(prompt) || prompt.length === 0) {
+    return { suppressTurn: false, prompt };
+  }
+  const trailing = extractTrailingUserMessages(prompt);
+  if (trailing.length === 0) return { suppressTurn: false, prompt };
+  const trailingSet = new Set<any>(trailing);
+
+  const ids: string[] = [];
+  for (const msg of trailing) {
     if (!Array.isArray(msg?.content)) continue;
     for (const part of msg.content) {
-      if (part?.type === "text" && typeof part.text === "string") {
-        if (part.text) texts.push(part.text);
-      } else if (part) {
-        return undefined;
+      if (part?.type !== "text" || typeof part.text !== "string" || !part.text) continue;
+      SUBAGENT_BG_RESULT_RE.lastIndex = 0;
+      for (const m of part.text.matchAll(SUBAGENT_BG_RESULT_RE)) {
+        const id = m[1]?.trim();
+        if (id) ids.push(id);
       }
     }
   }
-  const combined = texts.join("\n").trim();
-  if (!combined) return undefined;
-  const ids: string[] = [];
-  let lastIdx = 0;
-  for (const match of combined.matchAll(/<background-result\b[^>]*\bkind="subagent"[^>]*\bsessionID="([^"]+)"[^>]*>[\s\S]*?<\/background-result>/g)) {
-    if (combined.slice(lastIdx, match.index ?? 0).trim()) return undefined;
-    const id = match[1]?.trim();
-    if (!id) return undefined;
-    ids.push(id);
-    lastIdx = (match.index ?? 0) + match[0].length;
+  if (ids.length === 0) return { suppressTurn: false, prompt };
+
+  let settled: Set<string>;
+  if (typeof broker.consumeSettledChildIds === "function") {
+    settled = broker.consumeSettledChildIds(ids);
+  } else {
+    const allMatch =
+      typeof broker.consumeSettledChildNotices === "function"
+        ? broker.consumeSettledChildNotices(ids)
+        : ids.length === 1 && broker.consumeSettledChildNotice(ids[0]);
+    settled = allMatch ? new Set(ids) : new Set();
   }
-  return ids.length > 0 && !combined.slice(lastIdx).trim() ? ids : undefined;
+  if (settled.size === 0) return { suppressTurn: false, prompt };
+
+  let hasRemainingContent = false;
+  const filteredPrompt = prompt.map((msg) => {
+    if (!trailingSet.has(msg)) return msg;
+    if (!Array.isArray(msg?.content)) {
+      if (typeof msg?.content === "string" && msg.content.trim()) hasRemainingContent = true;
+      return msg;
+    }
+    const nextContent: any[] = [];
+    for (const part of msg.content) {
+      if (part?.type === "text" && typeof part.text === "string") {
+        SUBAGENT_BG_RESULT_RE.lastIndex = 0;
+        const cleaned = part.text.replace(SUBAGENT_BG_RESULT_RE, (full: string, id: string) =>
+          settled.has(String(id ?? "").trim()) ? "" : full,
+        ).trim();
+        if (cleaned) {
+          hasRemainingContent = true;
+          nextContent.push({ ...part, text: cleaned });
+        }
+      } else if (part) {
+        hasRemainingContent = true;
+        nextContent.push(part);
+      }
+    }
+    return { ...msg, content: nextContent };
+  });
+
+  if (!hasRemainingContent) return { suppressTurn: true, prompt };
+  return { suppressTurn: false, prompt: filteredPrompt };
 }
 
 const isCodeModeToolName = (name: string): boolean => /^(?:mcp_)?code_execute$|opencode[_-]execute|opencode-code-mode/i.test(name);
@@ -297,6 +352,165 @@ function extractToolContentText(update: AcpSessionUpdate): unknown {
   return { status: update.status ?? "completed", title: update.title };
 }
 
+const FORM_ALLOWED_STRING_FORMATS = new Set(["email", "uri", "date", "date-time"]);
+
+export interface FoldedOtherMeta {
+  readonly otherKey: string;
+  readonly optionValues: ReadonlySet<string>;
+  readonly multi: boolean;
+}
+
+function extractSchemaOptions(schema: Record<string, unknown> | undefined): Array<{ value: string; label: string; description?: string }> {
+  if (!schema || typeof schema !== "object") return [];
+  const rawChoices = Array.isArray(schema.oneOf) ? schema.oneOf : Array.isArray(schema.anyOf) ? schema.anyOf : undefined;
+  if (rawChoices) {
+    const out: Array<{ value: string; label: string; description?: string }> = [];
+    for (const choice of rawChoices) {
+      if (!choice || typeof choice !== "object") continue;
+      const val = (choice as any).const;
+      if (val === undefined || val === null) continue;
+      const value = String(val);
+      const label = typeof (choice as any).title === "string" && (choice as any).title.trim() ? (choice as any).title.trim() : value;
+      const description = typeof (choice as any).description === "string" && (choice as any).description.trim() ? (choice as any).description.trim() : undefined;
+      out.push({ value, label, ...(description ? { description } : {}) });
+    }
+    return out;
+  }
+  if (Array.isArray(schema.enum)) {
+    return schema.enum.filter((v) => v !== undefined && v !== null).map((v) => ({ value: String(v), label: String(v) }));
+  }
+  return [];
+}
+
+/** Maps an ACP `elicitation/create` request into OpenCode `Form.CreatePayload` fields and companion `_other` folding metadata. */
+export function mapElicitationToOpenCodeForm(params: AcpElicitationRequestParams): {
+  readonly title: string;
+  readonly fields: any[];
+  readonly foldedOtherKeys: Map<string, FoldedOtherMeta>;
+} {
+  const title = typeof params.message === "string" && params.message.trim() ? params.message.trim() : "Antigravity Question";
+  const schema = params.requestedSchema && typeof params.requestedSchema === "object" ? params.requestedSchema : {};
+  const rawProps = schema.properties && typeof schema.properties === "object" && !Array.isArray(schema.properties)
+    ? (schema.properties as Record<string, any>)
+    : {};
+  const requiredKeys = new Set<string>(Array.isArray(schema.required) ? schema.required.map(String) : []);
+  const propKeys = Object.keys(rawProps);
+  const foldedOtherKeys = new Map<string, FoldedOtherMeta>();
+  const skippedOtherKeys = new Set<string>();
+
+  for (const key of propKeys) {
+    const prop = rawProps[key];
+    if (!prop || typeof prop !== "object") continue;
+    const otherKey = `${key}_other`;
+    const otherProp = rawProps[otherKey];
+    if (!otherProp || typeof otherProp !== "object" || otherProp.type !== "string") continue;
+    if (prop.type === "string") {
+      const opts = extractSchemaOptions(prop);
+      if (opts.length > 0) {
+        foldedOtherKeys.set(key, { otherKey, optionValues: new Set(opts.map((o) => o.value)), multi: false });
+        skippedOtherKeys.add(otherKey);
+      }
+    } else if (prop.type === "array" && prop.items && typeof prop.items === "object") {
+      const opts = extractSchemaOptions(prop.items as Record<string, unknown>);
+      if (opts.length > 0) {
+        foldedOtherKeys.set(key, { otherKey, optionValues: new Set(opts.map((o) => o.value)), multi: true });
+        skippedOtherKeys.add(otherKey);
+      }
+    }
+  }
+
+  const fields: any[] = [];
+  for (const key of propKeys) {
+    if (skippedOtherKeys.has(key)) continue;
+    const prop = rawProps[key];
+    if (!prop || typeof prop !== "object") continue;
+    const fieldTitle = typeof prop.title === "string" && prop.title.trim() ? prop.title.trim() : key;
+    const description = typeof prop.description === "string" && prop.description.trim() ? prop.description.trim() : undefined;
+    const base: Record<string, unknown> = {
+      key,
+      title: fieldTitle,
+      ...(description ? { description } : {}),
+      ...(requiredKeys.has(key) ? { required: true } : {}),
+    };
+
+    if (prop.type === "array" && prop.items && typeof prop.items === "object") {
+      const options = extractSchemaOptions(prop.items as Record<string, unknown>);
+      if (options.length > 0) {
+        const field: Record<string, unknown> = { ...base, type: "multiselect", options };
+        if (foldedOtherKeys.has(key)) field.custom = true;
+        if (typeof prop.minItems === "number") field.minItems = prop.minItems;
+        if (typeof prop.maxItems === "number") field.maxItems = prop.maxItems;
+        if (Array.isArray(prop.default)) field.default = prop.default.map(String);
+        fields.push(field);
+        continue;
+      }
+    }
+    if (prop.type === "boolean") {
+      const field: Record<string, unknown> = { ...base, type: "boolean" };
+      if (typeof prop.default === "boolean") field.default = prop.default;
+      fields.push(field);
+      continue;
+    }
+    if (prop.type === "integer" || prop.type === "number") {
+      const field: Record<string, unknown> = { ...base, type: prop.type };
+      if (typeof prop.minimum === "number") field.minimum = prop.minimum;
+      if (typeof prop.maximum === "number") field.maximum = prop.maximum;
+      if (typeof prop.default === "number") field.default = prop.default;
+      fields.push(field);
+      continue;
+    }
+    const options = extractSchemaOptions(prop);
+    const field: Record<string, unknown> = { ...base, type: "string" };
+    if (options.length > 0) {
+      field.options = options;
+      if (foldedOtherKeys.has(key)) field.custom = true;
+    } else {
+      if (typeof prop.format === "string" && FORM_ALLOWED_STRING_FORMATS.has(prop.format)) field.format = prop.format;
+      if (typeof prop.minLength === "number") field.minLength = prop.minLength;
+      if (typeof prop.maxLength === "number") field.maxLength = prop.maxLength;
+      if (typeof prop.pattern === "string") field.pattern = prop.pattern;
+      if (typeof prop.placeholder === "string") field.placeholder = prop.placeholder;
+    }
+    if (typeof prop.default === "string") field.default = prop.default;
+    fields.push(field);
+  }
+
+  if (fields.length === 0) fields.push({ key: "response", type: "string", title });
+  return { title, fields, foldedOtherKeys };
+}
+
+/** Maps an OpenCode form answer back into ACP elicitation schema keys (splitting custom values into `*_other`). */
+export function mapFormAnswerToElicitationContent(
+  answer: Record<string, unknown>,
+  foldedOtherKeys: ReadonlyMap<string, FoldedOtherMeta>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(answer ?? {})) {
+    const fold = foldedOtherKeys.get(key);
+    if (!fold) {
+      out[key] = val;
+      continue;
+    }
+    if (fold.multi && Array.isArray(val)) {
+      const known: string[] = [];
+      const custom: string[] = [];
+      for (const item of val) {
+        const str = String(item);
+        if (fold.optionValues.has(str)) known.push(str);
+        else if (str.trim()) custom.push(str);
+      }
+      if (known.length > 0) out[key] = known;
+      if (custom.length > 0) out[fold.otherKey] = custom.join(", ");
+    } else if (typeof val === "string") {
+      if (fold.optionValues.has(val)) out[key] = val;
+      else if (val.trim()) out[fold.otherKey] = val;
+    } else if (val !== undefined) {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
 /** ACP session bridge for Antigravity without outer system prompt injection. */
 export class AgySessionBridge {
   private sessions = new Map<string, BridgeSession>();
@@ -308,6 +522,16 @@ export class AgySessionBridge {
   private intentionallyDisposed = new WeakSet<AcpProcess>();
   private reaperTimer?: ReturnType<typeof setInterval>;
   private pendingCommandReplies = new Map<string, string>();
+  private pendingForms = new Map<
+    string,
+    {
+      readonly sessionID: string;
+      readonly formID: string;
+      readonly foldedOtherKeys: ReadonlyMap<string, FoldedOtherMeta>;
+      readonly resolve: (outcome: AcpElicitationOutcome) => void;
+      readonly cleanup: () => void;
+    }
+  >();
   private codeModeWarning?: string;
   private delegateWarning?: string;
   private forwardedMcpNames: string[] = [];
@@ -546,6 +770,7 @@ export class AgySessionBridge {
             mcpServers: mcp.servers,
             onUpdate: (_sid, update) => this.handleAcpUpdate(s, update),
             onPermissionRequest: (params) => this.handlePermissionRequest(s, params),
+            onElicitationRequest: typeof this.ctx.session?.form?.create === "function" ? (params) => this.handleElicitationRequest(s, params) : undefined,
             onExit: (code, signal, tail) => this.handleProcExit(s, proc, code, signal, tail, disposedByBridge),
           });
         } catch (err) {
@@ -649,6 +874,95 @@ export class AgySessionBridge {
     }
   }
 
+  private async handleElicitationRequest(s: BridgeSession, params: AcpElicitationRequestParams): Promise<AcpElicitationOutcome> {
+    if (this.disposed || typeof this.ctx.session?.form?.create !== "function" || (params.mode && params.mode !== "form")) {
+      return { action: "cancel" };
+    }
+    const { title, fields, foldedOtherKeys } = mapElicitationToOpenCodeForm(params);
+    let created: any;
+    try {
+      created = await this.ctx.session.form.create({
+        sessionID: s.sessionID,
+        title,
+        fields,
+        metadata: { source: ACP_PROVIDER_ID, ...(params.toolCallId ? { toolCallId: params.toolCallId } : {}) },
+      });
+    } catch {
+      return { action: "cancel" };
+    }
+    const formID = String(created?.id ?? created?.data?.id ?? "");
+    if (!formID) return { action: "cancel" };
+
+    return new Promise<AcpElicitationOutcome>((resolve) => {
+      let settled = false;
+      let pollTimer: ReturnType<typeof setInterval> | undefined;
+      const cleanup = () => {
+        if (pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = undefined;
+        }
+      };
+      const settle = (outcome: AcpElicitationOutcome) => {
+        if (settled) return;
+        settled = true;
+        this.pendingForms.delete(formID);
+        cleanup();
+        resolve(outcome);
+      };
+
+      this.pendingForms.set(formID, {
+        sessionID: s.sessionID,
+        formID,
+        foldedOtherKeys,
+        resolve: settle,
+        cleanup,
+      });
+
+      if (typeof this.ctx.session?.form?.get === "function") {
+        pollTimer = setInterval(() => {
+          void this.ctx.session.form!
+            .get!({ sessionID: s.sessionID, formID })
+            .then((res) => {
+              const detail = res?.data ?? res;
+              const state = detail?.state;
+              if (state?.status === "answered" && state.answer && typeof state.answer === "object") {
+                settle({ action: "accept", content: mapFormAnswerToElicitationContent(state.answer, foldedOtherKeys) });
+              } else if (state?.status === "cancelled") {
+                settle({ action: "cancel" });
+              }
+            })
+            .catch(() => {});
+        }, 3_000);
+        pollTimer.unref?.();
+      }
+    });
+  }
+
+  /** Settles a pending OpenCode form created for ACP `elicitation/create` when `form.replied` or `form.cancelled` arrives. */
+  handleFormEvent(event: { readonly type: string; readonly data?: Record<string, unknown> }): void {
+    const formID = typeof event?.data?.id === "string" ? event.data.id : "";
+    if (!formID) return;
+    const entry = this.pendingForms.get(formID);
+    if (!entry) return;
+    if (event.type === "form.replied") {
+      const rawAnswer = event.data?.answer && typeof event.data.answer === "object" && !Array.isArray(event.data.answer)
+        ? (event.data.answer as Record<string, unknown>)
+        : {};
+      entry.resolve({ action: "accept", content: mapFormAnswerToElicitationContent(rawAnswer, entry.foldedOtherKeys) });
+    } else if (event.type === "form.cancelled") {
+      entry.resolve({ action: "cancel" });
+    }
+  }
+
+  private async cancelPendingForms(sessionID?: string): Promise<void> {
+    const targets = [...this.pendingForms.values()].filter((e) => !sessionID || e.sessionID === sessionID);
+    if (targets.length === 0) return;
+    for (const entry of targets) entry.resolve({ action: "cancel" });
+    if (typeof this.ctx.session?.form?.cancel === "function") {
+      await Promise.allSettled(targets.map((e) => this.ctx.session.form!.cancel!({ sessionID: e.sessionID, formID: e.formID })));
+    }
+  }
+
   private handleProcExit(
     s: BridgeSession,
     proc: AcpProcess,
@@ -662,6 +976,7 @@ export class AgySessionBridge {
     s.lastError = `agy acp exited (code=${code}, signal=${signal})${tail ? `: ${tail.split("\n").at(-1)}` : ""}`;
     this.clearSessionFields(s, proc);
     void this.revokeSessionCapabilities(s.sessionID);
+    void this.cancelPendingForms(s.sessionID);
     if (s.activeTurn) {
       this.finishControllerWithError(s.activeTurn, new Error(s.lastError));
       s.activeTurn = undefined;
@@ -690,6 +1005,7 @@ export class AgySessionBridge {
   async handleInterrupt(sessionID: string, reason = "Cancelled"): Promise<void> {
     const s = this.sessions.get(sessionID);
     await this.rejectPendingPermissions(sessionID, reason);
+    await this.cancelPendingForms(sessionID);
     if (!s?.activeTurn) return;
     const turn = s.activeTurn;
     const activeProc = s.proc;
@@ -845,6 +1161,7 @@ export class AgySessionBridge {
       jobs.push(proc.dispose().catch(() => {}));
     }
     await Promise.allSettled(jobs);
+    await this.cancelPendingForms();
     await Promise.allSettled(sessionIds.map((sid) => this.bridgeOptions.delegateBroker?.revokeSession(sid)));
     await this.codeModeHost?.dispose().catch(() => {});
     this.activeProcs.clear();
@@ -1173,13 +1490,13 @@ export class AgySessionBridge {
         const pendingReply = bridge.consumePendingCommandReply(sessionID);
         if (pendingReply !== undefined) return { stream: bridge.immediateStream("local_command", pendingReply, prevCtx) };
 
-        const bgIds = extractDelegatedBackgroundChildIds(options?.prompt ?? []);
-        const broker = bridge.bridgeOptions.delegateBroker;
-        if (bgIds && broker && (typeof broker.consumeSettledChildNotices === "function" ? broker.consumeSettledChildNotices(bgIds) : bgIds.length === 1 && broker.consumeSettledChildNotice(bgIds[0]))) {
+        const bgFilter = filterSettledBackgroundPrompt(options?.prompt ?? [], bridge.bridgeOptions.delegateBroker);
+        if (bgFilter.suppressTurn) {
           return { stream: bridge.immediateStream("delegate_background_suppressed", undefined, prevCtx) };
         }
+        const effectivePrompt = bgFilter.prompt;
 
-        const history = await bridge.inspectExternalHistory(sessionID, options?.prompt ?? []);
+        const history = await bridge.inspectExternalHistory(sessionID, effectivePrompt);
         await bridge.loadPersistedCooldown();
         const cooldown = bridge.cooldownForModel(modelID);
         if (cooldown) {
@@ -1251,9 +1568,9 @@ export class AgySessionBridge {
           }
           if (abortSignal?.aborted) throw new Error("Aborted");
 
-          promptBlocks = buildThinPromptBlocks(options?.prompt ?? [], { embeddedContext: s.supportsEmbeddedContext === true });
+          promptBlocks = buildThinPromptBlocks(effectivePrompt, { embeddedContext: s.supportsEmbeddedContext === true });
           if (sessionState === "fresh" || history.hasExternalHistory) {
-            const priorPrompt = extractPriorPromptMessages(options?.prompt ?? []);
+            const priorPrompt = extractPriorPromptMessages(effectivePrompt);
             if (sessionState === "fresh") {
               const handoff =
                 buildPlainTextHandoffBlock(priorPrompt, { mode: "full" }) ??

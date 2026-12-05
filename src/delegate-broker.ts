@@ -321,7 +321,8 @@ function buildDelegateInstructions(subagents: readonly SubagentTarget[]): string
     "Delegate scoped tasks to OpenCode subagents. When the user addresses an OpenCode subagent with @<agent-name> " +
     "(for example, @explore or @deepseek-flash), invoke run with agent set to that name (without @) and a self-contained prompt. " +
     "Multiple independent calls can run concurrently. Subagents run in the background by default and notify this session on completion; pass background: false to wait synchronously, " +
-    "sessionID to continue a previous subagent session, and use status / cancel to check or cancel active subagents.\n\n" +
+    "sessionID to continue a previous subagent session, and use status / cancel to check or cancel active subagents. " +
+    "Wait for completion notifications instead of polling status repeatedly. A steady tool-call count on a running subagent often means it is reasoning or writing its final answer; only cancel a subagent when the user asks or the task is no longer needed.\n\n" +
     `Available subagents (${sorted.map((a) => a.id).join(", ")}):\n${summary}`
   );
 }
@@ -353,14 +354,16 @@ function buildDelegateTools(subagents: readonly SubagentTarget[]) {
     {
       name: DELEGATE_STATUS_TOOL_NAME,
       title: "Delegate Status",
-      description: "Check active and recently completed OpenCode subagent delegations for this session.",
+      description:
+        "Check active and recently completed OpenCode subagent delegations for this session. Do not poll in a loop; background subagents notify this session on completion, and a steady tool-call count often means the model is synthesizing its final answer.",
       inputSchema: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object", properties: { sessionID: sessionIdProp }, additionalProperties: false },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
     {
       name: DELEGATE_CANCEL_TOOL_NAME,
       title: "Delegate Cancel",
-      description: "Cancel one running OpenCode subagent by child sessionID, or all active delegations when omitted.",
+      description:
+        "Cancel one running OpenCode subagent by child sessionID, or all active delegations when omitted. Use only when the user asks or the task is no longer needed; do not cancel a subagent merely because its tool-call count pauses during final synthesis.",
       inputSchema: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object", properties: { sessionID: sessionIdProp }, additionalProperties: false },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     },
@@ -392,12 +395,16 @@ export function normalizeDelegateOptions(raw: unknown): NormalizedDelegateOption
         return input.defaultAgent.trim();
       })()
     : "explore";
+  const timeoutMs =
+    typeof input.timeoutMs === "number" && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0
+      ? clampInt(input.timeoutMs, 0, 5_000, 3_600_000)
+      : 0;
   return Object.freeze({
     enabled: input.enabled !== false,
     model: Object.freeze(model),
     defaultAgent,
     allowGeneralAgent: input.allowGeneralAgent !== false,
-    timeoutMs: clampInt(input.timeoutMs, 300_000, 5_000, 1_800_000),
+    timeoutMs,
     maxOutputBytes: clampInt(input.maxOutputBytes, 32_768, 1_024, 32_768),
     maxToolCalls: clampInt(input.maxToolCalls, 64, 1, 256),
   });
@@ -536,6 +543,21 @@ export class DelegationBroker {
     return true;
   }
 
+  consumeSettledChildIds(childSessionIDs: readonly string[]): Set<string> {
+    this.pruneMapByAge(this.settledChildren, (t, now) => now - t > SETTLED_NOTICE_TTL_MS);
+    const consumed = new Set<string>();
+    for (const id of childSessionIDs) {
+      if (this.settledChildren.delete(id)) consumed.add(id);
+    }
+    return consumed;
+  }
+
+  private markSettledChild(childSessionID?: string): void {
+    if (!childSessionID) return;
+    this.pruneMapByAge(this.settledChildren, (t, now) => now - t > SETTLED_NOTICE_TTL_MS);
+    this.settledChildren.set(childSessionID, Date.now());
+  }
+
   isSettledForegroundChild(childSessionID: string): boolean {
     this.pruneMapByAge(this.settledChildren, (t, now) => now - t > SETTLED_NOTICE_TTL_MS);
     return this.settledChildren.has(childSessionID);
@@ -667,7 +689,7 @@ export class DelegationBroker {
     const state = this.disposed ? "disposed" : !this.options.enabled ? "disabled" : this.started ? "running" : "stopped";
     return [
       `opencode-agy-client delegation: ${state} (${DELEGATE_SERVER_NAME}, HTTP MCP), active delegations: ${this.delegations.size}`,
-      `limits: ${this.options.timeoutMs}ms wall clock, ${this.options.maxOutputBytes} output bytes, ${this.options.maxToolCalls} tool calls`,
+      `limits: ${this.options.timeoutMs > 0 ? `${this.options.timeoutMs}ms wall clock` : "no wall-clock timeout"}, ${this.options.maxOutputBytes} output bytes, ${this.options.maxToolCalls} tool calls`,
       `model: ${formatModel(this.options.model)}; default agent: ${this.options.defaultAgent}; general: ${this.options.allowGeneralAgent ? "allowed" : "disabled"}`,
     ].join("\n");
   }
@@ -918,18 +940,20 @@ export class DelegationBroker {
       background: options?.background !== false,
       continueSessionID: options?.continueSessionID,
       controller: new AbortController(),
-      deadline: startedAt + this.options.timeoutMs,
+      deadline: this.options.timeoutMs > 0 ? startedAt + this.options.timeoutMs : Number.POSITIVE_INFINITY,
       startedAt,
       toolCalls: 0,
       detached: false,
       succeeded: false,
       childSettled: false,
     };
-    run.timer = setTimeout(() => {
-      this.abortRun(run, "TIMEOUT", `Delegation timed out after ${this.options.timeoutMs}ms`);
-      void this.settleChild(run).catch(() => {});
-    }, this.options.timeoutMs);
-    run.timer.unref?.();
+    if (this.options.timeoutMs > 0) {
+      run.timer = setTimeout(() => {
+        this.abortRun(run, "TIMEOUT", `Delegation timed out after ${this.options.timeoutMs}ms`);
+        void this.settleChild(run).catch(() => {});
+      }, this.options.timeoutMs);
+      run.timer.unref?.();
+    }
     this.delegations.set(run.delegationID, run);
     let parentSet = this.parentDelegations.get(cap.parentSessionID);
     if (!parentSet) {
@@ -1123,11 +1147,13 @@ export class DelegationBroker {
       if (run.parentSessionID !== capability.parentSessionID) {
         throw new DelegationFailure("INVALID_INPUT", `Child session "${sessionID}" does not belong to this parent session`);
       }
+      this.markSettledChild(sessionID);
       await this.cancelRun(run, "CANCELLED", "Delegation cancelled by request");
       return { content: `Cancelled delegated child session "${sessionID}" (${run.agent}).`, metadata: { cancelled: [sessionID] } };
     }
     const runs = this.activeParentRuns(capability.parentSessionID);
     if (runs.length === 0) return { content: "No active delegations to cancel for this session.", metadata: { cancelled: [] } };
+    for (const r of runs) this.markSettledChild(r.childSessionID);
     await Promise.allSettled(runs.map((run) => this.cancelRun(run, "CANCELLED", "Delegation cancelled by request")));
     const cancelledIds = runs.map((r) => r.childSessionID ?? r.delegationID);
     return { content: `Cancelled ${runs.length} active delegation(s): ${cancelledIds.join(", ")}.`, metadata: { cancelled: cancelledIds } };
@@ -1414,8 +1440,7 @@ export class DelegationBroker {
   private finishRun(run: Delegation, recordSettledForeground = true): void {
     if (run.timer) clearTimeout(run.timer);
     if (recordSettledForeground && !run.background && run.childSessionID) {
-      this.pruneMapByAge(this.settledChildren, (t, now) => now - t > SETTLED_NOTICE_TTL_MS);
-      this.settledChildren.set(run.childSessionID, Date.now());
+      this.markSettledChild(run.childSessionID);
     }
     this.delegations.delete(run.delegationID);
     const parentSet = this.parentDelegations.get(run.parentSessionID);

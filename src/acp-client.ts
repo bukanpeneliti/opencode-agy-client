@@ -48,6 +48,19 @@ export type AcpPermissionOutcome =
   | { readonly outcome: "selected"; readonly optionId: string }
   | { readonly outcome: "cancelled" };
 
+export interface AcpElicitationRequestParams {
+  readonly sessionId?: string;
+  readonly toolCallId?: string;
+  readonly mode?: string;
+  readonly message?: string;
+  readonly requestedSchema?: Record<string, unknown>;
+  readonly url?: string;
+}
+
+export type AcpElicitationOutcome =
+  | { readonly action: "accept"; readonly content: Record<string, unknown> }
+  | { readonly action: "decline" | "cancel" };
+
 export type AcpContentBlock =
   | { readonly type: "text"; readonly text: string }
   | { readonly type: "image"; readonly data: string; readonly mimeType: string }
@@ -88,6 +101,7 @@ export interface AcpProcessOptions {
   readonly mcpServers?: readonly AcpMcpServer[];
   readonly onUpdate?: (sessionId: string, update: AcpSessionUpdate) => void;
   readonly onPermissionRequest?: (params: AcpPermissionRequestParams) => Promise<AcpPermissionOutcome>;
+  readonly onElicitationRequest?: (params: AcpElicitationRequestParams) => Promise<AcpElicitationOutcome>;
   readonly onExit?: (code: number | null, signal: NodeJS.Signals | null, stderrTail: string) => void;
 }
 
@@ -366,6 +380,15 @@ export class AcpProcess {
           id: msg.id,
           result: { outcome: reject ? { outcome: "selected", optionId: reject.optionId } : { outcome: "cancelled" } },
         });
+      } else if (msg.method === "elicitation/create") {
+        if (this.options.onElicitationRequest) {
+          void this.options
+            .onElicitationRequest(msg.params as AcpElicitationRequestParams)
+            .then((result) => this.write({ jsonrpc: "2.0", id: msg.id, result }))
+            .catch(() => this.write({ jsonrpc: "2.0", id: msg.id, result: { action: "cancel" } }));
+        } else {
+          this.write({ jsonrpc: "2.0", id: msg.id, result: { action: "cancel" } });
+        }
       } else {
         this.write({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: `Unsupported client method: ${msg.method}` } });
       }
@@ -425,7 +448,11 @@ export class AcpProcess {
   initialize(): Promise<any> {
     return this.request(
       "initialize",
-      { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "opencode-agy-client", version: "0.1.0" } },
+      {
+        protocolVersion: 1,
+        clientCapabilities: this.options.onElicitationRequest ? { elicitation: { form: {} } } : {},
+        clientInfo: { name: "opencode-agy-client", version: "0.1.0" },
+      },
       15_000,
     );
   }

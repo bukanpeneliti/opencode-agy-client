@@ -192,11 +192,19 @@ export default {
                 "session.execution.interrupted", "session.execution.failed", "session.deleted", "session.archived",
                 "session.model.selected", "session.renamed", "session.revert.staged", "session.revert.cleared",
                 "session.revert.committed", "session.forked", "session.moved",
+                "form.replied", "form.cancelled",
               ],
               signal: lifecycleAbort.signal,
             });
             for await (const evt of events) {
               if (stopped || lifecycleAbort.signal.aborted) break;
+              if (evt.type === "form.replied" || evt.type === "form.cancelled") {
+                received = true;
+                try {
+                  bridge.handleFormEvent(evt);
+                } catch {}
+                continue;
+              }
               const sid = evt?.data?.sessionID;
               if (typeof sid !== "string" || !sid) continue;
               received = true;

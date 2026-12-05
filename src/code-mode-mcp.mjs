@@ -529,7 +529,7 @@ export function startCodeModeWorker() {
   }
   const limits = {
     workspaceRoot,
-    timeoutMs: readEnvNumber("OPENCODE_AGY_CLIENT_CODE_MODE_TIMEOUT_MS", 30_000, 1_000, 120_000),
+    timeoutMs: readEnvNumber("OPENCODE_AGY_CLIENT_CODE_MODE_TIMEOUT_MS", 120_000, 1_000, 120_000),
     maxOutputBytes: readEnvNumber("OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES", 512 * 1024, 1_024, 8 * 1024 * 1024),
     maxFileBytes: readEnvNumber("OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES", 2 * 1024 * 1024, 1_024, 16 * 1024 * 1024),
     maxToolCalls: readEnvNumber("OPENCODE_AGY_CLIENT_CODE_MODE_MAX_TOOL_CALLS", 64, 1, 256),

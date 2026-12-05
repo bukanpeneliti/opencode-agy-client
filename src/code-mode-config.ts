@@ -32,20 +32,12 @@ export interface McpForwardOptions {
 
 export interface CodeModeOptions {
   readonly enabled?: boolean;
-  readonly timeoutMs?: number;
-  readonly maxOutputBytes?: number;
-  readonly maxFileBytes?: number;
-  readonly maxToolCalls?: number;
   readonly mcpAllow?: readonly string[];
   readonly mcpDeny?: readonly string[];
 }
 
 export interface NormalizedCodeModeOptions {
   readonly enabled: boolean;
-  readonly timeoutMs: number;
-  readonly maxOutputBytes: number;
-  readonly maxFileBytes: number;
-  readonly maxToolCalls: number;
   readonly mcpAllow: readonly string[];
   readonly mcpDeny: readonly string[];
 }
@@ -67,10 +59,10 @@ export type CodeModeProxiedMcpTarget =
       readonly startupTimeoutMs?: number;
     };
 
-const DEFAULT_TIMEOUT_MS = 30_000;
-const DEFAULT_MAX_OUTPUT_BYTES = 512 * 1024;
-const DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024;
-const DEFAULT_MAX_TOOL_CALLS = 64;
+export const CODE_MODE_TIMEOUT_MS = 120_000;
+export const CODE_MODE_MAX_OUTPUT_BYTES = 512 * 1024;
+export const CODE_MODE_MAX_FILE_BYTES = 2 * 1024 * 1024;
+export const CODE_MODE_MAX_TOOL_CALLS = 64;
 const RESERVED_MCP_NAMES = new Set([CODE_MODE_SERVER_NAME, "opencode-code-mode", "opencode-delegate"]);
 
 /** Resolves a Node.js or Bun binary for isolated Code Mode workers. */
@@ -117,12 +109,6 @@ export function resolveNodeBinary(
   );
 }
 
-function boundedInteger(value: unknown, fallback: number, min: number, max: number): number {
-  return typeof value === "number" && Number.isFinite(value)
-    ? Math.min(max, Math.max(min, Math.floor(value)))
-    : fallback;
-}
-
 function filterNonEmptyStrings(values: unknown): string[] {
   if (!Array.isArray(values)) return [];
   const seen = new Set<string>();
@@ -132,14 +118,10 @@ function filterNonEmptyStrings(values: unknown): string[] {
   return [...seen];
 }
 
-/** Normalizes Code Mode enablement, resource bounds, and host-side MCP allow/deny lists. */
+/** Normalizes Code Mode enablement and host-side MCP allow/deny lists. */
 export function normalizeCodeModeOptions(options?: CodeModeOptions): NormalizedCodeModeOptions {
   return {
     enabled: options?.enabled !== false,
-    timeoutMs: boundedInteger(options?.timeoutMs, DEFAULT_TIMEOUT_MS, 1_000, 120_000),
-    maxOutputBytes: boundedInteger(options?.maxOutputBytes, DEFAULT_MAX_OUTPUT_BYTES, 1_024, 8 * 1024 * 1024),
-    maxFileBytes: boundedInteger(options?.maxFileBytes, DEFAULT_MAX_FILE_BYTES, 1_024, 16 * 1024 * 1024),
-    maxToolCalls: boundedInteger(options?.maxToolCalls, DEFAULT_MAX_TOOL_CALLS, 1, 256),
     mcpAllow: Array.isArray(options?.mcpAllow) ? filterNonEmptyStrings(options.mcpAllow) : [...DEFAULT_CODE_MODE_MCP_ALLOW],
     mcpDeny: filterNonEmptyStrings(options?.mcpDeny),
   };

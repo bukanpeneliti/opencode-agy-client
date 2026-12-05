@@ -73,7 +73,6 @@ export interface BridgeContext {
 }
 
 export interface AgyBridgeOptions {
-  readonly idleTimeoutMs?: number;
   readonly authMethod?: string;
   readonly codeMode?: CodeModeOptions;
   readonly mcpForward?: McpForwardOptions;
@@ -134,6 +133,7 @@ type CooldownBucket = QuotaBucket | "global";
 const STORAGE_KEY_PREFIX = "opencode-agy-client:session:";
 const COOLDOWN_STORAGE_KEY = "opencode-agy-client:cooldowns:v1";
 const COOLDOWN_BUCKETS: readonly CooldownBucket[] = ["global", "claude-gpt", "gemini", "other"];
+const SESSION_IDLE_TIMEOUT_MS = 15 * 60_000;
 
 const asNum = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
 
@@ -258,7 +258,6 @@ export function normalizeToolDisplayName(rawName: string): string {
   if (!trimmed) return "tool";
   const lower = trimmed.toLowerCase();
   if (lower === "mcp_opencode-delegate_run") return "subagent";
-  if (lower === "mcp_opencode-delegate_status") return "subagent_status";
   if (lower === "mcp_opencode-delegate_cancel") return "subagent_cancel";
   if (isCodeModeToolName(trimmed)) return "code_mode";
   if (lower.startsWith("mcp_")) {
@@ -571,7 +570,6 @@ export class AgySessionBridge {
   private lastKnownCommandCount?: number;
   private readonly bridgeOptions: AgyBridgeOptions;
   private readonly codeModeHost?: CodeModeHost;
-  private readonly idleTimeoutMs: number;
   private createProcFn: (options: AcpProcessOptions) => AcpProcess;
 
   constructor(
@@ -584,12 +582,9 @@ export class AgySessionBridge {
       this.codeModeHost = new CodeModeHost(defaultCwd, options?.codeMode, () => this.bridgeOptions.getOpenCodeMcpServers?.() ?? []);
     }
     this.delegateWarning = options?.delegateWarning;
-    this.idleTimeoutMs = options?.idleTimeoutMs ?? 15 * 60_000;
     this.createProcFn = options?.createProc ?? ((opts) => new AcpProcess(opts));
-    if (this.idleTimeoutMs > 0) {
-      this.reaperTimer = setInterval(() => void this.reapIdleSessions(), Math.min(this.idleTimeoutMs, 60_000));
-      this.reaperTimer.unref?.();
-    }
+    this.reaperTimer = setInterval(() => void this.reapIdleSessions(), Math.min(SESSION_IDLE_TIMEOUT_MS, 60_000));
+    this.reaperTimer.unref?.();
   }
 
   getModels(): readonly AcpDiscoveredModel[] {
@@ -1140,7 +1135,7 @@ export class AgySessionBridge {
   }
 
   private async reapIdleSessions(): Promise<void> {
-    if (this.disposed || this.idleTimeoutMs <= 0) return;
+    if (this.disposed) return;
     const now = Date.now();
     for (const s of this.sessions.values()) {
       if (
@@ -1148,7 +1143,7 @@ export class AgySessionBridge {
         !s.startLock &&
         s.proc &&
         !this.bridgeOptions.delegateBroker?.hasActiveRuns(s.sessionID) &&
-        now - s.lastActivityAt >= this.idleTimeoutMs
+        now - s.lastActivityAt >= SESSION_IDLE_TIMEOUT_MS
       ) {
         await this.disposeSessionProcess(s.sessionID).catch(() => {});
       }

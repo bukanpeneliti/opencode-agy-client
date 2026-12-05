@@ -62,7 +62,6 @@ export default {
     }
 
     const bridge = new AgySessionBridge(ctx, ctx.location.directory, {
-      idleTimeoutMs: typeof rawOpts.idleTimeoutMs === "number" && Number.isFinite(rawOpts.idleTimeoutMs) ? rawOpts.idleTimeoutMs : undefined,
       authMethod: typeof rawOpts.authMethod === "string" ? rawOpts.authMethod : undefined,
       codeMode,
       mcpForward,

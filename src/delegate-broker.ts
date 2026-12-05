@@ -16,7 +16,6 @@ import { isPathInsideRoot, isSensitiveResource } from "./security.mjs";
 
 export const DELEGATE_SERVER_NAME = "opencode-delegate";
 export const DELEGATE_TOOL_NAME = "run";
-export const DELEGATE_STATUS_TOOL_NAME = "status";
 export const DELEGATE_CANCEL_TOOL_NAME = "cancel";
 export const DELEGATE_PERMISSION_ACTION = "opencode_agy_client.delegate";
 export const DELEGATE_DEFAULT_MODEL: DelegateModel = Object.freeze({
@@ -35,15 +34,9 @@ export interface DelegateOptions {
   readonly enabled: boolean;
   readonly model: DelegateModel;
   readonly defaultAgent: string;
-  readonly allowGeneralAgent?: boolean;
-  readonly timeoutMs: number;
-  readonly maxOutputBytes: number;
-  readonly maxToolCalls: number;
 }
 
-export interface NormalizedDelegateOptions extends DelegateOptions {
-  readonly allowGeneralAgent: boolean;
-}
+export type NormalizedDelegateOptions = DelegateOptions;
 
 export interface DelegateCapability extends McpSessionCapability {
   readonly parentSessionID: string;
@@ -116,12 +109,9 @@ interface Delegation {
   readonly agent: string;
   readonly model: DelegateModel;
   readonly readOnly: boolean;
-  background: boolean;
   readonly continueSessionID?: string;
   readonly controller: AbortController;
-  readonly deadline: number;
   readonly startedAt: number;
-  timer?: ReturnType<typeof setTimeout>;
   childSessionID?: string;
   toolCalls: number;
   detached: boolean;
@@ -139,7 +129,6 @@ interface CompletedRunRecord {
   readonly parentSessionID: string;
   readonly agent: string;
   readonly description: string;
-  readonly background: boolean;
   readonly status: "completed" | "failed" | "cancelled" | "timed_out";
   readonly startedAt: number;
   readonly finishedAt: number;
@@ -149,8 +138,8 @@ interface CompletedRunRecord {
 }
 
 type ValidatedDelegateInput =
-  | { readonly action: "run"; readonly description: string; readonly prompt: string; readonly agent?: string; readonly sessionID?: string; readonly background: boolean }
-  | { readonly action: "status" | "cancel"; readonly sessionID?: string };
+  | { readonly action: "run"; readonly description: string; readonly prompt: string; readonly agent?: string; readonly sessionID?: string }
+  | { readonly action: "cancel"; readonly sessionID: string };
 
 class DelegationFailure extends Error {
   constructor(readonly code: string, message: string) {
@@ -162,6 +151,7 @@ class DelegationFailure extends Error {
 const SERVER_VERSION = "0.2.0";
 const MAX_REQUEST_BYTES = 32 * 1024;
 const MAX_PROMPT_BYTES = 16_384;
+const DELEGATE_MAX_OUTPUT_BYTES = 32_768;
 const MAX_ERROR_CHARS = 2_000;
 const CHILD_INTERRUPT_MS = 2_000;
 const CHILD_SETTLE_MS = 5_000;
@@ -246,8 +236,6 @@ function hasSensitiveShellToken(command: string): boolean {
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
-const clampInt = (v: unknown, fallback: number, min: number, max: number) =>
-  typeof v === "number" && Number.isFinite(v) ? Math.min(max, Math.max(min, Math.floor(v))) : fallback;
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 function canonicalPath(input: string): string {
@@ -320,15 +308,16 @@ function buildDelegateInstructions(subagents: readonly SubagentTarget[]): string
     "Delegate scoped tasks to OpenCode subagents. When the user addresses an OpenCode subagent with @<agent-name> " +
     "(for example, @explore or @deepseek-flash), invoke run with agent set to that name (without @) and a self-contained prompt. " +
     "Multiple independent calls can run concurrently. Subagents always start asynchronously in the background immediately and notify this session via <background-result kind=\"subagent\"> when idle; " +
-    "pass sessionID to continue a previous subagent session, and use status / cancel only when the user asks or a run fails. " +
-    "DO NOT poll status in a loop; end your response or work on non-overlapping tasks while waiting. Only cancel a subagent when the user asks or the task is no longer needed.\n\n" +
+    "pass sessionID to continue a previous subagent session. " +
+    "DO NOT poll or duplicate a running subagent's work; end your response or work on non-overlapping tasks while waiting. " +
+    "Use cancel with a child sessionID only when the user asks or to stop and redirect a running subagent before sending a new prompt.\n\n" +
     `Available subagents (${sorted.map((a) => a.id).join(", ")}):\n${summary}`
   );
 }
 
 function buildDelegateTools(subagents: readonly SubagentTarget[]) {
   const agents = subagents.map((a) => a.id).sort((a, b) => a.localeCompare(b));
-  const sessionIdProp = { type: "string", minLength: 1, maxLength: 128, description: "Optional child session ID." };
+  const sessionIdProp = { type: "string", minLength: 1, maxLength: 128, description: "Child session ID." };
   return [
     {
       name: DELEGATE_TOOL_NAME,
@@ -350,19 +339,11 @@ function buildDelegateTools(subagents: readonly SubagentTarget[]) {
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     },
     {
-      name: DELEGATE_STATUS_TOOL_NAME,
-      title: "Delegate Status",
-      description:
-        "Check active and recently completed OpenCode subagent delegations for this session. Use only when the user explicitly asks for status or after a failure; never use for polling, because background subagents notify this session automatically.",
-      inputSchema: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object", properties: { sessionID: sessionIdProp }, additionalProperties: false },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    },
-    {
       name: DELEGATE_CANCEL_TOOL_NAME,
       title: "Delegate Cancel",
       description:
-        "Cancel one running OpenCode subagent by child sessionID, or all active delegations when omitted. Use only when the user asks or the task is no longer needed; do not cancel a subagent merely because its tool-call count pauses during final synthesis.",
-      inputSchema: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object", properties: { sessionID: sessionIdProp }, additionalProperties: false },
+        "Cancel one running OpenCode subagent by child sessionID. Use only when the user asks, the task is no longer needed, or to stop a subagent before redirecting it; do not cancel a subagent merely because its tool-call count pauses during final synthesis.",
+      inputSchema: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object", properties: { sessionID: sessionIdProp }, required: ["sessionID"], additionalProperties: false },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     },
   ];
@@ -393,22 +374,10 @@ export function normalizeDelegateOptions(raw: unknown): NormalizedDelegateOption
         return input.defaultAgent.trim();
       })()
     : "explore";
-  const timeoutMs =
-    typeof input.timeoutMs === "number" && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0
-      ? clampInt(input.timeoutMs, 0, 5_000, 3_600_000)
-      : 0;
-  const maxToolCalls =
-    typeof input.maxToolCalls === "number" && Number.isFinite(input.maxToolCalls) && input.maxToolCalls > 0
-      ? clampInt(input.maxToolCalls, 0, 1, 1_000)
-      : 0;
   return Object.freeze({
     enabled: input.enabled !== false,
     model: Object.freeze(model),
     defaultAgent,
-    allowGeneralAgent: input.allowGeneralAgent !== false,
-    timeoutMs,
-    maxOutputBytes: clampInt(input.maxOutputBytes, 32_768, 1_024, 32_768),
-    maxToolCalls,
   });
 }
 
@@ -428,7 +397,7 @@ export class DelegationBroker {
   private started = false;
   private disposed = false;
 
-  constructor(private readonly ctx: DelegateContext, workspaceRoot: string, options?: Partial<DelegateOptions> & { readonly foregroundDetachMs?: number }) {
+  constructor(private readonly ctx: DelegateContext, workspaceRoot: string, options?: Partial<DelegateOptions>) {
     if (typeof workspaceRoot !== "string" || !workspaceRoot.trim()) throw new TypeError("DelegationBroker requires a workspace root");
     this.workspaceRoot = canonicalPath(workspaceRoot);
     this.options = normalizeDelegateOptions(options ?? {});
@@ -590,7 +559,6 @@ export class DelegationBroker {
           const id = typeof entry?.id === "string" ? entry.id.trim() : "";
           if (!id || !AGENT_ID_PATTERN.test(id) || entry.hidden === true) continue;
           if (entry.mode !== "subagent" && id !== "explore" && id !== "general") continue;
-          if (id === "general" && !this.options.allowGeneralAgent) continue;
 
           let model: DelegateModel = this.options.model;
           if (isRecord(entry.model)) {
@@ -613,9 +581,7 @@ export class DelegationBroker {
     }
 
     map.set("explore", { id: "explore", model: this.options.model, readOnly: true, description: "Fast read-only codebase exploration subagent." });
-    if (this.options.allowGeneralAgent) {
-      map.set("general", { id: "general", model: this.options.model, readOnly: false, description: "General-purpose coding and editing subagent." });
-    }
+    map.set("general", { id: "general", model: this.options.model, readOnly: false, description: "General-purpose coding and editing subagent." });
     this.subagentCache.set(key, { expiresAt: Date.now() + CATALOG_CACHE_TTL_MS, data: map });
     return map;
   }
@@ -689,8 +655,8 @@ export class DelegationBroker {
     const state = this.disposed ? "disposed" : !this.options.enabled ? "disabled" : this.started ? "running" : "stopped";
     return [
       `opencode-agy-client delegation: ${state} (${DELEGATE_SERVER_NAME}, HTTP MCP), active delegations: ${this.delegations.size}`,
-      `limits: ${this.options.timeoutMs > 0 ? `${this.options.timeoutMs}ms wall clock` : "no wall-clock timeout"}, ${this.options.maxOutputBytes} output bytes, ${this.options.maxToolCalls > 0 ? `${this.options.maxToolCalls} tool calls` : "no tool-call limit"}`,
-      `model: ${formatModel(this.options.model)}; default agent: ${this.options.defaultAgent}; general: ${this.options.allowGeneralAgent ? "allowed" : "disabled"}`,
+      `max output: ${DELEGATE_MAX_OUTPUT_BYTES} bytes`,
+      `model: ${formatModel(this.options.model)}; default agent: ${this.options.defaultAgent}`,
     ].join("\n");
   }
 
@@ -743,17 +709,13 @@ export class DelegationBroker {
     }
     if (method === "tools/call") {
       const toolName = params.name;
-      if (toolName !== DELEGATE_TOOL_NAME && toolName !== DELEGATE_STATUS_TOOL_NAME && toolName !== DELEGATE_CANCEL_TOOL_NAME) {
+      if (toolName !== DELEGATE_TOOL_NAME && toolName !== DELEGATE_CANCEL_TOOL_NAME) {
         throw new RpcError(-32602, `Unknown tool: ${String(toolName)}`);
       }
       if (!this.options.enabled) return this.formatMcpErrorResult("DISABLED", "Delegation is disabled", capability.token);
 
       try {
         const validated = this.validateInput(isRecord(params.arguments) ? { ...params.arguments, action: toolName } : { action: toolName });
-        if (validated.action === "status") {
-          capability.lastUsedAt = Date.now();
-          return this.formatMcpSuccessResult(toolName, this.getDelegationsStatus(capability, validated.sessionID));
-        }
         if (validated.action === "cancel") {
           capability.lastUsedAt = Date.now();
           return this.formatMcpSuccessResult(toolName, await this.cancelDelegationsByRequest(capability, validated.sessionID));
@@ -761,7 +723,7 @@ export class DelegationBroker {
 
         const subagents = await this.discoverSubagents(capability.cwd);
         const target = await this.resolveDelegateTarget(validated, subagents, capability);
-        const run = this.beginRun(capability, validated.description, target, { background: true, continueSessionID: validated.sessionID });
+        const run = this.beginRun(capability, validated.description, target, { continueSessionID: validated.sessionID });
         const onDisconnect = () => {
           if (!run.detached && !run.succeeded && !run.childSettled) void this.cancelRun(run, "SHIM_DISCONNECTED", "Delegate client disconnected").catch(() => {});
         };
@@ -795,7 +757,7 @@ export class DelegationBroker {
           });
         } finally {
           abortSignal.removeEventListener("abort", onDisconnect);
-          if (!launched) this.finishRun(run, false);
+          if (!launched) this.finishRun(run);
         }
       } catch (error) {
         return this.formatMcpErrorResult(error instanceof DelegationFailure ? error.code : "DELEGATE_FAILED", errorText(error), capability.token);
@@ -806,7 +768,7 @@ export class DelegationBroker {
 
   private validateInput(raw: unknown): ValidatedDelegateInput {
     if (!isRecord(raw)) throw new TypeError("delegate input must be an object");
-    const allowed = new Set(["action", "description", "prompt", "agent", "sessionID", "background"]);
+    const allowed = new Set(["action", "description", "prompt", "agent", "sessionID"]);
     for (const key of Object.keys(raw)) {
       if (/^(?:model|modelID|modelId|provider|providerID|providerId|session|cwd|workspace|antigravity|agy)$/i.test(key)) {
         throw new TypeError("Delegate input may not select a model, provider, session, or workspace");
@@ -814,13 +776,16 @@ export class DelegationBroker {
       if (!allowed.has(key)) throw new TypeError(`unknown delegate field: ${key}`);
     }
     const action = raw.action ?? "run";
-    if (action !== "run" && action !== "status" && action !== "cancel") throw new TypeError("action must be run, status, or cancel");
+    if (action !== "run" && action !== "cancel") throw new TypeError("action must be run or cancel");
     let sessionID: string | undefined;
     if (raw.sessionID !== undefined) {
       if (typeof raw.sessionID !== "string" || !SESSION_ID_PATTERN.test(raw.sessionID.trim())) throw new TypeError("sessionID must be a valid OpenCode session ID");
       sessionID = raw.sessionID.trim();
     }
-    if (action !== "run") return { action, sessionID };
+    if (action === "cancel") {
+      if (!sessionID) throw new TypeError("sessionID is required to cancel a delegation");
+      return { action, sessionID };
+    }
     if (typeof raw.description !== "string" || !raw.description.trim()) throw new TypeError("description must be a non-empty string");
     const description = raw.description.trim();
     if (Array.from(description).length > 200) throw new RangeError("description must be at most 200 characters");
@@ -833,15 +798,14 @@ export class DelegationBroker {
       if (!trimmed || trimmed.length > 64 || !AGENT_ID_PATTERN.test(trimmed)) throw new TypeError("agent must be a valid OpenCode subagent name");
       agent = trimmed;
     }
-    if (raw.background !== undefined && typeof raw.background !== "boolean") throw new TypeError("background must be a boolean");
-    return { action: "run", description, prompt: raw.prompt, agent, sessionID, background: true };
+    return { action: "run", description, prompt: raw.prompt, agent, sessionID };
   }
 
   private beginRun(
     cap: Capability,
     description: string,
     target: SubagentTarget,
-    options?: { readonly background?: boolean; readonly continueSessionID?: string },
+    options?: { readonly continueSessionID?: string },
   ): Delegation {
     if (options?.continueSessionID && this.childRuns.has(options.continueSessionID)) {
       throw new DelegationFailure("BUSY", `Delegated child session "${options.continueSessionID}" already has an active run`);
@@ -855,23 +819,14 @@ export class DelegationBroker {
       agent: target.id,
       model: target.model,
       readOnly: target.readOnly,
-      background: options?.background !== false,
       continueSessionID: options?.continueSessionID,
       controller: new AbortController(),
-      deadline: this.options.timeoutMs > 0 ? startedAt + this.options.timeoutMs : Number.POSITIVE_INFINITY,
       startedAt,
       toolCalls: 0,
       detached: false,
       succeeded: false,
       childSettled: false,
     };
-    if (this.options.timeoutMs > 0) {
-      run.timer = setTimeout(() => {
-        this.abortRun(run, "TIMEOUT", `Delegation timed out after ${this.options.timeoutMs}ms`);
-        void this.settleChild(run).catch(() => {});
-      }, this.options.timeoutMs);
-      run.timer.unref?.();
-    }
     this.delegations.set(run.delegationID, run);
     let parentSet = this.parentDelegations.get(cap.parentSessionID);
     if (!parentSet) {
@@ -952,7 +907,6 @@ export class DelegationBroker {
       parentSessionID: run.parentSessionID,
       agent: run.agent,
       description: run.description,
-      background: run.background,
       status,
       startedAt: run.startedAt,
       finishedAt: Date.now(),
@@ -962,9 +916,6 @@ export class DelegationBroker {
   }
 
   private lookupAllowedTarget(agentName: string, subagents: ReadonlyMap<string, SubagentTarget>): SubagentTarget {
-    if (agentName === "general" && !this.options.allowGeneralAgent) {
-      throw new DelegationFailure("AGENT_NOT_ALLOWED", 'The "general" delegate agent requires an explicit plugin opt-in');
-    }
     const target = subagents.get(agentName);
     if (!target) {
       const available = [...subagents.keys()].sort().join(", ") || "none";
@@ -1010,7 +961,7 @@ export class DelegationBroker {
 
   private async finalizeChildOutput(run: Delegation, childSessionID: string, priorAssistantCount: number, token: string) {
     const final = await this.waitForChild(run, childSessionID, priorAssistantCount);
-    const limited = limitUtf8(sanitizeText(final.text, [token], 1_000_000), this.options.maxOutputBytes);
+    const limited = limitUtf8(sanitizeText(final.text, [token], 1_000_000), DELEGATE_MAX_OUTPUT_BYTES);
     if (!limited.text.trim()) throw new DelegationFailure("EMPTY_RESPONSE", "Delegated child returned no text");
     this.throwIfAborted(run);
     run.childSettled = true;
@@ -1027,54 +978,26 @@ export class DelegationBroker {
       if (run.childSessionID && !run.childSettled) await this.settleChild(run).catch(() => {});
       this.handleRunFailure(run, error, capability.token);
     } finally {
-      this.finishRun(run, false);
+      this.finishRun(run);
     }
   }
 
-  private getDelegationsStatus(capability: Capability, sessionID?: string): { content: string; metadata: Record<string, unknown> } {
-    this.pruneMapByAge(this.completedRuns, (rec, now) => now - rec.finishedAt > COMPLETED_RUN_TTL_MS);
-    const active = this.activeParentRuns(capability.parentSessionID)
-      .filter((r) => !sessionID || r.childSessionID === sessionID || r.continueSessionID === sessionID)
-      .map((r) => ({ delegationID: r.delegationID, childSessionID: r.childSessionID ?? r.continueSessionID, agent: r.agent, description: r.description, background: r.background, elapsedMs: Date.now() - r.startedAt, toolCalls: r.toolCalls, status: "running" as const }));
-    const completed = [...this.completedRuns.values()]
-      .filter((c) => c.parentSessionID === capability.parentSessionID && (!sessionID || c.childSessionID === sessionID))
-      .map((c) => ({ delegationID: c.delegationID, childSessionID: c.childSessionID, agent: c.agent, description: c.description, background: c.background, durationMs: c.finishedAt - c.startedAt, toolCalls: c.toolCalls, status: c.status, ...(c.errorCode ? { errorCode: c.errorCode } : {}), ...(c.errorMessage ? { errorMessage: c.errorMessage } : {}) }));
-
-    const lines = [`Active delegations: ${active.length} (global active: ${this.delegations.size})`];
-    for (const r of active) lines.push(`- [running${r.background ? ", background" : ""}] ${r.childSessionID ?? "(starting)"} (${r.agent}, ${r.elapsedMs}ms, ${r.toolCalls} tool calls): ${r.description}`);
-    if (completed.length > 0) {
-      lines.push(`Recent completed delegations: ${completed.length}`);
-      for (const c of completed) lines.push(`- [${c.status}${c.errorCode ? ` [${c.errorCode}]` : ""}] ${c.childSessionID} (${c.agent}, ${c.durationMs}ms, ${c.toolCalls} tool calls): ${c.description}`);
-    } else if (active.length === 0) {
-      lines.push(sessionID ? `No active or recent delegation found for session "${sessionID}".` : "No active or recent delegations for this session.");
-    }
-    return { content: lines.join("\n"), metadata: { active, completed } };
-  }
-
-  private async cancelDelegationsByRequest(capability: Capability, sessionID?: string): Promise<{ content: string; metadata: Record<string, unknown> }> {
-    if (sessionID) {
-      const run = this.childRuns.get(sessionID);
-      if (!run) {
-        this.pruneMapByAge(this.completedRuns, (rec, now) => now - rec.finishedAt > COMPLETED_RUN_TTL_MS);
-        const done = this.completedRuns.get(sessionID);
-        if (done?.parentSessionID === capability.parentSessionID) {
-          return { content: `Delegated child session "${sessionID}" already finished with status "${done.status}".`, metadata: { cancelled: [], alreadyFinished: sessionID, status: done.status } };
-        }
-        return { content: `No active delegation found for child session "${sessionID}".`, metadata: { cancelled: [] } };
+  private async cancelDelegationsByRequest(capability: Capability, sessionID: string): Promise<{ content: string; metadata: Record<string, unknown> }> {
+    const run = this.childRuns.get(sessionID);
+    if (!run) {
+      this.pruneMapByAge(this.completedRuns, (rec, now) => now - rec.finishedAt > COMPLETED_RUN_TTL_MS);
+      const done = this.completedRuns.get(sessionID);
+      if (done?.parentSessionID === capability.parentSessionID) {
+        return { content: `Delegated child session "${sessionID}" already finished with status "${done.status}".`, metadata: { cancelled: [], alreadyFinished: sessionID, status: done.status } };
       }
-      if (run.parentSessionID !== capability.parentSessionID) {
-        throw new DelegationFailure("INVALID_INPUT", `Child session "${sessionID}" does not belong to this parent session`);
-      }
-      this.markSettledChild(sessionID);
-      await this.cancelRun(run, "CANCELLED", "Delegation cancelled by request");
-      return { content: `Cancelled delegated child session "${sessionID}" (${run.agent}).`, metadata: { cancelled: [sessionID] } };
+      return { content: `No active delegation found for child session "${sessionID}".`, metadata: { cancelled: [] } };
     }
-    const runs = this.activeParentRuns(capability.parentSessionID);
-    if (runs.length === 0) return { content: "No active delegations to cancel for this session.", metadata: { cancelled: [] } };
-    for (const r of runs) this.markSettledChild(r.childSessionID);
-    await Promise.allSettled(runs.map((run) => this.cancelRun(run, "CANCELLED", "Delegation cancelled by request")));
-    const cancelledIds = runs.map((r) => r.childSessionID ?? r.delegationID);
-    return { content: `Cancelled ${runs.length} active delegation(s): ${cancelledIds.join(", ")}.`, metadata: { cancelled: cancelledIds } };
+    if (run.parentSessionID !== capability.parentSessionID) {
+      throw new DelegationFailure("INVALID_INPUT", `Child session "${sessionID}" does not belong to this parent session`);
+    }
+    this.markSettledChild(sessionID);
+    await this.cancelRun(run, "CANCELLED", "Delegation cancelled by request");
+    return { content: `Cancelled delegated child session "${sessionID}" (${run.agent}).`, metadata: { cancelled: [sessionID] } };
   }
 
   private async validateParent(parentSessionID: string, cwd: string): Promise<SessionInfo> {
@@ -1122,13 +1045,12 @@ export class DelegationBroker {
     try {
       await this.waitWithAbort(approval, run);
     } catch (error) {
-      if (run.abortCode || Date.now() >= run.deadline) await this.cleanupApproval(run);
+      if (run.abortCode) await this.cleanupApproval(run);
       if (error instanceof DelegationFailure) throw error;
       throw new DelegationFailure("APPROVAL_DENIED", sanitizeText(errorText(error)) || "Delegation approval was denied");
     }
-    if (run.abortCode || run.controller.signal.aborted || Date.now() >= run.deadline) {
+    if (run.abortCode || run.controller.signal.aborted) {
       await this.cleanupApproval(run);
-      if (!run.abortCode) this.abortRun(run, "TIMEOUT", `Delegation timed out after ${this.options.timeoutMs}ms`);
       throw this.abortFailure(run);
     }
   }
@@ -1269,10 +1191,6 @@ export class DelegationBroker {
     const run = this.childRuns.get(event.sessionID);
     if (!run) return;
     ++run.toolCalls;
-    if (this.options.maxToolCalls > 0 && run.toolCalls > this.options.maxToolCalls) {
-      void this.cancelRun(run, "TOOL_LIMIT", `Delegation exceeded the ${this.options.maxToolCalls} tool-call limit`).catch(() => {});
-      throw new Error(`Delegation tool-call limit (${this.options.maxToolCalls}) exceeded`);
-    }
     const namespace = typeof event.info?.options?.namespace === "string" ? event.info.options.namespace.trim() : undefined;
     const rawTool = String(event.tool ?? "unknown");
     const lower = rawTool.toLowerCase();
@@ -1303,7 +1221,6 @@ export class DelegationBroker {
   }
 
   private throwIfAborted(run: Delegation): void {
-    if (!run.controller.signal.aborted && Date.now() >= run.deadline) this.abortRun(run, "TIMEOUT", `Delegation timed out after ${this.options.timeoutMs}ms`);
     if (run.controller.signal.aborted) throw this.abortFailure(run);
   }
 
@@ -1356,11 +1273,7 @@ export class DelegationBroker {
     });
   }
 
-  private finishRun(run: Delegation, recordSettledForeground = true): void {
-    if (run.timer) clearTimeout(run.timer);
-    if (recordSettledForeground && !run.background && run.childSessionID) {
-      this.markSettledChild(run.childSessionID);
-    }
+  private finishRun(run: Delegation): void {
     this.delegations.delete(run.delegationID);
     const parentSet = this.parentDelegations.get(run.parentSessionID);
     if (parentSet) {

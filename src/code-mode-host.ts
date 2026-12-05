@@ -5,7 +5,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { terminateProcessTree } from "./binary.js";
 import {
+  CODE_MODE_MAX_FILE_BYTES,
+  CODE_MODE_MAX_OUTPUT_BYTES,
+  CODE_MODE_MAX_TOOL_CALLS,
   CODE_MODE_SERVER_NAME,
+  CODE_MODE_TIMEOUT_MS,
   CODE_MODE_TOOL_NAME,
   normalizeCodeModeOptions,
   resolveCodeModeMcpTargets,
@@ -417,9 +421,9 @@ export class CodeModeHost {
 
   private formatToolResult(payload: unknown, isError = false) {
     const text = JSON.stringify(payload);
-    if (Buffer.byteLength(text, "utf8") > this.limits.maxOutputBytes) {
+    if (Buffer.byteLength(text, "utf8") > CODE_MODE_MAX_OUTPUT_BYTES) {
       return {
-        content: [{ type: "text", text: JSON.stringify({ error: `Code Mode result exceeds the ${this.limits.maxOutputBytes}-byte output limit` }) }],
+        content: [{ type: "text", text: JSON.stringify({ error: `Code Mode result exceeds the ${CODE_MODE_MAX_OUTPUT_BYTES}-byte output limit` }) }],
         isError: true,
       };
     }
@@ -437,7 +441,7 @@ export class CodeModeHost {
     if (inflight) return inflight;
 
     const connectPromise = (async () => {
-      const maxTransportBytes = Math.max(this.limits.maxOutputBytes * 4, 4 * 1024 * 1024);
+      const maxTransportBytes = Math.max(CODE_MODE_MAX_OUTPUT_BYTES * 4, 4 * 1024 * 1024);
       const client = await StdioMcpProxyClient.connect(target, this.defaultCwd, maxTransportBytes, (exited) => {
         if (this.proxiedClients.get(target.name) === exited) this.proxiedClients.delete(target.name);
       });
@@ -544,8 +548,8 @@ export class CodeModeHost {
       const timer = setTimeout(() => {
         const idx = this.executionWaiters.indexOf(waiter);
         if (idx !== -1) this.executionWaiters.splice(idx, 1);
-        reject(new Error(`Code Mode execution queue timed out after ${this.limits.timeoutMs}ms`));
-      }, this.limits.timeoutMs);
+        reject(new Error(`Code Mode execution queue timed out after ${CODE_MODE_TIMEOUT_MS}ms`));
+      }, CODE_MODE_TIMEOUT_MS);
       timer.unref?.();
       this.executionWaiters.push(waiter);
     });
@@ -566,7 +570,7 @@ export class CodeModeHost {
     }
 
     const mcpServerNames = this.resolveMcpTargets().map((t) => t.name);
-    const deadlineMs = Date.now() + this.limits.timeoutMs;
+    const deadlineMs = Date.now() + CODE_MODE_TIMEOUT_MS;
     const child = spawn(resolveNodeBinary(), [WORKER_PATH, "--worker"], {
       cwd: cap.cwd,
       windowsHide: true,
@@ -574,10 +578,10 @@ export class CodeModeHost {
       stdio: ["pipe", "pipe", "pipe"],
       env: buildSanitizedEnv(process.env, {
         OPENCODE_AGY_CLIENT_WORKSPACE_ROOT: path.resolve(cap.cwd),
-        OPENCODE_AGY_CLIENT_CODE_MODE_TIMEOUT_MS: String(this.limits.timeoutMs),
-        OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: String(this.limits.maxOutputBytes),
-        OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: String(this.limits.maxFileBytes),
-        OPENCODE_AGY_CLIENT_CODE_MODE_MAX_TOOL_CALLS: String(this.limits.maxToolCalls),
+        OPENCODE_AGY_CLIENT_CODE_MODE_TIMEOUT_MS: String(CODE_MODE_TIMEOUT_MS),
+        OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: String(CODE_MODE_MAX_OUTPUT_BYTES),
+        OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: String(CODE_MODE_MAX_FILE_BYTES),
+        OPENCODE_AGY_CLIENT_CODE_MODE_MAX_TOOL_CALLS: String(CODE_MODE_MAX_TOOL_CALLS),
       }),
     });
     child.stdin.on("error", () => {});
@@ -610,7 +614,7 @@ export class CodeModeHost {
 
       const onAbort = () => finish(new Error("Code Mode execution was cancelled"));
       abortSignal.addEventListener("abort", onAbort, { once: true });
-      const timeoutTimer = setTimeout(() => finish(new Error(`Code Mode execution timed out after ${this.limits.timeoutMs}ms`)), this.limits.timeoutMs);
+      const timeoutTimer = setTimeout(() => finish(new Error(`Code Mode execution timed out after ${CODE_MODE_TIMEOUT_MS}ms`)), CODE_MODE_TIMEOUT_MS);
       timeoutTimer.unref?.();
 
       const writeLine = (payload: unknown) => {
@@ -622,8 +626,8 @@ export class CodeModeHost {
       const sendMcpValue = (id: number, value: unknown) => {
         try {
           const line = JSON.stringify({ type: "mcp_response", id, ok: true, value });
-          if (Buffer.byteLength(line, "utf8") > this.limits.maxOutputBytes) {
-            writeLine({ type: "mcp_response", id, ok: false, error: `Proxied MCP tool result exceeded ${this.limits.maxOutputBytes}-byte output limit` });
+          if (Buffer.byteLength(line, "utf8") > CODE_MODE_MAX_OUTPUT_BYTES) {
+            writeLine({ type: "mcp_response", id, ok: false, error: `Proxied MCP tool result exceeded ${CODE_MODE_MAX_OUTPUT_BYTES}-byte output limit` });
             return;
           }
           if (!settled && child.stdin.writable) child.stdin.write(`${line}\n`);

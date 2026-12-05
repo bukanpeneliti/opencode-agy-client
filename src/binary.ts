@@ -12,18 +12,41 @@ export class AgyNotFoundError extends Error {
   }
 }
 
-function isExecutableFile(filePath: string, isWin = process.platform === "win32"): boolean {
+/**
+ * Checks whether a file path points to an executable regular file.
+ */
+export function isExecutableFile(
+  filePath: string,
+  isWin = process.platform === "win32",
+): boolean {
   try {
     const stat = fs.statSync(filePath);
     if (!stat.isFile()) return false;
-    fs.accessSync(
-      filePath,
-      isWin ? fs.constants.F_OK : fs.constants.X_OK,
-    );
+    fs.accessSync(filePath, isWin ? fs.constants.F_OK : fs.constants.X_OK);
     return true;
   } catch {
     return false;
   }
+}
+
+/**
+ * Searches PATH directories for the first existing executable matching one of `candidates`.
+ */
+export function findExecutableInPath(
+  candidates: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+  isWin = process.platform === "win32",
+): string | undefined {
+  const rawPath = env.PATH ?? env.Path ?? "";
+  for (const directory of rawPath.split(path.delimiter)) {
+    const dir = directory.trim().replace(/^"(.*)"$/, "$1");
+    if (!dir) continue;
+    for (const name of candidates) {
+      const candidate = path.join(dir, name);
+      if (isExecutableFile(candidate, isWin)) return candidate;
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -38,13 +61,8 @@ export function resolveAgyBinary(
 
   const isWin = platform === "win32";
   const candidates = isWin ? ["agy.exe", "agy"] : ["agy"];
-  const rawPath = env.PATH ?? env.Path ?? "";
-  for (const dir of rawPath.split(path.delimiter).filter(Boolean)) {
-    for (const name of candidates) {
-      const candidate = path.join(dir, name);
-      if (isExecutableFile(candidate, isWin)) return candidate;
-    }
-  }
+  const inPath = findExecutableInPath(candidates, env, isWin);
+  if (inPath) return inPath;
 
   const home = env.HOME || env.USERPROFILE || os.homedir();
   const fallbackPaths = isWin
@@ -333,5 +351,164 @@ export function terminateProcessTree(proc: ChildProcess, graceMs = 1500): Promis
       killTimer.unref?.();
     }, graceMs);
     graceTimer.unref?.();
+  });
+}
+
+function escapeMarkdownCell(value: string): string {
+  return value.replace(/\|/g, "\\|").replace(/\r?\n/g, " ").trim();
+}
+
+function formatQuotaReset(resetTime: unknown, remainingFraction: number, nowMs: number): string {
+  if (typeof resetTime !== "string" || !resetTime.trim()) {
+    return remainingFraction >= 1 ? "Full (not started)" : "-";
+  }
+  const ts = Date.parse(resetTime.trim());
+  if (!Number.isFinite(ts) || ts <= 0) {
+    return remainingFraction >= 1 ? "Full (not started)" : "-";
+  }
+  const utc = `${new Date(ts).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+  const diffMs = ts - nowMs;
+  if (diffMs <= 0) {
+    return `now (${utc})`;
+  }
+  const totalMinutes = Math.ceil(diffMs / 60_000);
+  const days = Math.floor(totalMinutes / (24 * 60));
+  const hours = Math.floor((totalMinutes % (24 * 60)) / 60);
+  const mins = totalMinutes % 60;
+  const rel =
+    days > 0
+      ? `in ${days}d ${hours}h`
+      : hours > 0
+        ? `in ${hours}h ${mins}m`
+        : `in ${mins}m`;
+  return `${rel} (${utc})`;
+}
+
+/**
+ * Formats the JSON or fallback TSV output from `agy usage --json` into Markdown.
+ */
+export function formatAgyQuota(rawOutput: string, nowMs = Date.now()): string {
+  const trimmed = rawOutput.trim();
+  if (!trimmed) {
+    return "No quota information returned by `agy usage`.";
+  }
+
+  let parsed: any;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return scrubSecrets(trimmed);
+  }
+
+  const groups = parsed?.command?.data?.groups;
+  if (Array.isArray(groups) && groups.length > 0) {
+    const sections: string[] = ["## Antigravity Quota"];
+    for (const group of groups) {
+      const groupName = String(group?.name ?? "Models");
+      sections.push("", `### ${groupName}`);
+      if (typeof group?.description === "string" && group.description.trim()) {
+        const cleanDesc = group.description
+          .trim()
+          .replace(/^Models within this group:\s*/i, "Models: ");
+        sections.push(`_${cleanDesc}_`);
+      }
+      const buckets = Array.isArray(group?.buckets) ? group.buckets : [];
+      if (buckets.length === 0) {
+        sections.push("No quota buckets reported for this group.");
+        continue;
+      }
+      sections.push("", "| Window | Remaining | Bar | Resets |", "| --- | ---: | --- | --- |");
+      for (const bucket of buckets) {
+        const rawFrac =
+          typeof bucket?.remaining_fraction === "number" &&
+          Number.isFinite(bucket.remaining_fraction)
+            ? bucket.remaining_fraction
+            : 0;
+        const clamped = Math.max(0, Math.min(1, rawFrac));
+        const pct = `${Math.round(clamped * 100)}%`;
+        const filled = Math.round(clamped * 10);
+        const bar = `${"█".repeat(filled)}${"░".repeat(10 - filled)}`;
+        const rawLabel = String(bucket?.name ?? bucket?.window ?? bucket?.id ?? "Limit");
+        const label = rawLabel.replace(/\s+Remaining$/i, "") || rawLabel;
+        const resetStr = formatQuotaReset(bucket?.reset_time, clamped, nowMs);
+        sections.push(
+          `| ${escapeMarkdownCell(label)} | ${pct} | \`${bar}\` | ${escapeMarkdownCell(resetStr)} |`,
+        );
+      }
+    }
+    return scrubSecrets(sections.join("\n"));
+  }
+
+  if (typeof parsed?.response === "string" && parsed.response.trim()) {
+    const tsvRows = parsed.response
+      .trim()
+      .split(/\r?\n/)
+      .map((line: string) => line.split("\t"))
+      .filter((cols: string[]) => cols.length >= 3);
+    if (tsvRows.length > 0) {
+      const lines = [
+        "## Antigravity Quota",
+        "",
+        "| Group | Window | Remaining | Resets |",
+        "| --- | --- | ---: | --- |",
+      ];
+      for (const cols of tsvRows) {
+        const [group, win, pct, reset] = cols;
+        const parsedPct = Number.parseFloat(String(pct).replace("%", ""));
+        const frac = Number.isFinite(parsedPct) ? parsedPct / 100 : 0;
+        const resetStr = reset ? formatQuotaReset(reset, frac, nowMs) : "-";
+        lines.push(
+          `| ${escapeMarkdownCell(group ?? "")} | ${escapeMarkdownCell((win ?? "").replace(/\s+Remaining$/i, ""))} | ${escapeMarkdownCell(pct ?? "")} | ${escapeMarkdownCell(resetStr)} |`,
+        );
+      }
+      return scrubSecrets(lines.join("\n"));
+    }
+    return scrubSecrets(parsed.response.trim());
+  }
+
+  return scrubSecrets(trimmed);
+}
+
+/**
+ * Runs `agy usage --json` and returns a formatted Markdown quota summary.
+ */
+export async function fetchAgyQuota(options?: {
+  readonly authMethod?: string;
+  readonly cwd?: string;
+  readonly timeoutMs?: number;
+}): Promise<string> {
+  const binary = resolveAgyBinary(process.env);
+  const env = buildAgySpawnEnv(process.env, process.platform, options?.authMethod);
+  const timeoutMs = options?.timeoutMs ?? 60_000;
+
+  return new Promise<string>((resolve, reject) => {
+    execFile(
+      binary,
+      ["usage", "--json"],
+      {
+        cwd: options?.cwd,
+        env,
+        shell: false,
+        windowsHide: true,
+        timeout: timeoutMs,
+        maxBuffer: 1024 * 1024,
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (code === "ENOENT") {
+            reject(new AgyNotFoundError(binary));
+            return;
+          }
+          const stderrTail = scrubSecrets(String(stderr ?? "").trim().slice(-600));
+          const detail = (err as { killed?: boolean }).killed
+            ? `agy usage --json timed out after ${timeoutMs}ms`
+            : scrubSecrets(err.message);
+          reject(new Error(stderrTail ? `${detail}\n${stderrTail}` : detail));
+          return;
+        }
+        resolve(formatAgyQuota(String(stdout ?? "")));
+      },
+    );
   });
 }

@@ -11,14 +11,14 @@ import {
   type AcpPromptResult,
   type AcpSessionUpdate,
 } from "./acp-client.js";
-import { AgyNotFoundError, resolveExplicitAcpAuthMethod, scrubSecrets } from "./binary.js";
+import { AgyNotFoundError, scrubSecrets } from "./binary.js";
 import {
-  buildCodeModeMcpServer,
   buildForwardedMcpServers,
   type AcpMcpServer,
   type CodeModeOptions,
   type McpForwardOptions,
 } from "./code-mode-config.js";
+import { CodeModeHost } from "./code-mode-host.js";
 import type { DelegationBroker } from "./delegate-broker.js";
 import {
   ACP_PROVIDER_ID,
@@ -27,6 +27,7 @@ import {
   buildPlainTextHandoffBlock,
   buildThinPromptBlocks,
   extractPriorPromptMessages,
+  extractTrailingUserMessages,
   hasNonAcpAssistantHistory,
   isGlobalBreakerError,
   quotaBucketForModel,
@@ -72,8 +73,6 @@ export interface BridgeContext {
 export interface AgyBridgeOptions {
   readonly idleTimeoutMs?: number;
   readonly authMethod?: string;
-  readonly permissionMode?: "canonical" | "namespaced";
-  readonly agentModeMap?: Readonly<Record<string, string>>;
   readonly codeMode?: CodeModeOptions;
   readonly mcpForward?: McpForwardOptions;
   readonly getOpenCodeMcpServers?: () => ReadonlyArray<readonly [string, any]>;
@@ -84,6 +83,7 @@ export interface AgyBridgeOptions {
 
 interface ActiveNativeToolState {
   readonly displayName: string;
+  readonly isCodeMode: boolean;
   title?: string;
   readonly chunks: string[];
   chunkChars: number;
@@ -111,8 +111,6 @@ interface BridgeSession {
   acpSessionId?: string;
   proc?: AcpProcess;
   lastModelId?: string;
-  lastModeId?: string;
-  availableModes?: readonly string[];
   availableCommands?: ReadonlySet<string>;
   supportsEmbeddedContext?: boolean;
   supportsFork?: boolean;
@@ -261,13 +259,7 @@ export function buildUsage(raw?: AcpPromptResult["usage"], activeContextUsed?: n
 }
 
 function extractDelegatedBackgroundChildIds(prompt: readonly any[]): string[] | undefined {
-  const nonSystem = prompt.filter((m) => m?.role !== "system");
-  let firstTrailingUserIdx = nonSystem.length;
-  while (firstTrailingUserIdx > 0 && nonSystem[firstTrailingUserIdx - 1]?.role === "user") {
-    firstTrailingUserIdx--;
-  }
-  const trailingUserMsgs =
-    firstTrailingUserIdx < nonSystem.length ? nonSystem.slice(firstTrailingUserIdx) : [];
+  const trailingUserMsgs = extractTrailingUserMessages(prompt);
   if (trailingUserMsgs.length === 0) return undefined;
 
   const texts: string[] = [];
@@ -302,7 +294,48 @@ function extractDelegatedBackgroundChildIds(prompt: readonly any[]): string[] | 
 }
 
 function isCodeModeToolName(name: string): boolean {
-  return /opencode[_-]execute|opencode-code-mode/i.test(name);
+  return /^(?:mcp_)?code_execute$|opencode[_-]execute|opencode-code-mode/i.test(name);
+}
+
+/**
+ * Normalizes raw ACP and MCP tool names into concise OpenCode display names.
+ */
+export function normalizeToolDisplayName(rawName: string): string {
+  const trimmed = rawName.trim();
+  if (!trimmed) return "tool";
+  const lower = trimmed.toLowerCase();
+  if (
+    lower === "mcp_opencode-delegate_run" ||
+    lower === "mcp_opencode-delegate_opencode_delegate" ||
+    lower === "opencode_delegate"
+  ) {
+    return "subagent";
+  }
+  if (
+    lower === "mcp_opencode-delegate_status" ||
+    lower === "mcp_opencode-delegate_opencode_delegate_status" ||
+    lower === "opencode_delegate_status"
+  ) {
+    return "subagent_status";
+  }
+  if (
+    lower === "mcp_opencode-delegate_cancel" ||
+    lower === "mcp_opencode-delegate_opencode_delegate_cancel" ||
+    lower === "opencode_delegate_cancel"
+  ) {
+    return "subagent_cancel";
+  }
+  if (isCodeModeToolName(trimmed)) {
+    return "code_mode";
+  }
+  if (lower.startsWith("mcp_")) {
+    const rest = trimmed.slice(4);
+    const sep = rest.indexOf("_");
+    if (sep > 0 && sep < rest.length - 1) {
+      return `${rest.slice(0, sep)}:${rest.slice(sep + 1)}`;
+    }
+  }
+  return trimmed;
 }
 
 function deriveToolTitle(update: AcpSessionUpdate, fallbackName: string): string {
@@ -454,7 +487,7 @@ export class AgySessionBridge {
   private forwardedMcpNames: string[] = [];
   private lastKnownCommandCount?: number;
   private readonly bridgeOptions: AgyBridgeOptions;
-  private readonly agentModeMap: Readonly<Record<string, string>>;
+  private readonly codeModeHost?: CodeModeHost;
   private readonly idleTimeoutMs: number;
   private discoverModelsFn: (cwd: string) => Promise<readonly AcpDiscoveredModel[]>;
   private createProcFn: (options: AcpProcessOptions) => AcpProcess;
@@ -468,11 +501,14 @@ export class AgySessionBridge {
     },
   ) {
     this.bridgeOptions = options ?? {};
+    if (options?.codeMode?.enabled !== false) {
+      this.codeModeHost = new CodeModeHost(
+        defaultCwd,
+        options?.codeMode,
+        () => this.bridgeOptions.getOpenCodeMcpServers?.() ?? [],
+      );
+    }
     this.delegateWarning = options?.delegateWarning;
-    this.agentModeMap = {
-      build: "default",
-      ...(options?.agentModeMap ?? {}),
-    };
     this.idleTimeoutMs = options?.idleTimeoutMs ?? 15 * 60_000;
     this.discoverModelsFn =
       options?.discoverModels ??
@@ -564,12 +600,15 @@ export class AgySessionBridge {
   private async buildMcpServers(sessionID: string, cwd: string): Promise<BridgeMcpServers> {
     const servers: AcpMcpServer[] = [];
     let delegateWarning = this.bridgeOptions.delegateWarning;
-    try {
-      const server = buildCodeModeMcpServer(cwd, this.bridgeOptions.codeMode);
-      this.codeModeWarning = undefined;
-      if (server) servers.push(server);
-    } catch (error) {
-      this.codeModeWarning = error instanceof Error ? error.message : String(error);
+    if (this.codeModeHost) {
+      try {
+        const server = await this.codeModeHost.buildMcpServer(sessionID, cwd);
+        this.codeModeWarning = undefined;
+        if (server) servers.push(server);
+      } catch (error) {
+        this.codeModeWarning = error instanceof Error ? error.message : String(error);
+        await this.codeModeHost.revokeSession(sessionID).catch(() => {});
+      }
     }
 
     if (this.bridgeOptions.delegateBroker) {
@@ -599,26 +638,27 @@ export class AgySessionBridge {
     return Boolean(this.bridgeOptions.delegateBroker?.isEnabled);
   }
 
-  async checkCooldown(modelID?: string): Promise<{ until: number; reason: string } | undefined> {
-    await this.loadPersistedCooldown();
-    return this.cooldownForModel(modelID ?? "");
-  }
-
-  recordExternalError(message: string, modelID?: string): void {
-    if (!API_ERROR_ABORT_PATTERN.test(message)) return;
-    const bucket: CooldownBucket = isGlobalBreakerError(message)
-      ? "global"
-      : quotaBucketForModel(modelID ?? "");
-    this.tripCircuitBreaker(message, bucket);
-  }
-
   getStatusSummary(sessionID?: string): string {
     const now = Date.now();
+    const codeModeStatus = !this.codeModeHost
+      ? "disabled"
+      : this.codeModeWarning
+        ? `unavailable (${this.codeModeWarning})`
+        : `enabled (HTTP MCP, read-only; proxied MCP: ${this.codeModeHost.getProxiedMcpNames().join(", ") || "none"})`;
+    const forwardedNames =
+      this.forwardedMcpNames.length > 0
+        ? this.forwardedMcpNames
+        : this.bridgeOptions.getOpenCodeMcpServers
+          ? buildForwardedMcpServers(
+              this.bridgeOptions.getOpenCodeMcpServers(),
+              this.bridgeOptions.mcpForward,
+            ).names
+          : [];
     const lines = [
       `opencode-agy-client status: ${this.sessions.size} tracked session(s), ${this.activeProcs.size} live ACP process(es), ${this.catalog.length} model(s).`,
-      `Code Mode: ${this.bridgeOptions.codeMode?.enabled === false ? "disabled" : this.codeModeWarning ? `unavailable (${this.codeModeWarning})` : "enabled (read-only MCP)"}.`,
+      `Code Mode: ${codeModeStatus}.`,
       `Delegation: ${this.delegateWarning ? `unavailable (${this.delegateWarning})` : this.bridgeOptions.delegateBroker ? this.bridgeOptions.delegateBroker.getStatusSummary() : "disabled"}.`,
-      `Forwarded MCP: ${this.forwardedMcpNames.length > 0 ? this.forwardedMcpNames.join(", ") : "disabled (opt-in via mcpForward)"}.`,
+      `Forwarded MCP: ${forwardedNames.length > 0 ? forwardedNames.join(", ") : "disabled"}.`,
       ...(typeof this.lastKnownCommandCount === "number"
         ? [`ACP native commands: ${this.lastKnownCommandCount} discovered.`]
         : []),
@@ -633,7 +673,6 @@ export class AgySessionBridge {
       const parts = [
         `Session ${targetSession.sessionID}`,
         `agent: ${targetSession.agent}`,
-        `mode: ${targetSession.lastModeId ?? "unknown"}`,
         `model: ${targetSession.lastModelId ?? "unknown"}`,
       ];
       if (typeof targetSession.lastContextUsed === "number") {
@@ -739,6 +778,7 @@ export class AgySessionBridge {
           },
         });
       } catch (err) {
+        await this.codeModeHost?.revokeSession(s.sessionID).catch(() => {});
         await this.bridgeOptions.delegateBroker?.revokeSession(s.sessionID).catch(() => {});
         throw err;
       }
@@ -751,68 +791,33 @@ export class AgySessionBridge {
         );
         s.supportsFork = Boolean(initRes?.agentCapabilities?.sessionCapabilities?.fork);
 
-        const explicitAuth = resolveExplicitAcpAuthMethod(
-          process.env,
+        const authenticatedOnDemand = await proc.authenticateIfConfigured(
           this.bridgeOptions.authMethod,
         );
-        if (explicitAuth) {
-          try {
-            await proc.authenticate({ methodId: explicitAuth });
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            if (!/already (authenticated|logged in|signed in)/i.test(msg)) throw err;
-          }
-        }
 
         const storedId = await this.ctx.storage
           .get(`${STORAGE_KEY_PREFIX}${s.sessionID}`)
           .catch(() => undefined);
         let res: any;
         let resumeFailed = false;
-        let authenticatedOnDemand = Boolean(explicitAuth);
-
-        const tryAuthenticateOnDemand = async (err: unknown): Promise<boolean> => {
-          if (authenticatedOnDemand || (err as any)?.acpCode !== -32000) return false;
-          authenticatedOnDemand = true;
-          try {
-            await proc.authenticate();
-          } catch (authErr) {
-            const msg = authErr instanceof Error ? authErr.message : String(authErr);
-            if (!/already (authenticated|logged in|signed in)/i.test(msg)) throw authErr;
-          }
-          return true;
-        };
+        let usedOnDemandAuth = authenticatedOnDemand;
 
         if (typeof storedId === "string" && storedId.length > 0) {
           try {
-            res = await proc.resumeSession(storedId, s.cwd);
-          } catch (err) {
-            if (await tryAuthenticateOnDemand(err)) {
-              try {
-                res = await proc.resumeSession(storedId, s.cwd);
-              } catch {
-                res = undefined;
-                resumeFailed = true;
-              }
-            } else {
-              res = undefined;
-              resumeFailed = true;
-            }
+            res = await proc.withAuthRetry(
+              () => proc.resumeSession(storedId, s.cwd),
+              usedOnDemandAuth,
+            );
+          } catch {
+            res = undefined;
+            resumeFailed = true;
           }
           if (res?.sessionId) {
             sessionState = "resumed";
           }
         }
         if (!res?.sessionId) {
-          try {
-            res = await proc.newSession(s.cwd);
-          } catch (err) {
-            if (await tryAuthenticateOnDemand(err)) {
-              res = await proc.newSession(s.cwd);
-            } else {
-              throw err;
-            }
-          }
+          res = await proc.withAuthRetry(() => proc.newSession(s.cwd), usedOnDemandAuth);
           sessionState = "fresh";
         }
         if (this.disposed) {
@@ -825,13 +830,6 @@ export class AgySessionBridge {
           s.resumeFallbackWarning =
             "Previous Antigravity ACP session could not be resumed; started a fresh session.";
         }
-        const availModes = res?.modes?.availableModes;
-        s.availableModes = Array.isArray(availModes)
-          ? availModes.map((m: any) => String(m?.id ?? "")).filter(Boolean)
-          : undefined;
-        const curMode = res?.modes?.currentModeId;
-        s.lastModeId =
-          typeof curMode === "string" && curMode.trim().length > 0 ? curMode.trim() : undefined;
         const currentModelId = res?.models?.currentModelId;
         s.lastModelId =
           typeof currentModelId === "string" && currentModelId.trim().length > 0
@@ -859,6 +857,7 @@ export class AgySessionBridge {
         }
       } catch (err) {
         disposedByBridge = true;
+        await this.codeModeHost?.revokeSession(s.sessionID).catch(() => {});
         await this.bridgeOptions.delegateBroker?.revokeSession(s.sessionID).catch(() => {});
         this.activeProcs.delete(proc);
         this.intentionallyDisposed.add(proc);
@@ -903,17 +902,15 @@ export class AgySessionBridge {
     const codeMode = isCodeModeToolName(toolName);
     const mappedAction = codeMode
       ? "antigravity.opencode_execute"
-      : this.bridgeOptions.permissionMode === "namespaced"
-        ? `antigravity.${params.toolCall?.kind ?? toolName}`
-        : rawKind === "read" || rawKind === "search"
-          ? "read"
-          : rawKind === "edit" || rawKind === "delete" || rawKind === "move"
-            ? "edit"
-            : rawKind === "execute"
-              ? "shell"
-              : rawKind === "fetch"
-                ? "webfetch"
-                : `antigravity.${params.toolCall?.kind ?? toolName}`;
+      : rawKind === "read" || rawKind === "search"
+        ? "read"
+        : rawKind === "edit" || rawKind === "delete" || rawKind === "move"
+          ? "edit"
+          : rawKind === "execute"
+            ? "shell"
+            : rawKind === "fetch"
+              ? "webfetch"
+              : `antigravity.${params.toolCall?.kind ?? toolName}`;
 
     const title = String(params.toolCall?.title ?? toolName);
     const resources: string[] = [];
@@ -979,6 +976,7 @@ export class AgySessionBridge {
     s.lastError = `agy acp exited (code=${code}, signal=${signal})${tail ? `: ${tail.split("\n").at(-1)}` : ""}`;
     s.acpSessionId = undefined;
     s.lastModelId = undefined;
+    void this.codeModeHost?.revokeSession(s.sessionID).catch(() => {});
     void this.bridgeOptions.delegateBroker?.revokeSession(s.sessionID).catch(() => {});
     if (s.activeTurn) {
       this.finishControllerWithError(s.activeTurn, new Error(s.lastError));
@@ -1047,7 +1045,6 @@ export class AgySessionBridge {
         s.proc = undefined;
         s.acpSessionId = undefined;
         s.lastModelId = undefined;
-        s.lastModeId = undefined;
         await activeProc.dispose().catch(() => {});
       }
     }
@@ -1121,6 +1118,7 @@ export class AgySessionBridge {
     options?: { readonly cwd?: string; readonly reason?: string },
   ): Promise<void> {
     await this.handleInterrupt(sessionID, options?.reason ?? "Session reset");
+    await this.codeModeHost?.revokeSession(sessionID).catch(() => {});
     await this.bridgeOptions.delegateBroker?.revokeSession(sessionID).catch(() => {});
     const s = this.sessions.get(sessionID);
     let procToDispose: AcpProcess | undefined;
@@ -1138,8 +1136,6 @@ export class AgySessionBridge {
       }
       s.acpSessionId = undefined;
       s.lastModelId = undefined;
-      s.lastModeId = undefined;
-      s.availableModes = undefined;
       s.availableCommands = undefined;
       s.lastTitleSent = undefined;
       s.userRenamedTitle = undefined;
@@ -1160,6 +1156,7 @@ export class AgySessionBridge {
 
   async disposeSessionProcess(sessionID: string): Promise<void> {
     await this.handleInterrupt(sessionID, "Session paused");
+    await this.codeModeHost?.revokeSession(sessionID).catch(() => {});
     await this.bridgeOptions.delegateBroker?.revokeSession(sessionID).catch(() => {});
     const s = this.sessions.get(sessionID);
     if (!s?.proc) return;
@@ -1169,7 +1166,6 @@ export class AgySessionBridge {
     s.proc = undefined;
     s.acpSessionId = undefined;
     s.lastModelId = undefined;
-    s.lastModeId = undefined;
     await proc.dispose().catch(() => {});
   }
 
@@ -1208,6 +1204,7 @@ export class AgySessionBridge {
     );
     let proc = canReuseParentProc ? parentSess!.proc! : undefined;
     let ownsProc = false;
+    let alreadyAuthenticated = !canReuseParentProc ? false : true;
     let forkSucceeded = false;
     try {
       if (!proc) {
@@ -1219,30 +1216,12 @@ export class AgySessionBridge {
         });
         ownsProc = true;
         await proc.initialize();
-        const explicitAuth = resolveExplicitAcpAuthMethod(
-          process.env,
-          this.bridgeOptions.authMethod,
-        );
-        if (explicitAuth) {
-          try {
-            await proc.authenticate({ methodId: explicitAuth });
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            if (!/already (authenticated|logged in|signed in)/i.test(msg)) throw err;
-          }
-        }
+        alreadyAuthenticated = await proc.authenticateIfConfigured(this.bridgeOptions.authMethod);
       }
-      let forked: any;
-      try {
-        forked = await proc.forkSession(parentAcpId, cwd);
-      } catch (err) {
-        if ((err as any)?.acpCode === -32000) {
-          await proc.authenticate();
-          forked = await proc.forkSession(parentAcpId, cwd);
-        } else {
-          throw err;
-        }
-      }
+      const forked = await proc.withAuthRetry(
+        () => proc.forkSession(parentAcpId, cwd),
+        alreadyAuthenticated,
+      );
       if (typeof forked?.sessionId === "string" && forked.sessionId.length > 0) {
         await this.disposeSessionProcess(childSessionID);
         await this.ctx.storage
@@ -1254,6 +1233,7 @@ export class AgySessionBridge {
     } catch {
     } finally {
       if (!forkSucceeded) {
+        await this.codeModeHost?.revokeSession(childSessionID).catch(() => {});
         await this.bridgeOptions.delegateBroker?.revokeSession(childSessionID).catch(() => {});
       }
       if (ownsProc && proc) {
@@ -1326,6 +1306,7 @@ export class AgySessionBridge {
       jobs.push(proc.dispose().catch(() => {}));
     }
     await Promise.allSettled(jobs);
+    await this.codeModeHost?.dispose().catch(() => {});
     this.activeProcs.clear();
     this.sessions.clear();
   }
@@ -1422,6 +1403,58 @@ export class AgySessionBridge {
       ctrl?.close();
     } catch {}
     if (s.activeTurn === turn) s.activeTurn = undefined;
+  }
+
+  private handleUpstreamApiError(
+    s: BridgeSession,
+    turn: ActiveTurn,
+    errorText: string,
+    proc: AcpProcess | undefined,
+    acpSessionId: string | undefined,
+    fallbackModelID: string,
+    fromStreamNotice: boolean,
+  ): void {
+    turn.abortedOnApiError = true;
+    if (isGlobalBreakerError(errorText)) {
+      const rec = this.tripCircuitBreaker(errorText, "global");
+      s.lastError = rec.reason;
+      void this.ctx.storage.remove(`${STORAGE_KEY_PREFIX}${s.sessionID}`).catch(() => {});
+      if (s.proc === proc) {
+        s.proc = undefined;
+        s.acpSessionId = undefined;
+      }
+      s.lastModelId = undefined;
+      if (proc) {
+        this.intentionallyDisposed.add(proc);
+        this.activeProcs.delete(proc);
+        if (!proc.isClosed) {
+          if (acpSessionId) proc.notifyCancel(acpSessionId);
+          proc.killImmediate();
+        }
+      }
+      const prefix = fromStreamNotice
+        ? "Antigravity halted immediately after upstream error to avoid retry loops:"
+        : "Antigravity halted after upstream error:";
+      this.finishTurnCleanStop(
+        s,
+        turn,
+        `${prefix}\n${errorText.trim()}`,
+        "api_error_halted",
+        true,
+      );
+      return;
+    }
+
+    const bucket = quotaBucketForModel(turn.modelID || s.lastModelId || fallbackModelID);
+    const rec = this.tripCircuitBreaker(errorText, bucket);
+    s.lastError = rec.reason;
+    if (proc && !proc.isClosed && acpSessionId) {
+      proc.notifyCancel(acpSessionId);
+    }
+    const prefix = fromStreamNotice
+      ? `Antigravity halted this turn on a ${bucket} quota error (60s cooldown):`
+      : "Antigravity halted on quota error (60s cooldown):";
+    this.finishTurnCleanStop(s, turn, `${prefix}\n${errorText.trim()}`, "quota_cooldown", true);
   }
 
   private finalizeTurnStop(s: BridgeSession, turn: ActiveTurn): void {
@@ -1521,46 +1554,7 @@ export class AgySessionBridge {
       if (typeof text !== "string" || text.length === 0) return;
 
       if (!turn.hasStreamedContent && ACP_STREAM_API_ERROR_NOTICE_PATTERN.test(text)) {
-        turn.abortedOnApiError = true;
-        if (isGlobalBreakerError(text)) {
-          const rec = this.tripCircuitBreaker(text, "global");
-          s.lastError = rec.reason;
-          void this.ctx.storage.remove(`${STORAGE_KEY_PREFIX}${s.sessionID}`).catch(() => {});
-          const proc = s.proc;
-          const sid = s.acpSessionId;
-          s.proc = undefined;
-          s.acpSessionId = undefined;
-          s.lastModelId = undefined;
-          if (proc) {
-            this.intentionallyDisposed.add(proc);
-            this.activeProcs.delete(proc);
-            if (!proc.isClosed) {
-              if (sid) proc.notifyCancel(sid);
-              proc.killImmediate();
-            }
-          }
-          this.finishTurnCleanStop(
-            s,
-            turn,
-            `Antigravity halted immediately after upstream error to avoid retry loops:\n${text.trim()}`,
-            "api_error_halted",
-            true,
-          );
-        } else {
-          const bucket = quotaBucketForModel(turn.modelID || s.lastModelId || "");
-          const rec = this.tripCircuitBreaker(text, bucket);
-          s.lastError = rec.reason;
-          if (s.proc && !s.proc.isClosed && s.acpSessionId) {
-            s.proc.notifyCancel(s.acpSessionId);
-          }
-          this.finishTurnCleanStop(
-            s,
-            turn,
-            `Antigravity halted this turn on a ${bucket} quota error (60s cooldown):\n${text.trim()}`,
-            "quota_cooldown",
-            true,
-          );
-        }
+        this.handleUpstreamApiError(s, turn, text, s.proc, s.acpSessionId, "", true);
         return;
       }
 
@@ -1599,14 +1593,15 @@ export class AgySessionBridge {
       if (toolState === undefined) {
         if (kind !== "tool_call") return;
         turn.hasStreamedContent = true;
-        const name = String(update.name ?? update.kind ?? "tool");
+        const rawName = String(update.name ?? update.kind ?? "tool");
         this.closeOpenBlocks(turn);
-        const displayName = `acp_${name}`;
+        const isCodeMode = isCodeModeToolName(rawName);
+        const displayName = normalizeToolDisplayName(rawName);
         const title = deriveToolTitle(update, displayName);
-        toolState = { displayName, title, chunks: [], chunkChars: 0 };
+        toolState = { displayName, isCodeMode, title, chunks: [], chunkChars: 0 };
         turn.activeNativeTools.set(callId, toolState);
         const rawJsonInput = JSON.stringify(normalizeToolInput(update.rawInput ?? update.args ?? {}));
-        const jsonInput = isCodeModeToolName(displayName)
+        const jsonInput = isCodeMode
           ? scrubSecrets(rawJsonInput).slice(0, 8_000)
           : rawJsonInput;
         this.emitPart(turn, {
@@ -1674,7 +1669,7 @@ export class AgySessionBridge {
           : toolState.chunks.length > 0
             ? toolState.chunks.join("\n")
             : { status, title: toolState.title ?? update.title };
-        const resultPayload = isCodeModeToolName(toolState.displayName)
+        const resultPayload = toolState.isCodeMode
           ? scrubSecrets(
               typeof rawResultPayload === "string"
                 ? rawResultPayload
@@ -1992,119 +1987,100 @@ export class AgySessionBridge {
           });
         };
 
+        const checkAborted = () => {
+          if (abortSignal?.aborted) throw new Error("Aborted");
+        };
+
         let ensured: {
           proc: AcpProcess;
           acpSessionId: string;
           sessionState: "live" | "resumed" | "fresh";
         };
+        let promptBlocks: any[];
         try {
-          ensured = await raceAbort(bridge.ensureAcpSession(s));
+          checkAborted();
+          try {
+            ensured = await raceAbort(bridge.ensureAcpSession(s));
+          } catch (err) {
+            if (abortSignal?.aborted) throw err;
+            if (err instanceof AgyNotFoundError || (err as NodeJS.ErrnoException)?.code === "ENOENT") {
+              const msg = err instanceof Error ? err.message : String(err);
+              s.lastError = msg;
+              return {
+                stream: bridge.createImmediateTextStream(msg, "agy_unavailable"),
+              };
+            }
+            throw err;
+          }
+          checkAborted();
+
+          const { proc, acpSessionId, sessionState } = ensured;
+          const target = resolveAcpModelTarget(bridge.catalog, modelID, variant);
+          if (s.lastModelId !== target.acpModelId) {
+            try {
+              await raceAbort(proc.setModel(acpSessionId, target.acpModelId));
+              s.lastModelId = target.acpModelId;
+            } catch (setModelErr) {
+              checkAborted();
+              try {
+                await raceAbort(proc.setConfigOption(acpSessionId, "model", target.baseModelId));
+                if (target.thoughtLevel) {
+                  await raceAbort(
+                    proc.setConfigOption(acpSessionId, "thought_level", target.thoughtLevel),
+                  );
+                }
+                s.lastModelId = target.acpModelId;
+              } catch (cfgErr) {
+                checkAborted();
+                const err = cfgErr ?? setModelErr;
+                const msg = err instanceof Error ? err.message : String(err);
+                s.lastError = msg;
+                return {
+                  stream: bridge.createImmediateTextStream(
+                    `Failed to select Antigravity model "${target.acpModelId}": ${msg}`,
+                    "model_select_failed",
+                  ),
+                };
+              }
+            }
+          }
+          checkAborted();
+
+          promptBlocks = buildThinPromptBlocks(options?.prompt ?? [], {
+            embeddedContext: s.supportsEmbeddedContext === true,
+          });
+          if (sessionState === "fresh" || history.hasExternalHistory) {
+            const priorPrompt = extractPriorPromptMessages(options?.prompt ?? []);
+            if (sessionState === "fresh") {
+              let handoff = buildPlainTextHandoffBlock(priorPrompt, { mode: "full" });
+              if (!handoff) {
+                const contextPrior = await bridge.loadPriorMessagesFromContext(sessionID);
+                handoff = buildPlainTextHandoffBlock(contextPrior, { mode: "full" });
+              }
+              if (handoff) {
+                promptBlocks = [handoff, ...promptBlocks];
+              }
+            } else if (history.trailingExternalAssistantCount > 0) {
+              const deltaMsgs = sliceDeltaMessages(
+                priorPrompt,
+                history.trailingExternalAssistantCount,
+              );
+              const handoff = buildPlainTextHandoffBlock(deltaMsgs, { mode: "delta" });
+              if (handoff) {
+                promptBlocks = [handoff, ...promptBlocks];
+              }
+            }
+          }
+          checkAborted();
         } catch (err) {
           if (abortSignal?.aborted) {
             return {
               stream: bridge.createImmediateErrorStream(new Error("Aborted")),
             };
           }
-          if (err instanceof AgyNotFoundError || (err as NodeJS.ErrnoException)?.code === "ENOENT") {
-            const msg = err instanceof Error ? err.message : String(err);
-            s.lastError = msg;
-            return {
-              stream: bridge.createImmediateTextStream(msg, "agy_unavailable"),
-            };
-          }
           throw err;
         }
-        if (abortSignal?.aborted) {
-          return {
-            stream: bridge.createImmediateErrorStream(new Error("Aborted")),
-          };
-        }
-
-        const { proc, acpSessionId, sessionState } = ensured;
-        const target = resolveAcpModelTarget(bridge.catalog, modelID, variant);
-        if (s.lastModelId !== target.acpModelId) {
-          try {
-            await raceAbort(proc.setModel(acpSessionId, target.acpModelId));
-            s.lastModelId = target.acpModelId;
-          } catch (setModelErr) {
-            if (abortSignal?.aborted) {
-              return {
-                stream: bridge.createImmediateErrorStream(new Error("Aborted")),
-              };
-            }
-            try {
-              await raceAbort(proc.setConfigOption(acpSessionId, "model", target.baseModelId));
-              if (target.thoughtLevel) {
-                await raceAbort(
-                  proc.setConfigOption(acpSessionId, "thought_level", target.thoughtLevel),
-                );
-              }
-              s.lastModelId = target.acpModelId;
-            } catch (cfgErr) {
-              if (abortSignal?.aborted) {
-                return {
-                  stream: bridge.createImmediateErrorStream(new Error("Aborted")),
-                };
-              }
-              const err = cfgErr ?? setModelErr;
-              const msg = err instanceof Error ? err.message : String(err);
-              s.lastError = msg;
-              return {
-                stream: bridge.createImmediateTextStream(
-                  `Failed to select Antigravity model "${target.acpModelId}": ${msg}`,
-                  "model_select_failed",
-                ),
-              };
-            }
-          }
-        }
-        if (abortSignal?.aborted) {
-          return {
-            stream: bridge.createImmediateErrorStream(new Error("Aborted")),
-          };
-        }
-
-        let promptBlocks = buildThinPromptBlocks(options?.prompt ?? [], {
-          embeddedContext: s.supportsEmbeddedContext === true,
-        });
-        if (sessionState === "fresh" || history.hasExternalHistory) {
-          const priorPrompt = extractPriorPromptMessages(options?.prompt ?? []);
-          if (sessionState === "fresh") {
-            let handoff = buildPlainTextHandoffBlock(priorPrompt, { mode: "full" });
-            if (!handoff) {
-              const contextPrior = await bridge.loadPriorMessagesFromContext(sessionID);
-              handoff = buildPlainTextHandoffBlock(contextPrior, { mode: "full" });
-            }
-            if (handoff) {
-              promptBlocks = [handoff, ...promptBlocks];
-            }
-          } else if (history.trailingExternalAssistantCount > 0) {
-            const deltaMsgs = sliceDeltaMessages(
-              priorPrompt,
-              history.trailingExternalAssistantCount,
-            );
-            const handoff = buildPlainTextHandoffBlock(deltaMsgs, { mode: "delta" });
-            if (handoff) {
-              promptBlocks = [handoff, ...promptBlocks];
-            }
-          }
-        }
-        const desiredMode = bridge.agentModeMap[s.agent];
-        if (
-          desiredMode &&
-          s.availableModes?.includes(desiredMode) &&
-          s.lastModeId !== desiredMode
-        ) {
-          try {
-            await raceAbort(proc.setMode(acpSessionId, desiredMode));
-            s.lastModeId = desiredMode;
-          } catch {}
-        }
-        if (abortSignal?.aborted) {
-          return {
-            stream: bridge.createImmediateErrorStream(new Error("Aborted")),
-          };
-        }
+        const { proc, acpSessionId } = ensured;
 
         const turn: ActiveTurn = {
           modelID,
@@ -2150,43 +2126,7 @@ export class AgySessionBridge {
                 if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) return;
                 const error = err instanceof Error ? err : new Error(String(err));
                 if (API_ERROR_ABORT_PATTERN.test(error.message)) {
-                  turn.abortedOnApiError = true;
-                  if (isGlobalBreakerError(error.message)) {
-                    const rec = bridge.tripCircuitBreaker(error.message, "global");
-                    s.lastError = rec.reason;
-                    void bridge.ctx.storage
-                      .remove(`${STORAGE_KEY_PREFIX}${sessionID}`)
-                      .catch(() => {});
-                    bridge.intentionallyDisposed.add(proc);
-                    bridge.activeProcs.delete(proc);
-                    if (s.proc === proc) {
-                      s.proc = undefined;
-                      s.acpSessionId = undefined;
-                    }
-                    s.lastModelId = undefined;
-                    proc.killImmediate();
-                    bridge.finishTurnCleanStop(
-                      s,
-                      turn,
-                      `Antigravity halted after upstream error:\n${error.message}`,
-                      "api_error_halted",
-                      true,
-                    );
-                  } else {
-                    const rec = bridge.tripCircuitBreaker(
-                      error.message,
-                      quotaBucketForModel(turn.modelID || s.lastModelId || modelID),
-                    );
-                    s.lastError = rec.reason;
-                    if (!proc.isClosed) proc.notifyCancel(acpSessionId);
-                    bridge.finishTurnCleanStop(
-                      s,
-                      turn,
-                      `Antigravity halted on quota error (60s cooldown):\n${error.message}`,
-                      "quota_cooldown",
-                      true,
-                    );
-                  }
+                  bridge.handleUpstreamApiError(s, turn, error.message, proc, acpSessionId, modelID, false);
                   return;
                 }
                 s.lastError = error.message;

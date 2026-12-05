@@ -370,10 +370,21 @@ const KNOWN_AUTH_METHODS: ReadonlySet<string> = new Set([
   "agent-platform",
 ]);
 
-function collectMcpEnvSecrets(servers?: readonly AcpMcpServer[]): readonly string[] {
+export function collectMcpEnvSecrets(servers?: readonly AcpMcpServer[]): readonly string[] {
   const values = new Set<string>();
   for (const server of servers ?? []) {
-    for (const entry of server.env) {
+    if (server.type === "http") {
+      for (const header of server.headers ?? []) {
+        if (header.value.length > 0) {
+          values.add(header.value);
+          if (header.value.startsWith("Bearer ") && header.value.length > 7) {
+            values.add(header.value.slice(7));
+          }
+        }
+      }
+      continue;
+    }
+    for (const entry of server.env ?? []) {
       if (entry.value.length > 0) {
         values.add(entry.value);
       }
@@ -731,16 +742,40 @@ export class AcpProcess {
     return this.request("session/set_model", { sessionId, modelId }, 10_000);
   }
 
-  setMode(sessionId: string, modeId: string): Promise<any> {
-    return this.request("session/set_mode", { sessionId, modeId }, 10_000);
-  }
-
   setConfigOption(sessionId: string, configId: string, value: string): Promise<any> {
     return this.request(
       "session/set_config_option",
       { sessionId, configId, value },
       10_000,
     );
+  }
+
+  /**
+   * Authenticates on startup when an explicit ACP auth method is configured.
+   */
+  async authenticateIfConfigured(authMethod?: string): Promise<boolean> {
+    const explicitAuth = resolveExplicitAcpAuthMethod(
+      this.options.env ?? process.env,
+      authMethod ?? this.options.authMethod,
+    );
+    if (!explicitAuth) return false;
+    await this.authenticate({ methodId: explicitAuth });
+    return true;
+  }
+
+  /**
+   * Runs an ACP request and retries once after on-demand authentication on auth-required errors (-32000).
+   */
+  async withAuthRetry<T>(fn: () => Promise<T>, alreadyAuthenticated: boolean): Promise<T> {
+    try {
+      return await fn();
+    } catch (err) {
+      if (!alreadyAuthenticated && (err as any)?.acpCode === -32000) {
+        await this.authenticate();
+        return await fn();
+      }
+      throw err;
+    }
   }
 
   async authenticate(params?: AcpAuthenticateParams): Promise<any | undefined> {
@@ -852,21 +887,8 @@ export async function discoverAcpModels(
   });
   try {
     await proc.initialize();
-    const explicitAuth = resolveExplicitAcpAuthMethod(process.env, options?.authMethod);
-    if (explicitAuth) {
-      await proc.authenticate({ methodId: explicitAuth });
-    }
-    let sess: any;
-    try {
-      sess = await proc.newSession(cwd);
-    } catch (err) {
-      if (!explicitAuth && (err as any)?.acpCode === -32000) {
-        await proc.authenticate();
-        sess = await proc.newSession(cwd);
-      } else {
-        throw err;
-      }
-    }
+    const hasExplicitAuth = await proc.authenticateIfConfigured(options?.authMethod);
+    const sess = await proc.withAuthRetry(() => proc.newSession(cwd), hasExplicitAuth);
     const catalog = buildModelCatalog(sess);
     if (sess?.sessionId) {
       await proc.closeSession(String(sess.sessionId));

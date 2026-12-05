@@ -156,24 +156,28 @@ function fileDataToText(data: unknown): string | undefined {
 }
 
 /**
+ * Returns the trailing contiguous non-system user messages from a prompt array.
+ */
+export function extractTrailingUserMessages(prompt: readonly any[]): any[] {
+  const nonSystem = prompt.filter((m) => m?.role !== "system");
+  let firstTrailingUserIdx = nonSystem.length;
+  while (firstTrailingUserIdx > 0 && nonSystem[firstTrailingUserIdx - 1]?.role === "user") {
+    firstTrailingUserIdx--;
+  }
+  return firstTrailingUserIdx < nonSystem.length ? nonSystem.slice(firstTrailingUserIdx) : [];
+}
+
+/**
  * Extracts trailing user messages' text, images, and optional embedded resources; never includes system messages or prior turns.
  */
 export function buildThinPromptBlocks(
   prompt: readonly any[],
   options?: { readonly embeddedContext?: boolean },
 ): AcpContentBlock[] {
-  const nonSystem = prompt.filter((m) => m?.role !== "system");
-  if (nonSystem.length === 0) {
+  const trailingUserMsgs = extractTrailingUserMessages(prompt);
+  if (trailingUserMsgs.length === 0) {
     return [{ type: "text", text: "Continue." }];
   }
-
-  let firstTrailingUserIdx = nonSystem.length;
-  while (firstTrailingUserIdx > 0 && nonSystem[firstTrailingUserIdx - 1]?.role === "user") {
-    firstTrailingUserIdx--;
-  }
-
-  const trailingUserMsgs =
-    firstTrailingUserIdx < nonSystem.length ? nonSystem.slice(firstTrailingUserIdx) : [];
   const allowEmbedded = options?.embeddedContext !== false;
   const blocks: AcpContentBlock[] = [];
 
@@ -304,11 +308,8 @@ export function hasNonAcpAssistantHistory(prompt: readonly any[]): boolean {
  */
 export function extractPriorPromptMessages(prompt: readonly any[]): any[] {
   const nonSystem = prompt.filter((m) => m?.role !== "system");
-  let firstTrailingUserIdx = nonSystem.length;
-  while (firstTrailingUserIdx > 0 && nonSystem[firstTrailingUserIdx - 1]?.role === "user") {
-    firstTrailingUserIdx--;
-  }
-  return nonSystem.slice(0, firstTrailingUserIdx);
+  const trailingCount = extractTrailingUserMessages(nonSystem).length;
+  return nonSystem.slice(0, nonSystem.length - trailingCount);
 }
 
 /**
@@ -624,9 +625,12 @@ export function sanitizeForNonAcpModel(messages: any[]): void {
 }
 
 /**
- * Derives a short session title locally from the first user message without calling `agy`.
+ * Extracts normalized text from the first user message in a prompt array.
  */
-export function summarizeTitleFromMessages(messages: readonly any[]): string | undefined {
+export function extractFirstUserMessageText(
+  messages: readonly any[],
+  maxChars?: number,
+): string | undefined {
   for (const msg of messages) {
     if (msg?.role !== "user" || !Array.isArray(msg.content)) continue;
     let text = msg.content
@@ -643,7 +647,16 @@ export function summarizeTitleFromMessages(messages: readonly any[]): string | u
     }
     text = text.replace(/\s+/g, " ").trim();
     if (!text) continue;
-    return text.length > 60 ? `${text.slice(0, 57)}...` : text;
+    return typeof maxChars === "number" && maxChars > 0 ? text.slice(0, maxChars) : text;
   }
   return undefined;
+}
+
+/**
+ * Derives a short session title locally from the first user message without calling `agy`.
+ */
+export function summarizeTitleFromMessages(messages: readonly any[]): string | undefined {
+  const text = extractFirstUserMessageText(messages);
+  if (!text) return undefined;
+  return text.length > 60 ? `${text.slice(0, 57)}...` : text;
 }

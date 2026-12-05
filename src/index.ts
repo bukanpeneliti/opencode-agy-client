@@ -6,15 +6,10 @@ import {
   normalizeDelegateOptions,
   type DelegateModel,
 } from "./delegate-broker.js";
-import {
-  AGY_TOOL_SCHEMA,
-  HeadlessAgyError,
-  fetchAgyQuota,
-  runAgyHeadless,
-  scrubSecrets,
-} from "./headless-runner.js";
+import { fetchAgyQuota, scrubSecrets } from "./binary.js";
 import {
   ACP_PROVIDER_ID,
+  extractFirstUserMessageText,
   sanitizeForAcpModel,
   sanitizeForNonAcpModel,
   summarizeTitleFromMessages,
@@ -50,28 +45,6 @@ export function resolveTitleModel(
   }
   const variant = typeof obj.variant === "string" ? obj.variant.trim() : "";
   return variant ? { providerID, id, variant } : { providerID, id };
-}
-
-function extractFirstUserMessageSnippet(messages: readonly any[]): string | undefined {
-  for (const msg of messages) {
-    if (msg?.role !== "user" || !Array.isArray(msg.content)) continue;
-    let text = msg.content
-      .filter((p: any) => p?.type === "text" && typeof p.text === "string")
-      .map((p: any) => p.text)
-      .join(" ");
-    const wrapped = /<message>([\s\S]*?)<\/message>/i.exec(text);
-    if (wrapped) {
-      text = wrapped[1];
-    } else {
-      text = text
-        .replace(/^\s*Here is the first message of the conversation:\s*(?:<message>\s*)?/i, "")
-        .replace(/<\/message>\s*$/i, "");
-    }
-    text = text.replace(/\s+/g, " ").trim();
-    if (!text) continue;
-    return text.slice(0, 1_000);
-  }
-  return undefined;
 }
 
 function sanitizeGeneratedTitle(raw: unknown): string | undefined {
@@ -126,11 +99,6 @@ export default {
   async setup(ctx: any) {
     const bridgeGeneration = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
     const rawOpts = ctx.options && typeof ctx.options === "object" ? ctx.options : {};
-    const defaultSandbox = typeof rawOpts.sandbox === "boolean" ? rawOpts.sandbox : true;
-    const maxConcurrency =
-      typeof rawOpts.maxHeadlessConcurrency === "number" && rawOpts.maxHeadlessConcurrency > 0
-        ? rawOpts.maxHeadlessConcurrency
-        : undefined;
     const rawCodeMode = rawOpts.codeMode;
     const codeMode =
       rawCodeMode === false
@@ -148,9 +116,7 @@ export default {
     const mcpForward: McpForwardOptions | undefined =
       rawOpts.mcpForward && typeof rawOpts.mcpForward === "object"
         ? (rawOpts.mcpForward as McpForwardOptions)
-        : Array.isArray(rawOpts.forwardMcpServers)
-          ? { allow: rawOpts.forwardMcpServers }
-          : undefined;
+        : undefined;
     const rawDelegate = rawOpts.delegate;
     let delegateBroker: DelegationBroker | undefined;
     let delegateWarning: string | undefined;
@@ -179,14 +145,6 @@ export default {
           ? rawOpts.idleTimeoutMs
           : undefined,
       authMethod: typeof rawOpts.authMethod === "string" ? rawOpts.authMethod : undefined,
-      permissionMode:
-        rawOpts.permissionMode === "canonical" || rawOpts.permissionMode === "namespaced"
-          ? rawOpts.permissionMode
-          : undefined,
-      agentModeMap:
-        rawOpts.agentModeMap && typeof rawOpts.agentModeMap === "object"
-          ? (rawOpts.agentModeMap as Record<string, string>)
-          : undefined,
       codeMode,
       mcpForward,
       getOpenCodeMcpServers: () => openCodeMcpServers,
@@ -263,7 +221,7 @@ export default {
           typeof ctx.experimental?.generate?.text === "function" &&
           localFallback
         ) {
-          const snippet = extractFirstUserMessageSnippet(input.messages);
+          const snippet = extractFirstUserMessageText(input.messages, 1_000);
           if (snippet) {
             let timer: ReturnType<typeof setTimeout> | undefined;
             try {
@@ -329,64 +287,6 @@ export default {
       },
       { providerID: ACP_PROVIDER_ID },
     );
-
-    if (typeof ctx.tool?.transform === "function") {
-      await ctx.tool.transform((editor: any) => {
-        if (editor.get("agy")) {
-          editor.remove("agy");
-        }
-        editor.add({
-          name: "agy",
-          description:
-            "Delegate a scoped task to unmodified Antigravity CLI (`agy`) as a headless subagent. " +
-            "Runs with `--sandbox` and `--disable-slash-commands` by default and restricts `dir` to the workspace root.",
-          input: AGY_TOOL_SCHEMA,
-          execute: async (input: any, toolCtx: any) => {
-            try {
-              const result = await runAgyHeadless(
-                {
-                  prompt: input.prompt,
-                  model: input.model,
-                  dir: input.dir,
-                  timeout: input.timeout,
-                  sandbox: input.sandbox,
-                  defaultSandbox,
-                  effort: input.effort,
-                  mode: input.mode,
-                  jsonSchema: input.jsonSchema,
-                  disableSlashCommands: input.disableSlashCommands,
-                  continue: input.continue,
-                  conversation: input.conversation,
-                  signal: toolCtx?.signal,
-                  onProgress:
-                    typeof toolCtx?.progress === "function"
-                      ? (u) => toolCtx.progress({ agy: u })
-                      : undefined,
-                  cooldownCheck: (m) => bridge.checkCooldown(m),
-                  onUpstreamError: (msg, m) => bridge.recordExternalError(msg, m),
-                  maxConcurrency,
-                },
-                ctx.location.directory,
-              );
-              return {
-                content: result.content,
-                metadata: result.metadata,
-              };
-            } catch (err) {
-              const code = err instanceof HeadlessAgyError ? err.code : "INVALID_ARGUMENT";
-              const msg = scrubSecrets(err instanceof Error ? err.message : String(err));
-              return {
-                content: `${code}: ${msg}`,
-                metadata: {
-                  error: true,
-                  code,
-                },
-              };
-            }
-          },
-        });
-      });
-    }
 
     if (typeof ctx.command?.transform === "function") {
       const emitCommandOutput = async (sessionID: any, commandName: string, text: string) => {

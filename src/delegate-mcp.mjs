@@ -2,9 +2,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const DELEGATE_SERVER_NAME = "opencode-delegate";
-const DELEGATE_TOOL_NAME = "opencode_delegate";
-const DELEGATE_STATUS_TOOL_NAME = "opencode_delegate_status";
-const DELEGATE_CANCEL_TOOL_NAME = "opencode_delegate_cancel";
+const DELEGATE_TOOL_NAME = "run";
+const DELEGATE_STATUS_TOOL_NAME = "status";
+const DELEGATE_CANCEL_TOOL_NAME = "cancel";
 const SERVER_VERSION = "0.2.0";
 const SUPPORTED_MCP_VERSIONS = ["2026-07-28"];
 const DELEGATE_DEFAULT_TIMEOUT_MS = 295_000;
@@ -94,11 +94,11 @@ function buildInstructions(agentMeta) {
   const agentIds = agentMeta.map((a) => a.id);
   return (
     "Delegate scoped tasks to OpenCode subagents. When the user addresses an OpenCode subagent " +
-    "with @<agent-name> (for example, @explore or @deepseek-flash), invoke opencode_delegate with " +
+    "with @<agent-name> (for example, @explore or @deepseek-flash), invoke run with " +
     'agent set to that name (without @) and a self-contained prompt. Multiple independent calls can ' +
     "run concurrently up to the broker concurrency limit. Pass background: true to launch a " +
     "subagent asynchronously, sessionID to continue a previous subagent session, and use " +
-    "opencode_delegate_status / opencode_delegate_cancel to check or cancel active subagents.\n\n" +
+    "status / cancel to check or cancel active subagents.\n\n" +
     `Available subagents (${agentIds.join(", ")}):\n${formatAgentListSummary(agentMeta)}`
   );
 }
@@ -108,7 +108,7 @@ function buildToolDefinitions(agentMeta) {
   return [
     {
       name: DELEGATE_TOOL_NAME,
-      title: "OpenCode Delegate",
+      title: "Delegate Run",
       description:
         "Delegate a scoped task to an OpenCode subagent, continue an existing subagent session via sessionID, " +
         'or launch a background subagent with background: true. Map @<agent-name> mentions in user prompts ' +
@@ -141,7 +141,7 @@ function buildToolDefinitions(agentMeta) {
             type: "string",
             minLength: 1,
             maxLength: 128,
-            description: "Optional child session ID returned by an earlier opencode_delegate call to continue that subagent conversation.",
+            description: "Optional child session ID returned by an earlier run call to continue that subagent conversation.",
           },
           background: {
             type: "boolean",
@@ -160,7 +160,7 @@ function buildToolDefinitions(agentMeta) {
     },
     {
       name: DELEGATE_STATUS_TOOL_NAME,
-      title: "OpenCode Delegate Status",
+      title: "Delegate Status",
       description: "Check active and recently completed OpenCode subagent delegations for this session.",
       inputSchema: {
         $schema: "https://json-schema.org/draft/2020-12/schema",
@@ -184,7 +184,7 @@ function buildToolDefinitions(agentMeta) {
     },
     {
       name: DELEGATE_CANCEL_TOOL_NAME,
-      title: "OpenCode Delegate Cancel",
+      title: "Delegate Cancel",
       description: "Cancel one running OpenCode subagent by child sessionID, or all active delegations when omitted.",
       inputSchema: {
         $schema: "https://json-schema.org/draft/2020-12/schema",
@@ -531,7 +531,7 @@ async function handleLine(line) {
 }
 
 /**
- * Starts the standalone stdio MCP server for opencode_delegate.
+ * Starts the standalone stdio MCP server for opencode-delegate.
  */
 export function startDelegateMcpServer() {
   try {

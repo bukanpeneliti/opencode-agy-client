@@ -9,7 +9,7 @@ import { resolveNodeBinary, type AcpMcpServer } from "./code-mode-config.js";
 import { ACP_PROVIDER_ID } from "./prompt-guard.js";
 
 export const DELEGATE_SERVER_NAME = "opencode-delegate";
-export const DELEGATE_TOOL_NAME = "opencode_delegate";
+export const DELEGATE_TOOL_NAME = "run";
 export const DELEGATE_PERMISSION_ACTION = "opencode_agy_client.delegate";
 export const DELEGATE_DEFAULT_MODEL: DelegateModel = Object.freeze({
   providerID: "opencode-go",
@@ -232,12 +232,17 @@ const PATH_ACTIONS = new Set([...READ_SEARCH_ACTIONS, "edit", "write", "patch", 
 const DENIED_TOOL_ACTIONS = [
   "shell",
   "execute",
+  "code_execute",
+  "mcp_code_execute",
   "opencode_execute",
   "subagent",
   "agy",
   "task",
   "delegate",
   "opencode_delegate",
+  "opencode-delegate_run",
+  "opencode-delegate_status",
+  "opencode-delegate_cancel",
   "opencode-delegate_opencode_delegate",
   "external_directory",
   "credential",
@@ -517,7 +522,6 @@ export class DelegationBroker {
   private startPromise?: Promise<void>;
   private started = false;
   private disposed = false;
-  private activeCount = 0;
 
   constructor(
     private readonly ctx: DelegateContext,
@@ -856,9 +860,7 @@ export class DelegationBroker {
   getStatusSummary(): string {
     const state = this.disposed ? "disposed" : !this.options.enabled ? "disabled" : this.started ? "running" : "stopped";
     return [
-      `opencode-agy-client delegation: ${state} (${DELEGATE_SERVER_NAME})`,
-      `IPC: ${this.endpoint ?? "not started"}`,
-      `capabilities: ${this.capabilities.size}; active delegations: ${this.activeCount}/${this.options.maxConcurrency}`,
+      `opencode-agy-client delegation: ${state} (${DELEGATE_SERVER_NAME}), active slots: ${this.delegations.size}/${this.options.maxConcurrency}`,
       `limits: ${this.options.timeoutMs}ms wall clock, ${this.options.maxOutputBytes} output bytes, ${this.options.maxToolCalls} tool calls`,
       `model: ${formatModel(this.options.model)}; default agent: ${this.options.defaultAgent}; general: ${this.options.allowGeneralAgent ? "allowed" : "disabled"}`,
     ].join("\n");
@@ -880,7 +882,6 @@ export class DelegationBroker {
     this.childRuns.clear();
     this.settledChildren.clear();
     this.completedRuns.clear();
-    this.activeCount = 0;
   }
 
   private async startHttpServer(): Promise<void> {
@@ -958,63 +959,12 @@ export class DelegationBroker {
     }
 
     const subagents = await this.discoverSubagents(capability.cwd);
-    let target: SubagentTarget | undefined;
-    if (validated.sessionID) {
-      try {
-        const child = await this.verifyOwnedChildSession(
-          capability.parentSessionID,
-          validated.sessionID,
-        );
-        const childAgent =
-          typeof child.agent === "string" && child.agent.trim()
-            ? child.agent.trim()
-            : isRecord(child.metadata?.opencodeAgyClientDelegate) &&
-                typeof child.metadata.opencodeAgyClientDelegate.agent === "string"
-              ? child.metadata.opencodeAgyClientDelegate.agent
-              : "";
-        if (!childAgent) {
-          return sendErr("INVALID_INPUT", "Delegated child session has no agent", capability.token);
-        }
-        if (validated.agent && validated.agent !== childAgent) {
-          return sendErr(
-            "AGENT_NOT_ALLOWED",
-            `Requested agent "${validated.agent}" does not match existing subagent session agent "${childAgent}"`,
-            capability.token,
-          );
-        }
-        if (childAgent === "general" && !this.options.allowGeneralAgent) {
-          return sendErr("AGENT_NOT_ALLOWED", 'The "general" delegate agent requires an explicit plugin opt-in', capability.token);
-        }
-        target = subagents.get(childAgent);
-        if (!target) {
-          const available = [...subagents.keys()].sort().join(", ") || "none";
-          return sendErr(
-            "AGENT_NOT_ALLOWED",
-            `Delegate agent "${childAgent}" is not an allowed non-opencode-agy-client subagent (available: ${available})`,
-            capability.token,
-          );
-        }
-        if (child.model?.providerID === ACP_PROVIDER_ID || (child.model && !isModelSame(target.model, child.model))) {
-          return sendErr("MODEL_DRIFT", "Delegated child changed away from the configured model", capability.token);
-        }
-      } catch (error) {
-        const code = error instanceof DelegationFailure ? error.code : "INVALID_INPUT";
-        return sendErr(code, errorText(error), capability.token);
-      }
-    } else {
-      const requestedAgent = validated.agent ?? this.options.defaultAgent;
-      if (requestedAgent === "general" && !this.options.allowGeneralAgent) {
-        return sendErr("AGENT_NOT_ALLOWED", 'The "general" delegate agent requires an explicit plugin opt-in', capability.token);
-      }
-      target = subagents.get(requestedAgent);
-      if (!target) {
-        const available = [...subagents.keys()].sort().join(", ") || "none";
-        return sendErr(
-          "AGENT_NOT_ALLOWED",
-          `Delegate agent "${requestedAgent}" is not an allowed non-opencode-agy-client subagent (available: ${available})`,
-          capability.token,
-        );
-      }
+    let target: SubagentTarget;
+    try {
+      target = await this.resolveDelegateTarget(validated, subagents, capability);
+    } catch (error) {
+      const code = error instanceof DelegationFailure ? error.code : "INVALID_INPUT";
+      return sendErr(code, errorText(error), capability.token);
     }
 
     let run: Delegation;
@@ -1176,7 +1126,7 @@ export class DelegationBroker {
     target: SubagentTarget,
     options?: { readonly background?: boolean; readonly continueSessionID?: string },
   ): Delegation {
-    if (this.activeCount >= this.options.maxConcurrency) {
+    if (this.delegations.size >= this.options.maxConcurrency) {
       throw new DelegationFailure("BUSY", `Delegation concurrency limit (${this.options.maxConcurrency}) reached`);
     }
     if (options?.continueSessionID && this.childRuns.has(options.continueSessionID)) {
@@ -1206,7 +1156,6 @@ export class DelegationBroker {
       void this.settleChild(run).catch(() => {});
     }, this.options.timeoutMs);
     run.timer.unref?.();
-    this.activeCount += 1;
     this.delegations.set(run.delegationID, run);
     let parentSet = this.parentDelegations.get(cap.parentSessionID);
     if (!parentSet) {
@@ -1320,6 +1269,99 @@ export class DelegationBroker {
     });
   }
 
+  private lookupAllowedTarget(
+    agentName: string,
+    subagents: ReadonlyMap<string, SubagentTarget>,
+  ): SubagentTarget {
+    if (agentName === "general" && !this.options.allowGeneralAgent) {
+      throw new DelegationFailure("AGENT_NOT_ALLOWED", 'The "general" delegate agent requires an explicit plugin opt-in');
+    }
+    const target = subagents.get(agentName);
+    if (!target) {
+      const available = [...subagents.keys()].sort().join(", ") || "none";
+      throw new DelegationFailure(
+        "AGENT_NOT_ALLOWED",
+        `Delegate agent "${agentName}" is not an allowed non-opencode-agy-client subagent (available: ${available})`,
+      );
+    }
+    return target;
+  }
+
+  private async resolveDelegateTarget(
+    validated: Extract<ValidatedDelegateInput, { readonly action: "run" }>,
+    subagents: ReadonlyMap<string, SubagentTarget>,
+    capability: Capability,
+  ): Promise<SubagentTarget> {
+    if (!validated.sessionID) {
+      return this.lookupAllowedTarget(validated.agent ?? this.options.defaultAgent, subagents);
+    }
+    const child = await this.verifyOwnedChildSession(capability.parentSessionID, validated.sessionID);
+    const childAgent =
+      typeof child.agent === "string" && child.agent.trim()
+        ? child.agent.trim()
+        : isRecord(child.metadata?.opencodeAgyClientDelegate) &&
+            typeof child.metadata.opencodeAgyClientDelegate.agent === "string"
+          ? child.metadata.opencodeAgyClientDelegate.agent
+          : "";
+    if (!childAgent) {
+      throw new DelegationFailure("INVALID_INPUT", "Delegated child session has no agent");
+    }
+    if (validated.agent && validated.agent !== childAgent) {
+      throw new DelegationFailure(
+        "AGENT_NOT_ALLOWED",
+        `Requested agent "${validated.agent}" does not match existing subagent session agent "${childAgent}"`,
+      );
+    }
+    const target = this.lookupAllowedTarget(childAgent, subagents);
+    if (child.model?.providerID === ACP_PROVIDER_ID || (child.model && !isModelSame(target.model, child.model))) {
+      throw new DelegationFailure("MODEL_DRIFT", "Delegated child changed away from the configured model");
+    }
+    return target;
+  }
+
+  private classifyFailureStatus(code: string): CompletedRunRecord["status"] {
+    if (code === "TIMEOUT") return "timed_out";
+    if (
+      code === "CANCELLED" ||
+      code === "PARENT_INTERRUPTED" ||
+      code === "CHILD_INTERRUPTED" ||
+      code === "REVOKED" ||
+      code === "DISPOSED"
+    ) {
+      return "cancelled";
+    }
+    return "failed";
+  }
+
+  private handleRunFailure(run: Delegation, error: unknown, token: string): void {
+    const code = error instanceof DelegationFailure ? error.code : run.abortCode ?? "DELEGATE_FAILED";
+    const errorMessage = sanitizeText(errorText(error), [token], 500) || "Delegation failed";
+    this.recordCompletedRun(run, this.classifyFailureStatus(code), {
+      errorCode: code,
+      errorMessage,
+    });
+  }
+
+  private async finalizeChildOutput(
+    run: Delegation,
+    childSessionID: string,
+    priorAssistantCount: number,
+    token: string,
+  ): Promise<{ readonly text: string; readonly truncated: boolean; readonly finish?: string }> {
+    const final = await this.waitForChild(run, childSessionID, priorAssistantCount);
+    const sanitized = sanitizeText(final.text, [token], 1_000_000);
+    const limited = limitUtf8(sanitized, this.options.maxOutputBytes);
+    if (!limited.text.trim()) {
+      throw new DelegationFailure("EMPTY_RESPONSE", "Delegated child returned no text");
+    }
+    this.throwIfAborted(run);
+    run.childSettled = true;
+    this.recordCompletedRun(run, "completed", {
+      outputPreview: limited.text.slice(0, 240),
+    });
+    return { text: limited.text, truncated: limited.truncated, finish: final.finish };
+  }
+
   private async completeBackgroundRun(
     run: Delegation,
     childSessionID: string,
@@ -1327,30 +1369,12 @@ export class DelegationBroker {
     capability: Capability,
   ): Promise<void> {
     try {
-      const final = await this.waitForChild(run, childSessionID, priorAssistantCount);
-      const sanitized = sanitizeText(final.text, [capability.token], 1_000_000);
-      const limited = limitUtf8(sanitized, this.options.maxOutputBytes);
-      if (!limited.text.trim()) {
-        throw new DelegationFailure("EMPTY_RESPONSE", "Delegated child returned no text");
-      }
-      this.throwIfAborted(run);
-      run.childSettled = true;
+      await this.finalizeChildOutput(run, childSessionID, priorAssistantCount, capability.token);
       run.succeeded = true;
       capability.lastUsedAt = Date.now();
-      this.recordCompletedRun(run, "completed", {
-        outputPreview: limited.text.slice(0, 240),
-      });
     } catch (error) {
       if (run.childSessionID && !run.childSettled) await this.settleChild(run).catch(() => {});
-      const code = error instanceof DelegationFailure ? error.code : run.abortCode ?? "DELEGATE_FAILED";
-      const message = sanitizeText(errorText(error), [capability.token], 500) || "Delegation failed";
-      const status: CompletedRunRecord["status"] =
-        code === "TIMEOUT"
-          ? "timed_out"
-          : code === "CANCELLED" || code === "PARENT_INTERRUPTED" || code === "CHILD_INTERRUPTED" || code === "REVOKED" || code === "DISPOSED"
-            ? "cancelled"
-            : "failed";
-      this.recordCompletedRun(run, status, { errorCode: code, errorMessage: message });
+      this.handleRunFailure(run, error, capability.token);
     } finally {
       this.finishRun(run, false);
     }
@@ -1359,23 +1383,20 @@ export class DelegationBroker {
   private async executeRun(run: Delegation, prompt: string, token: string): Promise<{ content: string; metadata: Record<string, unknown> }> {
     try {
       const started = await this.startChildPrompt(run, prompt);
-      const final = await this.waitForChild(run, started.childSessionID, started.priorAssistantCount);
-      const sanitized = sanitizeText(final.text, [token], 1_000_000);
-      const limited = limitUtf8(sanitized, this.options.maxOutputBytes);
-      if (!limited.text.trim()) throw new DelegationFailure("EMPTY_RESPONSE", "Delegated child returned no text");
-      this.throwIfAborted(run);
-      run.childSettled = true;
-      this.recordCompletedRun(run, "completed", {
-        outputPreview: limited.text.slice(0, 240),
-      });
+      const out = await this.finalizeChildOutput(
+        run,
+        started.childSessionID,
+        started.priorAssistantCount,
+        token,
+      );
       return {
-        content: limited.text,
+        content: out.text,
         metadata: {
           agent: run.agent,
           providerID: run.model.providerID,
           modelID: run.model.id,
           ...(run.model.variant ? { variant: run.model.variant } : {}),
-          ...(final.finish ? { finishReason: final.finish } : {}),
+          ...(out.finish ? { finishReason: out.finish } : {}),
           childSessionID: started.childSessionID,
           delegationID: run.delegationID,
           status: "completed",
@@ -1383,23 +1404,13 @@ export class DelegationBroker {
           continued: Boolean(run.continueSessionID),
           durationMs: Date.now() - run.startedAt,
           toolCalls: run.toolCalls,
-          truncated: limited.truncated,
-          outputBytes: Buffer.byteLength(limited.text, "utf8"),
+          truncated: out.truncated,
+          outputBytes: Buffer.byteLength(out.text, "utf8"),
         },
       };
     } catch (error) {
       if (run.childSessionID && !run.childSettled) await this.settleChild(run).catch(() => {});
-      const code = error instanceof DelegationFailure ? error.code : run.abortCode ?? "DELEGATE_FAILED";
-      const status: CompletedRunRecord["status"] =
-        code === "TIMEOUT"
-          ? "timed_out"
-          : code === "CANCELLED" || code === "PARENT_INTERRUPTED" || code === "CHILD_INTERRUPTED" || code === "REVOKED" || code === "DISPOSED"
-            ? "cancelled"
-            : "failed";
-      this.recordCompletedRun(run, status, {
-        errorCode: code,
-        errorMessage: sanitizeText(errorText(error), [token], 500),
-      });
+      this.handleRunFailure(run, error, token);
       throw error;
     }
   }
@@ -1436,7 +1447,7 @@ export class DelegationBroker {
         ...(c.errorMessage ? { errorMessage: c.errorMessage } : {}),
       }));
     const lines: string[] = [
-      `Active delegations: ${active.length} (global slots ${this.activeCount}/${this.options.maxConcurrency})`,
+      `Active delegations: ${active.length} (global slots ${this.delegations.size}/${this.options.maxConcurrency})`,
     ];
     for (const r of active) {
       lines.push(
@@ -1876,9 +1887,7 @@ export class DelegationBroker {
       this.pruneSettledChildren();
       this.settledChildren.set(run.childSessionID, Date.now());
     }
-    if (this.delegations.delete(run.delegationID)) {
-      this.activeCount = Math.max(0, this.activeCount - 1);
-    }
+    this.delegations.delete(run.delegationID);
     const parentSet = this.parentDelegations.get(run.parentSessionID);
     if (parentSet) {
       parentSet.delete(run.delegationID);

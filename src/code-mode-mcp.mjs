@@ -3,19 +3,15 @@ import fs from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
 import vm from "node:vm";
 
-const TOOL_NAME = "opencode_execute";
-const SERVER_NAME = "opencode-code-mode";
-const SERVER_VERSION = "0.1.0";
-const SUPPORTED_MCP_VERSIONS = ["2026-07-28"];
-const WORKER_TYPE = "opencode-agy-client-code-mode-execute";
 const MAX_INPUT_BYTES = 4 * 1024 * 1024;
-const MAX_CONCURRENT_EXECUTIONS = 4;
 const MAX_GLOB_RESULTS = 1_000;
 const MAX_GREP_MATCHES = 1_000;
 const MAX_VISITED_FILES = 50_000;
+const MAX_MCP_SEARCH_CALLS = 32;
+const GREP_CONCURRENCY = 12;
+
 const IGNORED_DIRECTORIES = new Set([
   ".git",
   ".cache",
@@ -23,12 +19,18 @@ const IGNORED_DIRECTORIES = new Set([
   ".nuxt",
   ".turbo",
   ".venv",
+  "__pycache__",
+  ".pytest_cache",
+  ".mypy_cache",
+  ".ruff_cache",
   "build",
   "coverage",
   "dist",
   "node_modules",
+  "target",
   "venv",
 ]);
+
 const SENSITIVE_DIRECTORIES = new Set([
   ".agy",
   ".antigravity",
@@ -40,6 +42,44 @@ const SENSITIVE_DIRECTORIES = new Set([
   ".ssh",
   "gcloud",
 ]);
+
+const BINARY_EXTENSIONS = new Set([
+  ".7z",
+  ".avi",
+  ".bmp",
+  ".db",
+  ".dll",
+  ".dta",
+  ".dylib",
+  ".eot",
+  ".exe",
+  ".gif",
+  ".gz",
+  ".ico",
+  ".jpeg",
+  ".jpg",
+  ".lockb",
+  ".mov",
+  ".mp3",
+  ".mp4",
+  ".parquet",
+  ".pdf",
+  ".png",
+  ".pyc",
+  ".rar",
+  ".so",
+  ".sqlite",
+  ".sqlite3",
+  ".tar",
+  ".ttf",
+  ".wasm",
+  ".wav",
+  ".webp",
+  ".woff",
+  ".woff2",
+  ".zip",
+]);
+
 const SAFE_ENV_KEYS = new Set([
   "OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES",
   "OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES",
@@ -62,46 +102,11 @@ const SAFE_ENV_KEYS = new Set([
   "WINDIR",
 ]);
 
-let activeExecutions = 0;
-const executionWaiters = [];
-const activeWorkers = new Map();
-const cancelledRequests = new Set();
-
-class RpcError extends Error {
-  constructor(code, message, data) {
-    super(message);
-    this.code = code;
-    this.data = data;
-  }
-}
-
-function acquireExecutionSlot(timeoutMs) {
-  if (activeExecutions < MAX_CONCURRENT_EXECUTIONS) {
-    activeExecutions += 1;
-    return Promise.resolve();
-  }
-  return new Promise((resolve, reject) => {
-    const waiter = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(() => {
-      const index = executionWaiters.indexOf(waiter);
-      if (index !== -1) executionWaiters.splice(index, 1);
-      reject(new Error(`Code Mode execution queue timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
-    executionWaiters.push(waiter);
-  });
-}
-
-function releaseExecutionSlot() {
-  const next = executionWaiters.shift();
-  if (next) next();
-  else activeExecutions -= 1;
-}
-
 function sanitizeEnvironment() {
-  const safeKeys = process.platform === "win32" ? new Set([...SAFE_ENV_KEYS].map((key) => key.toLowerCase())) : SAFE_ENV_KEYS;
+  const safeKeys =
+    process.platform === "win32"
+      ? new Set([...SAFE_ENV_KEYS].map((key) => key.toLowerCase()))
+      : SAFE_ENV_KEYS;
   for (const key of Object.keys(process.env)) {
     const candidate = process.platform === "win32" ? key.toLowerCase() : key;
     if (!safeKeys.has(candidate)) delete process.env[key];
@@ -168,7 +173,10 @@ function boundedNumber(value, fallback, min, max) {
 
 function isInsideRoot(root, candidate) {
   const relative = path.relative(root, candidate);
-  return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
+  return (
+    relative === "" ||
+    (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative))
+  );
 }
 
 async function resolveExistingPath(root, candidate) {
@@ -179,10 +187,12 @@ async function resolveExistingPath(root, candidate) {
   if (!isInsideRoot(root, absolute)) {
     throw new Error(`Path is outside the workspace: ${candidate}`);
   }
+  assertReadablePath(root, absolute);
   const real = await fs.realpath(absolute);
   if (!isInsideRoot(root, real)) {
     throw new Error(`Path resolves outside the workspace: ${candidate}`);
   }
+  assertReadablePath(root, real);
   return real;
 }
 
@@ -211,7 +221,9 @@ async function readTextFile(root, absolute, maxFileBytes) {
   const stat = await fs.stat(absolute);
   if (!stat.isFile()) throw new Error(`Path is not a file: ${path.relative(root, absolute)}`);
   if (stat.size > maxFileBytes) {
-    throw new Error(`File exceeds the ${maxFileBytes}-byte read limit: ${path.relative(root, absolute)}`);
+    throw new Error(
+      `File exceeds the ${maxFileBytes}-byte read limit: ${path.relative(root, absolute)}`,
+    );
   }
   const buffer = await fs.readFile(absolute);
   if (buffer.subarray(0, 8_192).includes(0)) {
@@ -221,26 +233,27 @@ async function readTextFile(root, absolute, maxFileBytes) {
 }
 
 async function* walkFiles(root, start) {
-  const stack = [start];
+  const startStat = await fs.stat(start);
   let visited = 0;
+  if (startStat.isFile()) {
+    visited = 1;
+    if (!isSensitivePath(path.relative(root, start))) yield start;
+    return;
+  }
+  if (!startStat.isDirectory()) return;
+
+  const stack = [start];
   while (stack.length > 0) {
     const current = stack.pop();
-    const stat = await fs.stat(current);
-    if (stat.isFile()) {
-      visited += 1;
-      if (visited > MAX_VISITED_FILES) throw new Error("File traversal limit exceeded");
-      yield current;
-      continue;
-    }
-    if (!stat.isDirectory()) continue;
     const entries = await fs.readdir(current, { withFileTypes: true });
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
-      const full = path.join(current, entry.name);
       if (entry.isSymbolicLink()) continue;
+      const full = path.join(current, entry.name);
       if (entry.isDirectory()) {
+        if (IGNORED_DIRECTORIES.has(entry.name)) continue;
         const relative = path.relative(root, full);
-        if (!IGNORED_DIRECTORIES.has(entry.name) && !isSensitivePath(relative)) stack.push(full);
+        if (!isSensitivePath(relative)) stack.push(full);
       } else if (entry.isFile()) {
         visited += 1;
         if (visited > MAX_VISITED_FILES) throw new Error("File traversal limit exceeded");
@@ -310,8 +323,16 @@ function compileGlob(pattern) {
     throw new Error("Glob patterns cannot contain '..'");
   }
   while (normalized.startsWith("./")) normalized = normalized.slice(2);
+  const segments = normalized.split("/");
+  const prefixSegments = [];
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    const seg = segments[i];
+    if (!seg || /[*?[\]{}]/.test(seg)) break;
+    prefixSegments.push(seg);
+  }
   return {
     matchBasename: !normalized.includes("/"),
+    literalPrefixDir: prefixSegments.length > 0 ? prefixSegments.join("/") : undefined,
     expressions: expandBraces(normalized).map(globToRegExp),
   };
 }
@@ -341,11 +362,19 @@ async function readTool(input, root, limits) {
 async function globTool(input, root) {
   const pattern = requiredString(input, "pattern");
   const searchPath = optionalString(input, "path") ?? ".";
-  const absolute = await resolveExistingPath(root, searchPath);
   const glob = compileGlob(pattern);
+  let start = await resolveExistingPath(root, searchPath);
+  if (searchPath === "." && !glob.matchBasename && glob.literalPrefixDir) {
+    try {
+      start = await resolveExistingPath(root, glob.literalPrefixDir);
+      assertReadablePath(root, start);
+    } catch {
+      return { files: [], truncated: false };
+    }
+  }
   const results = [];
   let truncated = false;
-  for await (const file of walkFiles(root, absolute)) {
+  for await (const file of walkFiles(root, start)) {
     const relative = path.relative(root, file);
     if (isSensitivePath(relative) || !matchesGlob(relative, glob)) continue;
     results.push(relative.split(path.sep).join("/"));
@@ -366,36 +395,89 @@ async function grepTool(input, root, limits) {
   const includeGlob = include === undefined ? undefined : compileGlob(include);
   const caseSensitive = input.caseSensitive === undefined ? true : input.caseSensitive;
   if (typeof caseSensitive !== "boolean") throw new TypeError("caseSensitive must be a boolean");
+  const filesOnly = input.filesOnly === undefined ? false : input.filesOnly;
+  if (typeof filesOnly !== "boolean") throw new TypeError("filesOnly must be a boolean");
+  const contextLines = boundedNumber(input.contextLines, 0, 0, 5);
   const limit = boundedNumber(input.limit, 200, 1, MAX_GREP_MATCHES);
   const expression = new RegExp(pattern, caseSensitive ? "u" : "iu");
   const absolute = await resolveExistingPath(root, searchPath);
+
   const matches = [];
+  const fileCounts = [];
   let truncated = false;
-  for await (const file of walkFiles(root, absolute)) {
-    const relative = path.relative(root, file);
-    if (includeGlob && !matchesGlob(relative, includeGlob)) continue;
-    let text;
-    try {
-      text = await readTextFile(root, file, limits.maxFileBytes);
-    } catch {
-      continue;
-    }
-    const lines = text.split(/\r?\n/);
-    for (let index = 0; index < lines.length; index += 1) {
-      if (!expression.test(lines[index])) continue;
-      matches.push({
-        path: relative.split(path.sep).join("/"),
-        line: index + 1,
-        text: scrubSecrets(lines[index]),
-      });
-      if (matches.length >= limit) {
-        truncated = true;
-        break;
+
+  const processBatch = async (batch) => {
+    const readResults = await Promise.all(
+      batch.map(async ({ file, relative }) => {
+        try {
+          const text = await readTextFile(root, file, limits.maxFileBytes);
+          return { relative, text };
+        } catch {
+          return undefined;
+        }
+      }),
+    );
+
+    for (const item of readResults) {
+      if (!item) continue;
+      const lines = item.text.split(/\r?\n/);
+      const relSlash = item.relative.split(path.sep).join("/");
+      if (filesOnly) {
+        let count = 0;
+        for (let index = 0; index < lines.length; index += 1) {
+          if (expression.test(lines[index])) count += 1;
+        }
+        if (count > 0) {
+          fileCounts.push({ path: relSlash, count });
+          if (fileCounts.length >= limit) {
+            truncated = true;
+            return true;
+          }
+        }
+        continue;
+      }
+
+      for (let index = 0; index < lines.length; index += 1) {
+        if (!expression.test(lines[index])) continue;
+        const entry = {
+          path: relSlash,
+          line: index + 1,
+          text: scrubSecrets(lines[index]),
+        };
+        if (contextLines > 0) {
+          const beforeStart = Math.max(0, index - contextLines);
+          const afterEnd = Math.min(lines.length, index + 1 + contextLines);
+          entry.before = lines.slice(beforeStart, index).map(scrubSecrets);
+          entry.after = lines.slice(index + 1, afterEnd).map(scrubSecrets);
+        }
+        matches.push(entry);
+        if (matches.length >= limit) {
+          truncated = true;
+          return true;
+        }
       }
     }
-    if (truncated) break;
+    return false;
+  };
+
+  let batch = [];
+  for await (const file of walkFiles(root, absolute)) {
+    const ext = path.extname(file).toLowerCase();
+    if (BINARY_EXTENSIONS.has(ext)) continue;
+    const relative = path.relative(root, file);
+    if (includeGlob && !matchesGlob(relative, includeGlob)) continue;
+    batch.push({ file, relative });
+    if (batch.length >= GREP_CONCURRENCY) {
+      const done = await processBatch(batch);
+      batch = [];
+      if (done) break;
+    }
   }
-  return { matches, truncated };
+  if (!truncated && batch.length > 0) {
+    await processBatch(batch);
+  }
+
+  return filesOnly ? { files: fileCounts, truncated } : { matches, truncated };
 }
 
 function decodeHtmlEntities(text) {
@@ -450,7 +532,10 @@ function ipv6ToBytes(address) {
   const head = halves[0] ? halves[0].split(":") : [];
   const tail = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
   if (head.length + tail.length >= 8 && halves.length === 1) return undefined;
-  const groups = halves.length === 2 ? [...head, ...Array(8 - head.length - tail.length).fill("0"), ...tail] : head;
+  const groups =
+    halves.length === 2
+      ? [...head, ...Array(8 - head.length - tail.length).fill("0"), ...tail]
+      : head;
   if (groups.length !== 8) return undefined;
   const bytes = [];
   for (const group of groups) {
@@ -492,7 +577,8 @@ function isPrivateIpv6(address) {
   const linkLocal = bytes[0] === 0xfe && (bytes[1] & 0xc0) === 0x80;
   const uniqueLocal = (bytes[0] & 0xfe) === 0xfc;
   const multicast = bytes[0] === 0xff;
-  const documentation = bytes[0] === 0x20 && bytes[1] === 0x01 && bytes[2] === 0x0d && bytes[3] === 0xb8;
+  const documentation =
+    bytes[0] === 0x20 && bytes[1] === 0x01 && bytes[2] === 0x0d && bytes[3] === 0xb8;
   return allZero || loopback || linkLocal || uniqueLocal || multicast || documentation;
 }
 
@@ -532,6 +618,10 @@ async function assertPublicUrl(rawUrl) {
 async function webfetchTool(input, limits) {
   const rawUrl = requiredString(input, "url");
   const timeoutMs = boundedNumber(input.timeoutMs, 15_000, 1_000, 30_000);
+  const format = optionalString(input, "format") ?? "text";
+  if (format !== "text" && format !== "raw" && format !== "json") {
+    throw new TypeError("format must be one of 'text', 'raw', or 'json'");
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -543,7 +633,7 @@ async function webfetchTool(input, limits) {
         redirect: "manual",
         headers: {
           Accept: "text/html,application/xhtml+xml,application/json,text/plain,*/*",
-          "User-Agent": `${SERVER_NAME}/${SERVER_VERSION}`,
+          "User-Agent": "code/0.2.0",
         },
       });
       const location = response.headers.get("location");
@@ -575,11 +665,26 @@ async function webfetchTool(input, limits) {
       }
     }
     let content = scrubSecrets(chunks.join(""));
-    if (/html/i.test(contentType)) content = htmlToText(content);
-    if (/json/i.test(contentType) && !truncated) {
-      try {
-        content = JSON.stringify(JSON.parse(content), null, 2);
-      } catch {}
+    if (format === "json") {
+      if (truncated) {
+        throw new Error(`webfetch JSON response exceeded ${limits.maxFileBytes}-byte read limit`);
+      }
+      const parsed = JSON.parse(content);
+      return {
+        url: response.url,
+        status: response.status,
+        contentType,
+        json: parsed,
+        truncated: false,
+      };
+    }
+    if (format === "text") {
+      if (/html/i.test(contentType)) content = htmlToText(content);
+      if (/json/i.test(contentType) && !truncated) {
+        try {
+          content = JSON.stringify(JSON.parse(content));
+        } catch {}
+      }
     }
     if (Buffer.byteLength(content, "utf8") > limits.maxOutputBytes) {
       content = Buffer.from(content, "utf8").subarray(0, limits.maxOutputBytes).toString("utf8");
@@ -597,7 +702,7 @@ async function webfetchTool(input, limits) {
   }
 }
 
-async function executeTool(name, rawInput, root, limits) {
+async function executeWorkspaceTool(name, rawInput, root, limits) {
   const input = assertObject(rawInput, `${name} input`);
   if (name === "read") return readTool(input, root, limits);
   if (name === "glob") return globTool(input, root);
@@ -608,7 +713,11 @@ async function executeTool(name, rawInput, root, limits) {
 
 const SANDBOX_SETUP = `(() => {
   const invoke = globalThis.__opencodeAgyClientInvoke;
+  const mcpServers = Array.isArray(globalThis.__opencodeAgyClientMcpServers)
+    ? globalThis.__opencodeAgyClientMcpServers
+    : [];
   delete globalThis.__opencodeAgyClientInvoke;
+  delete globalThis.__opencodeAgyClientMcpServers;
   const call = async (name, input) => {
     const raw = await invoke(name, input === undefined ? null : JSON.stringify(input));
     const payload = JSON.parse(raw);
@@ -618,12 +727,24 @@ const SANDBOX_SETUP = `(() => {
   const log = (...args) => {
     void invoke("__console", JSON.stringify(args));
   };
-  globalThis.tools = Object.freeze({
+  const toolsObj = {
     read: (input) => call("read", input),
     glob: (input) => call("glob", input),
     grep: (input) => call("grep", input),
     webfetch: (input) => call("webfetch", input),
-  });
+    search: (input) => call("__mcp_search", input ?? {}),
+  };
+  for (const serverName of mcpServers) {
+    if (typeof serverName !== "string" || !serverName || serverName in toolsObj) continue;
+    toolsObj[serverName] = new Proxy(Object.create(null), {
+      get(_target, prop) {
+        if (typeof prop !== "string" || prop === "then") return undefined;
+        return (args) => call("__mcp_call", { server: serverName, tool: prop, args: args ?? {} });
+      },
+    });
+  }
+  globalThis.tools = Object.freeze(toolsObj);
+  globalThis.search = toolsObj.search;
   globalThis.console = Object.freeze({ log, info: log, warn: log, error: log });
 })();`;
 
@@ -634,29 +755,31 @@ function encodePayload(payload) {
 function serializeResult(value, maxOutputBytes) {
   let json;
   try {
-    json = JSON.stringify(value, null, 2);
+    json = JSON.stringify(value);
   } catch (error) {
     throw new TypeError(`Code Mode return value is not JSON-serializable: ${formatError(error)}`);
   }
-  if (json === undefined) return null;
+  if (json === undefined) return { result: null };
   if (Buffer.byteLength(json, "utf8") > maxOutputBytes) {
     throw new Error(`Code Mode result exceeds the ${maxOutputBytes}-byte output limit`);
   }
   return JSON.parse(json);
 }
 
-async function runCodeModeWorker(data) {
-  sanitizeEnvironment();
-  const root = await fs.realpath(data.workspaceRoot);
+async function runCodeMode(options, hostBridge) {
+  const root = await fs.realpath(options.workspaceRoot);
   const limits = {
-    maxFileBytes: data.maxFileBytes,
-    maxOutputBytes: data.maxOutputBytes,
-    maxToolCalls: data.maxToolCalls,
+    maxFileBytes: options.maxFileBytes,
+    maxOutputBytes: options.maxOutputBytes,
+    maxToolCalls: options.maxToolCalls,
+    timeoutMs: options.timeoutMs,
   };
   const logs = [];
   let logBytes = 0;
   let logsTruncated = false;
   let toolCalls = 0;
+  let searchCalls = 0;
+
   const invoke = async (name, inputJson) => {
     if (name === "__console") {
       const args = inputJson === null ? [] : JSON.parse(inputJson);
@@ -672,13 +795,38 @@ async function runCodeModeWorker(data) {
       }
       return encodePayload({ ok: true, value: null });
     }
+
+    if (name === "__mcp_search") {
+      searchCalls += 1;
+      if (searchCalls > MAX_MCP_SEARCH_CALLS) {
+        return encodePayload({
+          ok: false,
+          error: `MCP search limit exceeded (${MAX_MCP_SEARCH_CALLS})`,
+        });
+      }
+      try {
+        const input = inputJson === null ? {} : assertObject(JSON.parse(inputJson), "search input");
+        const value = await hostBridge.search(input);
+        return encodePayload({ ok: true, value });
+      } catch (error) {
+        return encodePayload({ ok: false, error: formatError(error) });
+      }
+    }
+
     toolCalls += 1;
     if (toolCalls > limits.maxToolCalls) {
-      return encodePayload({ ok: false, error: `Tool call limit exceeded (${limits.maxToolCalls})` });
+      return encodePayload({
+        ok: false,
+        error: `Tool call limit exceeded (${limits.maxToolCalls})`,
+      });
     }
+
     try {
       const input = inputJson === null ? {} : JSON.parse(inputJson);
-      const value = await executeTool(name, input, root, limits);
+      const value =
+        name === "__mcp_call"
+          ? await hostBridge.call(input)
+          : await executeWorkspaceTool(name, input, root, limits);
       const payload = encodePayload({ ok: true, value });
       if (Buffer.byteLength(payload, "utf8") > limits.maxOutputBytes) {
         return encodePayload({
@@ -696,356 +844,180 @@ async function runCodeModeWorker(data) {
     codeGeneration: { strings: false, wasm: false },
   });
   context.__opencodeAgyClientInvoke = invoke;
+  context.__opencodeAgyClientMcpServers = options.mcpServerNames;
   vm.runInContext(SANDBOX_SETUP, context, { timeout: 1_000 });
   delete context.__opencodeAgyClientInvoke;
-  const script = `(async () => {\n${data.code}\n})()`;
-  const value = await vm.runInContext(script, context, { timeout: 1_000 });
-  const output = serializeResult({ result: value, logs }, limits.maxOutputBytes);
-  parentPort.postMessage({ ok: true, result: output.result, logs: output.logs });
-}
+  delete context.__opencodeAgyClientMcpServers;
 
-/**
- * Executes one read-only Code Mode script in a terminable worker.
- *
- * @param {object} options Execution input and resource limits.
- * @param {string} options.code JavaScript source to execute.
- * @param {string} options.workspaceRoot Workspace root for file tools.
- * @param {number} options.timeoutMs Overall execution timeout.
- * @param {number} options.maxOutputBytes Maximum serialized result size.
- * @param {number} options.maxFileBytes Maximum file or response size.
- * @param {number} options.maxToolCalls Maximum tool calls per execution.
- * @param {string|number} [options.requestId] MCP request ID used for cancellation.
- * @returns {Promise<{result: unknown, logs: string[]}>} The script result and console logs.
- * @throws {Error} When execution fails, times out, or exceeds a limit.
- */
-export function executeCodeMode(options) {
-  if (typeof options.code !== "string") throw new TypeError("code must be a string");
-  if (Buffer.byteLength(options.code, "utf8") > MAX_INPUT_BYTES) {
-    throw new Error("Code Mode input exceeds the 4 MiB limit");
-  }
-  if (!path.isAbsolute(options.workspaceRoot)) {
-    throw new TypeError("workspaceRoot must be an absolute path");
-  }
-  for (const [name, value] of [
-    ["timeoutMs", options.timeoutMs],
-    ["maxOutputBytes", options.maxOutputBytes],
-    ["maxFileBytes", options.maxFileBytes],
-    ["maxToolCalls", options.maxToolCalls],
-  ]) {
-    if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
-      throw new TypeError(`${name} must be a positive number`);
-    }
-  }
-  if (options.requestId !== undefined && cancelledRequests.has(options.requestId)) {
-    return Promise.reject(new Error("Code Mode execution was cancelled"));
-  }
-  return acquireExecutionSlot(options.timeoutMs).then(
-    () =>
-      new Promise((resolve, reject) => {
-        if (options.requestId !== undefined && cancelledRequests.has(options.requestId)) {
-          releaseExecutionSlot();
-          reject(new Error("Code Mode execution was cancelled"));
-          return;
-        }
-        let worker;
-        try {
-          worker = new Worker(new URL(import.meta.url), {
-            workerData: {
-              type: WORKER_TYPE,
-              code: options.code,
-              workspaceRoot: options.workspaceRoot,
-              maxOutputBytes: options.maxOutputBytes,
-              maxFileBytes: options.maxFileBytes,
-              maxToolCalls: options.maxToolCalls,
-            },
-          });
-        } catch (error) {
-          releaseExecutionSlot();
-          reject(error);
-          return;
-        }
-        let settled = false;
-        const cleanup = () => {
-          clearTimeout(timer);
-          worker.removeAllListeners();
-          if (options.requestId !== undefined) {
-            activeWorkers.delete(options.requestId);
-            cancelledRequests.delete(options.requestId);
-          }
-          releaseExecutionSlot();
-        };
-        const fail = (error) => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          reject(error);
-        };
-        const timer = setTimeout(() => {
-          fail(new Error(`Code Mode execution timed out after ${options.timeoutMs}ms`));
-          void worker.terminate();
-        }, options.timeoutMs);
-        if (options.requestId !== undefined) activeWorkers.set(options.requestId, worker);
-        worker.once("message", (message) => {
-          if (settled) return;
-          if (message?.ok === true) {
-            settled = true;
-            cleanup();
-            resolve({ result: message.result, logs: message.logs ?? [] });
-          } else {
-            fail(new Error(message?.error ?? "Code Mode worker failed"));
-          }
-        });
-        worker.once("error", (error) => fail(new Error(formatError(error))));
-        worker.once("exit", (code) => {
-          if (!settled) fail(new Error(`Code Mode worker exited without a result (code=${code})`));
-        });
-      }),
-  );
-}
-
-export function cancelCodeModeExecution(requestId) {
-  if (requestId === undefined) return;
-  cancelledRequests.add(requestId);
-  const worker = activeWorkers.get(requestId);
-  if (worker) void worker.terminate();
-}
-
-function terminateActiveWorkers() {
-  for (const worker of activeWorkers.values()) void worker.terminate();
-  activeWorkers.clear();
-}
-
-const TOOL_DEFINITION = {
-  name: TOOL_NAME,
-  title: "OpenCode Code Mode",
-  description:
-    "Execute JavaScript with read-only OpenCode tools. Use `return` to produce a JSON-serializable result. " +
-    "Available tools: await tools.read({ path, offset?, limit? }), await tools.glob({ pattern, path? }), " +
-    "await tools.grep({ pattern, path?, include?, limit?, caseSensitive? }), and await tools.webfetch({ url, timeoutMs? }). " +
-    "File access is confined to the workspace. Webfetch reaches public HTTP(S) endpoints only. " +
-    "Shell, edit, write, process, credential, and session administration access are unavailable.",
-  inputSchema: {
-    $schema: "https://json-schema.org/draft/2020-12/schema",
-    type: "object",
-    properties: {
-      code: {
-        type: "string",
-        description:
-          "JavaScript source. Example: const files = await tools.glob({ pattern: '**/*.ts', path: 'src' }); " +
-          "const first = files[0] ? await tools.read({ path: files[0], limit: 40 }) : null; return { files, first };",
-      },
-    },
-    required: ["code"],
-    additionalProperties: false,
-  },
-  annotations: {
-    readOnlyHint: true,
-    destructiveHint: false,
-    openWorldHint: true,
-  },
-};
-
-function toolResult(payload, isError = false) {
-  const maxOutputBytes = readEnvNumber(
-    "OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES",
-    512 * 1024,
-    1_024,
-    8 * 1024 * 1024,
-  );
-  const text = JSON.stringify(payload, null, 2);
-  if (Buffer.byteLength(text, "utf8") > maxOutputBytes) {
-    const error = { error: `Code Mode result exceeds the ${maxOutputBytes}-byte output limit` };
-    return {
-      content: [{ type: "text", text: JSON.stringify(error, null, 2) }],
-      isError: true,
-    };
-  }
-  const result = {
-    content: [{ type: "text", text }],
-    structuredContent: payload,
-    isError,
+  const syncTimeoutMs = Math.min(limits.timeoutMs, 10_000);
+  const script = `(async () => {\n${options.code}\n})()`;
+  const value = await vm.runInContext(script, context, { timeout: syncTimeoutMs });
+  const payload = {
+    result: value === undefined ? null : value,
+    ...(logs.length > 0 ? { logs } : {}),
+    ...(logsTruncated ? { logsTruncated: true } : {}),
   };
-  if (Buffer.byteLength(JSON.stringify(result), "utf8") > maxOutputBytes) {
-    delete result.structuredContent;
-  }
-  return result;
+  return serializeResult(payload, limits.maxOutputBytes);
 }
 
-function protocolVersion(message) {
-  return message.params?._meta?.["io.modelcontextprotocol/protocolVersion"];
-}
-
-function completeResult(payload) {
-  return {
-    resultType: "complete",
-    ...payload,
-    _meta: {
-      "io.modelcontextprotocol/serverInfo": { name: SERVER_NAME, version: SERVER_VERSION },
-    },
-  };
-}
-
-async function handleRequest(message) {
-  const method = message.method;
-  const params = message.params ?? {};
-  const modern = typeof protocolVersion(message) === "string";
-  if (method === "shutdown" || method === "exit") return modern ? completeResult({}) : {};
-  if (method === "server/discover") {
-    const requested = protocolVersion(message);
-    if (typeof requested !== "string") {
-      throw new RpcError(-32602, "Missing MCP protocol version");
-    }
-    if (!SUPPORTED_MCP_VERSIONS.includes(requested)) {
-      throw new RpcError(-32022, "Unsupported protocol version", {
-        supported: SUPPORTED_MCP_VERSIONS,
-        requested,
-      });
-    }
-    return completeResult({
-      supportedVersions: SUPPORTED_MCP_VERSIONS,
-      capabilities: { tools: { listChanged: false } },
-      instructions:
-        "Use opencode_execute for multi-step read-only work. Call the exposed tools with await and return a compact JSON-serializable result.",
-    });
-  }
-  if (method === "initialize") {
-    return {
-      protocolVersion: params.protocolVersion ?? "2025-06-18",
-      capabilities: { tools: { listChanged: false } },
-      serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
-      instructions:
-        "Use opencode_execute for multi-step read-only work. Call the exposed tools with await and return a compact JSON-serializable result.",
-    };
-  }
-  if (method === "ping") return modern ? completeResult({}) : {};
-  if (method === "tools/list") {
-    const payload = { tools: [TOOL_DEFINITION] };
-    return modern ? completeResult(payload) : payload;
-  }
-  if (method === "tools/call") {
-    if (params.name !== TOOL_NAME) throw new RpcError(-32602, `Unknown tool: ${String(params.name)}`);
-    let args;
-    try {
-      args = assertObject(params.arguments, "tool arguments");
-    } catch (error) {
-      throw new RpcError(-32602, formatError(error));
-    }
-    if (typeof args.code !== "string") throw new RpcError(-32602, "code must be a string");
-    try {
-      const execution = await executeCodeMode({
-        code: args.code,
-        workspaceRoot: process.env.OPENCODE_AGY_CLIENT_WORKSPACE_ROOT,
-        timeoutMs: readEnvNumber("OPENCODE_AGY_CLIENT_CODE_MODE_TIMEOUT_MS", 30_000, 1_000, 120_000),
-        maxOutputBytes: readEnvNumber(
-          "OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES",
-          512 * 1024,
-          1_024,
-          8 * 1024 * 1024,
-        ),
-        maxFileBytes: readEnvNumber(
-          "OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES",
-          2 * 1024 * 1024,
-          1_024,
-          16 * 1024 * 1024,
-        ),
-        maxToolCalls: readEnvNumber("OPENCODE_AGY_CLIENT_CODE_MODE_MAX_TOOL_CALLS", 64, 1, 256),
-        requestId: message.id,
-      });
-      const payload = toolResult(execution);
-      return modern ? completeResult(payload) : payload;
-    } catch (error) {
-      const payload = toolResult({ error: formatError(error) }, true);
-      return modern ? completeResult(payload) : payload;
-    }
-  }
-  throw new RpcError(-32601, `Unsupported method: ${method}`);
-}
-
-async function handleLine(line) {
-  let message;
-  try {
-    message = JSON.parse(line);
-  } catch {
-    process.stdout.write(
-      `${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } })}\n`,
-    );
-    return;
-  }
-  if (!message || message.jsonrpc !== "2.0" || typeof message.method !== "string") {
-    process.stdout.write(
-      `${JSON.stringify({ jsonrpc: "2.0", id: message?.id ?? null, error: { code: -32600, message: "Invalid Request" } })}\n`,
-    );
-    return;
-  }
-  if (message.id === undefined) {
-    if (message.method === "notifications/cancelled") {
-      cancelCodeModeExecution(message.params?.requestId);
-    }
-    return;
-  }
-  try {
-    const result = await handleRequest(message);
-    process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, result })}\n`);
-    if (message.method === "exit") {
-      terminateActiveWorkers();
-      process.exit(0);
-    }
-  } catch (error) {
-    const payload =
-      error instanceof RpcError
-        ? { code: error.code, message: error.message, ...(error.data ? { data: error.data } : {}) }
-        : { code: -32603, message: formatError(error) };
-    process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, error: payload })}\n`);
+function writeNdjson(message, onFlushed) {
+  const line = `${JSON.stringify(message)}\n`;
+  if (onFlushed) {
+    process.stdout.write(line, "utf8", onFlushed);
+  } else {
+    process.stdout.write(line, "utf8");
   }
 }
 
-export function startCodeModeMcpServer() {
+export function startCodeModeWorker() {
   const workspaceRoot = process.env.OPENCODE_AGY_CLIENT_WORKSPACE_ROOT;
   if (!workspaceRoot || !path.isAbsolute(workspaceRoot)) {
-    process.stderr.write("opencode-agy-client Code Mode requires an absolute OPENCODE_AGY_CLIENT_WORKSPACE_ROOT\n");
+    process.stderr.write(
+      "opencode-agy-client Code Mode worker requires an absolute OPENCODE_AGY_CLIENT_WORKSPACE_ROOT\n",
+    );
     process.exit(1);
   }
+
+  const limits = {
+    workspaceRoot,
+    timeoutMs: readEnvNumber("OPENCODE_AGY_CLIENT_CODE_MODE_TIMEOUT_MS", 30_000, 1_000, 120_000),
+    maxOutputBytes: readEnvNumber(
+      "OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES",
+      512 * 1024,
+      1_024,
+      8 * 1024 * 1024,
+    ),
+    maxFileBytes: readEnvNumber(
+      "OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES",
+      2 * 1024 * 1024,
+      1_024,
+      16 * 1024 * 1024,
+    ),
+    maxToolCalls: readEnvNumber("OPENCODE_AGY_CLIENT_CODE_MODE_MAX_TOOL_CALLS", 64, 1, 256),
+  };
+
   sanitizeEnvironment();
+
+  let nextHostId = 1;
+  const pendingHost = new Map();
+  let runStarted = false;
+
+  const hostBridge = {
+    search: (input) => {
+      const id = nextHostId++;
+      return new Promise((resolve, reject) => {
+        pendingHost.set(id, { resolve, reject });
+        writeNdjson({
+          type: "mcp_search",
+          id,
+          ...(typeof input.query === "string" ? { query: input.query } : {}),
+          ...(typeof input.server === "string" ? { server: input.server } : {}),
+        });
+      });
+    },
+    call: (input) => {
+      const id = nextHostId++;
+      return new Promise((resolve, reject) => {
+        pendingHost.set(id, { resolve, reject });
+        writeNdjson({
+          type: "mcp_call",
+          id,
+          server: input.server,
+          tool: input.tool,
+          args: input.args ?? {},
+        });
+      });
+    },
+  };
+
+  const failPending = (reason) => {
+    for (const entry of pendingHost.values()) {
+      entry.reject(new Error(reason));
+    }
+    pendingHost.clear();
+  };
+
   const decoder = new TextDecoder("utf8");
   let buffer = "";
-  const shutdown = () => {
-    terminateActiveWorkers();
-    process.exit(0);
-  };
-  process.once("SIGINT", shutdown);
-  process.once("SIGTERM", shutdown);
+
   process.stdout.on("error", (error) => {
     if (error.code === "EPIPE") process.exit(0);
-    process.stderr.write(`opencode-agy-client Code Mode stdout error: ${formatError(error)}\n`);
+    process.stderr.write(`Code Mode worker stdout error: ${formatError(error)}\n`);
   });
   process.stdin.on("error", (error) => {
     if (error.code === "EPIPE") process.exit(0);
-    process.stderr.write(`opencode-agy-client Code Mode stdin error: ${formatError(error)}\n`);
+    failPending(`Host stdin error: ${formatError(error)}`);
   });
+  process.stdin.on("end", () => {
+    failPending("Host closed worker stdin");
+  });
+
   process.stdin.on("data", (chunk) => {
     buffer += decoder.decode(chunk, { stream: true });
-    if (Buffer.byteLength(buffer, "utf8") > MAX_INPUT_BYTES) {
-      process.stderr.write("opencode-agy-client Code Mode MCP input buffer exceeded 4 MiB\n");
-      process.exit(1);
+    if (Buffer.byteLength(buffer, "utf8") > MAX_INPUT_BYTES + 65_536) {
+      writeNdjson({ type: "done", ok: false, error: "Code Mode worker input exceeded limit" }, () =>
+        process.exit(1),
+      );
+      return;
     }
     let newline;
     while ((newline = buffer.indexOf("\n")) !== -1) {
       const line = buffer.slice(0, newline).trim();
       buffer = buffer.slice(newline + 1);
-      if (line) void handleLine(line).catch(() => {});
+      if (!line) continue;
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!msg || typeof msg !== "object") continue;
+
+      if (msg.type === "mcp_response" && typeof msg.id === "number") {
+        const pending = pendingHost.get(msg.id);
+        if (!pending) continue;
+        pendingHost.delete(msg.id);
+        if (msg.ok) {
+          pending.resolve(msg.value);
+        } else {
+          pending.reject(new Error(typeof msg.error === "string" ? msg.error : "MCP call failed"));
+        }
+        continue;
+      }
+
+      if (msg.type === "run" && !runStarted) {
+        runStarted = true;
+        if (typeof msg.code !== "string") {
+          writeNdjson({ type: "done", ok: false, error: "code must be a string" }, () =>
+            process.exit(0),
+          );
+          return;
+        }
+        if (Buffer.byteLength(msg.code, "utf8") > MAX_INPUT_BYTES) {
+          writeNdjson(
+            { type: "done", ok: false, error: "Code Mode input exceeds the 4 MiB limit" },
+            () => process.exit(0),
+          );
+          return;
+        }
+        const mcpServerNames = Array.isArray(msg.mcpServerNames)
+          ? msg.mcpServerNames.filter((s) => typeof s === "string" && s.length > 0)
+          : [];
+        void runCodeMode({ ...limits, code: msg.code, mcpServerNames }, hostBridge)
+          .then((output) => {
+            writeNdjson({ type: "done", ok: true, output }, () => process.exit(0));
+          })
+          .catch((error) => {
+            writeNdjson({ type: "done", ok: false, error: formatError(error) }, () =>
+              process.exit(0),
+            );
+          });
+      }
     }
   });
-  process.stdin.on("end", shutdown);
   process.stdin.resume();
 }
 
-if (!isMainThread && workerData?.type === WORKER_TYPE) {
-  runCodeModeWorker(workerData)
-    .then(() => parentPort.close())
-    .catch((error) => {
-      parentPort.postMessage({ ok: false, error: formatError(error) });
-      parentPort.close();
-    });
-} else if (isMainThread && process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  startCodeModeMcpServer();
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  startCodeModeWorker();
 }

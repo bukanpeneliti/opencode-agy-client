@@ -90,7 +90,17 @@ export function isPathInsideRoot(root, candidate) {
 export function isSensitiveRelativePath(relativePath, options = {}) {
   const segments = String(relativePath ?? "").replaceAll("\\", "/").toLowerCase().split("/").filter(Boolean);
   if (segments.length === 0) return false;
-  for (const seg of segments) {
+  const hasParentTraversal = segments.includes("..");
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (
+      seg === ".gemini" &&
+      !hasParentTraversal &&
+      segments[i + 1] === "config" &&
+      segments[i + 2] === "skills"
+    ) {
+      continue;
+    }
     if (SENSITIVE_DIRECTORIES.has(seg)) return true;
     if (options.blockGitDir && seg === ".git") return true;
     if ((seg === ".env" || seg.startsWith(".env.")) && !ENV_TEMPLATE_BASENAMES.has(seg)) return true;

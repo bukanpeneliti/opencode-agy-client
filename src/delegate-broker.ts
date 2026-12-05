@@ -168,7 +168,6 @@ const CHILD_SETTLE_MS = 5_000;
 const SETTLED_NOTICE_TTL_MS = 5 * 60_000;
 const COMPLETED_RUN_TTL_MS = 10 * 60_000;
 const MAX_TRACKED_RECORDS = 100;
-const DEFAULT_FOREGROUND_DETACH_MS = 150_000;
 const CATALOG_CACHE_TTL_MS = 30_000;
 const AGENT_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
 const SESSION_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
@@ -320,9 +319,9 @@ function buildDelegateInstructions(subagents: readonly SubagentTarget[]): string
   return (
     "Delegate scoped tasks to OpenCode subagents. When the user addresses an OpenCode subagent with @<agent-name> " +
     "(for example, @explore or @deepseek-flash), invoke run with agent set to that name (without @) and a self-contained prompt. " +
-    "Multiple independent calls can run concurrently. Subagents run in the background by default and notify this session on completion; pass background: false to wait synchronously, " +
-    "sessionID to continue a previous subagent session, and use status / cancel to check or cancel active subagents. " +
-    "Wait for completion notifications instead of polling status repeatedly. A steady tool-call count on a running subagent often means it is reasoning or writing its final answer; only cancel a subagent when the user asks or the task is no longer needed.\n\n" +
+    "Multiple independent calls can run concurrently. Subagents always start asynchronously in the background immediately and notify this session via <background-result kind=\"subagent\"> when idle; " +
+    "pass sessionID to continue a previous subagent session, and use status / cancel only when the user asks or a run fails. " +
+    "DO NOT poll status in a loop; end your response or work on non-overlapping tasks while waiting. Only cancel a subagent when the user asks or the task is no longer needed.\n\n" +
     `Available subagents (${sorted.map((a) => a.id).join(", ")}):\n${summary}`
   );
 }
@@ -335,7 +334,7 @@ function buildDelegateTools(subagents: readonly SubagentTarget[]) {
       name: DELEGATE_TOOL_NAME,
       title: "Delegate Run",
       description:
-        'Delegate a scoped task to an OpenCode subagent (runs in background by default; pass background: false to wait synchronously) or continue via sessionID. Strip leading "@" from @<agent-name>.',
+        'Delegate a scoped task to an OpenCode subagent (always starts in the background and notifies this session on completion) or continue via sessionID. Strip leading "@" from @<agent-name>.',
       inputSchema: {
         $schema: "https://json-schema.org/draft/2020-12/schema",
         type: "object",
@@ -344,7 +343,6 @@ function buildDelegateTools(subagents: readonly SubagentTarget[]) {
           prompt: { type: "string", minLength: 1, maxLength: MAX_PROMPT_BYTES, description: "Self-contained prompt (<=16384 UTF-8 bytes)." },
           agent: { type: "string", ...(agents.length > 0 ? { enum: agents } : {}), description: `OpenCode subagent (${agents.join(", ")}).` },
           sessionID: { ...sessionIdProp, description: "Child session ID to continue an earlier subagent conversation." },
-          background: { type: "boolean", description: "Defaults to true (starts in background and notifies this session on completion); pass false to wait synchronously up to 150s before auto-detaching to background." },
         },
         required: ["description", "prompt"],
         additionalProperties: false,
@@ -355,7 +353,7 @@ function buildDelegateTools(subagents: readonly SubagentTarget[]) {
       name: DELEGATE_STATUS_TOOL_NAME,
       title: "Delegate Status",
       description:
-        "Check active and recently completed OpenCode subagent delegations for this session. Do not poll in a loop; background subagents notify this session on completion, and a steady tool-call count often means the model is synthesizing its final answer.",
+        "Check active and recently completed OpenCode subagent delegations for this session. Use only when the user explicitly asks for status or after a failure; never use for polling, because background subagents notify this session automatically.",
       inputSchema: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object", properties: { sessionID: sessionIdProp }, additionalProperties: false },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
@@ -399,6 +397,10 @@ export function normalizeDelegateOptions(raw: unknown): NormalizedDelegateOption
     typeof input.timeoutMs === "number" && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0
       ? clampInt(input.timeoutMs, 0, 5_000, 3_600_000)
       : 0;
+  const maxToolCalls =
+    typeof input.maxToolCalls === "number" && Number.isFinite(input.maxToolCalls) && input.maxToolCalls > 0
+      ? clampInt(input.maxToolCalls, 0, 1, 1_000)
+      : 0;
   return Object.freeze({
     enabled: input.enabled !== false,
     model: Object.freeze(model),
@@ -406,7 +408,7 @@ export function normalizeDelegateOptions(raw: unknown): NormalizedDelegateOption
     allowGeneralAgent: input.allowGeneralAgent !== false,
     timeoutMs,
     maxOutputBytes: clampInt(input.maxOutputBytes, 32_768, 1_024, 32_768),
-    maxToolCalls: clampInt(input.maxToolCalls, 64, 1, 256),
+    maxToolCalls,
   });
 }
 
@@ -414,7 +416,6 @@ export function normalizeDelegateOptions(raw: unknown): NormalizedDelegateOption
 export class DelegationBroker {
   private readonly workspaceRoot: string;
   private readonly options: NormalizedDelegateOptions;
-  private readonly foregroundDetachMs: number;
   private readonly mcpServer: LoopbackMcpHttpServer<Capability>;
   private readonly delegations = new Map<string, Delegation>();
   private readonly parentDelegations = new Map<string, Set<string>>();
@@ -431,7 +432,6 @@ export class DelegationBroker {
     if (typeof workspaceRoot !== "string" || !workspaceRoot.trim()) throw new TypeError("DelegationBroker requires a workspace root");
     this.workspaceRoot = canonicalPath(workspaceRoot);
     this.options = normalizeDelegateOptions(options ?? {});
-    this.foregroundDetachMs = clampInt(options?.foregroundDetachMs, DEFAULT_FOREGROUND_DETACH_MS, 100, 170_000);
     this.mcpServer = new LoopbackMcpHttpServer<Capability>({
       label: "DelegationBroker",
       maxBodyBytes: MAX_REQUEST_BYTES,
@@ -689,7 +689,7 @@ export class DelegationBroker {
     const state = this.disposed ? "disposed" : !this.options.enabled ? "disabled" : this.started ? "running" : "stopped";
     return [
       `opencode-agy-client delegation: ${state} (${DELEGATE_SERVER_NAME}, HTTP MCP), active delegations: ${this.delegations.size}`,
-      `limits: ${this.options.timeoutMs > 0 ? `${this.options.timeoutMs}ms wall clock` : "no wall-clock timeout"}, ${this.options.maxOutputBytes} output bytes, ${this.options.maxToolCalls} tool calls`,
+      `limits: ${this.options.timeoutMs > 0 ? `${this.options.timeoutMs}ms wall clock` : "no wall-clock timeout"}, ${this.options.maxOutputBytes} output bytes, ${this.options.maxToolCalls > 0 ? `${this.options.maxToolCalls} tool calls` : "no tool-call limit"}`,
       `model: ${formatModel(this.options.model)}; default agent: ${this.options.defaultAgent}; general: ${this.options.allowGeneralAgent ? "allowed" : "disabled"}`,
     ].join("\n");
   }
@@ -761,123 +761,41 @@ export class DelegationBroker {
 
         const subagents = await this.discoverSubagents(capability.cwd);
         const target = await this.resolveDelegateTarget(validated, subagents, capability);
-        const run = this.beginRun(capability, validated.description, target, { background: validated.background, continueSessionID: validated.sessionID });
+        const run = this.beginRun(capability, validated.description, target, { background: true, continueSessionID: validated.sessionID });
         const onDisconnect = () => {
           if (!run.detached && !run.succeeded && !run.childSettled) void this.cancelRun(run, "SHIM_DISCONNECTED", "Delegate client disconnected").catch(() => {});
         };
         abortSignal.addEventListener("abort", onDisconnect, { once: true });
 
-        if (validated.background) {
-          let launched = false;
-          try {
-            const started = await this.startChildPrompt(run, validated.prompt);
-            run.detached = true;
-            launched = true;
-            capability.lastUsedAt = Date.now();
-            run.completionPromise = this.completeBackgroundRun(run, started.childSessionID, started.priorAssistantCount, capability);
-            return this.formatMcpSuccessResult(toolName, {
-              content: `Started background subagent ${run.agent} (sessionID: ${started.childSessionID}, delegationID: ${run.delegationID}) for "${run.description}". Completion will notify this session.`,
-              metadata: {
-                agent: run.agent,
-                providerID: run.model.providerID,
-                modelID: run.model.id,
-                ...(run.model.variant ? { variant: run.model.variant } : {}),
-                childSessionID: started.childSessionID,
-                delegationID: run.delegationID,
-                status: "running",
-                background: true,
-                continued: Boolean(run.continueSessionID),
-              },
-            });
-          } finally {
-            abortSignal.removeEventListener("abort", onDisconnect);
-            if (!launched) this.finishRun(run, false);
-          }
-        }
-
-        let detachedToBackground = false;
+        let launched = false;
         try {
           const started = await this.startChildPrompt(run, validated.prompt);
-          const finalPromise = this.finalizeChildOutput(run, started.childSessionID, started.priorAssistantCount, capability.token);
-          const remainingBeforeDetach = run.startedAt + this.foregroundDetachMs - Date.now();
-          let detachTimer: ReturnType<typeof setTimeout> | undefined;
-          const settled = await Promise.race([
-            finalPromise.then(
-              (out) => ({ kind: "done" as const, out }),
-              (error) => ({ kind: "error" as const, error }),
-            ),
-            new Promise<{ kind: "detach" }>((resolve) => {
-              detachTimer = setTimeout(() => resolve({ kind: "detach" }), Math.max(0, remainingBeforeDetach));
-              detachTimer.unref?.();
-            }),
-          ]);
-          if (detachTimer) clearTimeout(detachTimer);
-
-          if (settled.kind === "detach") {
-            detachedToBackground = true;
-            run.detached = true;
-            run.background = true;
-            run.completionPromise = finalPromise
-              .then(
-                () => {
-                  run.succeeded = true;
-                  capability.lastUsedAt = Date.now();
-                },
-                async (error) => {
-                  if (run.childSessionID && !run.childSettled) await this.settleChild(run).catch(() => {});
-                  this.handleRunFailure(run, error, capability.token);
-                },
-              )
-              .finally(() => {
-                this.finishRun(run, false);
-              });
-            return this.formatMcpSuccessResult(toolName, {
-              content: `Subagent ${run.agent} is still running after ${Math.round((Date.now() - run.startedAt) / 1000)}s (sessionID: ${started.childSessionID}, delegationID: ${run.delegationID}); detached to background to avoid the 3m MCP call timeout. Completion will notify this session.`,
-              metadata: {
-                agent: run.agent,
-                providerID: run.model.providerID,
-                modelID: run.model.id,
-                ...(run.model.variant ? { variant: run.model.variant } : {}),
-                childSessionID: started.childSessionID,
-                delegationID: run.delegationID,
-                status: "running",
-                background: true,
-                detached: true,
-                continued: Boolean(run.continueSessionID),
-              },
-            });
-          }
-
-          if (settled.kind === "error") throw settled.error;
-          const out = settled.out;
-          run.succeeded = true;
+          run.detached = true;
+          launched = true;
           capability.lastUsedAt = Date.now();
+          run.completionPromise = this.completeBackgroundRun(run, started.childSessionID, started.priorAssistantCount, capability);
           return this.formatMcpSuccessResult(toolName, {
-            content: out.text,
+            content: [
+              `The subagent (${run.agent}) is working in the background (sessionID: ${started.childSessionID}). You will receive a <background-result kind="subagent"> message when it goes idle, and again after each later round of work.`,
+              "DO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work.",
+              "Work on non-overlapping tasks, or briefly tell the user what you launched and end your response.",
+              "To send it follow-ups or change its instructions while it runs, call subagent again with this sessionID.",
+            ].join("\n"),
             metadata: {
               agent: run.agent,
               providerID: run.model.providerID,
               modelID: run.model.id,
               ...(run.model.variant ? { variant: run.model.variant } : {}),
-              ...(out.finish ? { finishReason: out.finish } : {}),
               childSessionID: started.childSessionID,
               delegationID: run.delegationID,
-              status: "completed",
-              background: false,
+              status: "running",
+              background: true,
               continued: Boolean(run.continueSessionID),
-              durationMs: Date.now() - run.startedAt,
-              toolCalls: run.toolCalls,
-              truncated: out.truncated,
-              outputBytes: Buffer.byteLength(out.text, "utf8"),
             },
           });
-        } catch (error) {
-          if (run.childSessionID && !run.childSettled) await this.settleChild(run).catch(() => {});
-          this.handleRunFailure(run, error, capability.token);
-          throw error;
         } finally {
           abortSignal.removeEventListener("abort", onDisconnect);
-          if (!detachedToBackground) this.finishRun(run, true);
+          if (!launched) this.finishRun(run, false);
         }
       } catch (error) {
         return this.formatMcpErrorResult(error instanceof DelegationFailure ? error.code : "DELEGATE_FAILED", errorText(error), capability.token);
@@ -916,7 +834,7 @@ export class DelegationBroker {
       agent = trimmed;
     }
     if (raw.background !== undefined && typeof raw.background !== "boolean") throw new TypeError("background must be a boolean");
-    return { action: "run", description, prompt: raw.prompt, agent, sessionID, background: raw.background !== false };
+    return { action: "run", description, prompt: raw.prompt, agent, sessionID, background: true };
   }
 
   private beginRun(
@@ -1000,7 +918,7 @@ export class DelegationBroker {
       } else {
         child = await this.ctx.session.create({
           parentID: run.parentSessionID,
-          title: `Delegate: ${Array.from(run.description).slice(0, 120).join("")}`,
+          title: Array.from(run.description).slice(0, 120).join(""),
           agent: run.agent,
           model: run.model,
           permissions: Array.isArray(parent.permissions) ? parent.permissions : [],
@@ -1350,7 +1268,8 @@ export class DelegationBroker {
   private beforeTool(event: any): void {
     const run = this.childRuns.get(event.sessionID);
     if (!run) return;
-    if (++run.toolCalls > this.options.maxToolCalls) {
+    ++run.toolCalls;
+    if (this.options.maxToolCalls > 0 && run.toolCalls > this.options.maxToolCalls) {
       void this.cancelRun(run, "TOOL_LIMIT", `Delegation exceeded the ${this.options.maxToolCalls} tool-call limit`).catch(() => {});
       throw new Error(`Delegation tool-call limit (${this.options.maxToolCalls}) exceeded`);
     }

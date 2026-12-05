@@ -108,7 +108,10 @@ export default {
     await ctx.session.hook("title", (input: any) => {
       if (input.result) return;
       const fallback = summarizeTitleFromMessages(input.messages);
-      if (fallback) input.result = fallback;
+      if (fallback) {
+        if (typeof input.sessionID === "string" && input.sessionID) bridge.markAutoTitle(input.sessionID, fallback);
+        input.result = fallback;
+      }
     }, { providerID: ACP_PROVIDER_ID });
 
     await ctx.session.hook("compaction", async (input: any) => {

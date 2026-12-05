@@ -117,6 +117,7 @@ interface BridgeSession {
   supportsEmbeddedContext?: boolean;
   lastError: string | null;
   lastTitleSent?: string;
+  lastAutoTitle?: string;
   userRenamedTitle?: string;
   resumeFallbackWarning?: string;
   delegateWarning?: string;
@@ -1117,6 +1118,7 @@ export class AgySessionBridge {
       Object.assign(s, {
         availableCommands: undefined,
         lastTitleSent: undefined,
+        lastAutoTitle: undefined,
         userRenamedTitle: undefined,
         resumeFallbackWarning: undefined,
         delegateWarning: undefined,
@@ -1153,10 +1155,16 @@ export class AgySessionBridge {
     }
   }
 
+  markAutoTitle(sessionID: string, title?: string): void {
+    if (!sessionID || typeof title !== "string" || !title.trim()) return;
+    this.getOrCreateSession(sessionID).lastAutoTitle = title.trim();
+  }
+
   handleSessionRenamed(sessionID: string, title?: string): void {
     if (typeof title !== "string" || !title.trim()) return;
+    const trimmed = title.trim();
     const s = this.sessions.get(sessionID);
-    if (s && s.lastTitleSent !== title.trim()) s.userRenamedTitle = title.trim();
+    if (s && s.lastTitleSent !== trimmed && s.lastAutoTitle !== trimmed) s.userRenamedTitle = trimmed;
   }
 
   async handleSessionMoved(sessionID: string, newDirectory?: string): Promise<void> {

@@ -38,6 +38,9 @@ export interface CodeModeOptions {
   readonly maxToolCalls?: number;
   readonly mcpAllow?: readonly string[];
   readonly mcpDeny?: readonly string[];
+  readonly requireReadOnlyAnnotation?: boolean;
+  readonly toolAllow?: Readonly<Record<string, readonly string[]>>;
+  readonly toolDeny?: Readonly<Record<string, readonly string[]>>;
 }
 
 export interface NormalizedCodeModeOptions {
@@ -48,6 +51,9 @@ export interface NormalizedCodeModeOptions {
   readonly maxToolCalls: number;
   readonly mcpAllow: readonly string[];
   readonly mcpDeny: readonly string[];
+  readonly requireReadOnlyAnnotation: boolean;
+  readonly toolAllow: Readonly<Record<string, readonly string[]>>;
+  readonly toolDeny: Readonly<Record<string, readonly string[]>>;
 }
 
 export type CodeModeProxiedMcpTarget =
@@ -72,6 +78,14 @@ const DEFAULT_MAX_OUTPUT_BYTES = 512 * 1024;
 const DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_TOOL_CALLS = 64;
 
+const nodeBinaryCache = new Map<string, string>();
+
+function cacheNodeBinary(key: string, value: string): string {
+  if (nodeBinaryCache.size >= 8) nodeBinaryCache.clear();
+  nodeBinaryCache.set(key, value);
+  return value;
+}
+
 export function resolveNodeBinary(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
@@ -86,6 +100,13 @@ export function resolveNodeBinary(
     return resolved;
   }
 
+  const rawPath = env.PATH ?? env.Path ?? "";
+  const home = env.HOME || env.USERPROFILE || os.homedir();
+  const pf = env.ProgramFiles || env.PROGRAMFILES || "";
+  const cacheKey = `${platform}\0${rawPath}\0${pf}\0${env.LOCALAPPDATA ?? ""}\0${home}`;
+  const cached = nodeBinaryCache.get(cacheKey);
+  if (cached) return cached;
+
   const candidateGroups = isWin
     ? [
         ["node.exe", "node"],
@@ -94,10 +115,9 @@ export function resolveNodeBinary(
     : [["node"], ["bun"]];
   for (const candidates of candidateGroups) {
     const match = findExecutableInPath(candidates, env, isWin);
-    if (match) return match;
+    if (match) return cacheNodeBinary(cacheKey, match);
   }
 
-  const home = env.HOME || env.USERPROFILE || os.homedir();
   const fallbacks = isWin
     ? [
         ...(env.ProgramFiles || env.PROGRAMFILES
@@ -132,7 +152,7 @@ export function resolveNodeBinary(
       ];
 
   for (const candidate of fallbacks) {
-    if (isExecutableFile(candidate, isWin)) return candidate;
+    if (isExecutableFile(candidate, isWin)) return cacheNodeBinary(cacheKey, candidate);
   }
 
   const execName = path.basename(process.execPath).toLowerCase();
@@ -140,7 +160,7 @@ export function resolveNodeBinary(
     (execName === "node" || execName === "node.exe" || execName === "bun" || execName === "bun.exe") &&
     isExecutableFile(process.execPath, isWin)
   ) {
-    return process.execPath;
+    return cacheNodeBinary(cacheKey, process.execPath);
   }
 
   throw new Error(
@@ -163,6 +183,20 @@ function filterNonEmptyStrings(values: unknown): string[] {
     if (!trimmed || seen.has(trimmed)) continue;
     seen.add(trimmed);
     out.push(trimmed);
+  }
+  return out;
+}
+
+function normalizeServerToolMap(raw: unknown): Record<string, readonly string[]> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, readonly string[]> = {};
+  for (const [serverName, tools] of Object.entries(raw)) {
+    const trimmedServer = serverName.trim();
+    if (!trimmedServer) continue;
+    const filtered = filterNonEmptyStrings(tools);
+    if (filtered.length > 0) {
+      out[trimmedServer] = filtered;
+    }
   }
   return out;
 }
@@ -193,6 +227,9 @@ export function normalizeCodeModeOptions(options?: CodeModeOptions): NormalizedC
     maxToolCalls: boundedInteger(options?.maxToolCalls, DEFAULT_MAX_TOOL_CALLS, 1, 256),
     mcpAllow,
     mcpDeny,
+    requireReadOnlyAnnotation: options?.requireReadOnlyAnnotation === true,
+    toolAllow: normalizeServerToolMap(options?.toolAllow),
+    toolDeny: normalizeServerToolMap(options?.toolDeny),
   };
 }
 

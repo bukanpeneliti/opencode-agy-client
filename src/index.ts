@@ -1,9 +1,7 @@
 import type { AcpDiscoveredModel } from "./acp-client.js";
 import type { McpForwardOptions } from "./code-mode-config.js";
 import {
-  DELEGATE_DEFAULT_MODEL,
   DelegationBroker,
-  normalizeDelegateOptions,
   type DelegateModel,
 } from "./delegate-broker.js";
 import { fetchAgyQuota, scrubSecrets } from "./binary.js";
@@ -19,15 +17,8 @@ import { AgySessionBridge } from "./session-bridge.js";
 /**
  * Validates and resolves the optional non-Antigravity model used for session title generation.
  */
-export function resolveTitleModel(
-  rawTitleModel: unknown,
-  fallbackModel?: DelegateModel,
-): DelegateModel | undefined {
-  if (rawTitleModel === false) return undefined;
-  if (rawTitleModel === undefined) {
-    if (!fallbackModel || fallbackModel.providerID === ACP_PROVIDER_ID) return undefined;
-    return fallbackModel;
-  }
+export function resolveTitleModel(rawTitleModel: unknown): DelegateModel | undefined {
+  if (rawTitleModel === false || rawTitleModel === undefined) return undefined;
   if (!rawTitleModel || typeof rawTitleModel !== "object" || Array.isArray(rawTitleModel)) {
     throw new TypeError("titleModel must be false or an object with providerID and id");
   }
@@ -129,13 +120,9 @@ export default {
     } catch (error) {
       delegateWarning = error instanceof Error ? error.message : String(error);
     }
-    const fallbackTitleModel =
-      delegateBroker && rawDelegate && typeof rawDelegate === "object"
-        ? normalizeDelegateOptions(rawDelegate).model
-        : DELEGATE_DEFAULT_MODEL;
     let titleModel: DelegateModel | undefined;
     try {
-      titleModel = resolveTitleModel(rawOpts.titleModel, fallbackTitleModel);
+      titleModel = resolveTitleModel(rawOpts.titleModel);
     } catch {
       titleModel = undefined;
     }
@@ -358,11 +345,12 @@ export default {
         editor.add({
           name: "agy-reset",
           description:
-            "Reset the current session's Antigravity ACP process, stored ACP session ID, and refresh the model catalog.",
+            "Reset the current session's Antigravity ACP process, stored ACP session ID, Code Mode cache, and refresh the model catalog.",
           execute: async (input: any) => {
             if (input?.sessionID) {
               await bridge.resetSession(input.sessionID, { reason: "Reset by /agy-reset" });
             }
+            await bridge.clearCodeModeCache();
             await bridge.refreshModelsInBackground(true);
             await emitCommandOutput(
               input?.sessionID,
@@ -436,7 +424,7 @@ export default {
                   if (evt?.data?.model?.providerID !== ACP_PROVIDER_ID) {
                     await bridge.disposeSessionProcess(sid);
                   } else {
-                    void bridge.warmSession(sid).catch(() => {});
+                    void bridge.warmSession(sid, evt?.data?.model).catch(() => {});
                   }
                 } else if (evt.type === "session.renamed") {
                   bridge.handleSessionRenamed(sid, evt?.data?.title);

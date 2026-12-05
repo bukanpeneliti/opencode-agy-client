@@ -2,6 +2,7 @@ import { execFile, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { scrubSecrets as scrubSecretsImpl } from "./security.mjs";
 
 export class AgyNotFoundError extends Error {
   constructor(binary: string) {
@@ -49,6 +50,8 @@ export function findExecutableInPath(
   return undefined;
 }
 
+const agyBinaryCache = new Map<string, string>();
+
 /**
  * Resolves the Antigravity CLI binary path from AGY_BIN, PATH, or standard install locations.
  */
@@ -59,12 +62,21 @@ export function resolveAgyBinary(
   const override = env.AGY_BIN?.trim();
   if (override) return override;
 
+  const rawPath = env.PATH ?? env.Path ?? "";
+  const home = env.HOME || env.USERPROFILE || os.homedir();
+  const cacheKey = `${platform}\0${rawPath}\0${env.LOCALAPPDATA ?? ""}\0${home}`;
+  const cached = agyBinaryCache.get(cacheKey);
+  if (cached) return cached;
+
   const isWin = platform === "win32";
   const candidates = isWin ? ["agy.exe", "agy"] : ["agy"];
   const inPath = findExecutableInPath(candidates, env, isWin);
-  if (inPath) return inPath;
+  if (inPath) {
+    if (agyBinaryCache.size >= 8) agyBinaryCache.clear();
+    agyBinaryCache.set(cacheKey, inPath);
+    return inPath;
+  }
 
-  const home = env.HOME || env.USERPROFILE || os.homedir();
   const fallbackPaths = isWin
     ? [
         ...(env.LOCALAPPDATA
@@ -83,7 +95,11 @@ export function resolveAgyBinary(
       ];
 
   for (const candidate of fallbackPaths) {
-    if (isExecutableFile(candidate, isWin)) return candidate;
+    if (isExecutableFile(candidate, isWin)) {
+      if (agyBinaryCache.size >= 8) agyBinaryCache.clear();
+      agyBinaryCache.set(cacheKey, candidate);
+      return candidate;
+    }
   }
 
   return "agy";
@@ -95,7 +111,7 @@ export type AcpAuthMethodId =
   | "gemini-api-key"
   | "agent-platform";
 
-const KNOWN_AUTH_METHODS: ReadonlySet<string> = new Set([
+export const KNOWN_AUTH_METHODS: ReadonlySet<string> = new Set([
   "oauth-personal",
   "oauth-business",
   "gemini-api-key",
@@ -128,36 +144,7 @@ function readEnvCaseInsensitive(
  * @returns The redacted text.
  */
 export function scrubSecrets(text: string, secrets?: Iterable<string>): string {
-  if (!text) return text;
-  let scrubbed = text;
-  if (secrets) {
-    const values = [...secrets]
-      .filter((value): value is string => typeof value === "string" && value.length > 0)
-      .sort((a, b) => b.length - a.length);
-    for (const value of values) {
-      scrubbed = scrubbed.split(value).join("[REDACTED]");
-    }
-  }
-  return scrubbed
-    .replace(
-      /(?:\b[A-Za-z0-9_]*key["']?\s*[:=]\s*)?["']?\s*-----BEGIN[A-Z ]*-----[\s\S]*?-----END [A-Z ]+-----["']?/gi,
-      "[REDACTED]",
-    )
-    .replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]")
-    .replace(/\b(authorization|x-api-key)\s*:\s*([^\r\n]+)/gi, (_m, h: string) => `${h}: [REDACTED]`)
-    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]")
-    .replace(/\bya29\.[A-Za-z0-9._-]{10,}\b/g, "[REDACTED]")
-    .replace(/\b1\/\/[A-Za-z0-9._-]{10,}\b/g, "[REDACTED]")
-    .replace(/\bsk-[A-Za-z0-9_-]{10,}/g, "[REDACTED]")
-    .replace(/\bAIza[0-9A-Za-z_-]{6,}/g, "[REDACTED]")
-    .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,}/g, "[REDACTED]")
-    .replace(/\bgithub_pat_[A-Za-z0-9_]{22,}/g, "[REDACTED]")
-    .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED]")
-    .replace(/\bxox[baprs]-[A-Za-z0-9-]{4,}/g, "[REDACTED]")
-    .replace(
-      /\b(password|passwd|pwd|token|secret|api_key|apikey|access_key|private_key|client_secret|[A-Z0-9_]+_(?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]\s*["']?[^\s"']+["']?/gi,
-      (_match, name: string) => `${name}=[REDACTED]`,
-    );
+  return scrubSecretsImpl(text, secrets);
 }
 
 /**

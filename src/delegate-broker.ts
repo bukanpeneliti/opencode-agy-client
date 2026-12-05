@@ -1,15 +1,24 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
-import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { scrubSecrets } from "./binary.js";
-import { resolveNodeBinary, type AcpMcpServer } from "./code-mode-config.js";
+import type { AcpHttpMcpServer } from "./code-mode-config.js";
+import {
+  LoopbackMcpHttpServer,
+  RpcError,
+  dispatchBaseMcpMethod,
+  sha256,
+  wrapMcpResult,
+  type McpSessionCapability,
+} from "./mcp-http.js";
 import { ACP_PROVIDER_ID } from "./prompt-guard.js";
+import { isPathInsideRoot, isSensitiveResource } from "./security.mjs";
 
 export const DELEGATE_SERVER_NAME = "opencode-delegate";
 export const DELEGATE_TOOL_NAME = "run";
+export const DELEGATE_STATUS_TOOL_NAME = "status";
+export const DELEGATE_CANCEL_TOOL_NAME = "cancel";
 export const DELEGATE_PERMISSION_ACTION = "opencode_agy_client.delegate";
 export const DELEGATE_DEFAULT_MODEL: DelegateModel = Object.freeze({
   providerID: "opencode-go",
@@ -38,16 +47,14 @@ export interface NormalizedDelegateOptions extends DelegateOptions {
   readonly allowGeneralAgent: boolean;
 }
 
-export interface DelegateCapability {
+export interface DelegateCapability extends McpSessionCapability {
   readonly parentSessionID: string;
   readonly cwd: string;
-  readonly token: string;
   readonly issuedAt: number;
   readonly lastUsedAt: number;
 }
 
 interface Capability extends DelegateCapability {
-  tokenHash: Buffer;
   lastUsedAt: number;
 }
 
@@ -209,7 +216,7 @@ class DelegationFailure extends Error {
   }
 }
 
-const SERVER_PATH = fileURLToPath(new URL("./delegate-mcp.mjs", import.meta.url));
+const SERVER_VERSION = "0.2.0";
 const MAX_REQUEST_BYTES = 32 * 1024;
 const MAX_PROMPT_BYTES = 16_384;
 const MAX_ERROR_CHARS = 2_000;
@@ -219,7 +226,7 @@ const SETTLED_NOTICE_TTL_MS = 5 * 60_000;
 const MAX_SETTLED_NOTICES = 100;
 const COMPLETED_RUN_TTL_MS = 10 * 60_000;
 const MAX_COMPLETED_RUNS = 100;
-const MAX_AGENT_META_BYTES = 6_000;
+const CATALOG_CACHE_TTL_MS = 30_000;
 const AGENT_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
 const SESSION_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 
@@ -284,38 +291,6 @@ const SENSITIVE_GLOBS = [
   "*.pfx",
 ];
 const ENV_TEMPLATE_GLOBS = ["*.env.example", "*.env.sample", "*.env.template"];
-const SENSITIVE_SEGMENTS = new Set([
-  ".ssh",
-  ".aws",
-  ".azure",
-  ".gnupg",
-  ".kube",
-  ".docker",
-  ".secrets",
-  "credentials",
-  "credential",
-  "secrets",
-  "gcloud",
-]);
-const SENSITIVE_BASENAMES = new Set([
-  ".env",
-  ".git-credentials",
-  ".netrc",
-  ".npmrc",
-  ".pypirc",
-  ".vault-token",
-  ".envrc",
-  "credentials",
-  "credentials.json",
-  "id_dsa",
-  "id_ecdsa",
-  "id_ed25519",
-  "id_rsa",
-  "known_hosts",
-  "ntuser.dat",
-  "secrets.json",
-]);
-const SENSITIVE_EXTENSIONS = new Set([".key", ".pem", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ovpn", ".mobileconfig"]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -334,11 +309,6 @@ function canonicalPath(input: string): string {
   } catch {
     return resolved;
   }
-}
-
-function isPathInside(root: string, candidate: string): boolean {
-  const rel = path.relative(root, candidate);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
 function delay(ms: number): Promise<void> {
@@ -390,41 +360,6 @@ function formatModel(model: DelegateModel): string {
   return `${model.providerID}/${model.id}${model.variant ? `#${model.variant}` : ""}`;
 }
 
-function isSensitiveResource(resource: string): boolean {
-  let value = resource.trim();
-  if (!value) return false;
-  if (/^https?:\/\//i.test(value)) {
-    try {
-      const url = new URL(value);
-      if (url.username || url.password || /[?&](?:token|secret|key|password|signature)=/i.test(url.search)) return true;
-      value = url.pathname;
-    } catch {
-      return false;
-    }
-  } else if (/^file:\/\//i.test(value)) {
-    try {
-      value = decodeURIComponent(new URL(value).pathname);
-    } catch {
-      return true;
-    }
-  }
-  const norm = value.replaceAll("\\", "/").toLowerCase();
-  if (/(^|\/)\.git(\/|$)/.test(norm) || norm.includes("/appdata/local/microsoft/credentials") || norm.includes("/appdata/roaming/microsoft/credentials")) {
-    return true;
-  }
-  if (norm === "/etc/shadow" || norm === "/etc/passwd") return true;
-  const segments = norm.split("/").filter(Boolean);
-  for (const seg of segments) {
-    if (SENSITIVE_SEGMENTS.has(seg)) return true;
-    if ((seg === ".env" || seg.startsWith(".env.")) && !ENV_TEMPLATE_GLOBS.some((g) => seg === g.slice(1))) return true;
-    if (seg.startsWith("id_rsa") || seg.startsWith("id_ed25519") || seg.startsWith("id_ecdsa")) return true;
-  }
-  const base = segments.at(-1) ?? "";
-  if (SENSITIVE_BASENAMES.has(base)) return true;
-  if ((base.startsWith("service-account") || base.startsWith("token")) && base.endsWith(".json")) return true;
-  return [...SENSITIVE_EXTENSIONS].some((ext) => base.endsWith(ext));
-}
-
 function resolveResourcePath(cwd: string, resource: string): string | undefined {
   let value = resource.trim();
   if (!value || /^(?:https?|data|media):/i.test(value)) return undefined;
@@ -449,13 +384,127 @@ function childPermissions(): PermissionRule[] {
   ];
 }
 
-function httpStatusForCode(code: string): number {
-  if (code === "UNAUTHORIZED") return 401;
-  if (code === "AGENT_NOT_ALLOWED" || code === "APPROVAL_DENIED" || code === "DEPTH_LIMIT" || code === "PROVIDER_MISMATCH" || code === "WORKSPACE_MISMATCH") return 403;
-  if (code === "TIMEOUT") return 408;
-  if (code === "BUSY") return 429;
-  if (code === "INVALID_INPUT") return 400;
-  return 500;
+function buildDelegateInstructions(subagents: readonly SubagentTarget[]): string {
+  const sorted = [...subagents].sort((a, b) => a.id.localeCompare(b.id));
+  const agentIds = sorted.map((a) => a.id);
+  const summary = sorted
+    .map((a) => `- ${a.id}${a.readOnly ? " [read-only]" : ""}${a.description ? `: ${a.description}` : ""}`)
+    .join("\n");
+  return (
+    "Delegate scoped tasks to OpenCode subagents. When the user addresses an OpenCode subagent " +
+    "with @<agent-name> (for example, @explore or @deepseek-flash), invoke run with " +
+    "agent set to that name (without @) and a self-contained prompt. Multiple independent calls can " +
+    "run concurrently up to the broker concurrency limit. Pass background: true to launch a " +
+    "subagent asynchronously, sessionID to continue a previous subagent session, and use " +
+    "status / cancel to check or cancel active subagents.\n\n" +
+    `Available subagents (${agentIds.join(", ")}):\n${summary}`
+  );
+}
+
+function buildDelegateTools(subagents: readonly SubagentTarget[]) {
+  const agents = [...subagents].map((a) => a.id).sort((a, b) => a.localeCompare(b));
+  return [
+    {
+      name: DELEGATE_TOOL_NAME,
+      title: "Delegate Run",
+      description:
+        "Delegate a scoped task to an OpenCode subagent, continue an existing subagent session via sessionID, " +
+        'or launch a background subagent with background: true. Map @<agent-name> mentions in user prompts ' +
+        'to the "agent" parameter (without @). The prompt must be self-contained.',
+      inputSchema: {
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        type: "object",
+        properties: {
+          description: {
+            type: "string",
+            minLength: 1,
+            maxLength: 200,
+            description: "Short label for the delegated task, at most 200 characters.",
+          },
+          prompt: {
+            type: "string",
+            minLength: 1,
+            maxLength: MAX_PROMPT_BYTES,
+            description: "Self-contained task or follow-up prompt for the subagent. Maximum 16384 UTF-8 bytes.",
+          },
+          agent: {
+            type: "string",
+            ...(agents.length > 0 ? { enum: agents } : {}),
+            description:
+              `OpenCode subagent to run (available: ${agents.join(", ")}). ` +
+              'Strip any leading "@" from @<agent-name> mentions. When omitted on a new session, the broker default runs; when continuing via sessionID, it defaults to that session\'s agent.',
+          },
+          sessionID: {
+            type: "string",
+            minLength: 1,
+            maxLength: 128,
+            description: "Optional child session ID returned by an earlier run call to continue that subagent conversation.",
+          },
+          background: {
+            type: "boolean",
+            description:
+              "When true, starts the subagent in the background and returns immediately with its sessionID; completion wakes this session.",
+          },
+        },
+        required: ["description", "prompt"],
+        additionalProperties: false,
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    {
+      name: DELEGATE_STATUS_TOOL_NAME,
+      title: "Delegate Status",
+      description: "Check active and recently completed OpenCode subagent delegations for this session.",
+      inputSchema: {
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        type: "object",
+        properties: {
+          sessionID: {
+            type: "string",
+            minLength: 1,
+            maxLength: 128,
+            description: "Optional child session ID to filter status.",
+          },
+        },
+        additionalProperties: false,
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    {
+      name: DELEGATE_CANCEL_TOOL_NAME,
+      title: "Delegate Cancel",
+      description: "Cancel one running OpenCode subagent by child sessionID, or all active delegations when omitted.",
+      inputSchema: {
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        type: "object",
+        properties: {
+          sessionID: {
+            type: "string",
+            minLength: 1,
+            maxLength: 128,
+            description: "Optional child session ID to cancel; omit to cancel all active delegations.",
+          },
+        },
+        additionalProperties: false,
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+  ];
 }
 
 /**
@@ -505,20 +554,22 @@ export function normalizeDelegateOptions(raw: unknown): NormalizedDelegateOption
 }
 
 /**
- * Local loopback HTTP broker for delegated OpenCode child sessions.
+ * Local loopback HTTP MCP server and security broker for delegated OpenCode child sessions.
  */
 export class DelegationBroker {
   private readonly workspaceRoot: string;
   private readonly options: NormalizedDelegateOptions;
-  private readonly capabilities = new Map<string, Capability>();
+  private readonly mcpServer: LoopbackMcpHttpServer<Capability>;
   private readonly delegations = new Map<string, Delegation>();
   private readonly parentDelegations = new Map<string, Set<string>>();
   private readonly childRuns = new Map<string, Delegation>();
   private readonly settledChildren = new Map<string, number>();
   private readonly completedRuns = new Map<string, CompletedRunRecord>();
+  private readonly activeRpcCalls = new Map<string | number, () => void>();
+  private readonly cancelledRequests = new Set<string | number>();
+  private readonly subagentCache = new Map<string, { expiresAt: number; data: ReadonlyMap<string, SubagentTarget> }>();
+  private readonly modelCatalogCache = new Map<string, { expiresAt: number; data: ReadonlyArray<any> }>();
   private readonly registrations: { dispose(): Promise<void> | void }[] = [];
-  private server?: http.Server;
-  private endpoint?: string;
   private startPromise?: Promise<void>;
   private started = false;
   private disposed = false;
@@ -533,10 +584,17 @@ export class DelegationBroker {
     }
     this.workspaceRoot = canonicalPath(workspaceRoot);
     this.options = normalizeDelegateOptions(options ?? {});
+    this.mcpServer = new LoopbackMcpHttpServer<Capability>({
+      label: "DelegationBroker",
+      maxBodyBytes: MAX_REQUEST_BYTES,
+      formatError: (error) => sanitizeText(errorText(error)),
+      onRpc: (cap, message, signal) => this.handleMcpRpc(cap, message, signal),
+      onNotification: (_cap, message) => this.handleMcpNotification(message),
+    });
   }
 
   get endpointPath(): string | undefined {
-    return this.endpoint;
+    return this.mcpServer.isRunning ? `http://127.0.0.1:${this.mcpServer.port}/mcp` : undefined;
   }
 
   get isStarted(): boolean {
@@ -558,12 +616,12 @@ export class DelegationBroker {
       }
       try {
         await this.installHooks();
-        await this.startHttpServer();
+        await this.mcpServer.ensureStarted();
         if (this.disposed) throw new Error("Delegation broker was disposed during startup");
         this.started = true;
       } catch (error) {
         await this.disposeHooks();
-        await this.closeServer();
+        await this.mcpServer.dispose().catch(() => {});
         throw error;
       }
     })();
@@ -584,7 +642,7 @@ export class DelegationBroker {
       throw new DelegationFailure("INVALID_WORKSPACE", "A workspace directory is required");
     }
     const normalizedCwd = canonicalPath(cwd);
-    if (!isPathInside(this.workspaceRoot, normalizedCwd)) {
+    if (!isPathInsideRoot(this.workspaceRoot, normalizedCwd)) {
       throw new DelegationFailure("INVALID_WORKSPACE", "Delegation directory is outside the plugin workspace");
     }
     let parent: SessionInfo;
@@ -595,7 +653,7 @@ export class DelegationBroker {
       throw error;
     }
     const boundCwd = canonicalPath(parent.location!.directory);
-    const existing = this.capabilities.get(parentSessionID);
+    const existing = this.mcpServer.getCapability(parentSessionID);
     const sameCwd =
       existing &&
       (process.platform === "win32"
@@ -604,9 +662,11 @@ export class DelegationBroker {
     if (existing && sameCwd) {
       existing.lastUsedAt = Date.now();
       return {
+        sessionID: existing.sessionID,
         parentSessionID: existing.parentSessionID,
         cwd: existing.cwd,
         token: existing.token,
+        tokenHash: existing.tokenHash,
         issuedAt: existing.issuedAt,
         lastUsedAt: existing.lastUsedAt,
       };
@@ -615,42 +675,36 @@ export class DelegationBroker {
 
     const token = crypto.randomBytes(32).toString("base64url");
     const cap: Capability = {
+      sessionID: parentSessionID,
       parentSessionID,
       cwd: boundCwd,
       token,
-      tokenHash: crypto.createHash("sha256").update(token, "utf8").digest(),
+      tokenHash: sha256(token),
       issuedAt: Date.now(),
       lastUsedAt: Date.now(),
     };
-    this.capabilities.set(parentSessionID, cap);
-    return { parentSessionID: cap.parentSessionID, cwd: cap.cwd, token: cap.token, issuedAt: cap.issuedAt, lastUsedAt: cap.lastUsedAt };
+    this.mcpServer.setCapability(parentSessionID, cap);
+    return {
+      sessionID: cap.sessionID,
+      parentSessionID: cap.parentSessionID,
+      cwd: cap.cwd,
+      token: cap.token,
+      tokenHash: cap.tokenHash,
+      issuedAt: cap.issuedAt,
+      lastUsedAt: cap.lastUsedAt,
+    };
   }
 
-  async buildMcpServer(parentSessionID: string, cwd: string): Promise<AcpMcpServer | undefined> {
+  async buildMcpServer(parentSessionID: string, cwd: string): Promise<AcpHttpMcpServer | undefined> {
     if (!this.options.enabled) return undefined;
     await this.start();
     const capability = await this.issueCapability(parentSessionID, cwd);
-    try {
-      if (!this.endpoint) throw new Error("Delegation broker endpoint is not available");
-      if (!fs.existsSync(SERVER_PATH)) throw new Error(`opencode-agy-client delegate MCP server is missing: ${SERVER_PATH}`);
-      const subagents = await this.discoverSubagents(capability.cwd);
-      const margin = Math.min(5_000, Math.floor(this.options.timeoutMs / 10));
-      return {
-        name: DELEGATE_SERVER_NAME,
-        command: resolveNodeBinary(),
-        args: [SERVER_PATH, "--stdio"],
-        env: [
-          { name: "OPENCODE_AGY_CLIENT_DELEGATE_ENDPOINT", value: this.endpoint },
-          { name: "OPENCODE_AGY_CLIENT_DELEGATE_TOKEN", value: capability.token },
-          { name: "OPENCODE_AGY_CLIENT_DELEGATE_TIMEOUT_MS", value: String(Math.max(1_000, this.options.timeoutMs - margin)) },
-          { name: "OPENCODE_AGY_CLIENT_DELEGATE_AGENTS", value: [...subagents.keys()].sort().join(",") },
-          { name: "OPENCODE_AGY_CLIENT_DELEGATE_AGENT_META", value: this.encodeAgentMeta(subagents) },
-        ],
-      };
-    } catch (error) {
-      await this.revokeSession(parentSessionID).catch(() => {});
-      throw error;
-    }
+    return {
+      type: "http",
+      name: DELEGATE_SERVER_NAME,
+      url: this.mcpServer.urlForSession(parentSessionID),
+      headers: [{ name: "Authorization", value: `Bearer ${capability.token}` }],
+    };
   }
 
   consumeSettledChildNotice(childSessionID: string): boolean {
@@ -695,27 +749,11 @@ export class DelegationBroker {
     }
   }
 
-  private encodeAgentMeta(subagents: ReadonlyMap<string, SubagentTarget>): string {
-    const entries: Array<{ id: string; readOnly: boolean; description?: string }> = [...subagents.values()]
-      .sort((a, b) => a.id.localeCompare(b.id))
-      .map((t) => ({
-        id: t.id,
-        readOnly: t.readOnly,
-        ...(t.description ? { description: t.description } : {}),
-      }));
-    const full = JSON.stringify(entries);
-    if (Buffer.byteLength(full, "utf8") <= MAX_AGENT_META_BYTES) return full;
-    for (let i = entries.length - 1; i >= 0; i -= 1) {
-      if (entries[i].description !== undefined) {
-        delete entries[i].description;
-        const next = JSON.stringify(entries);
-        if (Buffer.byteLength(next, "utf8") <= MAX_AGENT_META_BYTES) return next;
-      }
-    }
-    return JSON.stringify(entries);
-  }
+  private async discoverSubagents(cwd: string): Promise<ReadonlyMap<string, SubagentTarget>> {
+    const key = canonicalPath(cwd);
+    const cached = this.subagentCache.get(key);
+    if (cached && cached.expiresAt > Date.now()) return cached.data;
 
-  private async discoverSubagents(cwd: string): Promise<Map<string, SubagentTarget>> {
     const map = new Map<string, SubagentTarget>();
     if (typeof this.ctx.agent?.list === "function") {
       try {
@@ -747,6 +785,7 @@ export class DelegationBroker {
           const description = sanitizeText(rawDesc.replace(/\s+/g, " "), [], 160);
           map.set(id, { id, model, readOnly: id === "explore" || deniesEdit, description });
         }
+        this.subagentCache.set(key, { expiresAt: Date.now() + CATALOG_CACHE_TTL_MS, data: map });
         return map;
       } catch {}
     }
@@ -765,6 +804,7 @@ export class DelegationBroker {
         description: "General-purpose coding and editing subagent.",
       });
     }
+    this.subagentCache.set(key, { expiresAt: Date.now() + CATALOG_CACHE_TTL_MS, data: map });
     return map;
   }
 
@@ -780,7 +820,7 @@ export class DelegationBroker {
   }
 
   async revokeSession(parentSessionID: string): Promise<void> {
-    this.capabilities.delete(parentSessionID);
+    this.mcpServer.deleteCapability(parentSessionID);
     const runs = this.activeParentRuns(parentSessionID);
     if (runs.length > 0) {
       await Promise.allSettled(
@@ -834,7 +874,7 @@ export class DelegationBroker {
       return;
     }
 
-    if (!this.capabilities.has(sessionID)) return;
+    if (!this.mcpServer.hasCapability(sessionID)) return;
     if (type === "session.execution.interrupted" || type === "session.execution.failed") {
       const runs = this.activeParentRuns(sessionID);
       if (runs.length > 0) {
@@ -860,7 +900,7 @@ export class DelegationBroker {
   getStatusSummary(): string {
     const state = this.disposed ? "disposed" : !this.options.enabled ? "disabled" : this.started ? "running" : "stopped";
     return [
-      `opencode-agy-client delegation: ${state} (${DELEGATE_SERVER_NAME}), active slots: ${this.delegations.size}/${this.options.maxConcurrency}`,
+      `opencode-agy-client delegation: ${state} (${DELEGATE_SERVER_NAME}, HTTP MCP), active slots: ${this.delegations.size}/${this.options.maxConcurrency}`,
       `limits: ${this.options.timeoutMs}ms wall clock, ${this.options.maxOutputBytes} output bytes, ${this.options.maxToolCalls} tool calls`,
       `model: ${formatModel(this.options.model)}; default agent: ${this.options.defaultAgent}; general: ${this.options.allowGeneralAgent ? "allowed" : "disabled"}`,
     ].join("\n");
@@ -870,181 +910,239 @@ export class DelegationBroker {
     if (this.disposed) return;
     this.disposed = true;
     this.started = false;
-    this.capabilities.clear();
+    this.mcpServer.clearCapabilities();
     if (this.startPromise) await this.startPromise.catch(() => {});
     await Promise.allSettled(
       [...this.delegations.values()].map((run) => this.cancelRun(run, "DISPOSED", "Delegation broker was disposed")),
     );
-    await this.closeServer();
+    await this.mcpServer.dispose();
     await this.disposeHooks();
     this.delegations.clear();
     this.parentDelegations.clear();
     this.childRuns.clear();
     this.settledChildren.clear();
     this.completedRuns.clear();
+    this.activeRpcCalls.clear();
+    this.cancelledRequests.clear();
+    this.subagentCache.clear();
+    this.modelCatalogCache.clear();
   }
 
-  private async startHttpServer(): Promise<void> {
-    const server = http.createServer((req, res) => void this.handleHttpRequest(req, res));
-    this.server = server;
-    await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(0, "127.0.0.1", () => {
-        server.off("error", reject);
-        resolve();
-      });
-    });
-    const addr = server.address();
-    if (!addr || typeof addr === "string") throw new Error("Failed to bind delegate loopback HTTP server");
-    this.endpoint = `http://127.0.0.1:${addr.port}/delegate`;
+  private handleMcpNotification(message: any): void {
+    if (message?.method === "notifications/cancelled") {
+      const requestId = message.params?.requestId;
+      if (requestId !== undefined) {
+        this.cancelledRequests.add(requestId);
+        setTimeout(() => this.cancelledRequests.delete(requestId), 60_000).unref?.();
+        const cancelFn = this.activeRpcCalls.get(requestId);
+        if (cancelFn) cancelFn();
+      }
+    }
   }
 
-  private async handleHttpRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    const sendJson = (status: number, body: unknown) => {
-      if (res.writableEnded || res.destroyed) return;
-      res.writeHead(status, { "content-type": "application/json" });
-      res.end(JSON.stringify(body));
+  private formatMcpErrorResult(code: string, message: string, secret?: string) {
+    return {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify(
+            {
+              error: {
+                code,
+                message: sanitizeText(message, secret ? [secret] : []) || "Delegation failed",
+              },
+            },
+            null,
+            2,
+          ),
+        },
+      ],
+      isError: true,
     };
-    const sendErr = (code: string, message: string, secret?: string) => {
-      sendJson(httpStatusForCode(code), {
-        ok: false,
-        error: { code, message: sanitizeText(message, secret ? [secret] : []) || "Delegation failed" },
-      });
-    };
+  }
 
-    if (req.url !== "/delegate") return sendJson(404, { ok: false, error: { code: "NOT_FOUND", message: "Not found" } });
-    if (req.method !== "POST") return sendJson(405, { ok: false, error: { code: "METHOD_NOT_ALLOWED", message: "Method not allowed" } });
-
-    const auth = req.headers.authorization;
-    const token = typeof auth === "string" && auth.startsWith("Bearer ") ? auth.slice(7) : "";
-    const capability = this.findCapability(token);
-    if (!capability) return sendErr("UNAUTHORIZED", "Delegate token is not valid");
-    if (!this.options.enabled) return sendErr("DISABLED", "Delegation is disabled", capability.token);
-
-    let rawInput: unknown;
-    try {
-      rawInput = JSON.parse(await this.readBody(req));
-    } catch (error) {
-      return sendErr("INVALID_INPUT", errorText(error), capability.token);
+  private formatMcpSuccessResult(
+    toolName: string,
+    result: { readonly content: string; readonly metadata: Record<string, unknown> },
+  ) {
+    let text = result.content;
+    if (
+      toolName === DELEGATE_TOOL_NAME &&
+      typeof result.metadata?.childSessionID === "string" &&
+      result.metadata.childSessionID
+    ) {
+      const agentLabel =
+        typeof result.metadata.agent === "string" && result.metadata.agent
+          ? result.metadata.agent
+          : "unknown";
+      const statusLabel =
+        typeof result.metadata.status === "string" && result.metadata.status
+          ? result.metadata.status
+          : "completed";
+      text += `\n\n[subagent session: ${result.metadata.childSessionID} | agent: ${agentLabel} | status: ${statusLabel}]`;
     }
+    return { content: [{ type: "text", text }], isError: false };
+  }
 
-    let validated: ValidatedDelegateInput;
-    try {
-      validated = this.validateInput(rawInput);
-    } catch (error) {
-      const code = error instanceof DelegationFailure ? error.code : "INVALID_INPUT";
-      return sendErr(code, errorText(error), capability.token);
-    }
+  private async handleMcpRpc(
+    capability: Capability,
+    message: any,
+    abortSignal: AbortSignal,
+  ): Promise<unknown> {
+    const method = message.method;
+    const params = message.params ?? {};
+    const requestedVersion = params?._meta?.["io.modelcontextprotocol/protocolVersion"];
 
-    if (validated.action === "status") {
-      try {
-        const result = this.getDelegationsStatus(capability, validated.sessionID);
-        capability.lastUsedAt = Date.now();
-        return sendJson(200, { ok: true, result });
-      } catch (error) {
-        const code = error instanceof DelegationFailure ? error.code : "DELEGATE_FAILED";
-        return sendErr(code, errorText(error), capability.token);
-      }
-    }
-
-    if (validated.action === "cancel") {
-      try {
-        const result = await this.cancelDelegationsByRequest(capability, validated.sessionID);
-        capability.lastUsedAt = Date.now();
-        return sendJson(200, { ok: true, result });
-      } catch (error) {
-        const code = error instanceof DelegationFailure ? error.code : "DELEGATE_FAILED";
-        return sendErr(code, errorText(error), capability.token);
-      }
-    }
-
-    const subagents = await this.discoverSubagents(capability.cwd);
-    let target: SubagentTarget;
-    try {
-      target = await this.resolveDelegateTarget(validated, subagents, capability);
-    } catch (error) {
-      const code = error instanceof DelegationFailure ? error.code : "INVALID_INPUT";
-      return sendErr(code, errorText(error), capability.token);
-    }
-
-    let run: Delegation;
-    try {
-      run = this.beginRun(capability, validated.description, target, {
-        background: validated.background,
-        continueSessionID: validated.sessionID,
-      });
-    } catch (error) {
-      return sendErr(error instanceof DelegationFailure ? error.code : "BUSY", errorText(error), capability.token);
-    }
-
-    res.on("close", () => {
-      if (!res.writableEnded && !run.detached && !run.succeeded && !run.childSettled) {
-        void this.cancelRun(run, "SHIM_DISCONNECTED", "Delegate client disconnected").catch(() => {});
-      }
+    const base = await dispatchBaseMcpMethod({
+      serverName: DELEGATE_SERVER_NAME,
+      version: SERVER_VERSION,
+      method,
+      params,
+      ttlMs: 0,
+      cacheScope: "private",
+      getInstructions: async () => buildDelegateInstructions([...(await this.discoverSubagents(capability.cwd)).values()]),
     });
+    if (base !== undefined) return base;
 
-    if (validated.background) {
-      let launched = false;
-      try {
-        const started = await this.startChildPrompt(run, validated.prompt);
-        run.detached = true;
-        launched = true;
-        capability.lastUsedAt = Date.now();
-        const result = {
-          content: `Started background subagent ${run.agent} (sessionID: ${started.childSessionID}, delegationID: ${run.delegationID}) for "${run.description}". Completion will notify this session.`,
-          metadata: {
-            agent: run.agent,
-            providerID: run.model.providerID,
-            modelID: run.model.id,
-            ...(run.model.variant ? { variant: run.model.variant } : {}),
-            childSessionID: started.childSessionID,
-            delegationID: run.delegationID,
-            status: "running",
-            background: true,
-            continued: Boolean(run.continueSessionID),
-          },
-        };
-        void this.completeBackgroundRun(
-          run,
-          started.childSessionID,
-          started.priorAssistantCount,
-          capability,
+    if (method === "tools/list") {
+      const subagents = await this.discoverSubagents(capability.cwd);
+      return wrapMcpResult(DELEGATE_SERVER_NAME, SERVER_VERSION, requestedVersion, {
+        ttlMs: 0,
+        cacheScope: "private",
+        tools: buildDelegateTools([...subagents.values()]),
+      });
+    }
+
+    if (method === "tools/call") {
+      const toolName = params.name;
+      if (
+        toolName !== DELEGATE_TOOL_NAME &&
+        toolName !== DELEGATE_STATUS_TOOL_NAME &&
+        toolName !== DELEGATE_CANCEL_TOOL_NAME
+      ) {
+        throw new RpcError(-32602, `Unknown tool: ${String(toolName)}`);
+      }
+      if (this.cancelledRequests.delete(message.id)) {
+        return wrapMcpResult(
+          DELEGATE_SERVER_NAME,
+          SERVER_VERSION,
+          requestedVersion,
+          this.formatMcpErrorResult("CANCELLED", "Delegation was cancelled"),
         );
-        sendJson(200, { ok: true, result });
+      }
+      if (!this.options.enabled) {
+        return wrapMcpResult(
+          DELEGATE_SERVER_NAME,
+          SERVER_VERSION,
+          requestedVersion,
+          this.formatMcpErrorResult("DISABLED", "Delegation is disabled", capability.token),
+        );
+      }
+
+      try {
+        const rawArgs = isRecord(params.arguments) ? { ...params.arguments, action: toolName } : { action: toolName };
+        const validated = this.validateInput(rawArgs);
+
+        if (validated.action === "status") {
+          const result = this.getDelegationsStatus(capability, validated.sessionID);
+          capability.lastUsedAt = Date.now();
+          return wrapMcpResult(
+            DELEGATE_SERVER_NAME,
+            SERVER_VERSION,
+            requestedVersion,
+            this.formatMcpSuccessResult(toolName, result),
+          );
+        }
+
+        if (validated.action === "cancel") {
+          const result = await this.cancelDelegationsByRequest(capability, validated.sessionID);
+          capability.lastUsedAt = Date.now();
+          return wrapMcpResult(
+            DELEGATE_SERVER_NAME,
+            SERVER_VERSION,
+            requestedVersion,
+            this.formatMcpSuccessResult(toolName, result),
+          );
+        }
+
+        const subagents = await this.discoverSubagents(capability.cwd);
+        const target = await this.resolveDelegateTarget(validated, subagents, capability);
+        const run = this.beginRun(capability, validated.description, target, {
+          background: validated.background,
+          continueSessionID: validated.sessionID,
+        });
+
+        const cancelForeground = (code: string, msg: string) => {
+          if (!run.detached && !run.succeeded && !run.childSettled) {
+            void this.cancelRun(run, code, msg).catch(() => {});
+          }
+        };
+        const onDisconnect = () => cancelForeground("SHIM_DISCONNECTED", "Delegate client disconnected");
+        abortSignal.addEventListener("abort", onDisconnect, { once: true });
+        this.activeRpcCalls.set(message.id, () => cancelForeground("CANCELLED", "Delegation cancelled"));
+
+        if (validated.background) {
+          let launched = false;
+          try {
+            const started = await this.startChildPrompt(run, validated.prompt);
+            run.detached = true;
+            launched = true;
+            capability.lastUsedAt = Date.now();
+            const result = {
+              content: `Started background subagent ${run.agent} (sessionID: ${started.childSessionID}, delegationID: ${run.delegationID}) for "${run.description}". Completion will notify this session.`,
+              metadata: {
+                agent: run.agent,
+                providerID: run.model.providerID,
+                modelID: run.model.id,
+                ...(run.model.variant ? { variant: run.model.variant } : {}),
+                childSessionID: started.childSessionID,
+                delegationID: run.delegationID,
+                status: "running",
+                background: true,
+                continued: Boolean(run.continueSessionID),
+              },
+            };
+            void this.completeBackgroundRun(run, started.childSessionID, started.priorAssistantCount, capability);
+            return wrapMcpResult(
+              DELEGATE_SERVER_NAME,
+              SERVER_VERSION,
+              requestedVersion,
+              this.formatMcpSuccessResult(toolName, result),
+            );
+          } finally {
+            abortSignal.removeEventListener("abort", onDisconnect);
+            this.activeRpcCalls.delete(message.id);
+            if (!launched) this.finishRun(run, false);
+          }
+        }
+
+        try {
+          const result = await this.executeRun(run, validated.prompt, capability.token);
+          run.succeeded = true;
+          capability.lastUsedAt = Date.now();
+          return wrapMcpResult(
+            DELEGATE_SERVER_NAME,
+            SERVER_VERSION,
+            requestedVersion,
+            this.formatMcpSuccessResult(toolName, result),
+          );
+        } finally {
+          abortSignal.removeEventListener("abort", onDisconnect);
+          this.activeRpcCalls.delete(message.id);
+          this.finishRun(run, true);
+        }
       } catch (error) {
         const code = error instanceof DelegationFailure ? error.code : "DELEGATE_FAILED";
-        sendErr(code, errorText(error), capability.token);
-      } finally {
-        if (!launched) {
-          this.finishRun(run, false);
-        }
+        return wrapMcpResult(
+          DELEGATE_SERVER_NAME,
+          SERVER_VERSION,
+          requestedVersion,
+          this.formatMcpErrorResult(code, errorText(error), capability.token),
+        );
       }
-      return;
     }
 
-    try {
-      const result = await this.executeRun(run, validated.prompt, capability.token);
-      run.succeeded = true;
-      capability.lastUsedAt = Date.now();
-      sendJson(200, { ok: true, result });
-    } catch (error) {
-      const code = error instanceof DelegationFailure ? error.code : "DELEGATE_FAILED";
-      sendErr(code, errorText(error), capability.token);
-    } finally {
-      this.finishRun(run, true);
-    }
-  }
-
-  private async readBody(req: http.IncomingMessage): Promise<string> {
-    const chunks: Buffer[] = [];
-    let bytes = 0;
-    for await (const chunk of req) {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      bytes += buf.byteLength;
-      if (bytes > MAX_REQUEST_BYTES) throw new DelegationFailure("INVALID_INPUT", "Request body exceeds limit");
-      chunks.push(buf);
-    }
-    return Buffer.concat(chunks).toString("utf8");
+    throw new RpcError(-32601, `Unsupported method: ${String(method)}`);
   }
 
   private validateInput(raw: unknown): ValidatedDelegateInput {
@@ -1106,18 +1204,6 @@ export class DelegationBroker {
     }
     const background = raw.background === true;
     return { action: "run", description, prompt: raw.prompt, agent, sessionID, background };
-  }
-
-  private findCapability(token: string): Capability | undefined {
-    if (typeof token !== "string" || !token || token.length > 512) return undefined;
-    const candidate = crypto.createHash("sha256").update(token, "utf8").digest();
-    let match: Capability | undefined;
-    for (const cap of this.capabilities.values()) {
-      if (candidate.length === cap.tokenHash.length && crypto.timingSafeEqual(candidate, cap.tokenHash) && !match) {
-        match = cap;
-      }
-    }
-    return match;
   }
 
   private beginRun(
@@ -1533,10 +1619,10 @@ export class DelegationBroker {
       throw new DelegationFailure("PROVIDER_MISMATCH", `Parent session must use the ${ACP_PROVIDER_ID} provider`);
     }
     const dir = info.location?.directory;
-    if (typeof dir !== "string" || !isPathInside(this.workspaceRoot, canonicalPath(dir))) {
+    if (typeof dir !== "string" || !isPathInsideRoot(this.workspaceRoot, canonicalPath(dir))) {
       throw new DelegationFailure("WORKSPACE_MISMATCH", "Parent session is outside this plugin workspace");
     }
-    if (!isPathInside(canonicalPath(dir), canonicalPath(cwd))) {
+    if (!isPathInsideRoot(canonicalPath(dir), canonicalPath(cwd))) {
       throw new DelegationFailure("WORKSPACE_MISMATCH", "Delegation directory is outside the parent session directory");
     }
     return info;
@@ -1555,12 +1641,22 @@ export class DelegationBroker {
     if (model.providerID.toLowerCase() === ACP_PROVIDER_ID) {
       throw new DelegationFailure("MODEL_INVALID", "Delegate model must not use opencode-agy-client");
     }
+    const cacheKey = canonicalPath(cwd);
+    const cached = this.modelCatalogCache.get(cacheKey);
     let models: ReadonlyArray<any>;
-    try {
-      const res = await this.ctx.model.list({ location: { directory: cwd }, types: ["chat"] });
-      models = Array.isArray(res?.data) ? res.data : [];
-    } catch {
-      throw new DelegationFailure("MODEL_UNAVAILABLE", "Could not read the OpenCode model catalog");
+    if (cached && cached.expiresAt > Date.now()) {
+      models = cached.data;
+    } else {
+      try {
+        const res = await this.ctx.model.list({ location: { directory: cwd }, types: ["chat"] });
+        models = Array.isArray(res?.data) ? res.data : [];
+        this.modelCatalogCache.set(cacheKey, {
+          expiresAt: Date.now() + CATALOG_CACHE_TTL_MS,
+          data: models,
+        });
+      } catch {
+        throw new DelegationFailure("MODEL_UNAVAILABLE", "Could not read the OpenCode model catalog");
+      }
     }
     const match = models.find((c) => c.providerID === model.providerID && (c.id === model.id || c.modelID === model.id));
     if (!match || match.enabled === false) {
@@ -1741,7 +1837,7 @@ export class DelegationBroker {
       const paths = checked.length > 0 ? checked : ["."];
       const safe = paths.every((r) => {
         const resolved = resolveResourcePath(run.parentCwd, r);
-        return (!resolved || isPathInside(run.parentCwd, resolved)) && !isSensitiveResource(r);
+        return (!resolved || isPathInsideRoot(run.parentCwd, resolved)) && !isSensitiveResource(r);
       });
       if (!safe) {
         event.effect = "deny";
@@ -1896,23 +1992,6 @@ export class DelegationBroker {
     if (run.childSessionID && this.childRuns.get(run.childSessionID) === run) {
       this.childRuns.delete(run.childSessionID);
     }
-  }
-
-  private async closeServer(): Promise<void> {
-    const server = this.server;
-    this.server = undefined;
-    this.endpoint = undefined;
-    if (!server) return;
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, 2_000);
-      timer.unref?.();
-      try {
-        server.close(() => { clearTimeout(timer); resolve(); });
-      } catch {
-        clearTimeout(timer);
-        resolve();
-      }
-    });
   }
 
   private async disposeHooks(): Promise<void> {

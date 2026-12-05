@@ -1,11 +1,9 @@
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import http from "node:http";
 import path from "node:path";
-import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
-import { scrubSecrets, terminateProcessTree } from "./binary.js";
+import { terminateProcessTree } from "./binary.js";
 import {
   CODE_MODE_SERVER_NAME,
   CODE_MODE_TOOL_NAME,
@@ -17,39 +15,40 @@ import {
   type CodeModeProxiedMcpTarget,
   type NormalizedCodeModeOptions,
 } from "./code-mode-config.js";
+import {
+  LoopbackMcpHttpServer,
+  RpcError,
+  createNdjsonLineParser,
+  dispatchBaseMcpMethod,
+  sha256,
+  wrapMcpResult,
+  type McpSessionCapability,
+} from "./mcp-http.js";
+import { buildSanitizedEnv, scrubSecrets } from "./security.mjs";
 
 const WORKER_PATH = fileURLToPath(new URL("./code-mode-mcp.mjs", import.meta.url));
 const HOST_VERSION = "0.2.0";
-const SUPPORTED_MCP_VERSIONS = ["2026-07-28"];
 const MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_CONCURRENT_EXECUTIONS = 4;
 const MAX_SEARCH_RESULTS = 50;
-
-const SAFE_WORKER_ENV_KEYS = new Set([
-  "COMSPEC",
-  "HOME",
-  "LANG",
-  "LC_ALL",
-  "LC_CTYPE",
-  "PATH",
-  "PATHEXT",
-  "SystemRoot",
-  "TEMP",
-  "TMP",
-  "TMPDIR",
-  "TZ",
-  "USERPROFILE",
-  "WINDIR",
-]);
+const MAX_STANDBY_WORKERS = 2;
+const MCP_IDLE_TIMEOUT_MS = 5 * 60_000;
+const STANDBY_IDLE_TIMEOUT_MS = 2 * 60_000;
+const REAPER_INTERVAL_MS = 60_000;
+const MCP_CATALOG_CACHE_KEY = "opencode-agy-client:code-mode-mcp-catalog:v2";
+const MCP_CATALOG_TTL_MS = 24 * 60 * 60 * 1000;
 
 const MUTATING_MCP_TOOL_PATTERN =
-  /(?:^|_|-)(?:create|delete|remove|update|write|edit|patch|save|run|interact|stop|feedback|set|put|post|send|execute|eval|click|fill|press|navigate|upload|deploy|install|kill|cancel|reset|clear|drop|modify)(?:$|_|-)/i;
+  /(?:^|_|-)(?:create|delete|remove|update|write|edit|patch|save|run|interact|stop|feedback|set|put|post|send|execute|eval|click|fill|press|navigate|upload|deploy|install|kill|cancel|reset|clear|drop|modify|agent|crawl|submit|start|launch|trigger|schedule|import|export|sync|publish|login|auth)(?:$|_|-)/i;
 
-interface SessionCapability {
-  readonly sessionID: string;
+export interface CodeModeStorage {
+  get(key: string): Promise<any>;
+  set(key: string, value: any): Promise<void>;
+  remove(key: string): Promise<void>;
+}
+
+interface SessionCapability extends McpSessionCapability {
   cwd: string;
-  readonly token: string;
-  readonly tokenHash: Buffer;
 }
 
 interface McpToolRecord {
@@ -58,26 +57,26 @@ interface McpToolRecord {
   readonly inputSchema: Record<string, unknown>;
 }
 
+interface CachedMcpCatalogEntry {
+  readonly signature: string;
+  readonly updatedAt: number;
+  readonly tools: readonly McpToolRecord[];
+}
+
 interface ProxiedMcpConnection {
   readonly target: CodeModeProxiedMcpTarget;
   readonly tools: readonly McpToolRecord[];
   readonly allowedNames: ReadonlySet<string>;
+  lastUsedAt: number;
   callTool(toolName: string, args: unknown, timeoutMs: number): Promise<unknown>;
   close(): Promise<void>;
 }
 
-class RpcError extends Error {
-  constructor(
-    readonly code: number,
-    message: string,
-    readonly data?: unknown,
-  ) {
-    super(message);
-  }
-}
-
-function sha256(value: string): Buffer {
-  return crypto.createHash("sha256").update(value, "utf8").digest();
+interface StandbyWorkerEntry {
+  readonly child: ChildProcessWithoutNullStreams;
+  readonly cwd: string;
+  readonly createdAt: number;
+  readonly onStandbyExit: () => void;
 }
 
 function formatError(error: unknown): string {
@@ -85,40 +84,103 @@ function formatError(error: unknown): string {
   return scrubSecrets(message).slice(0, 4_000);
 }
 
+function targetSignature(
+  target: CodeModeProxiedMcpTarget,
+  limits: NormalizedCodeModeOptions,
+): string {
+  const base =
+    target.type === "stdio"
+      ? `stdio:${target.command}\0${target.args.join("\0")}`
+      : `http:${target.url}`;
+  const allowList = limits.toolAllow[target.name]?.join(",") ?? "";
+  const denyList = limits.toolDeny[target.name]?.join(",") ?? "";
+  const raw = `${base}\0ro=${limits.requireReadOnlyAnnotation ? "1" : "0"}\0allow=${allowList}\0deny=${denyList}`;
+  return crypto.createHash("sha256").update(raw, "utf8").digest("hex");
+}
+
+function describeSchemaType(def: any): string {
+  if (!def || typeof def !== "object") return "unknown";
+  if (Array.isArray(def.enum) && def.enum.length > 0) {
+    return `enum(${def.enum.slice(0, 5).map((v: unknown) => JSON.stringify(v)).join("|")}${def.enum.length > 5 ? "|..." : ""})`;
+  }
+  if (Array.isArray(def.type)) return def.type.join(" | ");
+  if (def.type === "array") {
+    return def.items ? `array<${describeSchemaType(def.items)}>` : "array";
+  }
+  if (Array.isArray(def.anyOf)) return def.anyOf.slice(0, 3).map(describeSchemaType).join(" | ");
+  if (Array.isArray(def.oneOf)) return def.oneOf.slice(0, 3).map(describeSchemaType).join(" | ");
+  return typeof def.type === "string" ? def.type : "any";
+}
+
+function summarizeInputSchema(schema: Record<string, unknown>): Record<string, string> {
+  const props = schema?.properties;
+  if (!props || typeof props !== "object" || Array.isArray(props)) return {};
+  const required = new Set(
+    Array.isArray(schema.required) ? schema.required.filter((r): r is string => typeof r === "string") : [],
+  );
+  const out: Record<string, string> = {};
+  for (const [key, def] of Object.entries(props)) {
+    const typeLabel = describeSchemaType(def);
+    out[key] = required.has(key) ? `${typeLabel} (required)` : typeLabel;
+  }
+  return out;
+}
+
+export interface ReadOnlyToolFilterOptions {
+  readonly requireReadOnlyAnnotation?: boolean;
+  readonly allow?: ReadonlySet<string>;
+  readonly deny?: ReadonlySet<string>;
+}
+
 /**
  * Determines whether an upstream MCP tool descriptor is safe for read-only Code Mode exposure.
  */
-export function isReadOnlyMcpTool(tool: {
-  readonly name?: unknown;
-  readonly annotations?: {
-    readonly readOnlyHint?: unknown;
-    readonly destructiveHint?: unknown;
-  };
-}): boolean {
+export function isReadOnlyMcpTool(
+  tool: {
+    readonly name?: unknown;
+    readonly annotations?: {
+      readonly readOnlyHint?: unknown;
+      readonly destructiveHint?: unknown;
+    };
+  },
+  options?: ReadOnlyToolFilterOptions,
+): boolean {
   const name = typeof tool?.name === "string" ? tool.name.trim() : "";
   if (!name) return false;
+  if (options?.deny?.has(name)) return false;
   if (tool.annotations?.destructiveHint === true) return false;
+  if (options?.allow && options.allow.size > 0) {
+    return options.allow.has(name);
+  }
   if (tool.annotations?.readOnlyHint === false) return false;
   if (MUTATING_MCP_TOOL_PATTERN.test(name)) return false;
+  if (options?.requireReadOnlyAnnotation === true) {
+    return tool.annotations?.readOnlyHint === true;
+  }
   return true;
 }
 
+function buildToolFilterOptions(
+  serverName: string,
+  limits: NormalizedCodeModeOptions,
+): ReadOnlyToolFilterOptions {
+  const allowArr = limits.toolAllow[serverName];
+  const denyArr = limits.toolDeny[serverName];
+  return {
+    requireReadOnlyAnnotation: limits.requireReadOnlyAnnotation,
+    ...(allowArr && allowArr.length > 0 ? { allow: new Set(allowArr) } : {}),
+    ...(denyArr && denyArr.length > 0 ? { deny: new Set(denyArr) } : {}),
+  };
+}
+
 function buildWorkerEnv(cwd: string, limits: NormalizedCodeModeOptions): Record<string, string> {
-  const env: Record<string, string> = {
+  return buildSanitizedEnv(process.env, {
     OPENCODE_AGY_CLIENT_WORKSPACE_ROOT: path.resolve(cwd),
     OPENCODE_AGY_CLIENT_CODE_MODE_TIMEOUT_MS: String(limits.timeoutMs),
     OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: String(limits.maxOutputBytes),
     OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: String(limits.maxFileBytes),
     OPENCODE_AGY_CLIENT_CODE_MODE_MAX_TOOL_CALLS: String(limits.maxToolCalls),
-  };
-  const safeLower = new Set([...SAFE_WORKER_ENV_KEYS].map((k) => k.toLowerCase()));
-  for (const [k, v] of Object.entries(process.env)) {
-    if (typeof v !== "string") continue;
-    if (process.platform === "win32" ? safeLower.has(k.toLowerCase()) : SAFE_WORKER_ENV_KEYS.has(k)) {
-      env[k] = v;
-    }
-  }
-  return env;
+  });
 }
 
 function extractMcpCallResultValue(rawResult: any): unknown {
@@ -150,7 +212,10 @@ function extractMcpCallResultValue(rawResult: any): unknown {
   return combined;
 }
 
-function normalizeToolsList(rawTools: unknown): {
+function normalizeToolsList(
+  rawTools: unknown,
+  filterOptions?: ReadOnlyToolFilterOptions,
+): {
   readonly tools: McpToolRecord[];
   readonly allowedNames: Set<string>;
 } {
@@ -158,7 +223,7 @@ function normalizeToolsList(rawTools: unknown): {
   const tools: McpToolRecord[] = [];
   const allowedNames = new Set<string>();
   for (const item of list) {
-    if (!item || typeof item !== "object" || !isReadOnlyMcpTool(item as any)) continue;
+    if (!item || typeof item !== "object" || !isReadOnlyMcpTool(item as any, filterOptions)) continue;
     const name = String((item as any).name).trim();
     if (allowedNames.has(name)) continue;
     allowedNames.add(name);
@@ -176,8 +241,64 @@ function normalizeToolsList(rawTools: unknown): {
   return { tools, allowedNames };
 }
 
+function resolveStdioSpawn(
+  command: string,
+  args: readonly string[],
+): { readonly command: string; readonly args: readonly string[] } {
+  if (process.platform === "win32") {
+    const base = path.basename(command).toLowerCase();
+    if (base === "npx" || base === "npx.cmd") {
+      try {
+        const nodeBin = resolveNodeBinary();
+        const npxCli = path.join(path.dirname(nodeBin), "node_modules", "npm", "bin", "npx-cli.js");
+        if (fs.existsSync(npxCli)) {
+          return { command: nodeBin, args: [npxCli, ...args] };
+        }
+      } catch {}
+    }
+  }
+  return { command, args };
+}
+
+async function readResponseTextBounded(
+  res: Response,
+  maxBytes: number,
+  serverName: string,
+): Promise<string> {
+  const rawLength = res.headers.get("content-length");
+  if (rawLength !== null) {
+    const parsedLength = Number(rawLength);
+    if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`MCP server "${serverName}" response exceeded ${maxBytes}-byte limit`);
+    }
+  }
+  const reader = res.body?.getReader();
+  if (!reader) return "";
+  const decoder = new TextDecoder("utf8");
+  const chunks: string[] = [];
+  let received = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        chunks.push(decoder.decode());
+        break;
+      }
+      received += value.byteLength;
+      if (received > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`MCP server "${serverName}" response exceeded ${maxBytes}-byte limit`);
+      }
+      chunks.push(decoder.decode(value, { stream: true }));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return chunks.join("");
+}
+
 class StdioMcpProxyClient implements ProxiedMcpConnection {
-  private readonly proc: ChildProcessWithoutNullStreams;
   private readonly pending = new Map<
     number,
     {
@@ -187,127 +308,108 @@ class StdioMcpProxyClient implements ProxiedMcpConnection {
     }
   >();
   private nextId = 1;
-  private stdoutBuf = "";
-  private readonly decoder = new StringDecoder("utf8");
   private stderrTail = "";
   private closed = false;
-  readonly allowedNames: ReadonlySet<string>;
-  readonly tools: readonly McpToolRecord[];
+  lastUsedAt = Date.now();
+  tools: readonly McpToolRecord[] = [];
+  allowedNames: ReadonlySet<string> = new Set();
 
   private constructor(
     readonly target: Extract<CodeModeProxiedMcpTarget, { type: "stdio" }>,
-    proc: ChildProcessWithoutNullStreams,
-    tools: McpToolRecord[],
-    allowedNames: Set<string>,
-  ) {
-    this.proc = proc;
-    this.tools = tools;
-    this.allowedNames = allowedNames;
-  }
-
-  static async connect(
-    target: Extract<CodeModeProxiedMcpTarget, { type: "stdio" }>,
-    defaultCwd: string,
+    private readonly proc: ChildProcessWithoutNullStreams,
+    maxTransportBytes: number,
     onExit: () => void,
-  ): Promise<StdioMcpProxyClient> {
-    const proc = spawn(target.command, [...target.args], {
-      cwd: defaultCwd,
-      windowsHide: true,
-      shell: false,
-      stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, ...target.env },
-    });
+  ) {
     proc.stdin.on("error", () => {});
-
-    const pending = new Map<
-      number,
-      {
-        readonly resolve: (val: unknown) => void;
-        readonly reject: (err: Error) => void;
-        readonly timer: ReturnType<typeof setTimeout>;
-      }
-    >();
-    let closed = false;
-    let stderrTail = "";
-    let stdoutBuf = "";
-    const decoder = new StringDecoder("utf8");
-
-    const client = new StdioMcpProxyClient(target, proc, [], new Set());
-    Object.assign(client, { pending, stderrTail, stdoutBuf, decoder });
-
     const rejectAll = (reason: string) => {
-      for (const entry of pending.values()) {
+      for (const entry of this.pending.values()) {
         clearTimeout(entry.timer);
         entry.reject(new Error(reason));
       }
-      pending.clear();
+      this.pending.clear();
     };
-
-    proc.stderr.on("data", (chunk: Buffer) => {
-      stderrTail = `${stderrTail}${chunk.toString("utf8")}`.slice(-4_000);
-    });
-    proc.stdout.on("data", (chunk: Buffer) => {
-      stdoutBuf += decoder.write(chunk);
-      let newline;
-      while ((newline = stdoutBuf.indexOf("\n")) !== -1) {
-        const line = stdoutBuf.slice(0, newline).trim();
-        stdoutBuf = stdoutBuf.slice(newline + 1);
-        if (!line) continue;
+    const parser = createNdjsonLineParser(
+      (line) => {
         let msg: any;
         try {
           msg = JSON.parse(line);
         } catch {
-          continue;
+          return;
         }
-        if (msg?.id === undefined || msg?.id === null) continue;
-        const entry = pending.get(Number(msg.id));
-        if (!entry) continue;
-        pending.delete(Number(msg.id));
+        if (msg?.id === undefined || msg?.id === null) return;
+        const entry = this.pending.get(Number(msg.id));
+        if (!entry) return;
+        this.pending.delete(Number(msg.id));
         clearTimeout(entry.timer);
         if (msg.error) {
           entry.reject(new Error(String(msg.error?.message ?? "MCP error")));
         } else {
           entry.resolve(msg.result);
         }
-      }
+      },
+      {
+        maxBytes: maxTransportBytes,
+        onOverflow: () => {
+          this.closed = true;
+          rejectAll(`MCP server "${target.name}" response exceeded ${maxTransportBytes}-byte limit`);
+          void terminateProcessTree(proc, 0);
+          onExit();
+        },
+      },
+    );
+
+    proc.stderr.on("data", (chunk: Buffer) => {
+      this.stderrTail = `${this.stderrTail}${chunk.toString("utf8")}`.slice(-4_000);
     });
+    proc.stdout.on("data", (chunk: Buffer) => parser.push(chunk));
     proc.on("error", (err) => {
-      closed = true;
+      this.closed = true;
       rejectAll(`${target.name} process error: ${err.message}`);
       onExit();
     });
     proc.on("exit", (code, signal) => {
-      closed = true;
-      rejectAll(
-        `${target.name} exited (code=${code}, signal=${signal})${stderrTail ? `: ${stderrTail.trim().split("\n").at(-1)}` : ""}`,
-      );
+      this.closed = true;
+      const tail = this.stderrTail.trim().split("\n").at(-1);
+      rejectAll(`${target.name} exited (code=${code}, signal=${signal})${tail ? `: ${tail}` : ""}`);
       onExit();
     });
+  }
 
-    const request = (method: string, params: unknown, timeoutMs: number): Promise<unknown> => {
-      if (closed || !proc.stdin.writable) {
-        return Promise.reject(new Error(`MCP server "${target.name}" is closed`));
-      }
-      const id = client.nextId++;
-      return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-          pending.delete(id);
-          reject(new Error(`MCP request ${target.name}.${method} timed out after ${timeoutMs}ms`));
-        }, timeoutMs);
-        timer.unref?.();
-        pending.set(id, { resolve, reject, timer });
-        proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
-      });
-    };
+  private request(method: string, params: unknown, timeoutMs: number): Promise<unknown> {
+    if (this.closed || !this.proc.stdin.writable) {
+      return Promise.reject(new Error(`MCP server "${this.target.name}" is closed`));
+    }
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`MCP request ${this.target.name}.${method} timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      timer.unref?.();
+      this.pending.set(id, { resolve, reject, timer });
+      this.proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    });
+  }
 
-    (client as any).sendRequest = request;
-    (client as any).markClosed = () => {
-      closed = true;
-    };
-
+  static async connect(
+    target: Extract<CodeModeProxiedMcpTarget, { type: "stdio" }>,
+    defaultCwd: string,
+    maxTransportBytes: number,
+    filterOptions: ReadOnlyToolFilterOptions,
+    onExit: (client: StdioMcpProxyClient) => void,
+  ): Promise<StdioMcpProxyClient> {
+    const resolved = resolveStdioSpawn(target.command, target.args);
+    const proc = spawn(resolved.command, [...resolved.args], {
+      cwd: defaultCwd,
+      windowsHide: true,
+      shell: false,
+      stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env, ...target.env },
+    });
+    const client = new StdioMcpProxyClient(target, proc, maxTransportBytes, () => onExit(client));
     try {
       const startupTimeout = target.startupTimeoutMs ?? 30_000;
-      await request(
+      await client.request(
         "initialize",
         {
           protocolVersion: "2025-06-18",
@@ -316,13 +418,14 @@ class StdioMcpProxyClient implements ProxiedMcpConnection {
         },
         startupTimeout,
       );
-      if (proc.stdin.writable && !closed) {
+      if (proc.stdin.writable && !client.closed) {
         proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
       }
-      const listed = (await request("tools/list", {}, startupTimeout)) as { readonly tools?: unknown };
-      const normalized = normalizeToolsList(listed?.tools);
-      (client as any).tools = normalized.tools;
-      (client as any).allowedNames = normalized.allowedNames;
+      const listed = (await client.request("tools/list", {}, startupTimeout)) as { readonly tools?: unknown };
+      const normalized = normalizeToolsList(listed?.tools, filterOptions);
+      client.tools = normalized.tools;
+      client.allowedNames = normalized.allowedNames;
+      client.lastUsedAt = Date.now();
       return client;
     } catch (error) {
       await terminateProcessTree(proc, 0).catch(() => {});
@@ -331,16 +434,14 @@ class StdioMcpProxyClient implements ProxiedMcpConnection {
   }
 
   async callTool(toolName: string, args: unknown, timeoutMs: number): Promise<unknown> {
-    const rawResult = await (this as any).sendRequest(
-      "tools/call",
-      { name: toolName, arguments: args ?? {} },
-      timeoutMs,
-    );
+    this.lastUsedAt = Date.now();
+    const rawResult = await this.request("tools/call", { name: toolName, arguments: args ?? {} }, timeoutMs);
+    this.lastUsedAt = Date.now();
     return extractMcpCallResultValue(rawResult);
   }
 
   async close(): Promise<void> {
-    (this as any).markClosed?.();
+    this.closed = true;
     await terminateProcessTree(this.proc, 250).catch(() => {});
   }
 }
@@ -348,14 +449,48 @@ class StdioMcpProxyClient implements ProxiedMcpConnection {
 class HttpMcpProxyClient implements ProxiedMcpConnection {
   private nextId = 1;
   private mcpSessionId?: string;
+  lastUsedAt = Date.now();
 
   private constructor(
     readonly target: Extract<CodeModeProxiedMcpTarget, { type: "http" }>,
+    private readonly maxTransportBytes: number,
     readonly tools: readonly McpToolRecord[],
     readonly allowedNames: ReadonlySet<string>,
     mcpSessionId?: string,
   ) {
     this.mcpSessionId = mcpSessionId;
+  }
+
+  private async notify(method: string, params: unknown, timeoutMs: number): Promise<void> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref?.();
+    try {
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        ...this.target.headers,
+      };
+      if (this.mcpSessionId) {
+        headers["mcp-session-id"] = this.mcpSessionId;
+      }
+      const res = await fetch(this.target.url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(
+          params === undefined ? { jsonrpc: "2.0", method } : { jsonrpc: "2.0", method, params },
+        ),
+        signal: controller.signal,
+      });
+      const sid = res.headers.get("mcp-session-id");
+      if (sid) this.mcpSessionId = sid;
+      await res.body?.cancel().catch(() => {});
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status} from MCP server "${this.target.name}" on ${method}`);
+      }
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private async rpc(method: string, params: unknown, timeoutMs: number): Promise<unknown> {
@@ -381,10 +516,11 @@ class HttpMcpProxyClient implements ProxiedMcpConnection {
       const sid = res.headers.get("mcp-session-id");
       if (sid) this.mcpSessionId = sid;
       if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
         throw new Error(`HTTP ${res.status} from MCP server "${this.target.name}"`);
       }
       const ctype = res.headers.get("content-type") ?? "";
-      const bodyText = await res.text();
+      const bodyText = await readResponseTextBounded(res, this.maxTransportBytes, this.target.name);
       let payload: any;
       if (/text\/event-stream/i.test(ctype)) {
         for (const chunk of bodyText.split(/\r?\n\r?\n/)) {
@@ -418,8 +554,10 @@ class HttpMcpProxyClient implements ProxiedMcpConnection {
 
   static async connect(
     target: Extract<CodeModeProxiedMcpTarget, { type: "http" }>,
+    maxTransportBytes: number,
+    filterOptions: ReadOnlyToolFilterOptions,
   ): Promise<HttpMcpProxyClient> {
-    const client = new HttpMcpProxyClient(target, [], new Set());
+    const client = new HttpMcpProxyClient(target, maxTransportBytes, [], new Set());
     const startupTimeout = target.startupTimeoutMs ?? 20_000;
     await client.rpc(
       "initialize",
@@ -430,10 +568,12 @@ class HttpMcpProxyClient implements ProxiedMcpConnection {
       },
       startupTimeout,
     );
+    await client.notify("notifications/initialized", undefined, startupTimeout);
     const listed = (await client.rpc("tools/list", {}, startupTimeout)) as { readonly tools?: unknown };
-    const normalized = normalizeToolsList(listed?.tools);
+    const normalized = normalizeToolsList(listed?.tools, filterOptions);
     return new HttpMcpProxyClient(
       target,
+      maxTransportBytes,
       normalized.tools,
       normalized.allowedNames,
       client.mcpSessionId,
@@ -441,11 +581,9 @@ class HttpMcpProxyClient implements ProxiedMcpConnection {
   }
 
   async callTool(toolName: string, args: unknown, timeoutMs: number): Promise<unknown> {
-    const rawResult = await this.rpc(
-      "tools/call",
-      { name: toolName, arguments: args ?? {} },
-      timeoutMs,
-    );
+    this.lastUsedAt = Date.now();
+    const rawResult = await this.rpc("tools/call", { name: toolName, arguments: args ?? {} }, timeoutMs);
+    this.lastUsedAt = Date.now();
     return extractMcpCallResultValue(rawResult);
   }
 
@@ -454,28 +592,40 @@ class HttpMcpProxyClient implements ProxiedMcpConnection {
 
 /**
  * Serves read-only Code Mode over a lazy loopback HTTP MCP endpoint, executes
- * scripts in an isolated on-demand Node worker, and proxies allowlisted read-only
- * OpenCode MCP tools host-side.
+ * scripts in isolated single-use Node workers (with optional idle warm standby),
+ * and caches/proxies allowlisted read-only OpenCode MCP tools host-side.
  */
 export class CodeModeHost {
   private readonly limits: NormalizedCodeModeOptions;
-  private server?: http.Server;
-  private port = 0;
-  private startPromise?: Promise<void>;
-  private disposed = false;
-  private readonly capabilities = new Map<string, SessionCapability>();
+  private readonly server: LoopbackMcpHttpServer<SessionCapability>;
   private readonly activeWorkers = new Map<string, Set<ChildProcess>>();
+  private readonly standbyWorkers = new Map<string, StandbyWorkerEntry>();
   private activeExecutions = 0;
   private readonly executionWaiters: Array<() => void> = [];
   private readonly proxiedClients = new Map<string, ProxiedMcpConnection>();
   private readonly proxiedConnectLocks = new Map<string, Promise<ProxiedMcpConnection>>();
+  private catalogCache: Record<string, CachedMcpCatalogEntry> = {};
+  private catalogLoaded = false;
+  private catalogLoadPromise?: Promise<void>;
+  private reaperTimer?: ReturnType<typeof setInterval>;
 
   constructor(
     private readonly defaultCwd: string,
     rawOptions: CodeModeOptions | undefined,
     private readonly getOpenCodeMcpServers: () => ReadonlyArray<readonly [string, any]>,
+    private readonly storage?: CodeModeStorage,
   ) {
     this.limits = normalizeCodeModeOptions(rawOptions);
+    this.server = new LoopbackMcpHttpServer<SessionCapability>({
+      label: "CodeModeHost",
+      maxBodyBytes: MAX_HTTP_BODY_BYTES,
+      formatError,
+      onRpc: (cap, message, signal) => this.handleRpc(cap, message, signal),
+    });
+    this.reaperTimer = setInterval(() => {
+      void this.reapIdleResources();
+    }, REAPER_INTERVAL_MS);
+    this.reaperTimer.unref?.();
   }
 
   get isEnabled(): boolean {
@@ -487,55 +637,122 @@ export class CodeModeHost {
     return resolveCodeModeMcpTargets(this.getOpenCodeMcpServers(), this.limits).map((t) => t.name);
   }
 
+  getDiagnostics(): {
+    readonly cachedMcps: string[];
+    readonly connectedMcps: string[];
+    readonly standbyWorkers: number;
+    readonly activeExecutions: number;
+  } {
+    return {
+      cachedMcps: Object.keys(this.catalogCache),
+      connectedMcps: [...this.proxiedClients.keys()],
+      standbyWorkers: this.standbyWorkers.size,
+      activeExecutions: this.activeExecutions,
+    };
+  }
+
+  async clearMcpCatalogCache(): Promise<void> {
+    this.catalogCache = {};
+    this.catalogLoaded = false;
+    this.catalogLoadPromise = undefined;
+    if (this.storage) {
+      await this.storage.remove(MCP_CATALOG_CACHE_KEY).catch(() => {});
+    }
+  }
+
   private resolveMcpTargets(): CodeModeProxiedMcpTarget[] {
     return resolveCodeModeMcpTargets(this.getOpenCodeMcpServers(), this.limits);
   }
 
-  private async ensureServer(): Promise<number> {
-    if (this.disposed) throw new Error("CodeModeHost has been disposed");
-    if (this.server && this.port > 0) return this.port;
-    if (this.startPromise) {
-      await this.startPromise;
-      return this.port;
+  private async loadCatalogCache(): Promise<void> {
+    if (this.catalogLoaded || !this.storage) {
+      this.catalogLoaded = true;
+      return;
     }
-
-    const server = http.createServer((req, res) => {
-      void this.handleHttpRequest(req, res);
-    });
-    this.server = server;
-
-    this.startPromise = new Promise<void>((resolve, reject) => {
-      const onError = (err: Error) => {
-        server.off("close", onClose);
-        this.startPromise = undefined;
-        if (this.server === server) this.server = undefined;
-        reject(err);
-      };
-      const onClose = () => {
-        server.off("error", onError);
-        this.startPromise = undefined;
-        if (this.server === server) this.server = undefined;
-        reject(new Error("CodeModeHost server closed during startup"));
-      };
-      server.once("error", onError);
-      server.once("close", onClose);
-      server.listen(0, "127.0.0.1", () => {
-        server.off("error", onError);
-        server.off("close", onClose);
-        const addr = server.address();
-        if (!addr || typeof addr === "string") {
-          this.startPromise = undefined;
-          reject(new Error("CodeModeHost failed to bind ephemeral loopback port"));
-          return;
+    if (this.catalogLoadPromise) return this.catalogLoadPromise;
+    this.catalogLoadPromise = (async () => {
+      try {
+        const raw = await this.storage!.get(MCP_CATALOG_CACHE_KEY);
+        if (raw && typeof raw === "object" && !Array.isArray(raw) && raw.servers && typeof raw.servers === "object") {
+          const loaded: Record<string, CachedMcpCatalogEntry> = {};
+          for (const [name, entry] of Object.entries(raw.servers as Record<string, any>)) {
+            if (
+              entry &&
+              typeof entry.signature === "string" &&
+              typeof entry.updatedAt === "number" &&
+              Array.isArray(entry.tools)
+            ) {
+              loaded[name] = {
+                signature: entry.signature,
+                updatedAt: entry.updatedAt,
+                tools: normalizeToolsList(entry.tools, buildToolFilterOptions(name, this.limits)).tools,
+              };
+            }
+          }
+          this.catalogCache = loaded;
         }
-        this.port = addr.port;
-        this.startPromise = undefined;
-        resolve();
-      });
+      } catch {}
+      this.catalogLoaded = true;
+    })().finally(() => {
+      this.catalogLoadPromise = undefined;
     });
+    return this.catalogLoadPromise;
+  }
 
-    await this.startPromise;
-    return this.port;
+  private async saveCatalogCacheEntry(
+    target: CodeModeProxiedMcpTarget,
+    tools: readonly McpToolRecord[],
+  ): Promise<void> {
+    const existing = this.catalogCache[target.name];
+    const sig = targetSignature(target, this.limits);
+    if (
+      existing &&
+      existing.signature === sig &&
+      Date.now() - existing.updatedAt < 60_000 &&
+      existing.tools.length === tools.length
+    ) {
+      return;
+    }
+    this.catalogCache[target.name] = {
+      signature: sig,
+      updatedAt: Date.now(),
+      tools,
+    };
+    if (!this.storage) return;
+    await this.storage
+      .set(MCP_CATALOG_CACHE_KEY, { version: 1, servers: this.catalogCache })
+      .catch(() => {});
+  }
+
+  private getFreshCachedTools(target: CodeModeProxiedMcpTarget): readonly McpToolRecord[] | undefined {
+    const entry = this.catalogCache[target.name];
+    if (!entry) return undefined;
+    if (entry.signature !== targetSignature(target, this.limits)) return undefined;
+    if (Date.now() - entry.updatedAt > MCP_CATALOG_TTL_MS) return undefined;
+    return entry.tools;
+  }
+
+  private async reapIdleResources(): Promise<void> {
+    if (this.server.disposed) return;
+    const now = Date.now();
+    for (const [name, client] of this.proxiedClients) {
+      if (now - client.lastUsedAt >= MCP_IDLE_TIMEOUT_MS) {
+        this.proxiedClients.delete(name);
+        void client.close().catch(() => {});
+      }
+    }
+    for (const [sessionID, entry] of this.standbyWorkers) {
+      if (
+        now - entry.createdAt >= STANDBY_IDLE_TIMEOUT_MS ||
+        entry.child.exitCode !== null ||
+        entry.child.signalCode !== null
+      ) {
+        this.standbyWorkers.delete(sessionID);
+        entry.child.off("exit", entry.onStandbyExit);
+        entry.child.off("error", entry.onStandbyExit);
+        void terminateProcessTree(entry.child, 0).catch(() => {});
+      }
+    }
   }
 
   /**
@@ -547,8 +764,8 @@ export class CodeModeHost {
       throw new Error(`opencode-agy-client Code Mode worker is missing: ${WORKER_PATH}`);
     }
     resolveNodeBinary();
-    const port = await this.ensureServer();
-    const existing = this.capabilities.get(sessionID);
+    await this.server.ensureStarted();
+    const existing = this.server.getCapability(sessionID);
     const token = existing?.token ?? crypto.randomBytes(24).toString("hex");
     const cap: SessionCapability = {
       sessionID,
@@ -556,31 +773,53 @@ export class CodeModeHost {
       token,
       tokenHash: existing?.tokenHash ?? sha256(token),
     };
-    this.capabilities.set(sessionID, cap);
+    this.server.setCapability(sessionID, cap);
     return {
       type: "http",
       name: CODE_MODE_SERVER_NAME,
-      url: `http://127.0.0.1:${port}/mcp/${encodeURIComponent(sessionID)}`,
+      url: this.server.urlForSession(sessionID),
       headers: [{ name: "Authorization", value: `Bearer ${token}` }],
     };
   }
 
+  private clearStandbyWorker(sessionID: string): Promise<void> | undefined {
+    const entry = this.standbyWorkers.get(sessionID);
+    if (!entry) return undefined;
+    this.standbyWorkers.delete(sessionID);
+    entry.child.off("exit", entry.onStandbyExit);
+    entry.child.off("error", entry.onStandbyExit);
+    return terminateProcessTree(entry.child, 0).catch(() => {});
+  }
+
   async revokeSession(sessionID: string): Promise<void> {
-    this.capabilities.delete(sessionID);
+    this.server.deleteCapability(sessionID);
+    const kills: Promise<unknown>[] = [];
+    const standbyKill = this.clearStandbyWorker(sessionID);
+    if (standbyKill) kills.push(standbyKill);
     const workers = this.activeWorkers.get(sessionID);
-    if (!workers) return;
-    this.activeWorkers.delete(sessionID);
-    await Promise.allSettled([...workers].map((w) => terminateProcessTree(w, 0)));
+    if (workers) {
+      this.activeWorkers.delete(sessionID);
+      for (const w of workers) kills.push(terminateProcessTree(w, 0));
+    }
+    if (kills.length > 0) await Promise.allSettled(kills);
   }
 
   async dispose(): Promise<void> {
-    this.disposed = true;
-    this.capabilities.clear();
+    if (this.reaperTimer) {
+      clearInterval(this.reaperTimer);
+      this.reaperTimer = undefined;
+    }
     const allWorkers: ChildProcess[] = [];
     for (const set of this.activeWorkers.values()) {
       for (const w of set) allWorkers.push(w);
     }
     this.activeWorkers.clear();
+    for (const entry of this.standbyWorkers.values()) {
+      entry.child.off("exit", entry.onStandbyExit);
+      entry.child.off("error", entry.onStandbyExit);
+      allWorkers.push(entry.child);
+    }
+    this.standbyWorkers.clear();
     await Promise.allSettled(allWorkers.map((w) => terminateProcessTree(w, 0)));
 
     const clients = [...this.proxiedClients.values()];
@@ -588,35 +827,13 @@ export class CodeModeHost {
     this.proxiedConnectLocks.clear();
     await Promise.allSettled(clients.map((c) => c.close()));
 
-    const server = this.server;
-    this.server = undefined;
-    this.port = 0;
-    this.startPromise = undefined;
-    if (server) {
-      try {
-        (server as any).closeIdleConnections?.();
-        (server as any).closeAllConnections?.();
-      } catch {}
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 1_000);
-        timer.unref?.();
-        try {
-          server.close(() => {
-            clearTimeout(timer);
-            resolve();
-          });
-        } catch {
-          clearTimeout(timer);
-          resolve();
-        }
-      });
-    }
+    await this.server.dispose();
   }
 
   private buildInstructions(proxiedNames: readonly string[]): string {
     const mcpLine =
       proxiedNames.length > 0
-        ? ` Configured read-only MCP namespaces: ${proxiedNames.join(", ")}. Use await search({ query?, server? }) and await tools.<server>.<tool>(args).`
+        ? ` Proxied read-only MCPs: ${proxiedNames.join(", ")}. Call await search({ query?, server?, tool?, includeSchema? }) then await tools.<server>.<tool>(args).`
         : "";
     return (
       `Use \`${CODE_MODE_TOOL_NAME}\` for multi-step read-only tasks (3+ file reads/searches with Promise.allSettled, filtering, or aggregation in JS) so one call replaces multiple turns.` +
@@ -627,7 +844,7 @@ export class CodeModeHost {
   private buildToolDefinition(proxiedNames: readonly string[]) {
     const mcpDescription =
       proxiedNames.length > 0
-        ? ` Configured read-only MCP namespaces: ${proxiedNames.join(", ")}. Call await search({ query?, server? }) to inspect schemas, then await tools.<server>.<tool>(input) (use bracket notation for hyphens, e.g. tools["osm-mcp-server"]).`
+        ? ` Proxied read-only MCP namespaces: ${proxiedNames.join(", ")}. Call await search({ query?, server?, tool?, includeSchema? }) (compact params by default; pass tool or includeSchema: true for full JSON Schema), then await tools.<server>.<tool>(input) (use bracket notation for hyphens, e.g. tools["osm-mcp-server"]).`
         : "";
     return {
       name: CODE_MODE_TOOL_NAME,
@@ -635,9 +852,9 @@ export class CodeModeHost {
       description:
         "Execute read-only JavaScript for batched file exploration, aggregation, and web/MCP lookup. Use `return` to produce a compact JSON-serializable value. " +
         "Workspace tools: await tools.read({ path, offset?, limit? }) -> { path, content, totalLines, truncated }; " +
-        "await tools.glob({ pattern, path? }) -> { files, truncated }; " +
-        "await tools.grep({ pattern, path?, include?, limit?, caseSensitive?, filesOnly?, contextLines? }) -> { matches | files, truncated }; " +
-        "await tools.webfetch({ url, timeoutMs?, format? }) -> { url, status, contentType, content | json, truncated }." +
+        "await tools.glob({ pattern, path?, includeStats?, sortBy? }) -> { files, truncated }; " +
+        "await tools.grep({ pattern, path?, include?, limit?, caseSensitive?, literal?, filesOnly?, contextLines?, maxMatchesPerFile? }) -> { matches | files, truncated }; " +
+        "await tools.webfetch({ url, timeoutMs?, format?, maxChars? }) -> { url, status, contentType, content | json, truncated }." +
         `${mcpDescription} File access stays inside the workspace; shell, edit, write, process, credential, and session administration access are unavailable.`,
       inputSchema: {
         $schema: "https://json-schema.org/draft/2020-12/schema",
@@ -686,25 +903,37 @@ export class CodeModeHost {
     target: CodeModeProxiedMcpTarget,
   ): Promise<ProxiedMcpConnection> {
     const existing = this.proxiedClients.get(target.name);
-    if (existing) return existing;
+    if (existing) {
+      existing.lastUsedAt = Date.now();
+      return existing;
+    }
 
     const inflight = this.proxiedConnectLocks.get(target.name);
     if (inflight) return inflight;
 
     const connectPromise = (async () => {
+      const maxTransportBytes = Math.max(this.limits.maxOutputBytes * 4, 4 * 1024 * 1024);
+      const filterOptions = buildToolFilterOptions(target.name, this.limits);
       const client =
         target.type === "stdio"
-          ? await StdioMcpProxyClient.connect(target, this.defaultCwd, () => {
-              if (this.proxiedClients.get(target.name) === client) {
-                this.proxiedClients.delete(target.name);
-              }
-            })
-          : await HttpMcpProxyClient.connect(target);
-      if (this.disposed) {
+          ? await StdioMcpProxyClient.connect(
+              target,
+              this.defaultCwd,
+              maxTransportBytes,
+              filterOptions,
+              (exitedClient) => {
+                if (this.proxiedClients.get(target.name) === exitedClient) {
+                  this.proxiedClients.delete(target.name);
+                }
+              },
+            )
+          : await HttpMcpProxyClient.connect(target, maxTransportBytes, filterOptions);
+      if (this.server.disposed) {
         await client.close();
         throw new Error("CodeModeHost disposed");
       }
       this.proxiedClients.set(target.name, client);
+      void this.saveCatalogCacheEntry(target, client.tools);
       return client;
     })().finally(() => {
       this.proxiedConnectLocks.delete(target.name);
@@ -717,17 +946,14 @@ export class CodeModeHost {
   private async handleProxiedSearch(input: {
     readonly query?: unknown;
     readonly server?: unknown;
-  }): Promise<
-    Array<{
-      readonly server: string;
-      readonly tool: string;
-      readonly description: string;
-      readonly inputSchema: Record<string, unknown>;
-    }>
-  > {
+    readonly tool?: unknown;
+    readonly includeSchema?: unknown;
+  }): Promise<Array<Record<string, unknown>>> {
     const targets = this.resolveMcpTargets();
     const serverFilter = typeof input.server === "string" ? input.server.trim() : "";
     const queryFilter = typeof input.query === "string" ? input.query.trim().toLowerCase() : "";
+    const toolFilter = typeof input.tool === "string" ? input.tool.trim().toLowerCase() : "";
+    const wantFullSchema = input.includeSchema === true || toolFilter.length > 0;
 
     const selectedTargets = serverFilter
       ? targets.filter((t) => t.name === serverFilter)
@@ -736,35 +962,87 @@ export class CodeModeHost {
       throw new Error(`Unknown or unpermitted MCP server: ${serverFilter}`);
     }
 
-    const settled = await Promise.allSettled(
-      selectedTargets.map(async (target) => {
-        const client = await this.getOrConnectProxiedClient(target);
-        return { server: target.name, tools: client.tools };
-      }),
-    );
+    await this.loadCatalogCache();
 
-    const results: Array<{
-      readonly server: string;
-      readonly tool: string;
-      readonly description: string;
-      readonly inputSchema: Record<string, unknown>;
-    }> = [];
-    for (const outcome of settled) {
-      if (outcome.status !== "fulfilled") continue;
-      const { server, tools } = outcome.value;
+    const resolvedServers: Array<{ readonly server: string; readonly tools: readonly McpToolRecord[] }> = [];
+    const needConnect: CodeModeProxiedMcpTarget[] = [];
+
+    for (const target of selectedTargets) {
+      const live = this.proxiedClients.get(target.name);
+      if (live) {
+        live.lastUsedAt = Date.now();
+        resolvedServers.push({ server: target.name, tools: live.tools });
+        continue;
+      }
+      const cached = this.getFreshCachedTools(target);
+      if (cached) {
+        resolvedServers.push({ server: target.name, tools: cached });
+        continue;
+      }
+      needConnect.push(target);
+    }
+
+    const failures: Array<{ readonly server: string; readonly error: string }> = [];
+    if (needConnect.length > 0) {
+      const settled = await Promise.allSettled(
+        needConnect.map(async (target) => {
+          const client = await this.getOrConnectProxiedClient(target);
+          return { server: target.name, tools: client.tools };
+        }),
+      );
+      for (let i = 0; i < settled.length; i += 1) {
+        const outcome = settled[i];
+        const target = needConnect[i];
+        if (outcome.status === "fulfilled") {
+          resolvedServers.push(outcome.value);
+        } else {
+          failures.push({ server: target.name, error: formatError(outcome.reason) });
+        }
+      }
+    }
+
+    if (
+      (selectedTargets.length === 1 && failures.length === 1) ||
+      (failures.length > 0 && resolvedServers.length === 0)
+    ) {
+      throw new Error(failures.map((f) => `MCP server "${f.server}" failed: ${f.error}`).join("; "));
+    }
+
+    const results: Array<Record<string, unknown>> = [];
+    for (const { server, tools } of resolvedServers) {
       for (const tool of tools) {
+        if (toolFilter && !tool.name.toLowerCase().includes(toolFilter)) continue;
         if (queryFilter) {
           const hay = `${server} ${tool.name} ${tool.description}`.toLowerCase();
           if (!hay.includes(queryFilter)) continue;
         }
-        results.push({
-          server,
-          tool: tool.name,
-          description: tool.description,
-          inputSchema: tool.inputSchema,
-        });
+        results.push(
+          wantFullSchema
+            ? {
+                server,
+                tool: tool.name,
+                description: tool.description,
+                inputSchema: tool.inputSchema,
+              }
+            : {
+                server,
+                tool: tool.name,
+                description: tool.description,
+                params: summarizeInputSchema(tool.inputSchema),
+              },
+        );
         if (results.length >= MAX_SEARCH_RESULTS) return results;
       }
+    }
+
+    for (const f of failures) {
+      if (results.length >= MAX_SEARCH_RESULTS) break;
+      results.push({
+        server: f.server,
+        tool: "__error__",
+        description: `Connection failed: ${f.error}`,
+        ...(wantFullSchema ? { inputSchema: {} } : { params: {} }),
+      });
     }
     return results;
   }
@@ -799,14 +1077,7 @@ export class CodeModeHost {
     }
 
     const remainingMs = Math.max(1_000, deadlineMs - Date.now());
-    const result = await client.callTool(toolName, input.args ?? {}, remainingMs);
-    const serialized = JSON.stringify(result);
-    if (serialized && Buffer.byteLength(serialized, "utf8") > this.limits.maxOutputBytes) {
-      throw new Error(
-        `Proxied MCP tool ${serverName}.${toolName} exceeded ${this.limits.maxOutputBytes}-byte output limit`,
-      );
-    }
-    return result;
+    return await client.callTool(toolName, input.args ?? {}, remainingMs);
   }
 
   private acquireExecutionSlot(): Promise<void> {
@@ -835,6 +1106,64 @@ export class CodeModeHost {
     else this.activeExecutions = Math.max(0, this.activeExecutions - 1);
   }
 
+  private spawnWorkerProcess(cwd: string): ChildProcessWithoutNullStreams {
+    const nodeBin = resolveNodeBinary();
+    const child = spawn(nodeBin, [WORKER_PATH, "--worker"], {
+      cwd,
+      windowsHide: true,
+      shell: false,
+      stdio: ["pipe", "pipe", "pipe"],
+      env: buildWorkerEnv(cwd, this.limits),
+    });
+    child.stdin.on("error", () => {});
+    return child;
+  }
+
+  private takeWorker(sessionID: string, cwd: string): ChildProcessWithoutNullStreams {
+    const standby = this.standbyWorkers.get(sessionID);
+    if (standby) {
+      this.standbyWorkers.delete(sessionID);
+      standby.child.off("exit", standby.onStandbyExit);
+      standby.child.off("error", standby.onStandbyExit);
+      const alive =
+        standby.cwd === cwd &&
+        standby.child.exitCode === null &&
+        standby.child.signalCode === null &&
+        !standby.child.killed &&
+        standby.child.stdin.writable;
+      if (alive) return standby.child;
+      void terminateProcessTree(standby.child, 0).catch(() => {});
+    }
+    return this.spawnWorkerProcess(cwd);
+  }
+
+  private scheduleStandbyWorker(sessionID: string, cwd: string): void {
+    if (
+      this.server.disposed ||
+      !this.server.hasCapability(sessionID) ||
+      this.standbyWorkers.has(sessionID) ||
+      this.standbyWorkers.size >= MAX_STANDBY_WORKERS
+    ) {
+      return;
+    }
+    try {
+      const child = this.spawnWorkerProcess(cwd);
+      const entry: StandbyWorkerEntry = {
+        child,
+        cwd,
+        createdAt: Date.now(),
+        onStandbyExit: () => {
+          if (this.standbyWorkers.get(sessionID)?.child === child) {
+            this.standbyWorkers.delete(sessionID);
+          }
+        },
+      };
+      child.once("exit", entry.onStandbyExit);
+      child.once("error", entry.onStandbyExit);
+      this.standbyWorkers.set(sessionID, entry);
+    } catch {}
+  }
+
   private async runInWorker(
     cap: SessionCapability,
     code: string,
@@ -844,25 +1173,16 @@ export class CodeModeHost {
       throw new Error("Code Mode input exceeds the 4 MiB limit");
     }
     await this.acquireExecutionSlot();
-    if (abortSignal.aborted || this.disposed) {
+    if (abortSignal.aborted || this.server.disposed) {
       this.releaseExecutionSlot();
       throw new Error("Code Mode execution was cancelled");
     }
 
-    const nodeBin = resolveNodeBinary();
     const mcpServerNames = this.resolveMcpTargets().map((t) => t.name);
     const deadlineMs = Date.now() + this.limits.timeoutMs;
+    const child = this.takeWorker(cap.sessionID, cap.cwd);
 
     return new Promise<unknown>((resolve, reject) => {
-      const child = spawn(nodeBin, [WORKER_PATH, "--worker"], {
-        cwd: cap.cwd,
-        windowsHide: true,
-        shell: false,
-        stdio: ["pipe", "pipe", "pipe"],
-        env: buildWorkerEnv(cap.cwd, this.limits),
-      });
-      child.stdin.on("error", () => {});
-
       let workerSet = this.activeWorkers.get(cap.sessionID);
       if (!workerSet) {
         workerSet = new Set();
@@ -871,9 +1191,7 @@ export class CodeModeHost {
       workerSet.add(child);
 
       let settled = false;
-      let stdoutBuf = "";
       let stderrTail = "";
-      const decoder = new StringDecoder("utf8");
 
       const cleanup = () => {
         clearTimeout(timeoutTimer);
@@ -898,6 +1216,7 @@ export class CodeModeHost {
         if (settled) return;
         settled = true;
         cleanup();
+        this.scheduleStandbyWorker(cap.sessionID, cap.cwd);
         resolve(value);
       };
 
@@ -911,74 +1230,71 @@ export class CodeModeHost {
       }, this.limits.timeoutMs);
       timeoutTimer.unref?.();
 
-      const writeToWorker = (payload: unknown) => {
+      const writeLine = (payload: unknown) => {
         if (settled || !child.stdin.writable) return;
         try {
           child.stdin.write(`${JSON.stringify(payload)}\n`);
         } catch {}
       };
 
-      child.stderr.on("data", (chunk: Buffer) => {
-        stderrTail = `${stderrTail}${chunk.toString("utf8")}`.slice(-4_000);
-      });
-
-      child.stdout.on("data", (chunk: Buffer) => {
-        stdoutBuf += decoder.write(chunk);
-        let newline;
-        while ((newline = stdoutBuf.indexOf("\n")) !== -1) {
-          const line = stdoutBuf.slice(0, newline).trim();
-          stdoutBuf = stdoutBuf.slice(newline + 1);
-          if (!line) continue;
-          let msg: any;
-          try {
-            msg = JSON.parse(line);
-          } catch {
-            continue;
-          }
-          if (!msg || typeof msg !== "object") continue;
-
-          if (msg.type === "done") {
-            if (msg.ok) {
-              succeed(msg.output);
-            } else {
-              fail(new Error(typeof msg.error === "string" ? msg.error : "Code Mode execution failed"));
-            }
+      const sendMcpValue = (id: number, value: unknown) => {
+        if (settled || !child.stdin.writable) return;
+        try {
+          const line = JSON.stringify({ type: "mcp_response", id, ok: true, value });
+          if (Buffer.byteLength(line, "utf8") > this.limits.maxOutputBytes) {
+            writeLine({
+              type: "mcp_response",
+              id,
+              ok: false,
+              error: `Proxied MCP tool result exceeded ${this.limits.maxOutputBytes}-byte output limit`,
+            });
             return;
           }
+          child.stdin.write(`${line}\n`);
+        } catch (err) {
+          writeLine({ type: "mcp_response", id, ok: false, error: formatError(err) });
+        }
+      };
 
-          if (msg.type === "mcp_search" && typeof msg.id === "number") {
-            void this.handleProxiedSearch(msg)
-              .then((value) => writeToWorker({ type: "mcp_response", id: msg.id, ok: true, value }))
-              .catch((err) =>
-                writeToWorker({
-                  type: "mcp_response",
-                  id: msg.id,
-                  ok: false,
-                  error: formatError(err),
-                }),
-              );
-            continue;
-          }
+      const stdoutParser = createNdjsonLineParser((line) => {
+        let msg: any;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          return;
+        }
+        if (!msg || typeof msg !== "object") return;
 
-          if (msg.type === "mcp_call" && typeof msg.id === "number") {
-            void this.handleProxiedCall(msg, deadlineMs)
-              .then((value) => writeToWorker({ type: "mcp_response", id: msg.id, ok: true, value }))
-              .catch((err) =>
-                writeToWorker({
-                  type: "mcp_response",
-                  id: msg.id,
-                  ok: false,
-                  error: formatError(err),
-                }),
-              );
+        if (msg.type === "done") {
+          if (msg.ok) {
+            succeed(msg.output);
+          } else {
+            fail(new Error(typeof msg.error === "string" ? msg.error : "Code Mode execution failed"));
           }
+          return;
+        }
+
+        if (msg.type === "mcp_search" && typeof msg.id === "number") {
+          void this.handleProxiedSearch(msg)
+            .then((value) => sendMcpValue(msg.id, value))
+            .catch((err) => writeLine({ type: "mcp_response", id: msg.id, ok: false, error: formatError(err) }));
+          return;
+        }
+
+        if (msg.type === "mcp_call" && typeof msg.id === "number") {
+          void this.handleProxiedCall(msg, deadlineMs)
+            .then((value) => sendMcpValue(msg.id, value))
+            .catch((err) => writeLine({ type: "mcp_response", id: msg.id, ok: false, error: formatError(err) }));
         }
       });
 
+      child.stderr.on("data", (chunk: Buffer) => {
+        stderrTail = `${stderrTail}${chunk.toString("utf8")}`.slice(-4_000);
+      });
+      child.stdout.on("data", (chunk: Buffer) => stdoutParser.push(chunk));
       child.on("error", (err) => {
         fail(new Error(`Code Mode worker error: ${formatError(err)}`));
       });
-
       child.on("exit", (code, signal) => {
         if (!settled) {
           const suffix = stderrTail ? `: ${scrubSecrets(stderrTail.trim().split("\n").at(-1) ?? "")}` : "";
@@ -986,7 +1302,12 @@ export class CodeModeHost {
         }
       });
 
-      writeToWorker({ type: "run", code, mcpServerNames });
+      if (child.exitCode !== null || child.signalCode !== null) {
+        fail(new Error("Code Mode worker exited before starting"));
+        return;
+      }
+
+      writeLine({ type: "run", code, mcpServerNames });
     });
   }
 
@@ -998,52 +1319,21 @@ export class CodeModeHost {
     const method = message.method;
     const params = message.params ?? {};
     const requestedVersion = params?._meta?.["io.modelcontextprotocol/protocolVersion"];
-    const modern = typeof requestedVersion === "string";
-    const wrap = (payload: Record<string, unknown>) =>
-      modern
-        ? {
-            resultType: "complete",
-            ...payload,
-            _meta: {
-              "io.modelcontextprotocol/serverInfo": {
-                name: CODE_MODE_SERVER_NAME,
-                version: HOST_VERSION,
-              },
-            },
-          }
-        : payload;
-
     const proxiedNames = this.getProxiedMcpNames();
 
-    if (method === "shutdown" || method === "exit" || method === "ping") {
-      return wrap({});
-    }
-    if (method === "server/discover") {
-      if (typeof requestedVersion !== "string") {
-        throw new RpcError(-32602, "Missing MCP protocol version");
-      }
-      if (!SUPPORTED_MCP_VERSIONS.includes(requestedVersion)) {
-        throw new RpcError(-32022, "Unsupported protocol version", {
-          supported: SUPPORTED_MCP_VERSIONS,
-          requested: requestedVersion,
-        });
-      }
-      return wrap({
-        supportedVersions: SUPPORTED_MCP_VERSIONS,
-        capabilities: { tools: { listChanged: false } },
-        instructions: this.buildInstructions(proxiedNames),
-      });
-    }
-    if (method === "initialize") {
-      return {
-        protocolVersion: params.protocolVersion ?? "2025-06-18",
-        capabilities: { tools: { listChanged: false } },
-        serverInfo: { name: CODE_MODE_SERVER_NAME, version: HOST_VERSION },
-        instructions: this.buildInstructions(proxiedNames),
-      };
-    }
+    const base = await dispatchBaseMcpMethod({
+      serverName: CODE_MODE_SERVER_NAME,
+      version: HOST_VERSION,
+      method,
+      params,
+      getInstructions: () => this.buildInstructions(proxiedNames),
+    });
+    if (base !== undefined) return base;
+
     if (method === "tools/list") {
-      return wrap({ tools: [this.buildToolDefinition(proxiedNames)] });
+      return wrapMcpResult(CODE_MODE_SERVER_NAME, HOST_VERSION, requestedVersion, {
+        tools: [this.buildToolDefinition(proxiedNames)],
+      });
     }
     if (method === "tools/call") {
       if (params.name !== CODE_MODE_TOOL_NAME && params.name !== "opencode_execute") {
@@ -1058,130 +1348,21 @@ export class CodeModeHost {
       }
       try {
         const output = await this.runInWorker(cap, (args as any).code, abortSignal);
-        return wrap(this.formatToolResult(output));
+        return wrapMcpResult(
+          CODE_MODE_SERVER_NAME,
+          HOST_VERSION,
+          requestedVersion,
+          this.formatToolResult(output),
+        );
       } catch (error) {
-        return wrap(this.formatToolResult({ error: formatError(error) }, true));
+        return wrapMcpResult(
+          CODE_MODE_SERVER_NAME,
+          HOST_VERSION,
+          requestedVersion,
+          this.formatToolResult({ error: formatError(error) }, true),
+        );
       }
     }
     throw new RpcError(-32601, `Unsupported method: ${String(method)}`);
-  }
-
-  private async handleHttpRequest(
-    req: http.IncomingMessage,
-    res: http.ServerResponse,
-  ): Promise<void> {
-    const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
-    const match = /^\/mcp\/([^/]+)$/.exec(pathname);
-    if (!match) {
-      res.writeHead(404, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "Not found" }));
-      return;
-    }
-
-    const sessionID = decodeURIComponent(match[1]);
-    const cap = this.capabilities.get(sessionID);
-    const authHeader = req.headers.authorization;
-    const bearer = typeof authHeader === "string" && authHeader.startsWith("Bearer ") ? authHeader.slice(7) : "";
-    if (!cap || !bearer || !crypto.timingSafeEqual(sha256(bearer), cap.tokenHash)) {
-      res.writeHead(401, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "Unauthorized" }));
-      return;
-    }
-
-    if (req.method === "DELETE" || req.method === "GET") {
-      res.writeHead(req.method === "DELETE" ? 200 : 405, { "Content-Type": "application/json" });
-      res.end("{}");
-      return;
-    }
-    if (req.method !== "POST") {
-      res.writeHead(405, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "Method not allowed" }));
-      return;
-    }
-
-    const chunks: Buffer[] = [];
-    let totalBytes = 0;
-    for await (const chunk of req) {
-      const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
-      totalBytes += buf.byteLength;
-      if (totalBytes > MAX_HTTP_BODY_BYTES) {
-        res.writeHead(413, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "Payload too large" }));
-        return;
-      }
-      chunks.push(buf);
-    }
-
-    let message: any;
-    try {
-      message = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    } catch {
-      res.writeHead(400, { "Content-Type": "application/json" });
-      res.end(
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: null,
-          error: { code: -32700, message: "Parse error" },
-        }),
-      );
-      return;
-    }
-
-    if (!message || message.jsonrpc !== "2.0" || typeof message.method !== "string") {
-      res.writeHead(400, { "Content-Type": "application/json" });
-      res.end(
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: message?.id ?? null,
-          error: { code: -32600, message: "Invalid Request" },
-        }),
-      );
-      return;
-    }
-
-    if (message.id === undefined || message.id === null) {
-      res.writeHead(202);
-      res.end();
-      return;
-    }
-
-    const ac = new AbortController();
-    const onClose = () => {
-      if (!res.writableFinished) ac.abort();
-    };
-    res.on("close", onClose);
-
-    try {
-      const result = await this.handleRpc(cap, message, ac.signal);
-      if (!res.writableEnded) {
-        const body = Buffer.from(
-          JSON.stringify({ jsonrpc: "2.0", id: message.id, result }),
-          "utf8",
-        );
-        res.writeHead(200, {
-          "Content-Type": "application/json",
-          "Content-Length": String(body.byteLength),
-        });
-        res.end(body);
-      }
-    } catch (error) {
-      if (!res.writableEnded) {
-        const errPayload =
-          error instanceof RpcError
-            ? { code: error.code, message: error.message, ...(error.data ? { data: error.data } : {}) }
-            : { code: -32603, message: formatError(error) };
-        const body = Buffer.from(
-          JSON.stringify({ jsonrpc: "2.0", id: message.id, error: errPayload }),
-          "utf8",
-        );
-        res.writeHead(200, {
-          "Content-Type": "application/json",
-          "Content-Length": String(body.byteLength),
-        });
-        res.end(body);
-      }
-    } finally {
-      res.off("close", onClose);
-    }
   }
 }

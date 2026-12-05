@@ -1,8 +1,10 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import type { AcpMcpServer } from "./code-mode-config.js";
+import { createNdjsonLineParser } from "./mcp-http.js";
 import {
   AgyNotFoundError,
+  KNOWN_AUTH_METHODS,
   buildAgySpawnEnv,
   resolveAcpAuthMethod,
   resolveAgyBinary,
@@ -363,12 +365,6 @@ interface PendingRpc {
 
 const MAX_STDOUT_BUFFER_BYTES = 16 * 1024 * 1024;
 const MAX_STDERR_LINES = 200;
-const KNOWN_AUTH_METHODS: ReadonlySet<string> = new Set([
-  "oauth-personal",
-  "oauth-business",
-  "gemini-api-key",
-  "agent-platform",
-]);
 
 export function collectMcpEnvSecrets(servers?: readonly AcpMcpServer[]): readonly string[] {
   const values = new Set<string>();
@@ -400,8 +396,7 @@ export class AcpProcess {
   private proc: ChildProcessWithoutNullStreams;
   private nextId = 1;
   private pending = new Map<number, PendingRpc>();
-  private buffer = "";
-  private decoder = new StringDecoder("utf8");
+  private stdoutParser: ReturnType<typeof createNdjsonLineParser>;
   private stderrDecoder = new StringDecoder("utf8");
   private stderrBuffer = "";
   private stderrLines: string[] = [];
@@ -418,6 +413,17 @@ export class AcpProcess {
       : [...DEFAULT_ACP_ARGS];
     this.binary = binary;
     this.stderrSecrets = collectMcpEnvSecrets(options.mcpServers);
+    this.stdoutParser = createNdjsonLineParser((line) => this.handleLine(line), {
+      maxBytes: MAX_STDOUT_BUFFER_BYTES,
+      onOverflow: () => {
+        this.failAllPending(
+          new Error(
+            `ACP stdout buffer overflow: exceeded ${MAX_STDOUT_BUFFER_BYTES} bytes; killing agy process`,
+          ),
+        );
+        this.killImmediate();
+      },
+    });
     this.proc = spawn(binary, args, {
       cwd: options.cwd,
       stdio: ["pipe", "pipe", "pipe"],
@@ -435,23 +441,7 @@ export class AcpProcess {
     this.proc.stderr.on("error", () => {});
 
     this.proc.stdout.on("data", (chunk: Buffer) => {
-      this.buffer += this.decoder.write(chunk);
-      if (this.buffer.length > MAX_STDOUT_BUFFER_BYTES) {
-        this.buffer = "";
-        this.failAllPending(
-          new Error(
-            `ACP stdout buffer overflow: exceeded ${MAX_STDOUT_BUFFER_BYTES} bytes; killing agy process`,
-          ),
-        );
-        this.killImmediate();
-        return;
-      }
-      let nl: number;
-      while ((nl = this.buffer.indexOf("\n")) !== -1) {
-        const line = this.buffer.slice(0, nl).trim();
-        this.buffer = this.buffer.slice(nl + 1);
-        if (line.length > 0) this.handleLine(line);
-      }
+      this.stdoutParser.push(chunk);
     });
 
     this.proc.stderr.on("data", (chunk: Buffer) => {

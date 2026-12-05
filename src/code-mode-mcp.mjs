@@ -4,6 +4,12 @@ import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
+import {
+  isPathInsideRoot,
+  isSensitiveRelativePath,
+  sanitizeProcessEnv,
+  scrubSecrets,
+} from "./security.mjs";
 
 const MAX_INPUT_BYTES = 4 * 1024 * 1024;
 const MAX_GLOB_RESULTS = 1_000;
@@ -11,6 +17,7 @@ const MAX_GREP_MATCHES = 1_000;
 const MAX_VISITED_FILES = 50_000;
 const MAX_MCP_SEARCH_CALLS = 32;
 const GREP_CONCURRENCY = 12;
+const MAX_GITIGNORE_BYTES = 64 * 1024;
 
 const IGNORED_DIRECTORIES = new Set([
   ".git",
@@ -31,17 +38,21 @@ const IGNORED_DIRECTORIES = new Set([
   "venv",
 ]);
 
-const SENSITIVE_DIRECTORIES = new Set([
-  ".agy",
-  ".antigravity",
-  ".aws",
-  ".azure",
-  ".docker",
-  ".gemini",
-  ".kube",
-  ".ssh",
-  "gcloud",
-]);
+const CODE_MODE_ENV_KEYS = [
+  "OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES",
+  "OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES",
+  "OPENCODE_AGY_CLIENT_CODE_MODE_MAX_TOOL_CALLS",
+  "OPENCODE_AGY_CLIENT_CODE_MODE_TIMEOUT_MS",
+  "OPENCODE_AGY_CLIENT_WORKSPACE_ROOT",
+];
+
+function readEnvNumber(name, fallback, min, max) {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  const value = Number(raw);
+  if (!Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, Math.floor(value)));
+}
 
 const BINARY_EXTENSIONS = new Set([
   ".7z",
@@ -80,65 +91,6 @@ const BINARY_EXTENSIONS = new Set([
   ".zip",
 ]);
 
-const SAFE_ENV_KEYS = new Set([
-  "OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES",
-  "OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES",
-  "OPENCODE_AGY_CLIENT_CODE_MODE_MAX_TOOL_CALLS",
-  "OPENCODE_AGY_CLIENT_CODE_MODE_TIMEOUT_MS",
-  "OPENCODE_AGY_CLIENT_WORKSPACE_ROOT",
-  "COMSPEC",
-  "HOME",
-  "LANG",
-  "LC_ALL",
-  "LC_CTYPE",
-  "PATH",
-  "PATHEXT",
-  "SystemRoot",
-  "TEMP",
-  "TMP",
-  "TMPDIR",
-  "TZ",
-  "USERPROFILE",
-  "WINDIR",
-]);
-
-function sanitizeEnvironment() {
-  const safeKeys =
-    process.platform === "win32"
-      ? new Set([...SAFE_ENV_KEYS].map((key) => key.toLowerCase()))
-      : SAFE_ENV_KEYS;
-  for (const key of Object.keys(process.env)) {
-    const candidate = process.platform === "win32" ? key.toLowerCase() : key;
-    if (!safeKeys.has(candidate)) delete process.env[key];
-  }
-}
-
-function readEnvNumber(name, fallback, min, max) {
-  const raw = process.env[name];
-  if (raw === undefined) return fallback;
-  const value = Number(raw);
-  if (!Number.isFinite(value)) return fallback;
-  return Math.min(max, Math.max(min, Math.floor(value)));
-}
-
-function scrubSecrets(text) {
-  if (!text) return text;
-  return text
-    .replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]")
-    .replace(/\b(authorization|x-api-key)\s*:\s*([^\r\n]+)/gi, (_m, h) => `${h}: [REDACTED]`)
-    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]")
-    .replace(/\bya29\.[A-Za-z0-9._-]{10,}\b/g, "[REDACTED]")
-    .replace(/\bsk-[A-Za-z0-9_-]{10,}/g, "[REDACTED]")
-    .replace(/\bAIza[0-9A-Za-z_-]{6,}/g, "[REDACTED]")
-    .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,}/g, "[REDACTED]")
-    .replace(/\bgithub_pat_[A-Za-z0-9_]{22,}/g, "[REDACTED]")
-    .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED]")
-    .replace(
-      /\b(password|passwd|pwd|token|secret|api_key|apikey|access_key|private_key|client_secret|[A-Z0-9_]+_(?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]\s*["']?[^\s"']+["']?/gi,
-      (_match, name) => `${name}=[REDACTED]`,
-    );
-}
-
 function formatError(error) {
   const message = error instanceof Error ? error.message : String(error);
   return scrubSecrets(message).slice(0, 4_000);
@@ -171,49 +123,70 @@ function boundedNumber(value, fallback, min, max) {
   return Math.min(max, Math.max(min, Math.floor(value)));
 }
 
-function isInsideRoot(root, candidate) {
-  const relative = path.relative(root, candidate);
-  return (
-    relative === "" ||
-    (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative))
-  );
-}
-
 async function resolveExistingPath(root, candidate) {
   if (typeof candidate !== "string" || candidate.trim().length === 0) {
     throw new TypeError("path must be a non-empty string");
   }
   const absolute = path.resolve(root, candidate);
-  if (!isInsideRoot(root, absolute)) {
+  if (!isPathInsideRoot(root, absolute)) {
     throw new Error(`Path is outside the workspace: ${candidate}`);
   }
   assertReadablePath(root, absolute);
   const real = await fs.realpath(absolute);
-  if (!isInsideRoot(root, real)) {
+  if (!isPathInsideRoot(root, real)) {
     throw new Error(`Path resolves outside the workspace: ${candidate}`);
   }
   assertReadablePath(root, real);
   return real;
 }
 
-function isSensitivePath(relativePath) {
-  const normalized = relativePath.split(path.sep).join("/");
-  const segments = normalized.split("/");
-  if (segments.some((segment) => SENSITIVE_DIRECTORIES.has(segment))) return true;
-  const base = segments.at(-1) ?? "";
-  if (/^\.env(?:\.|$)/i.test(base)) return true;
-  if (/^(?:id_rsa|id_dsa|id_ecdsa|id_ed25519)(?:\.|$)/i.test(base)) return true;
-  if (/^(?:credentials|service[-_]?account)\.json$/i.test(base)) return true;
-  if (/^(?:oauth_creds|application_default_credentials)\.json$/i.test(base)) return true;
-  if (/^\.(?:npmrc|netrc|pypirc|git-credentials)$/i.test(base)) return true;
-  return /\.(?:p12|pfx|pem|key|keystore|jks)$/i.test(base);
-}
-
 function assertReadablePath(root, absolute) {
   const relative = path.relative(root, absolute);
-  if (isSensitivePath(relative)) {
+  if (isSensitiveRelativePath(relative)) {
     throw new Error(`Refusing to read a sensitive file: ${relative}`);
   }
+}
+
+async function loadGitignoreMatcher(root) {
+  let raw = "";
+  try {
+    const stat = await fs.stat(path.join(root, ".gitignore"));
+    if (!stat.isFile() || stat.size > MAX_GITIGNORE_BYTES) return () => false;
+    raw = await fs.readFile(path.join(root, ".gitignore"), "utf8");
+  } catch {
+    return () => false;
+  }
+
+  const rules = [];
+  for (const rawLine of raw.split(/\r?\n/)) {
+    let line = rawLine.trim();
+    if (!line || line.startsWith("#") || line.startsWith("!")) continue;
+    line = line.replaceAll("\\", "/");
+    const dirOnly = line.endsWith("/");
+    if (dirOnly) line = line.slice(0, -1);
+    const anchored = line.startsWith("/");
+    if (anchored) line = line.slice(1);
+    if (!line) continue;
+    try {
+      const hasSlash = anchored || line.includes("/");
+      rules.push({
+        dirOnly,
+        matchBasename: !hasSlash,
+        regex: globToRegExp(line),
+      });
+    } catch {}
+  }
+  if (rules.length === 0) return () => false;
+
+  return (relativePath, isDir) => {
+    const slashPath = relativePath.split(path.sep).join("/");
+    const base = path.posix.basename(slashPath);
+    for (const rule of rules) {
+      if (rule.dirOnly && !isDir) continue;
+      if (rule.regex.test(rule.matchBasename ? base : slashPath)) return true;
+    }
+    return false;
+  };
 }
 
 async function readTextFile(root, absolute, maxFileBytes) {
@@ -237,27 +210,32 @@ async function* walkFiles(root, start) {
   let visited = 0;
   if (startStat.isFile()) {
     visited = 1;
-    if (!isSensitivePath(path.relative(root, start))) yield start;
+    if (!isSensitiveRelativePath(path.relative(root, start))) yield start;
     return;
   }
   if (!startStat.isDirectory()) return;
 
+  const isGitignored = await loadGitignoreMatcher(root);
   const stack = [start];
   while (stack.length > 0) {
     const current = stack.pop();
     const entries = await fs.readdir(current, { withFileTypes: true });
-    entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
       if (entry.isSymbolicLink()) continue;
       const full = path.join(current, entry.name);
       if (entry.isDirectory()) {
         if (IGNORED_DIRECTORIES.has(entry.name)) continue;
         const relative = path.relative(root, full);
-        if (!isSensitivePath(relative)) stack.push(full);
+        if (!isSensitiveRelativePath(relative) && !isGitignored(relative, true)) {
+          stack.push(full);
+        }
       } else if (entry.isFile()) {
         visited += 1;
         if (visited > MAX_VISITED_FILES) throw new Error("File traversal limit exceeded");
-        if (!isSensitivePath(path.relative(root, full))) yield full;
+        const relative = path.relative(root, full);
+        if (!isSensitiveRelativePath(relative) && !isGitignored(relative, false)) {
+          yield full;
+        }
       }
     }
   }
@@ -362,6 +340,12 @@ async function readTool(input, root, limits) {
 async function globTool(input, root) {
   const pattern = requiredString(input, "pattern");
   const searchPath = optionalString(input, "path") ?? ".";
+  const includeStats = input.includeStats === undefined ? false : input.includeStats;
+  if (typeof includeStats !== "boolean") throw new TypeError("includeStats must be a boolean");
+  const sortBy = optionalString(input, "sortBy") ?? "path";
+  if (sortBy !== "path" && sortBy !== "mtime") {
+    throw new TypeError("sortBy must be 'path' or 'mtime'");
+  }
   const glob = compileGlob(pattern);
   let start = await resolveExistingPath(root, searchPath);
   if (searchPath === "." && !glob.matchBasename && glob.literalPrefixDir) {
@@ -372,19 +356,46 @@ async function globTool(input, root) {
       return { files: [], truncated: false };
     }
   }
-  const results = [];
+  const matched = [];
   let truncated = false;
   for await (const file of walkFiles(root, start)) {
     const relative = path.relative(root, file);
-    if (isSensitivePath(relative) || !matchesGlob(relative, glob)) continue;
-    results.push(relative.split(path.sep).join("/"));
-    if (results.length >= MAX_GLOB_RESULTS) {
+    if (isSensitiveRelativePath(relative) || !matchesGlob(relative, glob)) continue;
+    matched.push({ file, rel: relative.split(path.sep).join("/") });
+    if (matched.length >= MAX_GLOB_RESULTS) {
       truncated = true;
       break;
     }
   }
-  results.sort((a, b) => a.localeCompare(b));
-  return { files: results, truncated };
+  if (!includeStats && sortBy === "path") {
+    const files = matched.map((m) => m.rel).sort((a, b) => a.localeCompare(b));
+    return { files, truncated };
+  }
+
+  const withStats = [];
+  for (let i = 0; i < matched.length; i += GREP_CONCURRENCY) {
+    const batch = matched.slice(i, i + GREP_CONCURRENCY);
+    const stats = await Promise.all(
+      batch.map(async ({ file, rel }) => {
+        try {
+          const st = await fs.stat(file);
+          return { path: rel, size: st.size, mtimeMs: Math.round(st.mtimeMs) };
+        } catch {
+          return { path: rel, size: 0, mtimeMs: 0 };
+        }
+      }),
+    );
+    withStats.push(...stats);
+  }
+  if (sortBy === "mtime") {
+    withStats.sort((a, b) => b.mtimeMs - a.mtimeMs || a.path.localeCompare(b.path));
+  } else {
+    withStats.sort((a, b) => a.path.localeCompare(b.path));
+  }
+  return {
+    files: includeStats ? withStats : withStats.map((entry) => entry.path),
+    truncated,
+  };
 }
 
 async function grepTool(input, root, limits) {
@@ -397,9 +408,16 @@ async function grepTool(input, root, limits) {
   if (typeof caseSensitive !== "boolean") throw new TypeError("caseSensitive must be a boolean");
   const filesOnly = input.filesOnly === undefined ? false : input.filesOnly;
   if (typeof filesOnly !== "boolean") throw new TypeError("filesOnly must be a boolean");
+  const literal = input.literal === undefined ? false : input.literal;
+  if (typeof literal !== "boolean") throw new TypeError("literal must be a boolean");
   const contextLines = boundedNumber(input.contextLines, 0, 0, 5);
   const limit = boundedNumber(input.limit, 200, 1, MAX_GREP_MATCHES);
-  const expression = new RegExp(pattern, caseSensitive ? "u" : "iu");
+  const maxMatchesPerFile =
+    input.maxMatchesPerFile === undefined
+      ? limit
+      : boundedNumber(input.maxMatchesPerFile, limit, 1, limit);
+  const sourcePattern = literal ? pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : pattern;
+  const expression = new RegExp(sourcePattern, caseSensitive ? "u" : "iu");
   const absolute = await resolveExistingPath(root, searchPath);
 
   const matches = [];
@@ -419,7 +437,7 @@ async function grepTool(input, root, limits) {
     );
 
     for (const item of readResults) {
-      if (!item) continue;
+      if (!item || !expression.test(item.text)) continue;
       const lines = item.text.split(/\r?\n/);
       const relSlash = item.relative.split(path.sep).join("/");
       if (filesOnly) {
@@ -437,6 +455,7 @@ async function grepTool(input, root, limits) {
         continue;
       }
 
+      let fileMatches = 0;
       for (let index = 0; index < lines.length; index += 1) {
         if (!expression.test(lines[index])) continue;
         const entry = {
@@ -451,10 +470,12 @@ async function grepTool(input, root, limits) {
           entry.after = lines.slice(index + 1, afterEnd).map(scrubSecrets);
         }
         matches.push(entry);
+        fileMatches += 1;
         if (matches.length >= limit) {
           truncated = true;
           return true;
         }
+        if (fileMatches >= maxMatchesPerFile) break;
       }
     }
     return false;
@@ -622,6 +643,10 @@ async function webfetchTool(input, limits) {
   if (format !== "text" && format !== "raw" && format !== "json") {
     throw new TypeError("format must be one of 'text', 'raw', or 'json'");
   }
+  const maxChars =
+    input.maxChars === undefined
+      ? undefined
+      : boundedNumber(input.maxChars, limits.maxOutputBytes, 100, limits.maxOutputBytes);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -685,6 +710,10 @@ async function webfetchTool(input, limits) {
           content = JSON.stringify(JSON.parse(content));
         } catch {}
       }
+    }
+    if (maxChars !== undefined && content.length > maxChars) {
+      content = content.slice(0, maxChars);
+      truncated = true;
     }
     if (Buffer.byteLength(content, "utf8") > limits.maxOutputBytes) {
       content = Buffer.from(content, "utf8").subarray(0, limits.maxOutputBytes).toString("utf8");
@@ -752,6 +781,16 @@ function encodePayload(payload) {
   return JSON.stringify(payload);
 }
 
+function describeResultShape(val) {
+  if (Array.isArray(val)) return `result is Array(${val.length})`;
+  if (val && typeof val === "object") {
+    const keys = Object.keys(val);
+    const preview = keys.slice(0, 12).join(", ");
+    return `result keys: [${preview}${keys.length > 12 ? ", ..." : ""}]`;
+  }
+  return `result type: ${val === null ? "null" : typeof val}`;
+}
+
 function serializeResult(value, maxOutputBytes) {
   let json;
   try {
@@ -760,8 +799,12 @@ function serializeResult(value, maxOutputBytes) {
     throw new TypeError(`Code Mode return value is not JSON-serializable: ${formatError(error)}`);
   }
   if (json === undefined) return { result: null };
-  if (Buffer.byteLength(json, "utf8") > maxOutputBytes) {
-    throw new Error(`Code Mode result exceeds the ${maxOutputBytes}-byte output limit`);
+  const bytes = Buffer.byteLength(json, "utf8");
+  if (bytes > maxOutputBytes) {
+    const hint = describeResultShape(value?.result);
+    throw new Error(
+      `Code Mode result (${bytes} bytes) exceeds the ${maxOutputBytes}-byte output limit (${hint}; filter or summarize in JS)`,
+    );
   }
   return JSON.parse(json);
 }
@@ -896,7 +939,7 @@ export function startCodeModeWorker() {
     maxToolCalls: readEnvNumber("OPENCODE_AGY_CLIENT_CODE_MODE_MAX_TOOL_CALLS", 64, 1, 256),
   };
 
-  sanitizeEnvironment();
+  sanitizeProcessEnv(CODE_MODE_ENV_KEYS);
 
   let nextHostId = 1;
   const pendingHost = new Map();
@@ -912,6 +955,8 @@ export function startCodeModeWorker() {
           id,
           ...(typeof input.query === "string" ? { query: input.query } : {}),
           ...(typeof input.server === "string" ? { server: input.server } : {}),
+          ...(typeof input.tool === "string" ? { tool: input.tool } : {}),
+          ...(typeof input.includeSchema === "boolean" ? { includeSchema: input.includeSchema } : {}),
         });
       });
     },

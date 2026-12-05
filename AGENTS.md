@@ -12,10 +12,11 @@
 - `src/index.ts`: Registers the `opencode-agy-client` provider, session hooks (including optional non-Antigravity title generation), and local utility commands (`/agy-status`, `/agy-quota`, `/agy-reset`).
 - `src/acp-client.ts`: Spawns and communicates with `agy acp --stdio` over NDJSON JSON-RPC and passes MCP servers on session creation, resume, and fork.
 - `src/code-mode-config.ts`: Validates Code Mode options and MCP allow/deny lists, resolves proxied read-only MCP targets, and converts opt-in OpenCode MCP servers to ACP entries.
-- `src/code-mode-host.ts`: Serves the lazy loopback HTTP MCP server (`code`), spawns on-demand isolated Code Mode workers, and proxies allowlisted read-only OpenCode MCP tools host-side.
+- `src/code-mode-host.ts`: Serves the lazy loopback HTTP MCP server (`code`), manages isolated single-use workers and persistent read-only MCP tool catalogs, and proxies allowlisted OpenCode MCP tools host-side.
 - `src/code-mode-mcp.mjs`: Implements the isolated read-only Code Mode worker (`read`, `glob`, `grep`, `webfetch`, plus host-proxied `search` and `tools.<server>.<tool>`).
-- `src/delegate-mcp.mjs`: Implements the `opencode-delegate` stdio MCP shim (`run`, `status`, `cancel`) with concurrent request tracking and agent descriptions.
-- `src/delegate-broker.ts`: Validates delegation options, builds per-session ACP MCP entries, serves local HTTP IPC, and owns capabilities, concurrent/background/continuable child sessions, permission gates, security hooks, and cleanup.
+- `src/delegate-broker.ts`: Validates delegation options, serves the separate `opencode-delegate` loopback HTTP MCP server (`run`, `status`, `cancel`), and owns capabilities, concurrent/background/continuable child sessions, permission gates, security hooks, and cleanup.
+- `src/mcp-http.ts`: Implements shared loopback HTTP MCP transport, Bearer SHA-256 authentication, base RPC dispatch, and NDJSON framing helpers.
+- `src/security.mjs`: Provides shared pure-ESM secret redaction, baseline environment filtering, workspace containment checks, and sensitive-path rules across Bun and Node workers.
 - `src/session-bridge.ts`: Implements AI SDK v3 `LanguageModelV3`, native tool event streaming, tool input/output normalization, permission forwarding, session pre-warming, native compaction, context usage preservation, batch subagent notice suppression, interrupt recovery, and cooldown circuit breakers.
 - `src/prompt-guard.ts`: Enforces thin prompt extraction (including image, PDF, and file link attachments), local title derivation, cross-model history checks, and capped plain-text handoff formatting.
 - `src/binary.ts`: Resolves the `agy` binary path, prepares child environment variables, terminates process trees, and formats `agy usage --json` quota output.
@@ -32,7 +33,7 @@
 - Block loopback, private, link-local, and cloud-metadata addresses in `webfetch`, including redirects. Sanitize the worker environment before executing scripts.
 - Map `code` / `execute` (`mcp_code_execute`) permission requests to `antigravity.opencode_execute`, omit script text from permission metadata, and scrub and cap streamed Code Mode inputs and results.
 - Keep the Code Mode HTTP host and its per-session Bearer token separate from `opencode-delegate`. Pass only the workspace path and numeric limits in the isolated worker environment; keep upstream MCP credentials, provider settings, session administration data, and account-routing controls strictly out of workers.
-- Keep delegation on a separate `opencode-delegate` stdio MCP server. Bind each per-session capability to one root `opencode-agy-client` session and workspace, and keep its IPC endpoint and token out of Code Mode workers.
+- Keep delegation on a separate `opencode-delegate` loopback HTTP MCP server. Bind each per-session capability to one root `opencode-agy-client` session and workspace, and keep its HTTP endpoint and token out of Code Mode workers.
 - Require an explicit `opencode_agy_client.delegate` permission decision before creating a child session. Support configured non-`opencode-agy-client` OpenCode subagents (including `@agent-name` routing via MCP instructions), enforce depth one in the broker, reject recursive or non-root callers, and force a configured non-`opencode-agy-client` chat model.
 - Deny shell, process execution, subagents, `agy`, external directories, and credential paths in delegated children. Remove delegation tools from child context, count tool calls, scrub output, and abort on model drift or parent lifecycle events.
 - Keep the unmodified `agy acp` runtime, default Antigravity agent, built-in tools, and native agent loop enabled. Code Mode and delegation are additional MCP tools, not an external agent loop or raw model proxy.

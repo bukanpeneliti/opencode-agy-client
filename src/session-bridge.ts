@@ -135,7 +135,7 @@ interface BridgeMcpServers {
 }
 
 const STORAGE_KEY_PREFIX = "opencode-agy-client:session:";
-const COOLDOWN_STORAGE_KEY = "opencode-agy-client:cooldown";
+const COOLDOWN_STORAGE_KEY = "opencode-agy-client:cooldowns:v1";
 const MODEL_CATALOG_STORAGE_KEY = "opencode-agy-client:model-catalog:v1";
 const MODEL_CATALOG_TTL_MS = 6 * 60 * 60 * 1000;
 const COOLDOWN_BUCKETS: readonly CooldownBucket[] = ["global", "claude-gpt", "gemini", "other"];
@@ -338,11 +338,42 @@ export function normalizeToolDisplayName(rawName: string): string {
   return trimmed;
 }
 
-function deriveToolTitle(update: AcpSessionUpdate, fallbackName: string): string {
-  if (typeof update.title === "string" && update.title.trim().length > 0) {
-    return scrubSecrets(update.title.trim()).slice(0, 120);
+function deriveCodeModeTitle(code: string): string | undefined {
+  const firstLine = code.trimStart().split(/\r?\n/, 1)[0] ?? "";
+  const comment = /^\s*\/\/\s*(.+)$/.exec(firstLine);
+  if (comment?.[1]?.trim()) {
+    return scrubSecrets(comment[1].trim()).slice(0, 120);
   }
+  const calls: string[] = [];
+  const seen = new Set<string>();
+  const addCall = (name: string) => {
+    if (name && !seen.has(name)) {
+      seen.add(name);
+      calls.push(name);
+    }
+  };
+  for (const m of code.matchAll(/\btools(?:\.([A-Za-z0-9_]+)|\[["']([A-Za-z0-9_.-]+)["']\])/g)) {
+    addCall(m[1] ?? m[2]);
+    if (calls.length >= 4) break;
+  }
+  if (calls.length < 4 && /\bsearch\s*\(/.test(code)) {
+    addCall("search");
+  }
+  return calls.length > 0 ? calls.join(" + ") : undefined;
+}
+
+function deriveToolTitle(update: AcpSessionUpdate, fallbackName: string, isCodeMode = false): string {
   const raw = update.rawInput ?? update.args;
+  const rawTitle = typeof update.title === "string" ? update.title.trim() : "";
+  if (isCodeMode && (!rawTitle || /^(?:code|execute|code_mode|mcp_code_execute|Code Mode)$/i.test(rawTitle))) {
+    if (raw && typeof raw === "object" && !Array.isArray(raw) && typeof (raw as any).code === "string") {
+      const derived = deriveCodeModeTitle((raw as any).code);
+      if (derived) return derived;
+    }
+  }
+  if (rawTitle.length > 0) {
+    return scrubSecrets(rawTitle).slice(0, 120);
+  }
   if (raw && typeof raw === "object" && !Array.isArray(raw)) {
     const obj = raw as Record<string, unknown>;
     for (const key of ["CommandLine", "command", "TargetFile", "AbsolutePath", "path", "Query", "url"]) {
@@ -506,6 +537,7 @@ export class AgySessionBridge {
         defaultCwd,
         options?.codeMode,
         () => this.bridgeOptions.getOpenCodeMcpServers?.() ?? [],
+        ctx.storage,
       );
     }
     this.delegateWarning = options?.delegateWarning;
@@ -531,6 +563,10 @@ export class AgySessionBridge {
 
   hasSession(sessionID: string): boolean {
     return this.sessions.has(sessionID);
+  }
+
+  async clearCodeModeCache(): Promise<void> {
+    await this.codeModeHost?.clearMcpCatalogCache();
   }
 
   setSessionAgent(sessionID: string, agent: string): void {
@@ -640,11 +676,12 @@ export class AgySessionBridge {
 
   getStatusSummary(sessionID?: string): string {
     const now = Date.now();
+    const diag = this.codeModeHost?.getDiagnostics();
     const codeModeStatus = !this.codeModeHost
       ? "disabled"
       : this.codeModeWarning
         ? `unavailable (${this.codeModeWarning})`
-        : `enabled (HTTP MCP, read-only; proxied MCP: ${this.codeModeHost.getProxiedMcpNames().join(", ") || "none"})`;
+        : `enabled (HTTP MCP, read-only; proxied MCP: ${this.codeModeHost.getProxiedMcpNames().join(", ") || "none"}; cached catalogs: ${diag?.cachedMcps.length ?? 0}, live MCPs: ${diag?.connectedMcps.length ?? 0}, standby workers: ${diag?.standbyWorkers ?? 0}, active runs: ${diag?.activeExecutions ?? 0})`;
     const forwardedNames =
       this.forwardedMcpNames.length > 0
         ? this.forwardedMcpNames
@@ -707,28 +744,35 @@ export class AgySessionBridge {
   private async loadPersistedCooldown(): Promise<void> {
     if (this.cooldownLoaded) return;
     this.cooldownLoaded = true;
-    for (const bucket of COOLDOWN_BUCKETS) {
-      try {
-        const val = (await this.ctx.storage.get(`${COOLDOWN_STORAGE_KEY}:${bucket}`)) as
-          | { readonly until?: unknown; readonly reason?: unknown }
-          | undefined;
-        if (val && typeof val.until === "number" && val.until > Date.now()) {
+    try {
+      const raw = (await this.ctx.storage.get(COOLDOWN_STORAGE_KEY)) as
+        | Record<string, { readonly until?: unknown; readonly reason?: unknown }>
+        | undefined;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+      const now = Date.now();
+      for (const bucket of COOLDOWN_BUCKETS) {
+        const val = raw[bucket];
+        if (val && typeof val.until === "number" && val.until > now) {
           this.cooldownsByBucket.set(bucket, {
             until: val.until,
             reason: typeof val.reason === "string" ? val.reason : "upstream error",
           });
         }
-      } catch {}
-    }
+      }
+    } catch {}
   }
 
   private tripCircuitBreaker(reason: string, bucket: CooldownBucket): { until: number; reason: string } {
-    const until = Date.now() + 60_000;
+    const now = Date.now();
+    const until = now + 60_000;
     const trimmed = reason.trim().slice(0, 180);
     this.cooldownsByBucket.set(bucket, { until, reason: trimmed });
-    void this.ctx.storage
-      .set(`${COOLDOWN_STORAGE_KEY}:${bucket}`, { until, reason: trimmed })
-      .catch(() => {});
+    const snapshot: Partial<Record<CooldownBucket, { until: number; reason: string }>> = {};
+    for (const [k, v] of this.cooldownsByBucket) {
+      if (v.until > now) snapshot[k] = v;
+      else this.cooldownsByBucket.delete(k);
+    }
+    void this.ctx.storage.set(COOLDOWN_STORAGE_KEY, snapshot).catch(() => {});
     return { until, reason: trimmed };
   }
 
@@ -1050,7 +1094,10 @@ export class AgySessionBridge {
     }
   }
 
-  async warmSession(sessionID: string): Promise<void> {
+  async warmSession(
+    sessionID: string,
+    model?: { readonly id?: string; readonly modelID?: string; readonly variant?: string },
+  ): Promise<void> {
     if (this.disposed || this.bridgeOptions.prewarm === false || !sessionID) return;
     await this.loadPersistedCooldown();
     const g = this.cooldownsByBucket.get("global");
@@ -1059,7 +1106,23 @@ export class AgySessionBridge {
     if ((s.proc && !s.proc.isClosed && s.acpSessionId) || s.startLock || this.activeProcs.size >= 2) {
       return;
     }
-    await this.ensureAcpSession(s).catch(() => {});
+    try {
+      const { proc, acpSessionId } = await this.ensureAcpSession(s);
+      const rawModelId = String(model?.modelID ?? model?.id ?? "").trim();
+      if (rawModelId && !this.disposed && !proc.isClosed && !s.activeTurn) {
+        const rawVar = typeof model?.variant === "string" ? model.variant.trim() : "";
+        const variant = rawVar && rawVar.toLowerCase() !== "default" ? rawVar : undefined;
+        const target = resolveAcpModelTarget(this.catalog, rawModelId, variant);
+        if (s.lastModelId !== target.acpModelId) {
+          await proc
+            .setModel(acpSessionId, target.acpModelId)
+            .then(() => {
+              s.lastModelId = target.acpModelId;
+            })
+            .catch(() => {});
+        }
+      }
+    } catch {}
   }
 
   async compactSession(sessionID: string): Promise<{ compacted: boolean; summary: string }> {
@@ -1376,25 +1439,28 @@ export class AgySessionBridge {
     } catch {}
   }
 
-  private finishTurnCleanStop(
+  private emitFinishTurn(
     s: BridgeSession,
     turn: ActiveTurn,
-    text: string,
     rawFinish: string,
-    local = false,
+    unified: "stop" | "length",
+    local: boolean,
+    text?: string,
   ): void {
     this.closeOpenBlocks(turn);
     this.finishUnconfirmedNativeTools(turn);
-    const textId = `t_${++turn.partSeq}`;
     const meta = local
       ? { providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } } }
       : { providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } } };
-    this.emitPart(turn, { type: "text-start", id: textId, ...meta });
-    this.emitPart(turn, { type: "text-delta", id: textId, delta: text });
-    this.emitPart(turn, { type: "text-end", id: textId, ...meta });
+    if (text !== undefined) {
+      const textId = `t_${++turn.partSeq}`;
+      this.emitPart(turn, { type: "text-start", id: textId, ...meta });
+      this.emitPart(turn, { type: "text-delta", id: textId, delta: text });
+      this.emitPart(turn, { type: "text-end", id: textId, ...meta });
+    }
     this.emitPart(turn, {
       type: "finish",
-      finishReason: { unified: "stop", raw: rawFinish },
+      finishReason: { unified, raw: rawFinish },
       usage: buildUsage(turn.promptResult?.usage, s.lastContextUsed),
       ...meta,
     });
@@ -1403,6 +1469,16 @@ export class AgySessionBridge {
       ctrl?.close();
     } catch {}
     if (s.activeTurn === turn) s.activeTurn = undefined;
+  }
+
+  private finishTurnCleanStop(
+    s: BridgeSession,
+    turn: ActiveTurn,
+    text: string,
+    rawFinish: string,
+    local = false,
+  ): void {
+    this.emitFinishTurn(s, turn, rawFinish, "stop", local, text);
   }
 
   private handleUpstreamApiError(
@@ -1458,21 +1534,9 @@ export class AgySessionBridge {
   }
 
   private finalizeTurnStop(s: BridgeSession, turn: ActiveTurn): void {
-    this.closeOpenBlocks(turn);
-    this.finishUnconfirmedNativeTools(turn);
     const stopReason = turn.promptResult?.stopReason;
     const unified = stopReason === "max_tokens" ? "length" : "stop";
-    this.emitPart(turn, {
-      type: "finish",
-      finishReason: { unified, raw: stopReason ?? "end_turn" },
-      usage: buildUsage(turn.promptResult?.usage, s.lastContextUsed),
-      providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-    });
-    const ctrl = this.detachController(turn);
-    try {
-      ctrl?.close();
-    } catch {}
-    if (s.activeTurn === turn) s.activeTurn = undefined;
+    this.emitFinishTurn(s, turn, stopReason ?? "end_turn", unified, false);
   }
 
   private handleAcpUpdate(s: BridgeSession, update: AcpSessionUpdate): void {
@@ -1597,7 +1661,7 @@ export class AgySessionBridge {
         this.closeOpenBlocks(turn);
         const isCodeMode = isCodeModeToolName(rawName);
         const displayName = normalizeToolDisplayName(rawName);
-        const title = deriveToolTitle(update, displayName);
+        const title = deriveToolTitle(update, displayName, isCodeMode);
         toolState = { displayName, isCodeMode, title, chunks: [], chunkChars: 0 };
         turn.activeNativeTools.set(callId, toolState);
         const rawJsonInput = JSON.stringify(normalizeToolInput(update.rawInput ?? update.args ?? {}));
@@ -1688,11 +1752,21 @@ export class AgySessionBridge {
     }
   }
 
-  private createImmediateEmptyStream(rawFinish: string, contextUsed?: number): ReadableStream<any> {
+  private createImmediateStream(
+    rawFinish: string,
+    text?: string,
+    contextUsed?: number,
+  ): ReadableStream<any> {
     const localMeta = { providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } } };
     return new ReadableStream({
       start: (controller) => {
         controller.enqueue({ type: "stream-start", warnings: [] });
+        if (text !== undefined) {
+          const id = "t_1";
+          controller.enqueue({ type: "text-start", id, ...localMeta });
+          controller.enqueue({ type: "text-delta", id, delta: text });
+          controller.enqueue({ type: "text-end", id, ...localMeta });
+        }
         controller.enqueue({
           type: "finish",
           finishReason: { unified: "stop", raw: rawFinish },
@@ -1714,37 +1788,18 @@ export class AgySessionBridge {
     });
   }
 
-  private createImmediateTextStream(
-    text: string,
-    rawFinish: string,
-    contextUsed?: number,
-  ): ReadableStream<any> {
-    const id = "t_1";
-    const localMeta = { providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } } };
-    return new ReadableStream({
-      start: (controller) => {
-        controller.enqueue({ type: "stream-start", warnings: [] });
-        controller.enqueue({ type: "text-start", id, ...localMeta });
-        controller.enqueue({ type: "text-delta", id, delta: text });
-        controller.enqueue({ type: "text-end", id, ...localMeta });
-        controller.enqueue({
-          type: "finish",
-          finishReason: { unified: "stop", raw: rawFinish },
-          usage: buildUsage(undefined, contextUsed),
-          ...localMeta,
-        });
-        controller.close();
-      },
-    });
-  }
-
   private async inspectExternalHistory(
     sessionID: string,
     prompt: readonly any[],
-  ): Promise<{ hasExternalHistory: boolean; trailingExternalAssistantCount: number }> {
+  ): Promise<{
+    hasExternalHistory: boolean;
+    trailingExternalAssistantCount: number;
+    contextList?: ReadonlyArray<any>;
+  }> {
     if (!hasNonAcpAssistantHistory(prompt)) {
       return { hasExternalHistory: false, trailingExternalAssistantCount: 0 };
     }
+    let contextList: ReadonlyArray<any> | undefined;
     if (typeof this.ctx.session?.context === "function") {
       try {
         const raw = await this.ctx.session.context({ sessionID });
@@ -1754,6 +1809,7 @@ export class AgySessionBridge {
             ? (raw as any).data
             : undefined;
         if (list) {
+          contextList = list;
           const assistants = list.filter(
             (m: any) => m && m.type === "assistant" && m.native?.localStatus !== true,
           );
@@ -1762,14 +1818,14 @@ export class AgySessionBridge {
               m.native?.acp === true || m.model?.providerID === ACP_PROVIDER_ID;
             const hasExternalHistory = assistants.some((m: any) => !isAgy(m));
             if (!hasExternalHistory) {
-              return { hasExternalHistory: false, trailingExternalAssistantCount: 0 };
+              return { hasExternalHistory: false, trailingExternalAssistantCount: 0, contextList };
             }
             let trailingExternalAssistantCount = 0;
             for (let i = assistants.length - 1; i >= 0; i--) {
               if (isAgy(assistants[i])) break;
               trailingExternalAssistantCount++;
             }
-            return { hasExternalHistory: true, trailingExternalAssistantCount };
+            return { hasExternalHistory: true, trailingExternalAssistantCount, contextList };
           }
         }
       } catch {}
@@ -1797,22 +1853,27 @@ export class AgySessionBridge {
         break;
       }
     }
-    return { hasExternalHistory: true, trailingExternalAssistantCount };
+    return { hasExternalHistory: true, trailingExternalAssistantCount, contextList };
   }
 
-  private async loadPriorMessagesFromContext(sessionID: string): Promise<any[]> {
-    if (typeof this.ctx.session?.context !== "function") return [];
-    let raw: unknown;
-    try {
-      raw = await this.ctx.session.context({ sessionID });
-    } catch {
-      return [];
+  private async loadPriorMessagesFromContext(
+    sessionID: string,
+    preloadedList?: ReadonlyArray<any>,
+  ): Promise<any[]> {
+    let list = preloadedList;
+    if (!list) {
+      if (typeof this.ctx.session?.context !== "function") return [];
+      try {
+        const raw = await this.ctx.session.context({ sessionID });
+        list = Array.isArray(raw)
+          ? raw
+          : Array.isArray((raw as any)?.data)
+            ? (raw as any).data
+            : [];
+      } catch {
+        return [];
+      }
     }
-    const list = Array.isArray(raw)
-      ? raw
-      : Array.isArray((raw as any)?.data)
-        ? (raw as any).data
-        : [];
     const normalized: any[] = [];
     for (const m of list) {
       if (!m || typeof m !== "object") continue;
@@ -1872,9 +1933,9 @@ export class AgySessionBridge {
       async doStream(options: any) {
         if (bridge.disposed) {
           return {
-            stream: bridge.createImmediateTextStream(
-              "Antigravity thin plugin was unloaded. Send a new message to continue.",
+            stream: bridge.createImmediateStream(
               "plugin_disposed",
+              "Antigravity thin plugin was unloaded. Send a new message to continue.",
             ),
           };
         }
@@ -1883,9 +1944,9 @@ export class AgySessionBridge {
         const kind = String(hdrs["x-opencode-request-kind"] ?? "").trim();
         if (kind !== "primary") {
           return {
-            stream: bridge.createImmediateTextStream(
-              `Refused auxiliary request (${kind || "unspecified"}): opencode-agy-client runs primary user prompts only.`,
+            stream: bridge.createImmediateStream(
               "auxiliary_refused",
+              `Refused auxiliary request (${kind || "unspecified"}): opencode-agy-client runs primary user prompts only.`,
             ),
           };
         }
@@ -1893,9 +1954,9 @@ export class AgySessionBridge {
         const sessionID = String(hdrs["x-opencode-session-id"] ?? "").trim();
         if (!sessionID) {
           return {
-            stream: bridge.createImmediateTextStream(
-              "Refused request: missing x-opencode-session-id header.",
+            stream: bridge.createImmediateStream(
               "session_required",
+              "Refused request: missing x-opencode-session-id header.",
             ),
           };
         }
@@ -1905,9 +1966,9 @@ export class AgySessionBridge {
         const pendingReply = bridge.consumePendingCommandReply(sessionID);
         if (pendingReply !== undefined) {
           return {
-            stream: bridge.createImmediateTextStream(
-              pendingReply,
+            stream: bridge.createImmediateStream(
               "local_command",
+              pendingReply,
               prevContextUsed,
             ),
           };
@@ -1923,8 +1984,9 @@ export class AgySessionBridge {
             : bgChildIds.length === 1 && broker.consumeSettledChildNotice(bgChildIds[0]))
         ) {
           return {
-            stream: bridge.createImmediateEmptyStream(
+            stream: bridge.createImmediateStream(
               "delegate_background_suppressed",
+              undefined,
               prevContextUsed,
             ),
           };
@@ -1937,9 +1999,9 @@ export class AgySessionBridge {
         if (activeCooldown) {
           const secs = Math.ceil((activeCooldown.until - Date.now()) / 1000);
           return {
-            stream: bridge.createImmediateTextStream(
-              `Antigravity cooldown active (${secs}s remaining) after upstream API error (${activeCooldown.reason}).`,
+            stream: bridge.createImmediateStream(
               "circuit_open",
+              `Antigravity cooldown active (${secs}s remaining) after upstream API error (${activeCooldown.reason}).`,
               prevContextUsed,
             ),
           };
@@ -2007,7 +2069,7 @@ export class AgySessionBridge {
               const msg = err instanceof Error ? err.message : String(err);
               s.lastError = msg;
               return {
-                stream: bridge.createImmediateTextStream(msg, "agy_unavailable"),
+                stream: bridge.createImmediateStream("agy_unavailable", msg),
               };
             }
             throw err;
@@ -2036,9 +2098,9 @@ export class AgySessionBridge {
                 const msg = err instanceof Error ? err.message : String(err);
                 s.lastError = msg;
                 return {
-                  stream: bridge.createImmediateTextStream(
-                    `Failed to select Antigravity model "${target.acpModelId}": ${msg}`,
+                  stream: bridge.createImmediateStream(
                     "model_select_failed",
+                    `Failed to select Antigravity model "${target.acpModelId}": ${msg}`,
                   ),
                 };
               }
@@ -2054,7 +2116,10 @@ export class AgySessionBridge {
             if (sessionState === "fresh") {
               let handoff = buildPlainTextHandoffBlock(priorPrompt, { mode: "full" });
               if (!handoff) {
-                const contextPrior = await bridge.loadPriorMessagesFromContext(sessionID);
+                const contextPrior = await bridge.loadPriorMessagesFromContext(
+                  sessionID,
+                  history.contextList,
+                );
                 handoff = buildPlainTextHandoffBlock(contextPrior, { mode: "full" });
               }
               if (handoff) {
@@ -2089,7 +2154,6 @@ export class AgySessionBridge {
           hasStreamedContent: false,
         };
         s.lastActivityAt = Date.now();
-        s.lastContextUsed = undefined;
         s.activeTurn = turn;
 
         const stream = new ReadableStream({

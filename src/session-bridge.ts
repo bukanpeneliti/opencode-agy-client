@@ -783,7 +783,13 @@ export class AgySessionBridge {
     if (this.disposed || this.idleTimeoutMs <= 0) return;
     const now = Date.now();
     for (const s of this.sessions.values()) {
-      if (!s.activeTurn && !s.startLock && s.proc && now - s.lastActivityAt >= this.idleTimeoutMs) {
+      if (
+        !s.activeTurn &&
+        !s.startLock &&
+        s.proc &&
+        !this.bridgeOptions.delegateBroker?.hasActiveRuns(s.sessionID) &&
+        now - s.lastActivityAt >= this.idleTimeoutMs
+      ) {
         await this.disposeSessionProcess(s.sessionID).catch(() => {});
       }
     }
@@ -824,10 +830,10 @@ export class AgySessionBridge {
       clearInterval(this.reaperTimer);
       this.reaperTimer = undefined;
     }
+    const sessionIds = [...this.sessions.keys()];
     const jobs: Promise<void>[] = [];
     for (const s of this.sessions.values()) {
       if (s.activeTurn) this.emitFinishTurn(s, s.activeTurn, "plugin_unloaded", "stop", true, "Plugin unloaded; Antigravity session stopped.");
-      await this.bridgeOptions.delegateBroker?.revokeSession(s.sessionID).catch(() => {});
       if (s.proc) {
         const { proc, acpSessionId: sid } = s;
         if (!proc.isClosed && sid) proc.notifyCancel(sid);
@@ -839,6 +845,7 @@ export class AgySessionBridge {
       jobs.push(proc.dispose().catch(() => {}));
     }
     await Promise.allSettled(jobs);
+    await Promise.allSettled(sessionIds.map((sid) => this.bridgeOptions.delegateBroker?.revokeSession(sid)));
     await this.codeModeHost?.dispose().catch(() => {});
     this.activeProcs.clear();
     this.sessions.clear();

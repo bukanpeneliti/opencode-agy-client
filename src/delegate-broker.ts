@@ -39,7 +39,6 @@ export interface DelegateOptions {
   readonly timeoutMs: number;
   readonly maxOutputBytes: number;
   readonly maxToolCalls: number;
-  readonly maxConcurrency: number;
 }
 
 export interface NormalizedDelegateOptions extends DelegateOptions {
@@ -117,7 +116,7 @@ interface Delegation {
   readonly agent: string;
   readonly model: DelegateModel;
   readonly readOnly: boolean;
-  readonly background: boolean;
+  background: boolean;
   readonly continueSessionID?: string;
   readonly controller: AbortController;
   readonly deadline: number;
@@ -131,6 +130,7 @@ interface Delegation {
   abortCode?: string;
   abortMessage?: string;
   settlePromise?: Promise<void>;
+  completionPromise?: Promise<void>;
 }
 
 interface CompletedRunRecord {
@@ -168,15 +168,83 @@ const CHILD_SETTLE_MS = 5_000;
 const SETTLED_NOTICE_TTL_MS = 5 * 60_000;
 const COMPLETED_RUN_TTL_MS = 10 * 60_000;
 const MAX_TRACKED_RECORDS = 100;
+const DEFAULT_FOREGROUND_DETACH_MS = 150_000;
 const CATALOG_CACHE_TTL_MS = 30_000;
 const AGENT_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
 const SESSION_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 
 const READ_SEARCH_ACTIONS = new Set(["read", "glob", "grep", "list", "search", "find"]);
-const WEB_ACTIONS = new Set(["webfetch", "websearch", "fetch"]);
-const EXPLORE_ACTIONS = new Set([...READ_SEARCH_ACTIONS, ...WEB_ACTIONS, "skill"]);
-const GENERAL_ACTIONS = new Set([...EXPLORE_ACTIONS, "edit", "write", "patch", "delete", "move"]);
-const PATH_ACTIONS = new Set([...READ_SEARCH_ACTIONS, "edit", "write", "patch", "delete", "move", "skill"]);
+const EDIT_ACTIONS = new Set(["edit", "write", "patch", "delete", "move", "apply_patch", "multiedit"]);
+const BLOCKED_DELEGATION_NAMES = new Set([
+  "task",
+  "subagent",
+  "subagent_run",
+  "subagent_status",
+  "subagent_cancel",
+  "delegate",
+  "opencode-delegate",
+  "opencode_delegate",
+  "opencode_agy_client.delegate",
+  "mcp_opencode-delegate_run",
+  "mcp_opencode-delegate_status",
+  "mcp_opencode-delegate_cancel",
+]);
+const BLOCKED_DELEGATION_NAMESPACES = new Set(["opencode-delegate", "opencode_delegate", "opencode-agy-client", "subagent"]);
+const AGY_COMMAND_PATTERN =
+  /(?:^|[;&|(\n`]|(?:\$\()|\b(?:start-process|cmd(?:\.exe)?\s+\/c|pwsh(?:\.exe)?\s+-[a-z]*c\w*|powershell(?:\.exe)?\s+-[a-z]*c\w*)\s+)(?:\s*&\s*)?\s*["']?(?:[^\s"'`;&|()]*[\\/])?agy(?:\.(?:exe|cmd|bat|ps1))?(?:["']|\b)(?=\s|$|[;&|)])/i;
+
+function isBlockedDelegationName(name: string, namespace?: string): boolean {
+  const ns = (namespace ?? "").trim().toLowerCase();
+  if (ns && BLOCKED_DELEGATION_NAMESPACES.has(ns)) return true;
+  const lower = name.trim().toLowerCase();
+  return (
+    BLOCKED_DELEGATION_NAMES.has(lower) ||
+    lower.startsWith("mcp_opencode-delegate_") ||
+    lower.startsWith("opencode_agy_client.") ||
+    lower.startsWith("opencode-delegate:") ||
+    lower.startsWith("opencode-delegate/") ||
+    lower.startsWith("antigravity.")
+  );
+}
+
+function isAgyCommand(command: string): boolean {
+  return AGY_COMMAND_PATTERN.test(command);
+}
+
+function hasSensitiveShellToken(command: string): boolean {
+  const tokens: string[] = [];
+  let current = "";
+  let quote: '"' | "'" | undefined;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (quote) {
+      if (ch === quote) quote = undefined;
+      else current += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/[\s;&|()<>]/.test(ch)) {
+      if (current) {
+        tokens.push(current);
+        current = "";
+      }
+    } else {
+      current += ch;
+    }
+  }
+  if (current) tokens.push(current);
+
+  for (const rawToken of tokens) {
+    const cleaned = rawToken.replace(/^["'`]+|["'`,;]+$/g, "");
+    if (!cleaned) continue;
+    if (isSensitiveResource(cleaned)) return true;
+    const eqIdx = cleaned.indexOf("=");
+    if (eqIdx > 0 && eqIdx < cleaned.length - 1) {
+      const val = cleaned.slice(eqIdx + 1).replace(/^["'`]+|["'`]+$/g, "");
+      if (val && isSensitiveResource(val)) return true;
+    }
+  }
+  return false;
+}
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const clampInt = (v: unknown, fallback: number, min: number, max: number) =>
@@ -252,8 +320,8 @@ function buildDelegateInstructions(subagents: readonly SubagentTarget[]): string
   return (
     "Delegate scoped tasks to OpenCode subagents. When the user addresses an OpenCode subagent with @<agent-name> " +
     "(for example, @explore or @deepseek-flash), invoke run with agent set to that name (without @) and a self-contained prompt. " +
-    "Multiple independent calls can run concurrently up to the broker concurrency limit. Pass background: true to launch a " +
-    "subagent asynchronously, sessionID to continue a previous subagent session, and use status / cancel to check or cancel active subagents.\n\n" +
+    "Multiple independent calls can run concurrently. Subagents run in the background by default and notify this session on completion; pass background: false to wait synchronously, " +
+    "sessionID to continue a previous subagent session, and use status / cancel to check or cancel active subagents.\n\n" +
     `Available subagents (${sorted.map((a) => a.id).join(", ")}):\n${summary}`
   );
 }
@@ -266,7 +334,7 @@ function buildDelegateTools(subagents: readonly SubagentTarget[]) {
       name: DELEGATE_TOOL_NAME,
       title: "Delegate Run",
       description:
-        'Delegate a scoped task to an OpenCode subagent, continue via sessionID, or run asynchronously with background: true. Strip leading "@" from @<agent-name>.',
+        'Delegate a scoped task to an OpenCode subagent (runs in background by default; pass background: false to wait synchronously) or continue via sessionID. Strip leading "@" from @<agent-name>.',
       inputSchema: {
         $schema: "https://json-schema.org/draft/2020-12/schema",
         type: "object",
@@ -275,7 +343,7 @@ function buildDelegateTools(subagents: readonly SubagentTarget[]) {
           prompt: { type: "string", minLength: 1, maxLength: MAX_PROMPT_BYTES, description: "Self-contained prompt (<=16384 UTF-8 bytes)." },
           agent: { type: "string", ...(agents.length > 0 ? { enum: agents } : {}), description: `OpenCode subagent (${agents.join(", ")}).` },
           sessionID: { ...sessionIdProp, description: "Child session ID to continue an earlier subagent conversation." },
-          background: { type: "boolean", description: "When true, starts in background and notifies this session on completion." },
+          background: { type: "boolean", description: "Defaults to true (starts in background and notifies this session on completion); pass false to wait synchronously up to 150s before auto-detaching to background." },
         },
         required: ["description", "prompt"],
         additionalProperties: false,
@@ -332,7 +400,6 @@ export function normalizeDelegateOptions(raw: unknown): NormalizedDelegateOption
     timeoutMs: clampInt(input.timeoutMs, 300_000, 5_000, 1_800_000),
     maxOutputBytes: clampInt(input.maxOutputBytes, 32_768, 1_024, 32_768),
     maxToolCalls: clampInt(input.maxToolCalls, 64, 1, 256),
-    maxConcurrency: clampInt(input.maxConcurrency, 2, 1, 8),
   });
 }
 
@@ -340,6 +407,7 @@ export function normalizeDelegateOptions(raw: unknown): NormalizedDelegateOption
 export class DelegationBroker {
   private readonly workspaceRoot: string;
   private readonly options: NormalizedDelegateOptions;
+  private readonly foregroundDetachMs: number;
   private readonly mcpServer: LoopbackMcpHttpServer<Capability>;
   private readonly delegations = new Map<string, Delegation>();
   private readonly parentDelegations = new Map<string, Set<string>>();
@@ -352,10 +420,11 @@ export class DelegationBroker {
   private started = false;
   private disposed = false;
 
-  constructor(private readonly ctx: DelegateContext, workspaceRoot: string, options?: Partial<DelegateOptions>) {
+  constructor(private readonly ctx: DelegateContext, workspaceRoot: string, options?: Partial<DelegateOptions> & { readonly foregroundDetachMs?: number }) {
     if (typeof workspaceRoot !== "string" || !workspaceRoot.trim()) throw new TypeError("DelegationBroker requires a workspace root");
     this.workspaceRoot = canonicalPath(workspaceRoot);
     this.options = normalizeDelegateOptions(options ?? {});
+    this.foregroundDetachMs = clampInt(options?.foregroundDetachMs, DEFAULT_FOREGROUND_DETACH_MS, 100, 170_000);
     this.mcpServer = new LoopbackMcpHttpServer<Capability>({
       label: "DelegationBroker",
       maxBodyBytes: MAX_REQUEST_BYTES,
@@ -470,6 +539,10 @@ export class DelegationBroker {
   isSettledForegroundChild(childSessionID: string): boolean {
     this.pruneMapByAge(this.settledChildren, (t, now) => now - t > SETTLED_NOTICE_TTL_MS);
     return this.settledChildren.has(childSessionID);
+  }
+
+  hasActiveRuns(parentSessionID: string): boolean {
+    return (this.parentDelegations.get(parentSessionID)?.size ?? 0) > 0;
   }
 
   private pruneMapByAge<V>(map: Map<string, V>, isExpired: (val: V, now: number) => boolean): void {
@@ -593,7 +666,7 @@ export class DelegationBroker {
   getStatusSummary(): string {
     const state = this.disposed ? "disposed" : !this.options.enabled ? "disabled" : this.started ? "running" : "stopped";
     return [
-      `opencode-agy-client delegation: ${state} (${DELEGATE_SERVER_NAME}, HTTP MCP), active slots: ${this.delegations.size}/${this.options.maxConcurrency}`,
+      `opencode-agy-client delegation: ${state} (${DELEGATE_SERVER_NAME}, HTTP MCP), active delegations: ${this.delegations.size}`,
       `limits: ${this.options.timeoutMs}ms wall clock, ${this.options.maxOutputBytes} output bytes, ${this.options.maxToolCalls} tool calls`,
       `model: ${formatModel(this.options.model)}; default agent: ${this.options.defaultAgent}; general: ${this.options.allowGeneralAgent ? "allowed" : "disabled"}`,
     ].join("\n");
@@ -679,7 +752,7 @@ export class DelegationBroker {
             run.detached = true;
             launched = true;
             capability.lastUsedAt = Date.now();
-            void this.completeBackgroundRun(run, started.childSessionID, started.priorAssistantCount, capability);
+            run.completionPromise = this.completeBackgroundRun(run, started.childSessionID, started.priorAssistantCount, capability);
             return this.formatMcpSuccessResult(toolName, {
               content: `Started background subagent ${run.agent} (sessionID: ${started.childSessionID}, delegationID: ${run.delegationID}) for "${run.description}". Completion will notify this session.`,
               metadata: {
@@ -700,14 +773,89 @@ export class DelegationBroker {
           }
         }
 
+        let detachedToBackground = false;
         try {
-          const result = await this.executeRun(run, validated.prompt, capability.token);
+          const started = await this.startChildPrompt(run, validated.prompt);
+          const finalPromise = this.finalizeChildOutput(run, started.childSessionID, started.priorAssistantCount, capability.token);
+          const remainingBeforeDetach = run.startedAt + this.foregroundDetachMs - Date.now();
+          let detachTimer: ReturnType<typeof setTimeout> | undefined;
+          const settled = await Promise.race([
+            finalPromise.then(
+              (out) => ({ kind: "done" as const, out }),
+              (error) => ({ kind: "error" as const, error }),
+            ),
+            new Promise<{ kind: "detach" }>((resolve) => {
+              detachTimer = setTimeout(() => resolve({ kind: "detach" }), Math.max(0, remainingBeforeDetach));
+              detachTimer.unref?.();
+            }),
+          ]);
+          if (detachTimer) clearTimeout(detachTimer);
+
+          if (settled.kind === "detach") {
+            detachedToBackground = true;
+            run.detached = true;
+            run.background = true;
+            run.completionPromise = finalPromise
+              .then(
+                () => {
+                  run.succeeded = true;
+                  capability.lastUsedAt = Date.now();
+                },
+                async (error) => {
+                  if (run.childSessionID && !run.childSettled) await this.settleChild(run).catch(() => {});
+                  this.handleRunFailure(run, error, capability.token);
+                },
+              )
+              .finally(() => {
+                this.finishRun(run, false);
+              });
+            return this.formatMcpSuccessResult(toolName, {
+              content: `Subagent ${run.agent} is still running after ${Math.round((Date.now() - run.startedAt) / 1000)}s (sessionID: ${started.childSessionID}, delegationID: ${run.delegationID}); detached to background to avoid the 3m MCP call timeout. Completion will notify this session.`,
+              metadata: {
+                agent: run.agent,
+                providerID: run.model.providerID,
+                modelID: run.model.id,
+                ...(run.model.variant ? { variant: run.model.variant } : {}),
+                childSessionID: started.childSessionID,
+                delegationID: run.delegationID,
+                status: "running",
+                background: true,
+                detached: true,
+                continued: Boolean(run.continueSessionID),
+              },
+            });
+          }
+
+          if (settled.kind === "error") throw settled.error;
+          const out = settled.out;
           run.succeeded = true;
           capability.lastUsedAt = Date.now();
-          return this.formatMcpSuccessResult(toolName, result);
+          return this.formatMcpSuccessResult(toolName, {
+            content: out.text,
+            metadata: {
+              agent: run.agent,
+              providerID: run.model.providerID,
+              modelID: run.model.id,
+              ...(run.model.variant ? { variant: run.model.variant } : {}),
+              ...(out.finish ? { finishReason: out.finish } : {}),
+              childSessionID: started.childSessionID,
+              delegationID: run.delegationID,
+              status: "completed",
+              background: false,
+              continued: Boolean(run.continueSessionID),
+              durationMs: Date.now() - run.startedAt,
+              toolCalls: run.toolCalls,
+              truncated: out.truncated,
+              outputBytes: Buffer.byteLength(out.text, "utf8"),
+            },
+          });
+        } catch (error) {
+          if (run.childSessionID && !run.childSettled) await this.settleChild(run).catch(() => {});
+          this.handleRunFailure(run, error, capability.token);
+          throw error;
         } finally {
           abortSignal.removeEventListener("abort", onDisconnect);
-          this.finishRun(run, true);
+          if (!detachedToBackground) this.finishRun(run, true);
         }
       } catch (error) {
         return this.formatMcpErrorResult(error instanceof DelegationFailure ? error.code : "DELEGATE_FAILED", errorText(error), capability.token);
@@ -746,7 +894,7 @@ export class DelegationBroker {
       agent = trimmed;
     }
     if (raw.background !== undefined && typeof raw.background !== "boolean") throw new TypeError("background must be a boolean");
-    return { action: "run", description, prompt: raw.prompt, agent, sessionID, background: raw.background === true };
+    return { action: "run", description, prompt: raw.prompt, agent, sessionID, background: raw.background !== false };
   }
 
   private beginRun(
@@ -755,9 +903,6 @@ export class DelegationBroker {
     target: SubagentTarget,
     options?: { readonly background?: boolean; readonly continueSessionID?: string },
   ): Delegation {
-    if (this.delegations.size >= this.options.maxConcurrency) {
-      throw new DelegationFailure("BUSY", `Delegation concurrency limit (${this.options.maxConcurrency}) reached`);
-    }
     if (options?.continueSessionID && this.childRuns.has(options.continueSessionID)) {
       throw new DelegationFailure("BUSY", `Delegated child session "${options.continueSessionID}" already has an active run`);
     }
@@ -770,7 +915,7 @@ export class DelegationBroker {
       agent: target.id,
       model: target.model,
       readOnly: target.readOnly,
-      background: options?.background === true,
+      background: options?.background !== false,
       continueSessionID: options?.continueSessionID,
       controller: new AbortController(),
       deadline: startedAt + this.options.timeoutMs,
@@ -802,6 +947,10 @@ export class DelegationBroker {
     const meta = isRecord(child.metadata) && isRecord(child.metadata.opencodeAgyClientDelegate) ? child.metadata.opencodeAgyClientDelegate : undefined;
     if (child.parentID !== parentSessionID || meta?.parentSessionID !== parentSessionID) {
       throw new DelegationFailure("DEPTH_LIMIT", `Session "${childSessionID}" is not a delegated child of this parent session`);
+    }
+    const active = this.childRuns.get(child.id);
+    if (active?.childSettled && active.completionPromise) {
+      await Promise.race([active.completionPromise, delay(2_000)]);
     }
     if (this.childRuns.has(child.id)) throw new DelegationFailure("BUSY", `Delegated child session "${child.id}" already has an active run`);
     return child;
@@ -940,36 +1089,6 @@ export class DelegationBroker {
     }
   }
 
-  private async executeRun(run: Delegation, prompt: string, token: string): Promise<{ content: string; metadata: Record<string, unknown> }> {
-    try {
-      const started = await this.startChildPrompt(run, prompt);
-      const out = await this.finalizeChildOutput(run, started.childSessionID, started.priorAssistantCount, token);
-      return {
-        content: out.text,
-        metadata: {
-          agent: run.agent,
-          providerID: run.model.providerID,
-          modelID: run.model.id,
-          ...(run.model.variant ? { variant: run.model.variant } : {}),
-          ...(out.finish ? { finishReason: out.finish } : {}),
-          childSessionID: started.childSessionID,
-          delegationID: run.delegationID,
-          status: "completed",
-          background: false,
-          continued: Boolean(run.continueSessionID),
-          durationMs: Date.now() - run.startedAt,
-          toolCalls: run.toolCalls,
-          truncated: out.truncated,
-          outputBytes: Buffer.byteLength(out.text, "utf8"),
-        },
-      };
-    } catch (error) {
-      if (run.childSessionID && !run.childSettled) await this.settleChild(run).catch(() => {});
-      this.handleRunFailure(run, error, token);
-      throw error;
-    }
-  }
-
   private getDelegationsStatus(capability: Capability, sessionID?: string): { content: string; metadata: Record<string, unknown> } {
     this.pruneMapByAge(this.completedRuns, (rec, now) => now - rec.finishedAt > COMPLETED_RUN_TTL_MS);
     const active = this.activeParentRuns(capability.parentSessionID)
@@ -979,7 +1098,7 @@ export class DelegationBroker {
       .filter((c) => c.parentSessionID === capability.parentSessionID && (!sessionID || c.childSessionID === sessionID))
       .map((c) => ({ delegationID: c.delegationID, childSessionID: c.childSessionID, agent: c.agent, description: c.description, background: c.background, durationMs: c.finishedAt - c.startedAt, toolCalls: c.toolCalls, status: c.status, ...(c.errorCode ? { errorCode: c.errorCode } : {}), ...(c.errorMessage ? { errorMessage: c.errorMessage } : {}) }));
 
-    const lines = [`Active delegations: ${active.length} (global slots ${this.delegations.size}/${this.options.maxConcurrency})`];
+    const lines = [`Active delegations: ${active.length} (global active: ${this.delegations.size})`];
     for (const r of active) lines.push(`- [running${r.background ? ", background" : ""}] ${r.childSessionID ?? "(starting)"} (${r.agent}, ${r.elapsedMs}ms, ${r.toolCalls} tool calls): ${r.description}`);
     if (completed.length > 0) {
       lines.push(`Recent completed delegations: ${completed.length}`);
@@ -1102,16 +1221,18 @@ export class DelegationBroker {
       const assistant = messages.filter((m) => m?.type === "assistant").slice(priorAssistantCount).at(-1);
       if (assistant) {
         if (assistant.error !== undefined) throw new DelegationFailure("CHILD_FAILED", sanitizeText(errorText(assistant.error)) || "Delegated child failed");
-        const text = (Array.isArray(assistant.content) ? assistant.content : [])
-          .filter((p: any) => p?.type === "text" && typeof p.text === "string" && p.text)
-          .map((p: any) => p.text)
-          .join("\n");
-        if (text.trim()) {
-          this.throwIfAborted(run);
-          return { text, finish: typeof assistant.finish === "string" ? assistant.finish : undefined };
-        }
-        if (assistant.time?.completed !== undefined || assistant.finish !== undefined) {
-          throw new DelegationFailure("EMPTY_RESPONSE", "Delegated child returned no text");
+        if (assistant.finish !== "tool-calls") {
+          const text = (Array.isArray(assistant.content) ? assistant.content : [])
+            .filter((p: any) => p?.type === "text" && typeof p.text === "string" && p.text)
+            .map((p: any) => p.text)
+            .join("\n");
+          if (text.trim()) {
+            this.throwIfAborted(run);
+            return { text, finish: typeof assistant.finish === "string" ? assistant.finish : undefined };
+          }
+          if (assistant.time?.completed !== undefined || assistant.finish !== undefined) {
+            throw new DelegationFailure("EMPTY_RESPONSE", "Delegated child returned no text");
+          }
         }
       }
       await delay(150);
@@ -1130,8 +1251,6 @@ export class DelegationBroker {
     }
   }
 
-  private allowedActions = (run: Delegation): Set<string> => (run.readOnly ? EXPLORE_ACTIONS : GENERAL_ACTIONS);
-
   private evaluatePermission(event: any): void {
     try {
       const run = this.childRuns.get(event.sessionID);
@@ -1149,34 +1268,41 @@ export class DelegationBroker {
       if (!run) return;
       const action = String(event.action ?? "").toLowerCase();
       const namespace = typeof event.metadata?.namespace === "string" ? event.metadata.namespace.trim() : "";
-      if (namespace || !this.allowedActions(run).has(action)) {
+      if (isBlockedDelegationName(action, namespace) || action === "agy") {
         event.effect = "deny";
         event.message = `Action ${event.action} is disabled for delegated sessions.`;
         return;
       }
+      if (run.readOnly && EDIT_ACTIONS.has(action)) {
+        event.effect = "deny";
+        event.message = `Action ${event.action} is disabled for read-only delegated sessions.`;
+        return;
+      }
       const checked = [...(Array.isArray(event.resources) ? event.resources : []), ...(typeof event.metadata?.path === "string" ? [event.metadata.path] : [])];
+      if (action === "shell" || action === "bash") {
+        if (checked.some((r) => typeof r === "string" && isAgyCommand(r))) {
+          event.effect = "deny";
+          event.message = "Delegated sessions cannot invoke agy.";
+          return;
+        }
+        if (checked.some((r) => typeof r === "string" && hasSensitiveShellToken(r))) {
+          event.effect = "deny";
+          event.message = "Delegated sessions cannot access credential or secret paths.";
+          return;
+        }
+        return;
+      }
       if (checked.some(isSensitiveResource)) {
         event.effect = "deny";
         event.message = "Delegated sessions cannot access credential or secret paths.";
         return;
       }
-      if (WEB_ACTIONS.has(action)) {
-        if (event.effect !== "deny" && event.effect !== "allow") {
-          event.effect = "ask";
-          event.message = "Delegated network access requires approval.";
-        }
-        return;
-      }
-      if (!PATH_ACTIONS.has(action)) return;
-      const safe = (checked.length > 0 ? checked : ["."]).every((r) => {
-        const resolved = resolveResourcePath(run.parentCwd, r);
-        return (!resolved || isPathInsideRoot(run.parentCwd, resolved)) && !isSensitiveResource(r);
-      });
-      if (!safe) {
-        event.effect = "deny";
-        event.message = "Delegated sessions may access only this workspace and only non-sensitive paths.";
-      } else if (READ_SEARCH_ACTIONS.has(action) && event.effect !== "deny") {
-        event.effect = "allow";
+      if (READ_SEARCH_ACTIONS.has(action) && event.effect !== "deny") {
+        const insideWorkspace = (checked.length > 0 ? checked : ["."]).every((r) => {
+          const resolved = resolveResourcePath(run.parentCwd, r);
+          return !resolved || isPathInsideRoot(run.parentCwd, resolved);
+        });
+        if (insideWorkspace) event.effect = "allow";
       }
     } catch {}
   }
@@ -1185,8 +1311,12 @@ export class DelegationBroker {
     try {
       const run = this.childRuns.get(event.sessionID);
       if (run && isRecord(event.tools)) {
-        const allowed = this.allowedActions(run);
-        for (const name of Object.keys(event.tools)) if (!allowed.has(name.toLowerCase())) delete event.tools[name];
+        for (const name of Object.keys(event.tools)) {
+          const lower = name.toLowerCase();
+          if (isBlockedDelegationName(lower) || lower === "agy" || (run.readOnly && EDIT_ACTIONS.has(lower))) {
+            delete event.tools[name];
+          }
+        }
       }
     } catch {}
   }
@@ -1198,10 +1328,23 @@ export class DelegationBroker {
       void this.cancelRun(run, "TOOL_LIMIT", `Delegation exceeded the ${this.options.maxToolCalls} tool-call limit`).catch(() => {});
       throw new Error(`Delegation tool-call limit (${this.options.maxToolCalls}) exceeded`);
     }
-    const namespace = event.info?.options?.namespace;
-    const toolName = sanitizeText(String(event.tool ?? "unknown"), [], 120) || "unknown";
-    if (typeof namespace === "string" && namespace.trim()) throw new Error(`Namespaced tool ${namespace}/${toolName} is disabled for delegated sessions`);
-    if (!this.allowedActions(run).has(String(event.tool ?? "").toLowerCase())) throw new Error(`Tool ${toolName} is disabled for delegated sessions`);
+    const namespace = typeof event.info?.options?.namespace === "string" ? event.info.options.namespace.trim() : undefined;
+    const rawTool = String(event.tool ?? "unknown");
+    const lower = rawTool.toLowerCase();
+    const toolName = sanitizeText(rawTool, [], 120) || "unknown";
+    if (isBlockedDelegationName(lower, namespace) || lower === "agy") {
+      throw new Error(`Tool ${toolName} is disabled for delegated sessions`);
+    }
+    if (run.readOnly && EDIT_ACTIONS.has(lower)) {
+      throw new Error(`Tool ${toolName} is disabled for read-only delegated sessions`);
+    }
+    if (lower === "shell" || lower === "bash") {
+      const cmd = event.args?.command ?? event.input?.command ?? event.args?.CommandLine ?? event.input?.CommandLine;
+      if (typeof cmd === "string") {
+        if (isAgyCommand(cmd)) throw new Error("Delegated sessions cannot invoke agy");
+        if (hasSensitiveShellToken(cmd)) throw new Error("Delegated sessions cannot access credential or secret paths");
+      }
+    }
   }
 
   private waitWithAbort<T>(promise: Promise<T>, run: Delegation): Promise<T> {

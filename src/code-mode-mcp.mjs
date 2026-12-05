@@ -323,7 +323,7 @@ async function assertPublicUrl(rawUrl) {
 
 async function webfetchTool(input, limits) {
   const rawUrl = requiredString(input, "url");
-  const timeoutMs = boundedNumber(input.timeoutMs, 15_000, 1_000, 30_000);
+  const timeoutMs = boundedNumber(input.timeoutMs, 30_000, 1_000, 120_000);
   const format = optionalString(input, "format") ?? "text";
   if (format !== "text" && format !== "raw" && format !== "json") throw new TypeError("format must be one of 'text', 'raw', or 'json'");
   const maxChars = input.maxChars === undefined ? undefined : boundedNumber(input.maxChars, limits.maxOutputBytes, 100, limits.maxOutputBytes);

@@ -149,8 +149,8 @@ class DelegationFailure extends Error {
 }
 
 const SERVER_VERSION = "0.2.0";
-const MAX_REQUEST_BYTES = 32 * 1024;
-const MAX_PROMPT_BYTES = 16_384;
+const MAX_REQUEST_BYTES = 256 * 1024;
+const MAX_PROMPT_BYTES = 128 * 1024;
 const DELEGATE_MAX_OUTPUT_BYTES = 32_768;
 const MAX_ERROR_CHARS = 2_000;
 const CHILD_INTERRUPT_MS = 2_000;
@@ -329,7 +329,7 @@ function buildDelegateTools(subagents: readonly SubagentTarget[]) {
         type: "object",
         properties: {
           description: { type: "string", minLength: 1, maxLength: 200, description: "Short task label (<=200 chars)." },
-          prompt: { type: "string", minLength: 1, maxLength: MAX_PROMPT_BYTES, description: "Self-contained prompt (<=16384 UTF-8 bytes)." },
+          prompt: { type: "string", minLength: 1, maxLength: MAX_PROMPT_BYTES, description: `Self-contained prompt (<=${MAX_PROMPT_BYTES} UTF-8 bytes).` },
           agent: { type: "string", ...(agents.length > 0 ? { enum: agents } : {}), description: `OpenCode subagent (${agents.join(", ")}).` },
           sessionID: { ...sessionIdProp, description: "Child session ID to continue an earlier subagent conversation." },
         },

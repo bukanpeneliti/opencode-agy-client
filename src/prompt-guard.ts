@@ -4,7 +4,7 @@ import type { AcpContentBlock } from "./acp-client.js";
 import { scrubSecrets } from "./binary.js";
 
 export const ACP_PROVIDER_ID = "opencode-agy-client";
-export const DEFAULT_HANDOFF_MAX_CHARS = 16_000;
+export const DEFAULT_HANDOFF_MAX_CHARS = 64_000;
 
 export const API_ERROR_ABORT_PATTERN =
   /API error \(attempt \d+\)|RESOURCE_EXHAUSTED|Individual quota reached|\(code 429\)|\(code 403\)|PERMISSION_DENIED/i;

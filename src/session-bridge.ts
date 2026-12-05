@@ -101,6 +101,7 @@ interface ActiveTurn {
   promptPromise?: Promise<void>;
   abortedOnApiError?: boolean;
   promptResult?: AcpPromptResult;
+  contextUsed?: number;
 }
 
 interface BridgeSession {
@@ -145,9 +146,8 @@ export function buildUsage(raw?: AcpPromptResult["usage"], activeContextUsed?: n
   const rawCacheRead = asNum(r?.cachedReadTokens) ?? asNum(r?.cached_read_tokens);
   const rawCacheWrite = asNum(r?.cachedWriteTokens) ?? asNum(r?.cached_write_tokens);
   const reasoning = asNum(r?.thoughtTokens) ?? asNum(r?.thought_tokens) ?? asNum(r?.thinkingTokens) ?? asNum(r?.thinking_tokens);
-  const fallbackCtx = typeof activeContextUsed === "number" && Number.isFinite(activeContextUsed) && activeContextUsed > 0 ? activeContextUsed : undefined;
 
-  let inputTotal = rawInput ?? (rawTotal !== undefined && rawOutput !== undefined ? Math.max(0, rawTotal - rawOutput) : fallbackCtx);
+  let inputTotal = rawInput ?? (rawTotal !== undefined && rawOutput !== undefined ? Math.max(0, rawTotal - rawOutput) : undefined);
   let cacheRead = rawCacheRead;
   let cacheWrite = rawCacheWrite;
   let noCache: number | undefined;
@@ -157,8 +157,7 @@ export function buildUsage(raw?: AcpPromptResult["usage"], activeContextUsed?: n
     rawInput !== undefined &&
     cachedSum > 0 &&
     (rawInput < cachedSum ||
-      (rawTotal !== undefined && rawOutput !== undefined && Math.abs(rawInput + cachedSum + rawOutput - rawTotal) < Math.abs(rawInput + rawOutput - rawTotal)) ||
-      (fallbackCtx !== undefined && Math.abs(rawInput + cachedSum - fallbackCtx) < Math.abs(rawInput - fallbackCtx)))
+      (rawTotal !== undefined && rawOutput !== undefined && Math.abs(rawInput + cachedSum + rawOutput - rawTotal) < Math.abs(rawInput + rawOutput - rawTotal)))
   ) {
     noCache = rawInput;
     inputTotal = rawInput + cachedSum;
@@ -166,6 +165,26 @@ export function buildUsage(raw?: AcpPromptResult["usage"], activeContextUsed?: n
     cacheRead = rawCacheRead !== undefined ? Math.min(rawCacheRead, inputTotal) : undefined;
     cacheWrite = rawCacheWrite !== undefined ? Math.min(rawCacheWrite, Math.max(0, inputTotal - (cacheRead ?? 0))) : undefined;
     noCache = Math.max(0, inputTotal - (cacheRead ?? 0) - (cacheWrite ?? 0));
+  }
+
+  const ctxUsed =
+    typeof activeContextUsed === "number" && Number.isFinite(activeContextUsed) && activeContextUsed > 0
+      ? Math.round(activeContextUsed)
+      : undefined;
+
+  if (ctxUsed !== undefined) {
+    const rawInputTotal = inputTotal;
+    inputTotal = ctxUsed;
+    if (rawInputTotal !== undefined && rawInputTotal > 0 && (cacheRead !== undefined || cacheWrite !== undefined)) {
+      const scale = ctxUsed / rawInputTotal;
+      cacheRead = cacheRead !== undefined ? Math.min(ctxUsed, Math.round(cacheRead * scale)) : undefined;
+      cacheWrite = cacheWrite !== undefined ? Math.min(Math.max(0, ctxUsed - (cacheRead ?? 0)), Math.round(cacheWrite * scale)) : undefined;
+      noCache = Math.max(0, ctxUsed - (cacheRead ?? 0) - (cacheWrite ?? 0));
+    } else {
+      cacheRead = undefined;
+      cacheWrite = undefined;
+      noCache = ctxUsed;
+    }
   }
 
   const outputTotal = rawOutput !== undefined && reasoning !== undefined && rawOutput < reasoning ? rawOutput + reasoning : rawOutput;
@@ -1076,9 +1095,11 @@ export class AgySessionBridge {
     if (!hasAcpId) return { compacted: false, summary: "" };
     const s = this.getOrCreateSession(sessionID);
     if (s.activeTurn) return { compacted: false, summary: "" };
+    const prevContextUsed = s.lastContextUsed;
     try {
       const { proc, acpSessionId } = await this.ensureAcpSession(s);
       if (s.availableCommands && !s.availableCommands.has("compact")) return { compacted: false, summary: "" };
+      s.lastContextUsed = undefined;
       const capture: string[] = [];
       s.compactCapture = capture;
       try {
@@ -1087,9 +1108,13 @@ export class AgySessionBridge {
         if (s.compactCapture === capture) s.compactCapture = undefined;
       }
       const summary = capture.join("").trim();
-      if (summary && ACP_STREAM_API_ERROR_NOTICE_PATTERN.test(summary)) return { compacted: false, summary: "" };
+      if (summary && ACP_STREAM_API_ERROR_NOTICE_PATTERN.test(summary)) {
+        if (s.lastContextUsed === undefined) s.lastContextUsed = prevContextUsed;
+        return { compacted: false, summary: "" };
+      }
       return { compacted: true, summary: summary || "Antigravity natively compacted the ACP session." };
     } catch {
+      if (s.lastContextUsed === undefined) s.lastContextUsed = prevContextUsed;
       return { compacted: false, summary: "" };
     }
   }
@@ -1278,7 +1303,7 @@ export class AgySessionBridge {
     this.emitPart(turn, {
       type: "finish",
       finishReason: { unified, raw: rawFinish },
-      usage: buildUsage(turn.promptResult?.usage, s.lastContextUsed),
+      usage: buildUsage(turn.promptResult?.usage, turn.contextUsed ?? s.lastContextUsed),
       ...meta,
     });
     try {
@@ -1331,7 +1356,10 @@ export class AgySessionBridge {
       return;
     }
     if (kind === "usage_update") {
-      if (typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0) s.lastContextUsed = update.used;
+      if (typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0) {
+        s.lastContextUsed = update.used;
+        if (s.activeTurn) s.activeTurn.contextUsed = update.used;
+      }
       if (typeof update.size === "number" && Number.isFinite(update.size) && update.size > 0) s.lastContextSize = update.size;
       return;
     }

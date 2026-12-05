@@ -1,3 +1,5 @@
+import { execFile } from "node:child_process";
+import path from "node:path";
 import {
   AcpProcess,
   FALLBACK_MODELS,
@@ -511,6 +513,36 @@ export function mapFormAnswerToElicitationContent(
   return out;
 }
 
+// OpenCode 2.4.5 ctx.session.form.create omits Location.Service on form.created SSE events, so Desktop drops them until reload.
+function createSessionFormViaCli(
+  sessionID: string,
+  payload: { readonly title: string; readonly fields: unknown[]; readonly metadata: Record<string, unknown> },
+): Promise<string | undefined> {
+  if (!path.basename(process.execPath).toLowerCase().includes("opencode")) {
+    return Promise.resolve(undefined);
+  }
+  return new Promise((resolve) => {
+    execFile(
+      process.execPath,
+      ["api", "post", `/api/session/${encodeURIComponent(sessionID)}/form`, "--data", JSON.stringify(payload)],
+      { windowsHide: true, timeout: 10_000, maxBuffer: 1024 * 1024 },
+      (err, stdout) => {
+        if (err) {
+          resolve(undefined);
+          return;
+        }
+        try {
+          const parsed = JSON.parse(String(stdout ?? ""));
+          const id = parsed?.data?.id ?? parsed?.id;
+          resolve(typeof id === "string" && id.trim() ? id.trim() : undefined);
+        } catch {
+          resolve(undefined);
+        }
+      },
+    );
+  });
+}
+
 /** ACP session bridge for Antigravity without outer system prompt injection. */
 export class AgySessionBridge {
   private sessions = new Map<string, BridgeSession>();
@@ -879,18 +911,27 @@ export class AgySessionBridge {
       return { action: "cancel" };
     }
     const { title, fields, foldedOtherKeys } = mapElicitationToOpenCodeForm(params);
-    let created: any;
-    try {
-      created = await this.ctx.session.form.create({
-        sessionID: s.sessionID,
-        title,
-        fields,
-        metadata: { source: ACP_PROVIDER_ID, ...(params.toolCallId ? { toolCallId: params.toolCallId } : {}) },
-      });
-    } catch {
-      return { action: "cancel" };
+    const isQuestionForm = fields.length > 0 && fields.every((f) => f.type === "string" || f.type === "multiselect");
+    const metadata: Record<string, unknown> = {
+      kind: isQuestionForm ? "question" : "mcp-elicitation",
+      source: ACP_PROVIDER_ID,
+      ...(params.toolCallId ? { toolCallId: params.toolCallId } : {}),
+    };
+    let formID = (await createSessionFormViaCli(s.sessionID, { title, fields, metadata })) ?? "";
+    if (!formID) {
+      let created: any;
+      try {
+        created = await this.ctx.session.form.create({
+          sessionID: s.sessionID,
+          title,
+          fields,
+          metadata,
+        });
+      } catch {
+        return { action: "cancel" };
+      }
+      formID = String(created?.id ?? created?.data?.id ?? "");
     }
-    const formID = String(created?.id ?? created?.data?.id ?? "");
     if (!formID) return { action: "cancel" };
 
     return new Promise<AcpElicitationOutcome>((resolve) => {

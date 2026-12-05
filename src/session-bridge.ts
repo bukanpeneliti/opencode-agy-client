@@ -799,6 +799,7 @@ export class AgySessionBridge {
           proc = this.createProcFn({
             cwd: s.cwd,
             authMethod: this.bridgeOptions.authMethod,
+            env: { ...process.env, OPENCODE_SESSION_ID: s.sessionID },
             mcpServers: mcp.servers,
             onUpdate: (_sid, update) => this.handleAcpUpdate(s, update),
             onPermissionRequest: (params) => this.handlePermissionRequest(s, params),

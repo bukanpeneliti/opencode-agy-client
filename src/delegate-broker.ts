@@ -138,7 +138,7 @@ interface CompletedRunRecord {
 }
 
 type ValidatedDelegateInput =
-  | { readonly action: "run"; readonly description: string; readonly prompt: string; readonly agent?: string; readonly sessionID?: string }
+  | { readonly action: "run"; readonly description: string; readonly prompt: string; readonly agent?: string; readonly model?: DelegateModel; readonly sessionID?: string }
   | { readonly action: "cancel"; readonly sessionID: string };
 
 class DelegationFailure extends Error {
@@ -285,6 +285,36 @@ function isModelSame(expected: DelegateModel, actual?: SessionModelRef): boolean
 
 const formatModel = (m: DelegateModel) => `${m.providerID}/${m.id}${m.variant ? `#${m.variant}` : ""}`;
 
+function parseDelegateModel(raw: string): DelegateModel {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 160 || /\s/.test(trimmed)) {
+    throw new TypeError('model must be a non-empty string in "provider/model" or "provider/model#variant" format without whitespace');
+  }
+  const slashIdx = trimmed.indexOf("/");
+  if (slashIdx <= 0 || slashIdx === trimmed.length - 1) {
+    throw new TypeError('model must be in "provider/model" or "provider/model#variant" format');
+  }
+  const providerID = trimmed.slice(0, slashIdx);
+  const rest = trimmed.slice(slashIdx + 1);
+  const hashIdx = rest.indexOf("#");
+  if (hashIdx !== -1 && rest.indexOf("#", hashIdx + 1) !== -1) {
+    throw new TypeError('model must contain at most one "#" variant separator');
+  }
+  const id = hashIdx === -1 ? rest : rest.slice(0, hashIdx);
+  const rawVariant = hashIdx === -1 ? undefined : rest.slice(hashIdx + 1);
+  if (!id || (hashIdx !== -1 && !rawVariant)) {
+    throw new TypeError('model must be in "provider/model" or "provider/model#variant" format');
+  }
+  if (!/^[A-Za-z0-9._-]+$/.test(providerID) || !/^[A-Za-z0-9._:/-]+$/.test(id) || (rawVariant !== undefined && !/^[A-Za-z0-9._-]+$/.test(rawVariant))) {
+    throw new TypeError('model contains invalid characters');
+  }
+  if (providerID.toLowerCase() === ACP_PROVIDER_ID) {
+    throw new DelegationFailure("MODEL_INVALID", "Delegate model must not use opencode-agy-client");
+  }
+  const variant = rawVariant && rawVariant.toLowerCase() !== "default" ? rawVariant : undefined;
+  return variant ? { providerID, id, variant } : { providerID, id };
+}
+
 function resolveResourcePath(cwd: string, resource: string): string | undefined {
   let value = resource.trim();
   if (!value || /^(?:https?|data|media):/i.test(value)) return undefined;
@@ -307,6 +337,7 @@ function buildDelegateInstructions(subagents: readonly SubagentTarget[]): string
   return (
     "Delegate scoped tasks to OpenCode subagents. When the user addresses an OpenCode subagent with @<agent-name> " +
     "(for example, @explore or @deepseek-flash), invoke run with agent set to that name (without @) and a self-contained prompt. " +
+    'When the user requests a specific OpenCode model that is not a named subagent (for example, opencode/tinsel-alpha-free#max), call run with agent set to "general" (or "explore" for read-only work) and model set to "provider/model" or "provider/model#variant" (never "opencode-agy-client/*"). ' +
     "Multiple independent calls can run concurrently. Subagents always start asynchronously in the background immediately and notify this session via <background-result kind=\"subagent\"> when idle; " +
     "pass sessionID to continue a previous subagent session. " +
     "DO NOT poll or duplicate a running subagent's work; end your response or work on non-overlapping tasks while waiting. " +
@@ -331,6 +362,12 @@ function buildDelegateTools(subagents: readonly SubagentTarget[]) {
           description: { type: "string", minLength: 1, maxLength: 200, description: "Short task label (<=200 chars)." },
           prompt: { type: "string", minLength: 1, maxLength: MAX_PROMPT_BYTES, description: `Self-contained prompt (<=${MAX_PROMPT_BYTES} UTF-8 bytes).` },
           agent: { type: "string", ...(agents.length > 0 ? { enum: agents } : {}), description: `OpenCode subagent (${agents.join(", ")}).` },
+          model: {
+            type: "string",
+            minLength: 3,
+            maxLength: 160,
+            description: 'Optional non-opencode-agy-client model override in "provider/model" or "provider/model#variant" format (for example, "opencode/tinsel-alpha-free#max"). Use with agent "general" or "explore" when the requested model has no named subagent.',
+          },
           sessionID: { ...sessionIdProp, description: "Child session ID to continue an earlier subagent conversation." },
         },
         required: ["description", "prompt"],
@@ -768,10 +805,10 @@ export class DelegationBroker {
 
   private validateInput(raw: unknown): ValidatedDelegateInput {
     if (!isRecord(raw)) throw new TypeError("delegate input must be an object");
-    const allowed = new Set(["action", "description", "prompt", "agent", "sessionID"]);
+    const allowed = new Set(["action", "description", "prompt", "agent", "model", "sessionID"]);
     for (const key of Object.keys(raw)) {
-      if (/^(?:model|modelID|modelId|provider|providerID|providerId|session|cwd|workspace|antigravity|agy)$/i.test(key)) {
-        throw new TypeError("Delegate input may not select a model, provider, session, or workspace");
+      if (/^(?:modelID|modelId|provider|providerID|providerId|session|cwd|workspace|antigravity|agy)$/i.test(key)) {
+        throw new TypeError("Delegate input may not select a provider, session, or workspace");
       }
       if (!allowed.has(key)) throw new TypeError(`unknown delegate field: ${key}`);
     }
@@ -798,7 +835,12 @@ export class DelegationBroker {
       if (!trimmed || trimmed.length > 64 || !AGENT_ID_PATTERN.test(trimmed)) throw new TypeError("agent must be a valid OpenCode subagent name");
       agent = trimmed;
     }
-    return { action: "run", description, prompt: raw.prompt, agent, sessionID };
+    let model: DelegateModel | undefined;
+    if (raw.model !== undefined) {
+      if (typeof raw.model !== "string") throw new TypeError("model must be a non-empty string");
+      model = parseDelegateModel(raw.model);
+    }
+    return { action: "run", description, prompt: raw.prompt, agent, model, sessionID };
   }
 
   private beginRun(
@@ -879,7 +921,7 @@ export class DelegationBroker {
           permissions: Array.isArray(parent.permissions) ? parent.permissions : [],
           metadata: {
             ...(isRecord(parent.metadata) ? parent.metadata : {}),
-            opencodeAgyClientDelegate: { delegationID: run.delegationID, parentSessionID: run.parentSessionID, agent: run.agent, description: run.description },
+            opencodeAgyClientDelegate: { delegationID: run.delegationID, parentSessionID: run.parentSessionID, agent: run.agent, model: formatModel(run.model), description: run.description },
           },
         });
         if (!child?.id || child.parentID !== run.parentSessionID) {
@@ -929,7 +971,14 @@ export class DelegationBroker {
     subagents: ReadonlyMap<string, SubagentTarget>,
     capability: Capability,
   ): Promise<SubagentTarget> {
-    if (!validated.sessionID) return this.lookupAllowedTarget(validated.agent ?? this.options.defaultAgent, subagents);
+    if (!validated.sessionID) {
+      const base = this.lookupAllowedTarget(validated.agent ?? this.options.defaultAgent, subagents);
+      if (!validated.model) return base;
+      if (validated.model.providerID.toLowerCase() === ACP_PROVIDER_ID) {
+        throw new DelegationFailure("MODEL_INVALID", "Delegate model must not use opencode-agy-client");
+      }
+      return { ...base, model: validated.model };
+    }
     const child = await this.verifyOwnedChildSession(capability.parentSessionID, validated.sessionID);
     const childAgent =
       typeof child.agent === "string" && child.agent.trim()
@@ -942,10 +991,18 @@ export class DelegationBroker {
       throw new DelegationFailure("AGENT_NOT_ALLOWED", `Requested agent "${validated.agent}" does not match existing subagent session agent "${childAgent}"`);
     }
     const target = this.lookupAllowedTarget(childAgent, subagents);
-    if (child.model?.providerID === ACP_PROVIDER_ID || (child.model && !isModelSame(target.model, child.model))) {
+    const recordedModelRaw =
+      isRecord(child.metadata?.opencodeAgyClientDelegate) && typeof child.metadata.opencodeAgyClientDelegate.model === "string"
+        ? child.metadata.opencodeAgyClientDelegate.model
+        : undefined;
+    const expectedModel = recordedModelRaw ? parseDelegateModel(recordedModelRaw) : target.model;
+    if (validated.model && !isModelSame(expectedModel, validated.model)) {
+      throw new DelegationFailure("MODEL_INVALID", `Requested model "${formatModel(validated.model)}" does not match existing subagent session model "${formatModel(expectedModel)}"`);
+    }
+    if (child.model?.providerID === ACP_PROVIDER_ID || (child.model && !isModelSame(expectedModel, child.model))) {
       throw new DelegationFailure("MODEL_DRIFT", "Delegated child changed away from the configured model");
     }
-    return target;
+    return { ...target, model: expectedModel };
   }
 
   private handleRunFailure(run: Delegation, error: unknown, token: string): void {

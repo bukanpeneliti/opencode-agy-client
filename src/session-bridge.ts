@@ -282,15 +282,46 @@ function filterSettledBackgroundPrompt(
 
 const isCodeModeToolName = (name: string): boolean => /^(?:mcp_)?code_execute$|opencode[_-]execute|opencode-code-mode/i.test(name);
 
+const ACP_TOOL_DISPLAY_NAME_MAP: Readonly<Record<string, string>> = {
+  run_command: "shell",
+  read_file: "read",
+  view_file: "read",
+  view_file_outline: "read",
+  view_code_item: "read",
+  grep_search: "grep",
+  find_by_name: "glob",
+  list_dir: "glob",
+  edit_file: "edit",
+  replace_file_content: "edit",
+  multi_replace_file_content: "edit",
+  write_file: "write",
+  write_to_file: "write",
+  search_web: "websearch",
+  read_url_content: "webfetch",
+};
+
+const ACP_KIND_DISPLAY_NAME_MAP: Readonly<Record<string, string>> = {
+  execute: "shell",
+  read: "read",
+  edit: "edit",
+  search: "grep",
+  fetch: "webfetch",
+};
+
 /** Normalizes raw ACP and MCP tool names into concise OpenCode display names. */
-export function normalizeToolDisplayName(rawName: string): string {
+export function normalizeToolDisplayName(rawName: string, kind?: string): string {
   const trimmed = rawName.trim();
-  if (!trimmed) return "tool";
+  if (!trimmed) {
+    const kindKey = typeof kind === "string" ? kind.trim().toLowerCase() : "";
+    return (kindKey && ACP_KIND_DISPLAY_NAME_MAP[kindKey]) || "tool";
+  }
   const lower = trimmed.toLowerCase();
   if (lower === "mcp_opencode-delegate_run") return "subagent";
   if (lower === "mcp_opencode-delegate_cancel") return "subagent_cancel";
   if (lower === "exit_plan_mode") return "plan_handoff";
-  if (isCodeModeToolName(trimmed)) return "code_mode";
+  if (isCodeModeToolName(trimmed)) return "execute";
+  const mappedBuiltin = ACP_TOOL_DISPLAY_NAME_MAP[lower];
+  if (mappedBuiltin) return mappedBuiltin;
   if (lower.startsWith("mcp_")) {
     const rest = trimmed.slice(4);
     const sep = rest.indexOf("_");
@@ -299,7 +330,9 @@ export function normalizeToolDisplayName(rawName: string): string {
   return trimmed;
 }
 
-function deriveToolTitle(update: AcpSessionUpdate, fallbackName: string, isCodeMode = false): string {
+const SUPPRESSED_ACP_UI_TOOLS = new Set(["update_steps", "update_focus"]);
+
+export function deriveToolTitle(update: AcpSessionUpdate, fallbackName: string, isCodeMode = false): string {
   const raw = update.rawInput ?? update.args;
   const rawObj = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : undefined;
   const rawTitle = typeof update.title === "string" ? update.title.trim() : "";
@@ -317,6 +350,9 @@ function deriveToolTitle(update: AcpSessionUpdate, fallbackName: string, isCodeM
     if (calls.length > 0) return calls.join(" + ");
   }
   if (rawTitle) return scrubSecrets(rawTitle).slice(0, 120);
+  if (typeof rawObj?.toolSummary === "string" && rawObj.toolSummary.trim()) {
+    return scrubSecrets(rawObj.toolSummary.trim()).slice(0, 120);
+  }
   for (const key of ["CommandLine", "command", "TargetFile", "AbsolutePath", "path", "Query", "url"]) {
     const val = rawObj?.[key];
     if (typeof val === "string" && val.trim()) return scrubSecrets(val.trim()).slice(0, 120);
@@ -325,15 +361,176 @@ function deriveToolTitle(update: AcpSessionUpdate, fallbackName: string, isCodeM
   return typeof firstLoc === "string" && firstLoc.trim() ? scrubSecrets(firstLoc.trim()).slice(0, 120) : fallbackName;
 }
 
-function normalizeToolInput(raw: unknown): unknown {
+export function normalizeToolInput(raw: unknown, displayName?: string): unknown {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
   const obj = raw as Record<string, unknown>;
   const out: Record<string, unknown> = { ...obj };
-  if (out.command === undefined && obj.CommandLine !== undefined) out.command = obj.CommandLine;
-  if (out.path === undefined) out.path = obj.Path ?? obj.TargetFile ?? obj.AbsolutePath;
-  if (out.query === undefined && obj.Query !== undefined) out.query = obj.Query;
-  if (out.url === undefined && obj.Url !== undefined) out.url = obj.Url;
+  const summary = typeof obj.toolSummary === "string" ? obj.toolSummary.trim() : "";
+  delete out.toolSummary;
+
+  const moveFirst = (targetKey: string, sourceKeys: readonly string[]): void => {
+    let chosen: unknown;
+    for (const k of sourceKeys) {
+      if (chosen === undefined && obj[k] !== undefined) chosen = obj[k];
+      delete out[k];
+    }
+    if (out[targetKey] === undefined && chosen !== undefined) out[targetKey] = chosen;
+  };
+
+  switch (displayName) {
+    case "shell": {
+      moveFirst("command", ["CommandLine"]);
+      moveFirst("workdir", ["Cwd"]);
+      if (summary && out.description === undefined) out.description = summary;
+      break;
+    }
+    case "read": {
+      moveFirst("path", ["Path", "TargetFile", "AbsolutePath"]);
+      moveFirst("offset", ["StartLine"]);
+      if (out.limit === undefined && typeof obj.EndLine === "number" && Number.isFinite(obj.EndLine)) {
+        out.limit = typeof obj.StartLine === "number" && Number.isFinite(obj.StartLine)
+          ? Math.max(1, obj.EndLine - obj.StartLine + 1)
+          : obj.EndLine;
+      }
+      delete out.EndLine;
+      break;
+    }
+    case "grep": {
+      moveFirst("pattern", ["Query"]);
+      moveFirst("path", ["SearchPath", "Path"]);
+      break;
+    }
+    case "glob": {
+      moveFirst("pattern", ["Pattern"]);
+      moveFirst("path", ["SearchDirectory", "DirectoryPath", "Path"]);
+      break;
+    }
+    case "edit":
+    case "write": {
+      moveFirst("path", ["Path", "TargetFile", "AbsolutePath"]);
+      break;
+    }
+    case "webfetch": {
+      moveFirst("url", ["Url"]);
+      break;
+    }
+    case "websearch": {
+      moveFirst("query", ["Query"]);
+      break;
+    }
+    default: {
+      moveFirst("command", ["CommandLine"]);
+      moveFirst("path", ["Path", "TargetFile", "AbsolutePath"]);
+      moveFirst("query", ["Query"]);
+      moveFirst("url", ["Url"]);
+      break;
+    }
+  }
   return out;
+}
+
+const TOOL_INPUT_TRUNCATE_SUFFIX = "...[truncated]";
+const DEFAULT_TOOL_INPUT_MAX_CHARS = 8_192;
+const TOOL_OUTPUT_MAX_CHARS = 65_536;
+
+function scrubUnknownValue(value: unknown, scrub: boolean): unknown {
+  if (typeof value === "string") return scrub ? scrubSecrets(value) : value;
+  if (Array.isArray(value)) return value.map((item) => scrubUnknownValue(item, scrub));
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = scrubUnknownValue(v, scrub);
+    }
+    return out;
+  }
+  return value;
+}
+
+function truncateStringFields(value: unknown, perFieldCap: number): unknown {
+  if (typeof value === "string") {
+    return value.length > perFieldCap ? `${value.slice(0, Math.max(0, perFieldCap - TOOL_INPUT_TRUNCATE_SUFFIX.length))}${TOOL_INPUT_TRUNCATE_SUFFIX}` : value;
+  }
+  if (Array.isArray(value)) return value.map((item) => truncateStringFields(item, perFieldCap));
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = truncateStringFields(v, perFieldCap);
+    }
+    return out;
+  }
+  return value;
+}
+
+export function serializeCappedToolInput(
+  normalized: unknown,
+  options?: { readonly scrub?: boolean; readonly maxChars?: number },
+): string {
+  const scrub = options?.scrub ?? true;
+  const maxChars = options?.maxChars ?? DEFAULT_TOOL_INPUT_MAX_CHARS;
+  const prepared = scrubUnknownValue(normalized ?? {}, scrub);
+  const rawJson = JSON.stringify(prepared) ?? "{}";
+  if (rawJson.length <= maxChars) return rawJson;
+
+  for (const fieldCap of [Math.max(256, Math.floor(maxChars * 0.75)), 2_048, 1_024, 512, 256, 128]) {
+    const shrunk = truncateStringFields(prepared, fieldCap);
+    const json = JSON.stringify(shrunk) ?? "{}";
+    if (json.length <= maxChars) return json;
+  }
+
+  return JSON.stringify({
+    truncated: true,
+    preview: rawJson.slice(0, Math.max(0, maxChars - 64)),
+  });
+}
+
+function readExitCodeFromRecord(obj: Record<string, unknown>): number | undefined {
+  const code = obj.exitCode ?? obj.exit_code;
+  return typeof code === "number" && Number.isFinite(code) ? code : undefined;
+}
+
+function readExitCodeFromValue(value: unknown): number | undefined {
+  if (typeof value === "string") {
+    const t = value.trim();
+    if (!t.startsWith("{") || !t.endsWith("}")) return undefined;
+    try {
+      const parsed = JSON.parse(t);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return readExitCodeFromRecord(parsed as Record<string, unknown>);
+      }
+    } catch {}
+    return undefined;
+  }
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return readExitCodeFromRecord(value as Record<string, unknown>);
+  }
+  return undefined;
+}
+
+export function extractToolExitCode(update: AcpSessionUpdate, unwrapped?: unknown): number | undefined {
+  const fromRawOutput = readExitCodeFromValue(update.rawOutput);
+  if (fromRawOutput !== undefined) return fromRawOutput;
+  if (Array.isArray(update.content)) {
+    for (const block of update.content as any[]) {
+      const text =
+        block?.type === "text" && typeof block.text === "string"
+          ? block.text
+          : block?.content?.type === "text" && typeof block.content.text === "string"
+            ? block.content.text
+            : undefined;
+      if (text !== undefined) {
+        const fromBlock = readExitCodeFromValue(text);
+        if (fromBlock !== undefined) return fromBlock;
+      }
+    }
+  }
+  if (typeof unwrapped === "string") {
+    const m = /\[exit code:\s*(-?\d+)\]\s*$/.exec(unwrapped.trimEnd());
+    if (m?.[1] !== undefined) {
+      const parsed = Number(m[1]);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+  }
+  return undefined;
 }
 
 function unwrapStructuredToolOutput(value: unknown): unknown {
@@ -951,7 +1148,20 @@ export class AgySessionBridge {
     const kindMap: Record<string, string> = { read: "read", search: "read", edit: "edit", delete: "edit", move: "edit", execute: "shell", fetch: "webfetch" };
     const mappedAction = codeMode ? "antigravity.opencode_execute" : kindMap[rawKind] ?? `antigravity.${params.toolCall?.kind ?? toolName}`;
 
-    const title = String(params.toolCall?.title ?? toolName);
+    const securityWarnings: string[] = [];
+    for (const opt of opts) {
+      const w = opt._meta?.["agy.security.warning"];
+      if (typeof w === "string") {
+        const trimmedWarning = w.trim();
+        if (trimmedWarning && !securityWarnings.includes(trimmedWarning)) {
+          securityWarnings.push(trimmedWarning);
+        }
+      }
+    }
+    const warningText = securityWarnings.join(" ");
+
+    const baseTitle = String(params.toolCall?.title ?? toolName);
+    const title = warningText ? `${baseTitle} [Security warning: ${warningText}]` : baseTitle;
     const resources: string[] = [];
     if (codeMode) {
       resources.push(s.cwd);
@@ -963,15 +1173,21 @@ export class AgySessionBridge {
       const cmd = rawKind === "execute" && rawObj && typeof rawObj === "object" ? rawObj.CommandLine ?? rawObj.command : undefined;
       if (typeof cmd === "string" && cmd.trim()) resources.push(cmd.trim());
     }
-    if (resources.length === 0) resources.push(title);
+    if (resources.length === 0) resources.push(baseTitle);
 
+    const displayName = normalizeToolDisplayName(String(params.toolCall?.name ?? ""), typeof params.toolCall?.kind === "string" ? params.toolCall.kind : undefined);
     try {
       await this.ctx.permission.assert({
         sessionID: s.sessionID,
         agent: s.agent,
         action: mappedAction,
         resources,
-        metadata: { tool: toolName, title, ...(codeMode ? { readOnly: true, network: true } : { rawInput: params.toolCall?.rawInput }) },
+        metadata: {
+          tool: toolName,
+          title,
+          ...(warningText ? { securityWarning: warningText } : {}),
+          ...(codeMode ? { readOnly: true, network: true } : { rawInput: normalizeToolInput(params.toolCall?.rawInput, displayName) }),
+        },
       });
       return allowOpt ? { outcome: "selected", optionId: allowOpt.optionId } : { outcome: "cancelled" };
     } catch {
@@ -1624,16 +1840,20 @@ export class AgySessionBridge {
       let toolState = turn.activeNativeTools.get(callId);
       if (toolState === undefined) {
         if (kind !== "tool_call") return;
+        const rawName = String(update.name ?? "");
+        if (SUPPRESSED_ACP_UI_TOOLS.has(rawName.trim().toLowerCase())) return;
         turn.hasStreamedContent = true;
-        const rawName = String(update.name ?? update.kind ?? "tool");
+        const rawKind = typeof update.kind === "string" ? update.kind : undefined;
         this.closeOpenBlocks(turn);
         const isCodeMode = isCodeModeToolName(rawName);
-        const displayName = normalizeToolDisplayName(rawName);
+        const displayName = normalizeToolDisplayName(rawName, rawKind);
         const title = deriveToolTitle(update, displayName, isCodeMode);
         toolState = { displayName, isCodeMode, title, chunks: [], chunkChars: 0 };
         turn.activeNativeTools.set(callId, toolState);
-        const rawJsonInput = JSON.stringify(normalizeToolInput(update.rawInput ?? update.args ?? {}));
-        const jsonInput = isCodeMode ? scrubSecrets(rawJsonInput).slice(0, 8_000) : rawJsonInput;
+        const jsonInput = serializeCappedToolInput(normalizeToolInput(update.rawInput ?? update.args ?? {}, displayName), {
+          scrub: true,
+          maxChars: DEFAULT_TOOL_INPUT_MAX_CHARS,
+        });
         this.emitPart(turn, { type: "tool-input-start", id: callId, toolName: displayName, providerExecuted: true, ...(title ? { title } : {}) });
         this.emitPart(turn, { type: "tool-input-delta", id: callId, delta: jsonInput });
         this.emitPart(turn, { type: "tool-input-end", id: callId });
@@ -1645,11 +1865,11 @@ export class AgySessionBridge {
             toolState.title = scrubSecrets(trimmedTitle).slice(0, 120);
           }
         }
-        if (!terminal && Array.isArray(update.content) && update.content.length > 0 && toolState.chunkChars < 65_536) {
+        if (!terminal && Array.isArray(update.content) && update.content.length > 0 && toolState.chunkChars < TOOL_OUTPUT_MAX_CHARS) {
           const chunk = extractToolContentText({ ...update, rawOutput: undefined });
           const str = typeof chunk === "string" ? chunk : JSON.stringify(chunk);
           if (str) {
-            const capped = str.slice(0, 65_536 - toolState.chunkChars);
+            const capped = str.slice(0, TOOL_OUTPUT_MAX_CHARS - toolState.chunkChars);
             toolState.chunks.push(capped);
             toolState.chunkChars += capped.length;
           }
@@ -1659,10 +1879,26 @@ export class AgySessionBridge {
         turn.activeNativeTools.delete(callId);
         const hasDirect = update.rawOutput !== undefined || (Array.isArray(update.content) && update.content.length > 0);
         const rawPayload = hasDirect ? extractToolContentText(update) : toolState.chunks.length > 0 ? toolState.chunks.join("\n") : { status, title: toolState.title ?? update.title };
-        const resultPayload = toolState.isCodeMode
-          ? scrubSecrets(typeof rawPayload === "string" ? rawPayload : (JSON.stringify(rawPayload) ?? "")).slice(0, 65_536)
-          : rawPayload;
-        this.emitPart(turn, { type: "tool-result", toolCallId: callId, toolName: toolState.displayName, result: (resultPayload ?? { status }) as any, isError: status !== "completed", providerMetadata: acpMeta });
+        const exitCode = toolState.displayName === "shell" ? extractToolExitCode(update, rawPayload) : undefined;
+        let resultPayload: unknown = rawPayload ?? { status };
+        if (typeof resultPayload === "string") {
+          resultPayload = scrubSecrets(resultPayload).slice(0, TOOL_OUTPUT_MAX_CHARS);
+        } else {
+          const serialized = JSON.stringify(resultPayload) ?? "{}";
+          if (toolState.isCodeMode) {
+            resultPayload = scrubSecrets(serialized).slice(0, TOOL_OUTPUT_MAX_CHARS);
+          } else if (serialized.length > TOOL_OUTPUT_MAX_CHARS) {
+            resultPayload = scrubSecrets(serialized).slice(0, TOOL_OUTPUT_MAX_CHARS);
+          }
+        }
+        this.emitPart(turn, {
+          type: "tool-result",
+          toolCallId: callId,
+          toolName: toolState.displayName,
+          result: resultPayload as any,
+          isError: status !== "completed" || (exitCode !== undefined && exitCode !== 0),
+          providerMetadata: acpMeta,
+        });
       }
     }
   }

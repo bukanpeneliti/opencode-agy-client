@@ -32,6 +32,7 @@ export interface AcpPermissionOption {
   readonly optionId: string;
   readonly name?: string;
   readonly kind?: string;
+  readonly _meta?: Record<string, unknown>;
 }
 
 export interface AcpPermissionRequestParams {

@@ -70,10 +70,21 @@ interface SessionInfo {
 }
 
 interface DelegateContext {
+  readonly storage?: {
+    get(key: string): Promise<unknown>;
+    set(key: string, value: unknown): Promise<void>;
+    remove(key: string): Promise<void>;
+  };
   readonly session: {
     get(input: { readonly sessionID: string }): Promise<SessionInfo>;
     create(input: any): Promise<SessionInfo>;
     prompt(input: any): Promise<unknown>;
+    synthetic?(input: {
+      readonly sessionID: string;
+      readonly text: string;
+      readonly description?: string;
+      readonly resume?: boolean;
+    }): Promise<unknown>;
     wait(input: { readonly sessionID: string }): Promise<void>;
     context(input: { readonly sessionID: string }): Promise<ReadonlyArray<any>>;
     interrupt(input: { readonly sessionID: string }): Promise<void>;
@@ -137,6 +148,17 @@ interface CompletedRunRecord {
   readonly errorMessage?: string;
 }
 
+interface PersistedInterruptedDelegation {
+  readonly delegationID: string;
+  readonly parentSessionID: string;
+  readonly childSessionID: string;
+  readonly parentCwd: string;
+  readonly description: string;
+  readonly agent: string;
+  readonly model: DelegateModel;
+  readonly readOnly: boolean;
+}
+
 type ValidatedDelegateInput =
   | { readonly action: "run"; readonly description: string; readonly prompt: string; readonly agent?: string; readonly model?: DelegateModel; readonly sessionID?: string }
   | { readonly action: "cancel"; readonly sessionID: string };
@@ -157,6 +179,8 @@ const CHILD_INTERRUPT_MS = 2_000;
 const CHILD_SETTLE_MS = 5_000;
 const SETTLED_NOTICE_TTL_MS = 5 * 60_000;
 const COMPLETED_RUN_TTL_MS = 10 * 60_000;
+const INTERRUPTED_DELEGATIONS_STORAGE_KEY = "opencode-agy-client:interrupted-delegations";
+const RELOAD_RESUME_TTL_MS = 60_000;
 const MAX_TRACKED_RECORDS = 100;
 const CATALOG_CACHE_TTL_MS = 30_000;
 const AGENT_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
@@ -334,6 +358,7 @@ function resolveResourcePath(cwd: string, resource: string): string | undefined 
 function buildDelegateInstructions(subagents: readonly SubagentTarget[]): string {
   const sorted = [...subagents].sort((a, b) => a.id.localeCompare(b.id));
   const summary = sorted.map((a) => `- ${a.id}${a.readOnly ? " [read-only]" : ""}${a.description ? `: ${a.description}` : ""}`).join("\n");
+  const delegateTempRoot = path.join(os.tmpdir(), "opencode");
   return (
     "Delegate scoped tasks to OpenCode subagents. When the user addresses an OpenCode subagent with @<agent-name> " +
     "(for example, @explore or @deepseek-flash), invoke run with agent set to that name (without @) and a self-contained prompt. " +
@@ -341,13 +366,15 @@ function buildDelegateInstructions(subagents: readonly SubagentTarget[]): string
     "Multiple independent calls can run concurrently. Subagents always start asynchronously in the background immediately and notify this session via <background-result kind=\"subagent\"> when idle; " +
     "pass sessionID to continue a previous subagent session. " +
     "DO NOT poll or duplicate a running subagent's work; end your response or work on non-overlapping tasks while waiting. " +
-    "Use cancel with a child sessionID only when the user asks or to stop and redirect a running subagent before sending a new prompt.\n\n" +
+    "Use cancel with a child sessionID only when the user asks or to stop and redirect a running subagent before sending a new prompt. " +
+    `Delegated subagents cannot access credential or secret paths, including .gemini (such as Antigravity brain/<id>/scratch); assign any temporary files to a task-specific directory under ${delegateTempRoot} or inside the workspace.\n\n` +
     `Available subagents (${sorted.map((a) => a.id).join(", ")}):\n${summary}`
   );
 }
 
 function buildDelegateTools(subagents: readonly SubagentTarget[]) {
   const agents = subagents.map((a) => a.id).sort((a, b) => a.localeCompare(b));
+  const delegateTempRoot = path.join(os.tmpdir(), "opencode");
   const sessionIdProp = { type: "string", minLength: 1, maxLength: 128, description: "Child session ID." };
   return [
     {
@@ -360,7 +387,12 @@ function buildDelegateTools(subagents: readonly SubagentTarget[]) {
         type: "object",
         properties: {
           description: { type: "string", minLength: 1, maxLength: 200, description: "Short task label (<=200 chars)." },
-          prompt: { type: "string", minLength: 1, maxLength: MAX_PROMPT_BYTES, description: `Self-contained prompt (<=${MAX_PROMPT_BYTES} UTF-8 bytes).` },
+          prompt: {
+            type: "string",
+            minLength: 1,
+            maxLength: MAX_PROMPT_BYTES,
+            description: `Self-contained prompt (<=${MAX_PROMPT_BYTES} UTF-8 bytes). Do not direct the subagent to .gemini or other credential/secret paths; use ${delegateTempRoot} or the workspace for temporary files.`,
+          },
           agent: { type: "string", ...(agents.length > 0 ? { enum: agents } : {}), description: `OpenCode subagent (${agents.join(", ")}).` },
           model: {
             type: "string",
@@ -703,6 +735,24 @@ export class DelegationBroker {
     this.started = false;
     this.mcpServer.capabilities.clear();
     if (this.startPromise) await this.startPromise.catch(() => {});
+    const persisted: PersistedInterruptedDelegation[] = [];
+    for (const run of this.delegations.values()) {
+      if (typeof run.childSessionID === "string" && run.childSessionID && !run.childSettled && !run.controller.signal.aborted) {
+        persisted.push({
+          delegationID: run.delegationID,
+          parentSessionID: run.parentSessionID,
+          childSessionID: run.childSessionID,
+          parentCwd: run.parentCwd,
+          description: run.description,
+          agent: run.agent,
+          model: run.model,
+          readOnly: run.readOnly,
+        });
+      }
+    }
+    if (persisted.length > 0 && typeof this.ctx.storage?.set === "function") {
+      await this.ctx.storage.set(INTERRUPTED_DELEGATIONS_STORAGE_KEY, { savedAt: Date.now(), runs: persisted }).catch(() => {});
+    }
     await Promise.allSettled([...this.delegations.values()].map((run) => this.cancelRun(run, "DISPOSED", "Delegation broker was disposed")));
     await this.mcpServer.dispose();
     await this.disposeHooks();
@@ -712,6 +762,121 @@ export class DelegationBroker {
     this.settledChildren.clear();
     this.completedRuns.clear();
     this.subagentCache.clear();
+  }
+
+  /** Restores delegated child sessions interrupted by a recent plugin unload within the recovery TTL. */
+  async restoreInterruptedRuns(): Promise<void> {
+    if (this.disposed || !this.options.enabled || typeof this.ctx.storage?.get !== "function") return;
+    const raw = (await this.ctx.storage.get(INTERRUPTED_DELEGATIONS_STORAGE_KEY).catch(() => undefined)) as
+      | { savedAt?: unknown; runs?: unknown }
+      | undefined;
+    if (typeof this.ctx.storage?.remove === "function") {
+      await this.ctx.storage.remove(INTERRUPTED_DELEGATIONS_STORAGE_KEY).catch(() => {});
+    }
+    if (!raw || typeof raw !== "object") return;
+    if (typeof raw.savedAt !== "number" || !Number.isFinite(raw.savedAt) || Date.now() - raw.savedAt > RELOAD_RESUME_TTL_MS) {
+      return;
+    }
+    if (!Array.isArray(raw.runs) || raw.runs.length === 0) return;
+
+    await this.start();
+    const seenChildren = new Set<string>();
+    for (const item of raw.runs) {
+      if (this.disposed) return;
+      if (!isRecord(item)) continue;
+      const parentSessionID = typeof item.parentSessionID === "string" ? item.parentSessionID.trim() : "";
+      const childSessionID = typeof item.childSessionID === "string" ? item.childSessionID.trim() : "";
+      const parentCwd = typeof item.parentCwd === "string" ? item.parentCwd.trim() : "";
+      const description = typeof item.description === "string" ? item.description.trim() : "";
+      const agent = typeof item.agent === "string" ? item.agent.trim() : "";
+      const model = isRecord(item.model)
+        ? {
+            providerID: typeof item.model.providerID === "string" ? item.model.providerID.trim() : "",
+            id: typeof item.model.id === "string" ? item.model.id.trim() : "",
+            ...(typeof item.model.variant === "string" && item.model.variant.trim() ? { variant: item.model.variant.trim() } : {}),
+          }
+        : undefined;
+      const readOnly = Boolean(item.readOnly);
+      if (
+        !parentSessionID ||
+        !childSessionID ||
+        !parentCwd ||
+        !agent ||
+        !model?.providerID ||
+        !model.id ||
+        model.providerID.toLowerCase() === ACP_PROVIDER_ID ||
+        seenChildren.has(childSessionID) ||
+        this.childRuns.has(childSessionID)
+      ) {
+        continue;
+      }
+      seenChildren.add(childSessionID);
+
+      const parent = await this.ctx.session.get({ sessionID: parentSessionID }).catch(() => undefined);
+      const parentProvider = parent?.model?.providerID ?? (parent as any)?.data?.model?.providerID;
+      if (!parent || parent.time?.archived || parentProvider !== ACP_PROVIDER_ID) continue;
+
+      const child = await this.ctx.session.get({ sessionID: childSessionID }).catch(() => undefined);
+      if (!child || child.time?.archived || child.parentID !== parentSessionID) continue;
+
+      const messages = await this.ctx.session.context({ sessionID: childSessionID }).catch(() => []);
+      const priorAssistantCount = Array.isArray(messages) ? messages.filter((m) => m?.type === "assistant").length : 0;
+
+      const run: Delegation = {
+        delegationID: typeof item.delegationID === "string" && item.delegationID.trim() ? item.delegationID.trim() : crypto.randomUUID(),
+        parentSessionID,
+        parentCwd,
+        description: description || "Resumed delegated task",
+        agent,
+        model,
+        readOnly,
+        continueSessionID: childSessionID,
+        controller: new AbortController(),
+        startedAt: Date.now(),
+        childSessionID,
+        toolCalls: 0,
+        detached: true,
+        succeeded: false,
+        childSettled: false,
+      };
+      this.delegations.set(run.delegationID, run);
+      let parentSet = this.parentDelegations.get(parentSessionID);
+      if (!parentSet) {
+        parentSet = new Set();
+        this.parentDelegations.set(parentSessionID, parentSet);
+      }
+      parentSet.add(run.delegationID);
+      this.childRuns.set(childSessionID, run);
+
+      const resumeText = "[OpenCode plugin reloaded; continue your delegated task from where you left off.]";
+      try {
+        if (typeof this.ctx.session.synthetic === "function") {
+          await this.ctx.session.synthetic({
+            sessionID: childSessionID,
+            text: resumeText,
+            description: "opencode-agy-client delegate reload resume",
+            resume: true,
+          });
+        } else {
+          await this.ctx.session.prompt({ sessionID: childSessionID, text: resumeText, delivery: "steer" });
+        }
+      } catch {
+        this.finishRun(run);
+        continue;
+      }
+
+      run.completionPromise = (async () => {
+        try {
+          await this.finalizeChildOutput(run, childSessionID, priorAssistantCount, "");
+          run.succeeded = true;
+        } catch (error) {
+          if (run.childSessionID && !run.childSettled) await this.settleChild(run).catch(() => {});
+          this.handleRunFailure(run, error, "");
+        } finally {
+          this.finishRun(run);
+        }
+      })();
+    }
   }
 
   private formatMcpErrorResult(code: string, message: string, secret?: string) {

@@ -48,6 +48,12 @@ export interface BridgeContext {
     get(input: { readonly sessionID: string }): Promise<any>;
     update?(input: { readonly sessionID: string; readonly title?: string }): Promise<any>;
     context?(input: { readonly sessionID: string }): Promise<ReadonlyArray<any>>;
+    synthetic?(input: {
+      readonly sessionID: string;
+      readonly text: string;
+      readonly description?: string;
+      readonly resume?: boolean;
+    }): Promise<unknown>;
     form?: {
       create(input: {
         readonly sessionID: string;
@@ -138,6 +144,8 @@ type CooldownBucket = QuotaBucket | "global";
 const STORAGE_KEY_PREFIX = "opencode-agy-client:session:";
 const TITLE_STORAGE_KEY_PREFIX = "opencode-agy-client:title:";
 const COOLDOWN_STORAGE_KEY = "opencode-agy-client:cooldowns:v1";
+const INTERRUPTED_TURNS_STORAGE_KEY = "opencode-agy-client:interrupted-turns";
+const RELOAD_RESUME_TTL_MS = 60_000;
 
 interface StoredTitleState {
   readonly acpTitle?: string;
@@ -1717,11 +1725,28 @@ export class AgySessionBridge {
       clearInterval(this.reaperTimer);
       this.reaperTimer = undefined;
     }
-    const sessionIds = [...this.sessions.keys()];
+    const interruptedSessionIds: string[] = [];
+    for (const s of this.sessions.values()) {
+      if (s.activeTurn && !s.activeTurn.abortedOnApiError) interruptedSessionIds.push(s.sessionID);
+    }
+    if (interruptedSessionIds.length > 0) {
+      await this.ctx.storage.set(INTERRUPTED_TURNS_STORAGE_KEY, { savedAt: Date.now(), sessions: interruptedSessionIds }).catch(() => {});
+    }
     const jobs: Promise<void>[] = [];
     for (const s of this.sessions.values()) {
       const hadActiveTurn = Boolean(s.activeTurn);
-      if (s.activeTurn) this.emitFinishTurn(s, s.activeTurn, "plugin_unloaded", "stop", true, "Plugin unloaded; Antigravity session stopped.");
+      if (s.activeTurn) {
+        this.emitFinishTurn(
+          s,
+          s.activeTurn,
+          "plugin_unloaded",
+          "stop",
+          true,
+          s.activeTurn.abortedOnApiError
+            ? "Plugin unloaded; Antigravity session stopped."
+            : "Plugin reloading; Antigravity session will resume automatically.",
+        );
+      }
       if (s.proc) {
         const { proc, acpSessionId: sid } = s;
         if (hadActiveTurn && !proc.isClosed && sid) proc.notifyCancel(sid);
@@ -1734,10 +1759,38 @@ export class AgySessionBridge {
     }
     await Promise.allSettled(jobs);
     await this.cancelPendingForms();
-    await Promise.allSettled(sessionIds.map((sid) => this.bridgeOptions.delegateBroker?.revokeSession(sid)));
     await this.codeModeHost?.dispose().catch(() => {});
     this.activeProcs.clear();
     this.sessions.clear();
+  }
+
+  /** Resumes Antigravity turns interrupted by a recent plugin unload within the recovery TTL. */
+  async resumeInterruptedTurns(): Promise<void> {
+    if (this.disposed || typeof this.ctx.session?.synthetic !== "function") return;
+    const raw = (await this.ctx.storage.get(INTERRUPTED_TURNS_STORAGE_KEY).catch(() => undefined)) as
+      | { savedAt?: unknown; sessions?: unknown }
+      | undefined;
+    await this.ctx.storage.remove(INTERRUPTED_TURNS_STORAGE_KEY).catch(() => {});
+    if (!raw || typeof raw !== "object") return;
+    if (typeof raw.savedAt !== "number" || !Number.isFinite(raw.savedAt) || Date.now() - raw.savedAt > RELOAD_RESUME_TTL_MS) {
+      return;
+    }
+    if (!Array.isArray(raw.sessions)) return;
+    const sessionIds = [...new Set(raw.sessions.filter((id): id is string => typeof id === "string" && id.trim().length > 0))];
+    for (const sessionID of sessionIds) {
+      if (this.disposed) return;
+      const info = await this.ctx.session.get({ sessionID }).catch(() => undefined);
+      const providerID = info?.model?.providerID ?? info?.data?.model?.providerID;
+      if (!info || info.time?.archived || providerID !== ACP_PROVIDER_ID) continue;
+      await this.ctx.session
+        .synthetic({
+          sessionID,
+          text: "[OpenCode plugin reloaded; continue from where you left off.]",
+          description: "opencode-agy-client reload resume",
+          resume: true,
+        })
+        .catch(() => {});
+    }
   }
 
   private emitPart(turn: ActiveTurn, part: any): void {

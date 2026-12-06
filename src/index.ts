@@ -307,8 +307,18 @@ export default {
       })();
     }
 
+    const resumeTimer = setTimeout(() => {
+      if (stopped) return;
+      void (async () => {
+        await delegateBroker?.restoreInterruptedRuns().catch(() => {});
+        await bridge.resumeInterruptedTurns().catch(() => {});
+      })();
+    }, 300);
+    resumeTimer.unref?.();
+
     return async () => {
       stopped = true;
+      clearTimeout(resumeTimer);
       lifecycleAbort.abort();
       await bridge.disposeAll();
       await delegateBroker?.dispose().catch(() => {});

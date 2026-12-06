@@ -161,6 +161,26 @@ export function terminateProcessTree(proc: ChildProcess, graceMs = 1500): Promis
   });
 }
 
+export const MIN_AGY_ACP_VERSION = [1, 5, 1] as const;
+export const MIN_AGY_JSON_QUOTA_VERSION = [1, 5, 22] as const;
+
+/** Parses leading major.minor.patch from a CLI or ACP agent version string. */
+export function parseSemver(raw: string | undefined): readonly [number, number, number] | undefined {
+  if (typeof raw !== "string") return undefined;
+  const match = /^v?(\d+)\.(\d+)\.(\d+)/i.exec(raw.trim());
+  if (!match) return undefined;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+/** Returns true when `raw` parses as a semver greater than or equal to `min`. */
+export function isVersionAtLeast(raw: string | undefined, min: readonly [number, number, number]): boolean {
+  const parsed = parseSemver(raw);
+  if (!parsed) return false;
+  if (parsed[0] !== min[0]) return parsed[0] > min[0];
+  if (parsed[1] !== min[1]) return parsed[1] > min[1];
+  return parsed[2] >= min[2];
+}
+
 function formatQuotaReset(resetTime: string | undefined, pctStr: string, nowMs: number): string {
   const ts = resetTime ? Date.parse(resetTime.trim()) : Number.NaN;
   if (!Number.isFinite(ts) || ts <= 0) {
@@ -201,29 +221,93 @@ export function formatAgyQuota(rawOutput: string, nowMs = Date.now()): string {
   return scrubSecrets(lines.join("\n"));
 }
 
-/** Runs `agy usage` and returns a formatted Markdown quota summary. */
-export function fetchAgyQuota(options?: {
-  readonly authMethod?: string;
-  readonly cwd?: string;
-  readonly timeoutMs?: number;
-}): Promise<string> {
-  const binary = resolveAgyBinary(process.env);
-  const env = buildAgySpawnEnv(process.env, process.platform, options?.authMethod);
-  const timeoutMs = options?.timeoutMs ?? 60_000;
+/** Formats structured JSON output from `agy usage --json` into a Markdown table, or returns undefined if unrecognized. */
+export function formatAgyQuotaJson(rawJson: string, nowMs = Date.now()): string | undefined {
+  let parsed: any;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return undefined;
+  }
+  const groups = parsed?.command?.data?.groups;
+  if (Array.isArray(groups) && groups.length > 0) {
+    const cell = (v: string) => v.replace(/\|/g, "\\|").replace(/\r?\n/g, " ").trim();
+    const lines = [
+      "## Antigravity Quota",
+      "",
+      "| Group | Window | Remaining | Resets |",
+      "| --- | --- | ---: | --- |",
+    ];
+    let rowCount = 0;
+    for (const group of groups) {
+      const groupName = typeof group?.name === "string" ? group.name : String(group?.name ?? "");
+      const buckets = Array.isArray(group?.buckets) ? group.buckets : [];
+      for (const bucket of buckets) {
+        const pct =
+          typeof bucket?.remaining_fraction === "number" && Number.isFinite(bucket.remaining_fraction)
+            ? `${Math.round(Math.max(0, Math.min(1, bucket.remaining_fraction)) * 100)}%`
+            : "-";
+        const win =
+          typeof bucket?.name === "string" && bucket.name.trim()
+            ? bucket.name.replace(/\s+Remaining$/i, "")
+            : String(bucket?.window ?? "");
+        const reset = formatQuotaReset(typeof bucket?.reset_time === "string" ? bucket.reset_time : undefined, pct, nowMs);
+        lines.push(`| ${cell(groupName)} | ${cell(win)} | ${cell(pct)} | ${cell(reset)} |`);
+        rowCount++;
+      }
+    }
+    if (rowCount > 0) return scrubSecrets(lines.join("\n"));
+  }
+  if (typeof parsed?.response === "string" && parsed.response.trim()) {
+    return formatAgyQuota(parsed.response, nowMs);
+  }
+  return undefined;
+}
+
+function runAgyUsage(
+  binary: string,
+  args: readonly string[],
+  cwd: string | undefined,
+  env: Record<string, string | undefined>,
+  timeoutMs: number,
+): Promise<string> {
   return new Promise<string>((resolve, reject) => {
     execFile(
       binary,
-      ["usage"],
-      { cwd: options?.cwd, env, shell: false, windowsHide: true, timeout: timeoutMs, maxBuffer: 1024 * 1024 },
+      [...args],
+      { cwd, env, shell: false, windowsHide: true, timeout: timeoutMs, maxBuffer: 1024 * 1024 },
       (err, stdout, stderr) => {
         if (err) {
           if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return reject(new AgyNotFoundError(binary));
           const stderrTail = scrubSecrets(String(stderr ?? "").trim().slice(-600));
-          const detail = (err as { killed?: boolean }).killed ? `agy usage timed out after ${timeoutMs}ms` : scrubSecrets(err.message);
+          const detail = (err as { killed?: boolean }).killed ? `agy ${args.join(" ")} timed out after ${timeoutMs}ms` : scrubSecrets(err.message);
           return reject(new Error(stderrTail ? `${detail}\n${stderrTail}` : detail));
         }
-        resolve(formatAgyQuota(String(stdout ?? "")));
+        resolve(String(stdout ?? ""));
       },
     );
   });
+}
+
+/** Runs `agy usage --json` (on >= 1.5.22 or when version is unknown) with TSV fallback and returns a formatted Markdown quota summary. */
+export async function fetchAgyQuota(options?: {
+  readonly authMethod?: string;
+  readonly cwd?: string;
+  readonly timeoutMs?: number;
+  readonly agyVersion?: string;
+}): Promise<string> {
+  const binary = resolveAgyBinary(process.env);
+  const env = buildAgySpawnEnv(process.env, process.platform, options?.authMethod);
+  const timeoutMs = options?.timeoutMs ?? 60_000;
+  const tryJson = !options?.agyVersion || isVersionAtLeast(options.agyVersion, MIN_AGY_JSON_QUOTA_VERSION);
+  if (tryJson) {
+    try {
+      const stdout = await runAgyUsage(binary, ["usage", "--json"], options?.cwd, env, timeoutMs);
+      return formatAgyQuotaJson(stdout) ?? formatAgyQuota(stdout);
+    } catch (err) {
+      if (err instanceof AgyNotFoundError) throw err;
+    }
+  }
+  const stdout = await runAgyUsage(binary, ["usage"], options?.cwd, env, timeoutMs);
+  return formatAgyQuota(stdout);
 }

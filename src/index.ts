@@ -220,6 +220,7 @@ export default {
             const output = await fetchAgyQuota({
               authMethod: typeof rawOpts.authMethod === "string" ? rawOpts.authMethod : undefined,
               cwd: ctx.location.directory,
+              agyVersion: bridge.getAgyVersion(),
             }).catch((err) => `Failed to fetch Antigravity quota: ${scrubSecrets(err instanceof Error ? err.message : String(err))}`);
             await emitCommandOutput(input?.sessionID, "agy-quota", output);
           },

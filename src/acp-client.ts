@@ -4,7 +4,10 @@ import type { AcpMcpServer } from "./code-mode-config.js";
 import { createNdjsonLineParser } from "./mcp-http.js";
 import {
   AgyNotFoundError,
+  MIN_AGY_ACP_VERSION,
   buildAgySpawnEnv,
+  isVersionAtLeast,
+  parseSemver,
   resolveAgyBinary,
   resolveExplicitAcpAuthMethod,
   scrubSecrets,
@@ -128,7 +131,10 @@ const cleanDisplayName = (raw: string | undefined, fallback: string): string =>
   (raw ?? fallback).replace(/\s*\(ACP\)\s*$/i, "").trim() || fallback;
 
 /** Builds the normalized OpenCode model catalog from an ACP `session/new` response. */
-export function buildModelCatalog(sessionResult: any): readonly AcpDiscoveredModel[] {
+export function buildModelCatalog(
+  sessionResult: any,
+  thoughtLevelsByModel?: ReadonlyMap<string, readonly string[]>,
+): readonly AcpDiscoveredModel[] {
   const availableModels: Array<{ modelId: string; name?: string }> = sessionResult?.models?.availableModels ?? [];
   const configOptions: Array<any> = sessionResult?.configOptions ?? [];
   const modelOpt = configOptions.find((c) => c?.id === "model");
@@ -158,20 +164,29 @@ export function buildModelCatalog(sessionResult: any): readonly AcpDiscoveredMod
 
   const catalog: AcpDiscoveredModel[] = baseList.map((base) => {
     const variants: AcpModelVariant[] = [];
+    const seenVariantIds = new Set<string>();
     if (availIds.has(base.value)) matched.add(base.value);
-    for (const level of thoughtOrder) {
+    const probedLevels = thoughtLevelsByModel?.get(base.value);
+    const levelsForBase = probedLevels ?? thoughtOrder;
+    for (const level of levelsForBase) {
+      knownThoughtLevels.add(level);
       const candidate = `${base.value}-${level}`;
       if (availIds.has(candidate) && !baseIds.has(candidate)) {
         variants.push({ id: level, acpModelId: candidate, thoughtLevel: level });
+        seenVariantIds.add(level);
         matched.add(candidate);
+      } else if (probedLevels) {
+        variants.push({ id: level, acpModelId: base.value, thoughtLevel: level });
+        seenVariantIds.add(level);
       }
     }
     const prefix = `${base.value}-`;
     for (const m of availableModels) {
       if (!m.modelId.startsWith(prefix) || matched.has(m.modelId) || baseIds.has(m.modelId)) continue;
       const suffix = m.modelId.slice(prefix.length);
-      if (!suffix) continue;
+      if (!suffix || seenVariantIds.has(suffix)) continue;
       variants.push({ id: suffix, acpModelId: m.modelId, thoughtLevel: knownThoughtLevels.has(suffix) ? suffix : undefined });
+      seenVariantIds.add(suffix);
       matched.add(m.modelId);
     }
     const defaultAcpModelId = availIds.has(base.value)
@@ -188,6 +203,50 @@ export function buildModelCatalog(sessionResult: any): readonly AcpDiscoveredMod
     catalog.push({ id: m.modelId, name: cleanDisplayName(m.name, m.modelId), family: m.modelId, defaultAcpModelId: m.modelId, variants: [] });
   }
   return catalog;
+}
+
+/** Probes each advertised ACP model's supported `thought_level` options and restores the initial model selection. */
+export async function probeModelThoughtLevels(
+  proc: Pick<AcpProcess, "setConfigOption">,
+  sessionId: string,
+  sessionResult: any,
+): Promise<Map<string, readonly string[]>> {
+  const result = new Map<string, readonly string[]>();
+  const configOptions: Array<any> = Array.isArray(sessionResult?.configOptions) ? sessionResult.configOptions : [];
+  const modelOpt = configOptions.find((c) => c?.id === "model");
+  if (!Array.isArray(modelOpt?.options) || modelOpt.options.length === 0) return result;
+  const thoughtOpt = configOptions.find((c) => c?.id === "thought_level");
+  const originalModel = typeof modelOpt.currentValue === "string" ? modelOpt.currentValue : undefined;
+  const originalThought = typeof thoughtOpt?.currentValue === "string" ? thoughtOpt.currentValue : undefined;
+  const extractLevels = (opts: ReadonlyArray<any>): string[] => {
+    const tl = opts.find((c) => c?.id === "thought_level");
+    return Array.isArray(tl?.options) ? tl.options.map((o: any) => String(o.value)).filter(Boolean) : [];
+  };
+
+  let lastProbedModel = originalModel;
+  for (const opt of modelOpt.options) {
+    const modelVal = String(opt?.value ?? "").trim();
+    if (!modelVal) continue;
+    if (originalModel && modelVal === originalModel) {
+      result.set(modelVal, extractLevels(configOptions));
+      continue;
+    }
+    try {
+      const setRes = await proc.setConfigOption(sessionId, "model", modelVal);
+      lastProbedModel = modelVal;
+      result.set(modelVal, extractLevels(Array.isArray(setRes?.configOptions) ? setRes.configOptions : []));
+    } catch {}
+  }
+
+  try {
+    if (originalModel && lastProbedModel !== originalModel) {
+      await proc.setConfigOption(sessionId, "model", originalModel);
+    }
+    if (originalThought) {
+      await proc.setConfigOption(sessionId, "thought_level", originalThought);
+    }
+  } catch {}
+  return result;
 }
 
 /** Resolves a base model ID and optional effort variant into an ACP target model ID. */
@@ -251,6 +310,7 @@ export class AcpProcess {
   private exitNotified = false;
   private binary: string;
   private readonly stderrSecrets: readonly string[];
+  private _agentVersion?: string;
 
   constructor(private readonly options: AcpProcessOptions) {
     const baseEnv = options.env ?? process.env;
@@ -313,6 +373,10 @@ export class AcpProcess {
 
   get isClosed(): boolean {
     return this.closed;
+  }
+
+  get agentVersion(): string | undefined {
+    return this._agentVersion;
   }
 
   private destroyStreams(): void {
@@ -445,16 +509,24 @@ export class AcpProcess {
     this.write({ jsonrpc: "2.0", method, params });
   }
 
-  initialize(): Promise<any> {
-    return this.request(
+  async initialize(): Promise<any> {
+    const res = await this.request(
       "initialize",
       {
-        protocolVersion: 1,
+        protocolVersion: 2,
         clientCapabilities: this.options.onElicitationRequest ? { elicitation: { form: {} } } : {},
         clientInfo: { name: "opencode-agy-client", version: "0.1.0" },
       },
       15_000,
     );
+    const ver = typeof res?.agentInfo?.version === "string" ? res.agentInfo.version.trim() : undefined;
+    if (ver) {
+      this._agentVersion = ver;
+      if (parseSemver(ver) && !isVersionAtLeast(ver, MIN_AGY_ACP_VERSION)) {
+        throw new Error(`Antigravity CLI version ${ver} is unsupported (requires >= 1.5.1). Update "agy" to continue.`);
+      }
+    }
+    return res;
   }
 
   newSession(cwd: string): Promise<any> {

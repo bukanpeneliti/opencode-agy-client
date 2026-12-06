@@ -4,6 +4,7 @@ import {
   AcpProcess,
   FALLBACK_MODELS,
   buildModelCatalog,
+  probeModelThoughtLevels,
   resolveAcpModelTarget,
   type AcpDiscoveredModel,
   type AcpElicitationOutcome,
@@ -127,6 +128,7 @@ interface BridgeSession {
   compactCapture?: string[];
   activeTurn?: ActiveTurn;
   startLock?: Promise<void>;
+  cancelWaitLock?: Promise<void>;
   lastContextUsed?: number;
   lastContextSize?: number;
 }
@@ -601,6 +603,8 @@ export class AgySessionBridge {
   private delegateWarning?: string;
   private forwardedMcpNames: string[] = [];
   private lastKnownCommandCount?: number;
+  private lastKnownAgyVersion?: string;
+  private catalogProbed = false;
   private readonly bridgeOptions: AgyBridgeOptions;
   private readonly codeModeHost?: CodeModeHost;
   private createProcFn: (options: AcpProcessOptions) => AcpProcess;
@@ -622,6 +626,10 @@ export class AgySessionBridge {
 
   getModels(): readonly AcpDiscoveredModel[] {
     return this.catalog;
+  }
+
+  getAgyVersion(): string | undefined {
+    return this.lastKnownAgyVersion;
   }
 
   hasSession(sessionID: string): boolean {
@@ -728,6 +736,7 @@ export class AgySessionBridge {
       `Code Mode: ${codeModeStatus}.`,
       `Delegation: ${this.delegateWarning ? `unavailable (${this.delegateWarning})` : this.bridgeOptions.delegateBroker ? this.bridgeOptions.delegateBroker.getStatusSummary() : "disabled"}.`,
       `Forwarded MCP: ${forwardedNames.length > 0 ? forwardedNames.join(", ") : "disabled"}.`,
+      ...(this.lastKnownAgyVersion ? [`agy CLI: v${this.lastKnownAgyVersion}.`] : []),
       ...(typeof this.lastKnownCommandCount === "number" ? [`ACP native commands: ${this.lastKnownCommandCount} discovered.`] : []),
     ];
     const target = sessionID ? this.sessions.get(sessionID) : this.sessions.size === 1 ? [...this.sessions.values()][0] : undefined;
@@ -852,6 +861,9 @@ export class AgySessionBridge {
 
         try {
           const initRes = await proc.initialize();
+          const agyVer =
+            proc.agentVersion ?? (typeof initRes?.agentInfo?.version === "string" ? initRes.agentInfo.version.trim() : undefined);
+          if (agyVer) this.lastKnownAgyVersion = agyVer;
           s.supportsEmbeddedContext = Boolean(initRes?.agentCapabilities?.promptCapabilities?.embeddedContext);
           const authed = await proc.authenticateIfConfigured(this.bridgeOptions.authMethod);
           const storedId = await this.ctx.storage.get(`${STORAGE_KEY_PREFIX}${s.sessionID}`).catch(() => undefined);
@@ -895,7 +907,16 @@ export class AgySessionBridge {
           await this.ctx.storage.set(`${STORAGE_KEY_PREFIX}${s.sessionID}`, s.acpSessionId).catch(() => {});
 
           if (res?.models?.availableModels?.length || res?.configOptions?.length) {
-            const live = buildModelCatalog(res);
+            let probedLevels: Map<string, readonly string[]> | undefined;
+            if (
+              !this.catalogProbed &&
+              Array.isArray(res?.configOptions) &&
+              res.configOptions.some((c: any) => c?.id === "model" && Array.isArray(c?.options) && c.options.length > 0)
+            ) {
+              this.catalogProbed = true;
+              probedLevels = await probeModelThoughtLevels(proc, s.acpSessionId, res).catch(() => undefined);
+            }
+            const live = buildModelCatalog(res, probedLevels);
             if (live.length > 0 && JSON.stringify(live) !== JSON.stringify(this.catalog)) {
               this.catalog = live;
               void this.ctx.provider.reload().catch(() => {});
@@ -1108,14 +1129,22 @@ export class AgySessionBridge {
     this.closeOpenBlocks(turn);
     this.finishControllerWithError(turn, new Error(reason));
     if (promptPromise) {
-      let settled = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([
-        promptPromise.then(() => { settled = true; }, () => { settled = true; }),
-        new Promise<void>((resolve) => { timer = setTimeout(resolve, 2_000); }),
-      ]);
-      if (timer) clearTimeout(timer);
-      if (!settled && activeProc && s.proc === activeProc) await this.clearSessionProc(s, activeProc);
+      const waitPromise = (async () => {
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          promptPromise.then(() => { settled = true; }, () => { settled = true; }),
+          new Promise<void>((resolve) => { timer = setTimeout(resolve, 3_000); }),
+        ]);
+        if (timer) clearTimeout(timer);
+        if (!settled && activeProc && s.proc === activeProc) await this.clearSessionProc(s, activeProc);
+      })();
+      s.cancelWaitLock = waitPromise;
+      try {
+        await waitPromise;
+      } finally {
+        if (s.cancelWaitLock === waitPromise) s.cancelWaitLock = undefined;
+      }
     }
   }
 
@@ -1131,6 +1160,7 @@ export class AgySessionBridge {
     if (!hasAcpId) return { compacted: false, summary: "" };
     const s = this.getOrCreateSession(sessionID);
     if (s.activeTurn) return { compacted: false, summary: "" };
+    if (s.cancelWaitLock) await s.cancelWaitLock;
     const prevContextUsed = s.lastContextUsed;
     try {
       const { proc, acpSessionId } = await this.ensureAcpSession(s);
@@ -1364,6 +1394,7 @@ export class AgySessionBridge {
     const parentID = typeof data?.parentID === "string" ? data.parentID.trim() : "";
     if (!parentID || parentID === sessionID) return;
     const parent = this.sessions.get(parentID);
+    if (parent?.cancelWaitLock) await parent.cancelWaitLock.catch(() => {});
     if (!parent?.proc || parent.proc.isClosed || !parent.acpSessionId) return;
     let cwd = parent.cwd || this.defaultCwd;
     try {
@@ -1407,10 +1438,11 @@ export class AgySessionBridge {
     const sessionIds = [...this.sessions.keys()];
     const jobs: Promise<void>[] = [];
     for (const s of this.sessions.values()) {
+      const hadActiveTurn = Boolean(s.activeTurn);
       if (s.activeTurn) this.emitFinishTurn(s, s.activeTurn, "plugin_unloaded", "stop", true, "Plugin unloaded; Antigravity session stopped.");
       if (s.proc) {
         const { proc, acpSessionId: sid } = s;
-        if (!proc.isClosed && sid) proc.notifyCancel(sid);
+        if (hadActiveTurn && !proc.isClosed && sid) proc.notifyCancel(sid);
         jobs.push(this.clearSessionProc(s, proc));
       }
     }
@@ -1796,6 +1828,7 @@ export class AgySessionBridge {
         let ensured: { proc: AcpProcess; acpSessionId: string; sessionState: "live" | "resumed" | "fresh" };
         let promptBlocks: any[];
         try {
+          while (s.cancelWaitLock) await raceAbort(s.cancelWaitLock);
           if (abortSignal?.aborted) throw new Error("Aborted");
           try {
             ensured = await raceAbort(bridge.ensureAcpSession(s, target.acpModelId));

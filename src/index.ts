@@ -10,6 +10,18 @@ import {
 } from "./prompt-guard.js";
 import { AgySessionBridge } from "./session-bridge.js";
 
+const ACP_WORKFLOW_COMMANDS = [
+  { name: "agy-goal", acpCommand: "goal", description: "Run until the specified goal is completely finished (Antigravity native /goal)." },
+  { name: "plan", acpCommand: "plan", description: "Plan carefully before executing a task (Antigravity ACP)." },
+  { name: "grill-me", acpCommand: "grill-me", description: "Interview me to align on a plan (Antigravity ACP)." },
+  { name: "browser", acpCommand: "browser", description: "Invoke Antigravity's browser agent for web tasks (Antigravity ACP)." },
+  { name: "schedule", acpCommand: "schedule", description: "Run an instruction on a recurring schedule or one-time timer (Antigravity ACP)." },
+  { name: "teamwork", acpCommand: "teamwork", description: "Invoke a team of Antigravity agents for large projects (Antigravity ACP)." },
+  { name: "learn", acpCommand: "learn", description: "Reflect on recent successes or corrections to capture reusable skills or rules (Antigravity ACP)." },
+  { name: "boost", acpCommand: "boost", description: "Invoke the Boost multi-agent orchestrator for complex tasks (Antigravity ACP)." },
+  { name: "swarm", acpCommand: "swarm", description: "Run a parallel Antigravity agent swarm (Preview & Quota Heavy, Antigravity ACP)." },
+] as const;
+
 function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGeneration: string): any[] {
   return models.map((m) => ({
     id: m.id,
@@ -158,6 +170,43 @@ export default {
           })
           .catch(() => {});
       };
+      const forwardAcpWorkflowCommand = async (input: any, cmd: { readonly name: string; readonly acpCommand: string }) => {
+        const sessionID = input?.sessionID;
+        if (typeof sessionID !== "string" || !sessionID || typeof ctx.session?.get !== "function") return;
+        const info = await ctx.session.get({ sessionID }).catch(() => undefined);
+        const providerID = info?.model?.providerID ?? info?.data?.model?.providerID;
+        if (providerID !== ACP_PROVIDER_ID) {
+          await emitCommandOutput(
+            sessionID,
+            cmd.name,
+            `/${cmd.name} requires an opencode-agy-client/* model. Switch this session's model to Antigravity to run /${cmd.acpCommand}.`,
+          );
+          return;
+        }
+        const rawArgs =
+          typeof input?.prompt?.text === "string"
+            ? input.prompt.text
+            : typeof input?.text === "string"
+              ? input.text
+              : typeof input?.arguments === "string"
+                ? input.arguments
+                : "";
+        const trimmedArgs = rawArgs.trim();
+        const promptText = trimmedArgs ? `/${cmd.acpCommand} ${trimmedArgs}` : `/${cmd.acpCommand}`;
+        if (typeof ctx.session?.prompt === "function") {
+          const extras: Record<string, unknown> = {};
+          if (Array.isArray(input?.prompt?.files) && input.prompt.files.length > 0) extras.files = input.prompt.files;
+          if (Array.isArray(input?.prompt?.agents) && input.prompt.agents.length > 0) extras.agents = input.prompt.agents;
+          if (Array.isArray(input?.prompt?.skills) && input.prompt.skills.length > 0) extras.skills = input.prompt.skills;
+          await ctx.session.prompt({ sessionID, text: promptText, ...extras }).catch(() => {});
+          return;
+        }
+        if (typeof ctx.session?.synthetic === "function") {
+          await ctx.session
+            .synthetic({ sessionID, text: promptText, description: `opencode-agy-client /${cmd.name}`, resume: true })
+            .catch(() => {});
+        }
+      };
       await ctx.command.transform((editor: any) => {
         editor.add({
           name: "agy-status",
@@ -183,6 +232,14 @@ export default {
             await emitCommandOutput(input?.sessionID, "agy-reset", "Antigravity ACP session reset. The next message will start a new ACP session.");
           },
         });
+        for (const cmd of ACP_WORKFLOW_COMMANDS) {
+          if (typeof editor.get === "function" && editor.get(cmd.name)) continue;
+          editor.add({
+            name: cmd.name,
+            description: cmd.description,
+            execute: (input: any) => forwardAcpWorkflowCommand(input, cmd),
+          });
+        }
       });
     }
 

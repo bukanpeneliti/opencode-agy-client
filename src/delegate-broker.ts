@@ -40,6 +40,7 @@ export type NormalizedDelegateOptions = DelegateOptions;
 
 export interface DelegateCapability extends McpSessionCapability {
   readonly parentSessionID: string;
+  readonly parentAgent: string;
   readonly cwd: string;
   readonly issuedAt: number;
   readonly lastUsedAt: number;
@@ -105,6 +106,23 @@ interface DelegateContext {
   };
 }
 
+export interface AgentPermissionRule {
+  readonly action?: string;
+  readonly resource?: string;
+  readonly effect?: string;
+}
+
+interface PrimaryAgentPolicy {
+  readonly id: string;
+  readonly permissions: ReadonlyArray<AgentPermissionRule>;
+  readonly hasExplicitSubagentPolicy: boolean;
+}
+
+interface AgentCatalog {
+  readonly subagents: ReadonlyMap<string, SubagentTarget>;
+  readonly primaryAgents: ReadonlyMap<string, PrimaryAgentPolicy>;
+}
+
 interface SubagentTarget {
   readonly id: string;
   readonly model: DelegateModel;
@@ -115,11 +133,13 @@ interface SubagentTarget {
 interface Delegation {
   readonly delegationID: string;
   readonly parentSessionID: string;
+  readonly parentAgent: string;
   readonly parentCwd: string;
   readonly description: string;
   readonly agent: string;
   readonly model: DelegateModel;
   readonly readOnly: boolean;
+  readonly autoAllowedByParentAgent: boolean;
   readonly continueSessionID?: string;
   readonly controller: AbortController;
   readonly startedAt: number;
@@ -355,14 +375,47 @@ function resolveResourcePath(cwd: string, resource: string): string | undefined 
   return path.isAbsolute(value) ? canonicalPath(value) : canonicalPath(path.join(cwd, value));
 }
 
-function buildDelegateInstructions(subagents: readonly SubagentTarget[]): string {
+function matchPermissionResource(pattern: string, value: string): boolean {
+  if (pattern === "*") return true;
+  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+  return new RegExp(`^${escaped}$`).test(value);
+}
+
+/** Evaluates explicit rules for `action` on `resource` using OpenCode's last-match-wins precedence, ignoring `action: "*"` wildcards. */
+export function evaluateExplicitPermission(
+  permissions: ReadonlyArray<AgentPermissionRule> | undefined,
+  action: string,
+  resource: string,
+): "allow" | "deny" | "ask" | undefined {
+  if (!Array.isArray(permissions)) return undefined;
+  const targetAction = action.trim().toLowerCase();
+  let matched: "allow" | "deny" | "ask" | undefined;
+  for (const p of permissions) {
+    if (typeof p?.action !== "string" || p.action.trim().toLowerCase() !== targetAction) continue;
+    const rawResource = typeof p.resource === "string" ? p.resource : "";
+    if (!matchPermissionResource(rawResource, resource)) continue;
+    if (p.effect === "allow" || p.effect === "deny" || p.effect === "ask") matched = p.effect;
+  }
+  return matched;
+}
+
+function buildDelegateInstructions(
+  subagents: readonly SubagentTarget[],
+  options?: { readonly isCustomSubagentPolicy?: boolean },
+): string {
   const sorted = [...subagents].sort((a, b) => a.id.localeCompare(b.id));
   const summary = sorted.map((a) => `- ${a.id}${a.readOnly ? " [read-only]" : ""}${a.description ? `: ${a.description}` : ""}`).join("\n");
   const delegateTempRoot = path.join(os.tmpdir(), "opencode");
+  const hasGeneral = sorted.some((a) => a.id === "general");
   return (
     "Delegate scoped tasks to OpenCode subagents. When the user addresses an OpenCode subagent with @<agent-name> " +
     "(for example, @explore or @deepseek-flash), invoke run with agent set to that name (without @) and a self-contained prompt. " +
-    'When the user requests a specific OpenCode model that is not a named subagent (for example, opencode/tinsel-alpha-free#max), call run with agent set to "general" (or "explore" for read-only work) and model set to "provider/model" or "provider/model#variant" (never "opencode-agy-client/*"). ' +
+    (options?.isCustomSubagentPolicy
+      ? 'In this agent, this tool (opencode-delegate run) is the OpenCode "subagent" tool; use it for all OpenCode subagent delegations. '
+      : "") +
+    (hasGeneral
+      ? 'When the user requests a specific OpenCode model that is not a named subagent (for example, opencode/tinsel-alpha-free#max), call run with agent set to "general" (or "explore" for read-only work) and model set to "provider/model" or "provider/model#variant" (never "opencode-agy-client/*"). '
+      : "") +
     "Multiple independent calls can run concurrently. Subagents always start asynchronously in the background immediately and notify this session via <background-result kind=\"subagent\"> when idle; " +
     "pass sessionID to continue a previous subagent session. " +
     "DO NOT poll or duplicate a running subagent's work; end your response or work on non-overlapping tasks while waiting. " +
@@ -461,7 +514,7 @@ export class DelegationBroker {
   private readonly settledChildren = new Map<string, number>();
   private readonly reloadCancelledChildren = new Map<string, number>();
   private readonly completedRuns = new Map<string, CompletedRunRecord>();
-  private readonly subagentCache = new Map<string, { expiresAt: number; data: ReadonlyMap<string, SubagentTarget> }>();
+  private readonly agentCatalogCache = new Map<string, { expiresAt: number; data: AgentCatalog }>();
   private readonly registrations: { dispose(): Promise<void> | void }[] = [];
   private startPromise?: Promise<void>;
   private started = false;
@@ -520,7 +573,7 @@ export class DelegationBroker {
     }
   }
 
-  async issueCapability(parentSessionID: string, cwd: string): Promise<DelegateCapability> {
+  async issueCapability(parentSessionID: string, cwd: string, parentAgent?: string): Promise<DelegateCapability> {
     if (this.disposed) throw new DelegationFailure("DISPOSED", "Delegation broker was disposed");
     if (!this.options.enabled) throw new DelegationFailure("DISABLED", "Delegation is disabled");
     if (!parentSessionID) throw new DelegationFailure("INVALID_PARENT", "A parent session ID is required");
@@ -536,10 +589,16 @@ export class DelegationBroker {
       await this.revokeSession(parentSessionID).catch(() => {});
       throw error;
     }
+    const resolvedAgent =
+      typeof parentAgent === "string" && parentAgent.trim()
+        ? parentAgent.trim()
+        : typeof parent.agent === "string" && parent.agent.trim()
+          ? parent.agent.trim()
+          : "build";
     const boundCwd = canonicalPath(parent.location!.directory);
     const existing = this.mcpServer.capabilities.get(parentSessionID);
     const sameCwd = existing && (process.platform === "win32" ? existing.cwd.toLowerCase() === boundCwd.toLowerCase() : existing.cwd === boundCwd);
-    if (existing && sameCwd) {
+    if (existing && sameCwd && existing.parentAgent === resolvedAgent) {
       existing.lastUsedAt = Date.now();
       return { ...existing };
     }
@@ -548,6 +607,7 @@ export class DelegationBroker {
     const cap: Capability = {
       sessionID: parentSessionID,
       parentSessionID,
+      parentAgent: resolvedAgent,
       cwd: boundCwd,
       token,
       tokenHash: sha256(token),
@@ -558,10 +618,10 @@ export class DelegationBroker {
     return { ...cap };
   }
 
-  async buildMcpServer(parentSessionID: string, cwd: string): Promise<AcpHttpMcpServer | undefined> {
+  async buildMcpServer(parentSessionID: string, cwd: string, parentAgent?: string): Promise<AcpHttpMcpServer | undefined> {
     if (!this.options.enabled) return undefined;
     await this.start();
-    const capability = await this.issueCapability(parentSessionID, cwd);
+    const capability = await this.issueCapability(parentSessionID, cwd, parentAgent);
     return {
       type: "http",
       name: DELEGATE_SERVER_NAME,
@@ -641,18 +701,25 @@ export class DelegationBroker {
     }
   }
 
-  private async discoverSubagents(cwd: string): Promise<ReadonlyMap<string, SubagentTarget>> {
+  private async discoverAgentCatalog(cwd: string): Promise<AgentCatalog> {
     const key = canonicalPath(cwd);
-    const cached = this.subagentCache.get(key);
+    const cached = this.agentCatalogCache.get(key);
     if (cached && cached.expiresAt > Date.now()) return cached.data;
 
-    const map = new Map<string, SubagentTarget>();
+    const subagents = new Map<string, SubagentTarget>();
+    const primaryAgents = new Map<string, PrimaryAgentPolicy>();
     if (typeof this.ctx.agent?.list === "function") {
       try {
         const res = await this.ctx.agent.list({ location: { directory: cwd } });
         for (const entry of Array.isArray(res?.data) ? res.data : []) {
           const id = typeof entry?.id === "string" ? entry.id.trim() : "";
-          if (!id || !AGENT_ID_PATTERN.test(id) || entry.hidden === true) continue;
+          if (!id || !AGENT_ID_PATTERN.test(id)) continue;
+          const permissions: ReadonlyArray<AgentPermissionRule> = Array.isArray(entry.permissions) ? entry.permissions : [];
+          if (entry.mode === "primary") {
+            const hasExplicitSubagentPolicy = permissions.some((p) => typeof p?.action === "string" && p.action.trim().toLowerCase() === "subagent");
+            primaryAgents.set(id, { id, permissions, hasExplicitSubagentPolicy });
+          }
+          if (entry.hidden === true) continue;
           if (entry.mode !== "subagent" && id !== "explore" && id !== "general") continue;
 
           let model: DelegateModel = this.options.model;
@@ -666,19 +733,35 @@ export class DelegationBroker {
               model = variant ? { providerID, id: modelID, variant } : { providerID, id: modelID };
             }
           }
-          const deniesEdit = Array.isArray(entry.permissions) && entry.permissions.some((p: any) => p?.action === "edit" && p?.resource === "*" && p?.effect === "deny");
+          const deniesEdit = evaluateExplicitPermission(permissions, "edit", "*") === "deny";
           const description = sanitizeText(String(entry?.description ?? "").replace(/\s+/g, " "), [], 160);
-          map.set(id, { id, model, readOnly: id === "explore" || deniesEdit, description });
+          subagents.set(id, { id, model, readOnly: id === "explore" || deniesEdit, description });
         }
-        this.subagentCache.set(key, { expiresAt: Date.now() + CATALOG_CACHE_TTL_MS, data: map });
-        return map;
+        const catalog: AgentCatalog = { subagents, primaryAgents };
+        this.agentCatalogCache.set(key, { expiresAt: Date.now() + CATALOG_CACHE_TTL_MS, data: catalog });
+        return catalog;
       } catch {}
     }
 
-    map.set("explore", { id: "explore", model: this.options.model, readOnly: true, description: "Fast read-only codebase exploration subagent." });
-    map.set("general", { id: "general", model: this.options.model, readOnly: false, description: "General-purpose coding and editing subagent." });
-    this.subagentCache.set(key, { expiresAt: Date.now() + CATALOG_CACHE_TTL_MS, data: map });
-    return map;
+    subagents.set("explore", { id: "explore", model: this.options.model, readOnly: true, description: "Fast read-only codebase exploration subagent." });
+    subagents.set("general", { id: "general", model: this.options.model, readOnly: false, description: "General-purpose coding and editing subagent." });
+    const fallbackCatalog: AgentCatalog = { subagents, primaryAgents };
+    this.agentCatalogCache.set(key, { expiresAt: Date.now() + CATALOG_CACHE_TTL_MS, data: fallbackCatalog });
+    return fallbackCatalog;
+  }
+
+  private async discoverSubagentsForParent(
+    cwd: string,
+    parentAgent: string,
+  ): Promise<{ readonly subagents: ReadonlyMap<string, SubagentTarget>; readonly primary?: PrimaryAgentPolicy }> {
+    const catalog = await this.discoverAgentCatalog(cwd);
+    const primary = catalog.primaryAgents.get(parentAgent);
+    if (!primary?.hasExplicitSubagentPolicy) return { subagents: catalog.subagents, primary };
+    const filtered = new Map<string, SubagentTarget>();
+    for (const [id, target] of catalog.subagents) {
+      if (evaluateExplicitPermission(primary.permissions, "subagent", id) !== "deny") filtered.set(id, target);
+    }
+    return { subagents: filtered, primary };
   }
 
   private activeParentRuns(parentSessionID: string): Delegation[] {
@@ -791,7 +874,7 @@ export class DelegationBroker {
     this.settledChildren.clear();
     this.reloadCancelledChildren.clear();
     this.completedRuns.clear();
-    this.subagentCache.clear();
+    this.agentCatalogCache.clear();
   }
 
   /** Restores delegated child sessions interrupted by a recent plugin unload within the recovery TTL. */
@@ -855,11 +938,13 @@ export class DelegationBroker {
       const run: Delegation = {
         delegationID: typeof item.delegationID === "string" && item.delegationID.trim() ? item.delegationID.trim() : crypto.randomUUID(),
         parentSessionID,
+        parentAgent: typeof parent.agent === "string" && parent.agent.trim() ? parent.agent.trim() : "build",
         parentCwd,
         description: description || "Resumed delegated task",
         agent,
         model,
         readOnly,
+        autoAllowedByParentAgent: false,
         continueSessionID: childSessionID,
         controller: new AbortController(),
         startedAt: Date.now(),
@@ -933,12 +1018,16 @@ export class DelegationBroker {
       version: SERVER_VERSION,
       method,
       params,
-      getInstructions: async () => buildDelegateInstructions([...(await this.discoverSubagents(capability.cwd)).values()]),
+      getInstructions: async () => {
+        const { subagents, primary } = await this.discoverSubagentsForParent(capability.cwd, capability.parentAgent);
+        return buildDelegateInstructions([...subagents.values()], { isCustomSubagentPolicy: primary?.hasExplicitSubagentPolicy });
+      },
     });
     if (base !== undefined) return base;
 
     if (method === "tools/list") {
-      return { tools: buildDelegateTools([...(await this.discoverSubagents(capability.cwd)).values()]) };
+      const { subagents } = await this.discoverSubagentsForParent(capability.cwd, capability.parentAgent);
+      return { tools: buildDelegateTools([...subagents.values()]) };
     }
     if (method === "tools/call") {
       const toolName = params.name;
@@ -954,9 +1043,13 @@ export class DelegationBroker {
           return this.formatMcpSuccessResult(toolName, await this.cancelDelegationsByRequest(capability, validated.sessionID));
         }
 
-        const subagents = await this.discoverSubagents(capability.cwd);
+        const { subagents, primary } = await this.discoverSubagentsForParent(capability.cwd, capability.parentAgent);
         const target = await this.resolveDelegateTarget(validated, subagents, capability);
-        const run = this.beginRun(capability, validated.description, target, { continueSessionID: validated.sessionID });
+        const autoAllowedByParentAgent = Boolean(primary && evaluateExplicitPermission(primary.permissions, "subagent", target.id) === "allow");
+        const run = this.beginRun(capability, validated.description, target, {
+          continueSessionID: validated.sessionID,
+          autoAllowedByParentAgent,
+        });
         const onDisconnect = () => {
           if (!run.detached && !run.succeeded && !run.childSettled) void this.cancelRun(run, "SHIM_DISCONNECTED", "Delegate client disconnected").catch(() => {});
         };
@@ -1043,7 +1136,7 @@ export class DelegationBroker {
     cap: Capability,
     description: string,
     target: SubagentTarget,
-    options?: { readonly continueSessionID?: string },
+    options?: { readonly continueSessionID?: string; readonly autoAllowedByParentAgent?: boolean },
   ): Delegation {
     if (options?.continueSessionID && this.childRuns.has(options.continueSessionID)) {
       throw new DelegationFailure("BUSY", `Delegated child session "${options.continueSessionID}" already has an active run`);
@@ -1052,11 +1145,13 @@ export class DelegationBroker {
     const run: Delegation = {
       delegationID: crypto.randomUUID(),
       parentSessionID: cap.parentSessionID,
+      parentAgent: cap.parentAgent,
       parentCwd: cap.cwd,
       description,
       agent: target.id,
       model: target.model,
       readOnly: target.readOnly,
+      autoAllowedByParentAgent: options?.autoAllowedByParentAgent ?? false,
       continueSessionID: options?.continueSessionID,
       controller: new AbortController(),
       startedAt,
@@ -1109,12 +1204,20 @@ export class DelegationBroker {
         const messages = await this.ctx.session.context({ sessionID: child.id }).catch(() => []);
         priorAssistantCount = Array.isArray(messages) ? messages.filter((m) => m?.type === "assistant").length : 0;
       } else {
+        const rawParentPermissions = Array.isArray(parent.permissions) ? parent.permissions : [];
+        const childPermissions = run.readOnly
+          ? rawParentPermissions
+          : rawParentPermissions.filter((p: any) => {
+              const eff = typeof p?.effect === "string" ? p.effect.trim().toLowerCase() : "";
+              const act = typeof p?.action === "string" ? p.action.trim().toLowerCase() : "";
+              return !(eff === "deny" && (act === "edit" || act === "subagent"));
+            });
         child = await this.ctx.session.create({
           parentID: run.parentSessionID,
           title: Array.from(run.description).slice(0, 120).join(""),
           agent: run.agent,
           model: run.model,
-          permissions: Array.isArray(parent.permissions) ? parent.permissions : [],
+          permissions: childPermissions,
           metadata: {
             ...(isRecord(parent.metadata) ? parent.metadata : {}),
             opencodeAgyClientDelegate: { delegationID: run.delegationID, parentSessionID: run.parentSessionID, agent: run.agent, model: formatModel(run.model), description: run.description },
@@ -1290,6 +1393,7 @@ export class DelegationBroker {
     const approval = Promise.resolve().then(() =>
       this.ctx.permission.assert({
         sessionID: run.parentSessionID,
+        agent: run.parentAgent,
         action: DELEGATE_PERMISSION_ACTION,
         resources: [run.agent],
         metadata: { delegationID: run.delegationID, description: run.description, agent: run.agent, model: formatModel(run.model), cwd: run.parentCwd },
@@ -1378,6 +1482,12 @@ export class DelegationBroker {
           event.effect = "deny";
           event.message = "Delegated child sessions cannot start another delegation.";
         } else if (event.effect !== "deny" && event.effect !== "allow") {
+          const delegationID = typeof event.metadata?.delegationID === "string" ? event.metadata.delegationID : "";
+          const activeRun = delegationID ? this.delegations.get(delegationID) : undefined;
+          if (activeRun && activeRun.parentSessionID === event.sessionID && activeRun.autoAllowedByParentAgent) {
+            event.effect = "allow";
+            return;
+          }
           event.effect = "ask";
           const desc = typeof event.metadata?.description === "string" ? sanitizeText(event.metadata.description, [], 200) : "";
           event.message = desc ? `Approve one OpenCode delegation for "${desc}" from this Antigravity session.` : "Approve one OpenCode delegation from this Antigravity session.";

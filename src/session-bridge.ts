@@ -117,6 +117,8 @@ interface BridgeSession {
   supportsEmbeddedContext?: boolean;
   lastError: string | null;
   lastTitleSent?: string;
+  lastAcpTitle?: string;
+  pendingTitleUpdate?: string;
   lastAutoTitle?: string;
   userRenamedTitle?: string;
   resumeFallbackWarning?: string;
@@ -132,7 +134,14 @@ interface BridgeSession {
 type CooldownBucket = QuotaBucket | "global";
 
 const STORAGE_KEY_PREFIX = "opencode-agy-client:session:";
+const TITLE_STORAGE_KEY_PREFIX = "opencode-agy-client:title:";
 const COOLDOWN_STORAGE_KEY = "opencode-agy-client:cooldowns:v1";
+
+interface StoredTitleState {
+  readonly acpTitle?: string;
+  readonly autoTitle?: string;
+  readonly userRenamed?: string;
+}
 const COOLDOWN_BUCKETS: readonly CooldownBucket[] = ["global", "claude-gpt", "gemini", "other"];
 const SESSION_IDLE_TIMEOUT_MS = 15 * 60_000;
 
@@ -573,6 +582,7 @@ export class AgySessionBridge {
   private intentionallyDisposed = new WeakSet<AcpProcess>();
   private reaperTimer?: ReturnType<typeof setInterval>;
   private pendingCommandReplies = new Map<string, string>();
+  private readonly recentAutoTitles = new Map<string, number>();
   private pendingForms = new Map<
     string,
     {
@@ -799,7 +809,11 @@ export class AgySessionBridge {
           if (typeof dir === "string" && dir) s.cwd = dir;
           const rawModel = info?.model?.id ?? info?.model?.modelID;
           if (typeof rawModel === "string" && rawModel.trim()) sessionInfoModelId = rawModel.trim();
-        } catch {}
+          const rawTitle = info?.title ?? info?.data?.title;
+          await this.hydrateTitleState(s, typeof rawTitle === "string" ? rawTitle : undefined);
+        } catch {
+          await this.hydrateTitleState(s, undefined).catch(() => {});
+        }
 
         if (s.proc && !s.proc.isClosed && wantDelegateKnown !== undefined && s.delegateAttached !== wantDelegateKnown) {
           await this.disposeSessionProcess(s.sessionID).catch(() => {});
@@ -1138,6 +1152,8 @@ export class AgySessionBridge {
       Object.assign(s, {
         availableCommands: undefined,
         lastTitleSent: undefined,
+        lastAcpTitle: undefined,
+        pendingTitleUpdate: undefined,
         lastAutoTitle: undefined,
         userRenamedTitle: undefined,
         resumeFallbackWarning: undefined,
@@ -1149,7 +1165,10 @@ export class AgySessionBridge {
         lastError: null,
       });
     }
-    await this.ctx.storage.remove(`${STORAGE_KEY_PREFIX}${sessionID}`).catch(() => {});
+    await Promise.allSettled([
+      this.ctx.storage.remove(`${STORAGE_KEY_PREFIX}${sessionID}`),
+      this.ctx.storage.remove(`${TITLE_STORAGE_KEY_PREFIX}${sessionID}`),
+    ]);
   }
 
   async disposeSessionProcess(sessionID: string): Promise<void> {
@@ -1175,16 +1194,138 @@ export class AgySessionBridge {
     }
   }
 
-  markAutoTitle(sessionID: string, title?: string): void {
-    if (!sessionID || typeof title !== "string" || !title.trim()) return;
-    this.getOrCreateSession(sessionID).lastAutoTitle = title.trim();
+  private saveTitleState(sessionID: string, patch: StoredTitleState): void {
+    if (!sessionID) return;
+    const s = this.sessions.get(sessionID);
+    if (s) {
+      const acpTitle = patch.acpTitle ?? s.lastAcpTitle;
+      const autoTitle = patch.autoTitle ?? s.lastAutoTitle;
+      const userRenamed = patch.userRenamed ?? s.userRenamedTitle;
+      const next: StoredTitleState = {
+        ...(acpTitle ? { acpTitle } : {}),
+        ...(autoTitle ? { autoTitle } : {}),
+        ...(userRenamed ? { userRenamed } : {}),
+      };
+      void this.ctx.storage.set(`${TITLE_STORAGE_KEY_PREFIX}${sessionID}`, next).catch(() => {});
+      return;
+    }
+    void (async () => {
+      const key = `${TITLE_STORAGE_KEY_PREFIX}${sessionID}`;
+      const existing = await this.ctx.storage.get(key).catch(() => undefined);
+      const hasAcp =
+        (existing && typeof existing === "object") ||
+        typeof (await this.ctx.storage.get(`${STORAGE_KEY_PREFIX}${sessionID}`).catch(() => undefined)) === "string";
+      if (!hasAcp) return;
+      const prev = existing && typeof existing === "object" ? (existing as StoredTitleState) : {};
+      const acpTitle = patch.acpTitle ?? (typeof prev.acpTitle === "string" ? prev.acpTitle : undefined);
+      const autoTitle = patch.autoTitle ?? (typeof prev.autoTitle === "string" ? prev.autoTitle : undefined);
+      const userRenamed = patch.userRenamed ?? (typeof prev.userRenamed === "string" ? prev.userRenamed : undefined);
+      const next: StoredTitleState = {
+        ...(acpTitle ? { acpTitle } : {}),
+        ...(autoTitle ? { autoTitle } : {}),
+        ...(userRenamed ? { userRenamed } : {}),
+      };
+      await this.ctx.storage.set(key, next).catch(() => {});
+    })();
+  }
+
+  async hydrateTitleState(s: BridgeSession, currentSessionTitle?: string): Promise<void> {
+    const raw = await this.ctx.storage.get(`${TITLE_STORAGE_KEY_PREFIX}${s.sessionID}`).catch(() => undefined);
+    if (raw && typeof raw === "object") {
+      const stored = raw as Record<string, unknown>;
+      if (!s.lastAcpTitle && typeof stored.acpTitle === "string" && stored.acpTitle.trim()) {
+        s.lastAcpTitle = stored.acpTitle.trim();
+        s.lastTitleSent ??= s.lastAcpTitle;
+      }
+      if (!s.lastAutoTitle && typeof stored.autoTitle === "string" && stored.autoTitle.trim()) {
+        s.lastAutoTitle = stored.autoTitle.trim();
+      }
+      if (!s.userRenamedTitle && typeof stored.userRenamed === "string" && stored.userRenamed.trim()) {
+        s.userRenamedTitle = stored.userRenamed.trim();
+      }
+    }
+    const current = typeof currentSessionTitle === "string" ? currentSessionTitle.trim() : "";
+    if (
+      !s.userRenamedTitle &&
+      current &&
+      current.toLowerCase() !== "untitled" &&
+      (s.lastAcpTitle || s.lastAutoTitle) &&
+      current !== s.lastAcpTitle &&
+      current !== s.lastAutoTitle
+    ) {
+      s.userRenamedTitle = current;
+      this.saveTitleState(s.sessionID, { userRenamed: current });
+    }
+  }
+
+  getKnownAcpTitle(sessionID?: string): string | undefined {
+    if (!sessionID) return undefined;
+    const s = this.sessions.get(sessionID);
+    if (!s || s.userRenamedTitle) return undefined;
+    return s.lastAcpTitle ?? s.lastTitleSent;
+  }
+
+  markAutoTitle(sessionID: string | undefined, title?: string): void {
+    if (typeof title !== "string" || !title.trim()) return;
+    const trimmed = title.trim();
+    const now = Date.now();
+    for (const [key, ts] of this.recentAutoTitles) {
+      if (now - ts > 60_000) this.recentAutoTitles.delete(key);
+    }
+    if (this.recentAutoTitles.size >= 32) {
+      const oldestKey = this.recentAutoTitles.keys().next().value;
+      if (oldestKey !== undefined) this.recentAutoTitles.delete(oldestKey);
+    }
+    this.recentAutoTitles.set(trimmed, now);
+    if (typeof sessionID === "string" && sessionID) {
+      this.getOrCreateSession(sessionID).lastAutoTitle = trimmed;
+      this.saveTitleState(sessionID, { autoTitle: trimmed });
+    }
+  }
+
+  private pushAcpTitle(s: BridgeSession, title: string, force = false): void {
+    if (s.userRenamedTitle || !this.ctx.session.update) return;
+    if (!force && (s.lastTitleSent === title || s.pendingTitleUpdate === title)) return;
+    if (s.pendingTitleUpdate === title) return;
+    s.pendingTitleUpdate = title;
+    void Promise.resolve(this.ctx.session.update({ sessionID: s.sessionID, title }))
+      .then(() => {
+        if (s.pendingTitleUpdate === title) s.pendingTitleUpdate = undefined;
+        s.lastTitleSent = title;
+        this.saveTitleState(s.sessionID, { acpTitle: title });
+      })
+      .catch(() => {
+        if (s.pendingTitleUpdate === title) s.pendingTitleUpdate = undefined;
+      });
   }
 
   handleSessionRenamed(sessionID: string, title?: string): void {
     if (typeof title !== "string" || !title.trim()) return;
     const trimmed = title.trim();
     const s = this.sessions.get(sessionID);
-    if (s && s.lastTitleSent !== trimmed && s.lastAutoTitle !== trimmed) s.userRenamedTitle = trimmed;
+    const autoTs = this.recentAutoTitles.get(trimmed);
+    if (autoTs !== undefined && Date.now() - autoTs <= 60_000) {
+      this.recentAutoTitles.delete(trimmed);
+      if (s) {
+        s.lastAutoTitle = trimmed;
+        this.saveTitleState(sessionID, { autoTitle: trimmed });
+        if (!s.userRenamedTitle && s.lastAcpTitle && s.lastAcpTitle !== trimmed) {
+          this.pushAcpTitle(s, s.lastAcpTitle, true);
+        }
+      }
+      return;
+    }
+    if (s) {
+      if (s.lastAutoTitle === trimmed) {
+        if (!s.userRenamedTitle && s.lastAcpTitle && s.lastAcpTitle !== trimmed) {
+          this.pushAcpTitle(s, s.lastAcpTitle, true);
+        }
+        return;
+      }
+      if (s.lastTitleSent === trimmed || s.pendingTitleUpdate === trimmed || s.lastAcpTitle === trimmed) return;
+      s.userRenamedTitle = trimmed;
+    }
+    this.saveTitleState(sessionID, { userRenamed: trimmed });
   }
 
   async handleSessionMoved(sessionID: string, newDirectory?: string): Promise<void> {
@@ -1212,6 +1353,7 @@ export class AgySessionBridge {
   async disposeAll(): Promise<void> {
     this.disposed = true;
     this.pendingCommandReplies.clear();
+    this.recentAutoTitles.clear();
     if (this.reaperTimer) {
       clearInterval(this.reaperTimer);
       this.reaperTimer = undefined;
@@ -1344,10 +1486,8 @@ export class AgySessionBridge {
     const kind = update.sessionUpdate;
     if (kind === "session_info_update" && typeof update.title === "string" && update.title.trim()) {
       const title = update.title.trim();
-      if (!s.userRenamedTitle && s.lastTitleSent !== title && this.ctx.session.update) {
-        s.lastTitleSent = title;
-        void this.ctx.session.update({ sessionID: s.sessionID, title }).catch(() => {});
-      }
+      s.lastAcpTitle = title;
+      this.pushAcpTitle(s, title);
       return;
     }
     if (kind === "available_commands_update" && Array.isArray((update as any).availableCommands)) {

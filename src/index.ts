@@ -106,9 +106,15 @@ export default {
 
     await ctx.session.hook("title", (input: any) => {
       if (input.result) return;
+      const sid = typeof input.sessionID === "string" && input.sessionID ? input.sessionID : undefined;
+      const knownAcpTitle = bridge.getKnownAcpTitle(sid);
+      if (knownAcpTitle) {
+        input.result = knownAcpTitle;
+        return;
+      }
       const fallback = summarizeTitleFromMessages(input.messages);
       if (fallback) {
-        if (typeof input.sessionID === "string" && input.sessionID) bridge.markAutoTitle(input.sessionID, fallback);
+        bridge.markAutoTitle(sid, fallback);
         input.result = fallback;
       }
     }, { providerID: ACP_PROVIDER_ID });

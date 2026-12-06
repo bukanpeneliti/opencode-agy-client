@@ -405,7 +405,13 @@ export function summarizeTitleFromMessages(messages: readonly any[]): string | u
       ? wrapped[1]
       : text.replace(/^\s*Here is the first message of the conversation:\s*(?:<message>\s*)?/i, "").replace(/<\/message>\s*$/i, "");
     text = text.replace(/\s+/g, " ").trim();
-    if (text) return text.length > 60 ? `${text.slice(0, 57)}...` : text;
+    if (text) {
+      if (text.length <= 60) return text;
+      const slice = text.slice(0, 57);
+      const lastSpace = slice.lastIndexOf(" ");
+      const head = (lastSpace >= 24 ? slice.slice(0, lastSpace) : slice).replace(/[\s,.;:!?-]+$/, "");
+      return `${head || slice.trimEnd()}...`;
+    }
   }
   return undefined;
 }

@@ -308,6 +308,14 @@ const ACP_KIND_DISPLAY_NAME_MAP: Readonly<Record<string, string>> = {
   fetch: "webfetch",
 };
 
+const toWords = (raw: string): string =>
+  raw
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/[_-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+
 /** Normalizes raw ACP and MCP tool names into concise OpenCode display names. */
 export function normalizeToolDisplayName(rawName: string, kind?: string): string {
   const trimmed = rawName.trim();
@@ -317,17 +325,17 @@ export function normalizeToolDisplayName(rawName: string, kind?: string): string
   }
   const lower = trimmed.toLowerCase();
   if (lower === "mcp_opencode-delegate_run") return "subagent";
-  if (lower === "mcp_opencode-delegate_cancel") return "subagent_cancel";
-  if (lower === "exit_plan_mode") return "plan_handoff";
+  if (lower === "mcp_opencode-delegate_cancel") return "subagent cancel";
+  if (lower === "exit_plan_mode") return "plan handoff";
   if (isCodeModeToolName(trimmed)) return "execute";
   const mappedBuiltin = ACP_TOOL_DISPLAY_NAME_MAP[lower];
   if (mappedBuiltin) return mappedBuiltin;
   if (lower.startsWith("mcp_")) {
     const rest = trimmed.slice(4);
     const sep = rest.indexOf("_");
-    if (sep > 0 && sep < rest.length - 1) return `${rest.slice(0, sep)}:${rest.slice(sep + 1)}`;
+    if (sep > 0 && sep < rest.length - 1) return `${toWords(rest.slice(0, sep))}: ${toWords(rest.slice(sep + 1))}`;
   }
-  return trimmed;
+  return toWords(trimmed) || "tool";
 }
 
 const SUPPRESSED_ACP_UI_TOOLS = new Set(["update_steps", "update_focus"]);
@@ -336,7 +344,7 @@ export function deriveToolTitle(update: AcpSessionUpdate, fallbackName: string, 
   const raw = update.rawInput ?? update.args;
   const rawObj = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : undefined;
   const rawTitle = typeof update.title === "string" ? update.title.trim() : "";
-  if (fallbackName === "plan_handoff" && (!rawTitle || /^(?:run\s+)?exit_plan_mode$/i.test(rawTitle))) {
+  if (fallbackName === "plan handoff" && (!rawTitle || /^(?:run\s+)?exit_plan_mode$/i.test(rawTitle))) {
     return "Hand off plan to execution";
   }
   if (isCodeMode && (!rawTitle || /^(?:code|execute|code_mode|mcp_code_execute|Code Mode)$/i.test(rawTitle)) && typeof rawObj?.code === "string") {
@@ -1919,7 +1927,7 @@ export class AgySessionBridge {
       } else {
         if (typeof update.title === "string" && update.title.trim()) {
           const trimmedTitle = update.title.trim();
-          if (!(toolState.displayName === "plan_handoff" && /^(?:run\s+)?exit_plan_mode$/i.test(trimmedTitle))) {
+          if (!(toolState.displayName === "plan handoff" && /^(?:run\s+)?exit_plan_mode$/i.test(trimmedTitle))) {
             toolState.title = scrubSecrets(trimmedTitle).slice(0, 120);
           }
         }

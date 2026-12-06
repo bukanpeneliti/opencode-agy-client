@@ -221,6 +221,96 @@ export function formatAgyQuota(rawOutput: string, nowMs = Date.now()): string {
   return scrubSecrets(lines.join("\n"));
 }
 
+export interface AgyQuotaBucket {
+  readonly group: string;
+  readonly window: string;
+  readonly percentRemaining: number;
+  readonly resetTimeIso?: string;
+}
+
+export interface AgyQuotaSnapshot {
+  readonly fetchedAtIso: string;
+  readonly buckets: readonly AgyQuotaBucket[];
+}
+
+function stripRemainingSuffix(value: string): string {
+  return value.replace(/\s+Remaining$/i, "");
+}
+
+function parseResetTimeIso(resetTime: string | undefined): string | undefined {
+  if (!resetTime) return undefined;
+  const ts = Date.parse(resetTime.trim());
+  return Number.isFinite(ts) && ts > 0 ? new Date(ts).toISOString() : undefined;
+}
+
+function parsePercentRemaining(pctText: string): number | undefined {
+  const parsed = Number.parseFloat(pctText);
+  if (!Number.isFinite(parsed)) return undefined;
+  return Math.round(Math.max(0, Math.min(100, parsed)));
+}
+
+/** Parses tab-separated `agy usage` output into structured quota buckets. */
+export function parseAgyUsageTsv(rawOutput: string): AgyQuotaBucket[] {
+  const trimmed = rawOutput.trim();
+  if (!trimmed) return [];
+  const buckets: AgyQuotaBucket[] = [];
+  for (const line of trimmed.split(/\r?\n/)) {
+    const cols = line.split("\t");
+    if (cols.length < 3) continue;
+    const [group = "", win = "", pctText = "", resetTime] = cols;
+    const percentRemaining = parsePercentRemaining(pctText);
+    if (percentRemaining === undefined) continue;
+    const resetTimeIso = parseResetTimeIso(resetTime);
+    buckets.push({
+      group: group.trim(),
+      window: stripRemainingSuffix(win.trim()),
+      percentRemaining,
+      ...(resetTimeIso ? { resetTimeIso } : {}),
+    });
+  }
+  return buckets;
+}
+
+/** Parses structured `agy usage --json` output into quota buckets, or returns undefined if unrecognized. */
+export function parseAgyUsageJson(rawJson: string): AgyQuotaBucket[] | undefined {
+  let parsed: any;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return undefined;
+  }
+  const groups = parsed?.command?.data?.groups;
+  if (Array.isArray(groups) && groups.length > 0) {
+    const buckets: AgyQuotaBucket[] = [];
+    for (const group of groups) {
+      const groupName = typeof group?.name === "string" ? group.name.trim() : String(group?.name ?? "");
+      const groupBuckets = Array.isArray(group?.buckets) ? group.buckets : [];
+      for (const bucket of groupBuckets) {
+        const fraction = bucket?.remaining_fraction;
+        if (typeof fraction !== "number" || !Number.isFinite(fraction)) continue;
+        const name = bucket?.name;
+        const window =
+          typeof name === "string" && name.trim()
+            ? stripRemainingSuffix(name.trim())
+            : String(bucket?.window ?? "").trim();
+        const resetTimeIso =
+          typeof bucket?.reset_time === "string" ? parseResetTimeIso(bucket.reset_time) : undefined;
+        buckets.push({
+          group: groupName,
+          window,
+          percentRemaining: Math.round(Math.max(0, Math.min(1, fraction)) * 100),
+          ...(resetTimeIso ? { resetTimeIso } : {}),
+        });
+      }
+    }
+    if (buckets.length > 0) return buckets;
+  }
+  if (typeof parsed?.response === "string" && parsed.response.trim()) {
+    return parseAgyUsageTsv(parsed.response);
+  }
+  return undefined;
+}
+
 /** Formats structured JSON output from `agy usage --json` into a Markdown table, or returns undefined if unrecognized. */
 export function formatAgyQuotaJson(rawJson: string, nowMs = Date.now()): string | undefined {
   let parsed: any;
@@ -367,4 +457,65 @@ export async function fetchAgyQuota(options?: {
   }
   const stdout = await runAgyUsage(binary, ["usage"], options?.cwd, env, timeoutMs);
   return formatAgyQuota(stdout);
+}
+
+const DEFAULT_AGY_QUOTA_CACHE_TTL_MS = 60_000;
+const agyQuotaCache = new Map<string, { expiresAtMs: number; snapshot: AgyQuotaSnapshot }>();
+const agyQuotaInFlight = new Map<string, Promise<AgyQuotaSnapshot>>();
+
+/** Fetches `agy usage` as a structured snapshot, with a short-lived in-process cache and request coalescing. */
+export async function fetchAgyQuotaStructured(options?: {
+  readonly authMethod?: string;
+  readonly cwd?: string;
+  readonly timeoutMs?: number;
+  readonly agyVersion?: string;
+  readonly cacheTtlMs?: number;
+}): Promise<AgyQuotaSnapshot> {
+  const binary = resolveAgyBinary(process.env);
+  const authMethod = options?.authMethod;
+  const env = buildAgySpawnEnv(process.env, process.platform, authMethod);
+  const timeoutMs = options?.timeoutMs ?? 60_000;
+  const tryJson = !options?.agyVersion || isVersionAtLeast(options.agyVersion, MIN_AGY_JSON_QUOTA_VERSION);
+  const cacheTtlMs = options?.cacheTtlMs ?? DEFAULT_AGY_QUOTA_CACHE_TTL_MS;
+  const cacheKey = `${binary}\0${authMethod ?? ""}\0${tryJson ? "json" : "tsv"}`;
+
+  if (cacheTtlMs > 0) {
+    const cached = agyQuotaCache.get(cacheKey);
+    if (cached) {
+      if (cached.expiresAtMs > Date.now()) return cached.snapshot;
+      agyQuotaCache.delete(cacheKey);
+    }
+  }
+
+  const inFlight = agyQuotaInFlight.get(cacheKey);
+  if (inFlight) return inFlight;
+
+  const pending = (async (): Promise<AgyQuotaSnapshot> => {
+    let buckets: AgyQuotaBucket[];
+    if (tryJson) {
+      try {
+        const stdout = await runAgyUsage(binary, ["usage", "--json"], options?.cwd, env, timeoutMs);
+        buckets = parseAgyUsageJson(stdout) ?? parseAgyUsageTsv(stdout);
+      } catch (err) {
+        if (err instanceof AgyNotFoundError) throw err;
+        const stdout = await runAgyUsage(binary, ["usage"], options?.cwd, env, timeoutMs);
+        buckets = parseAgyUsageTsv(stdout);
+      }
+    } else {
+      const stdout = await runAgyUsage(binary, ["usage"], options?.cwd, env, timeoutMs);
+      buckets = parseAgyUsageTsv(stdout);
+    }
+    const snapshot: AgyQuotaSnapshot = { fetchedAtIso: new Date().toISOString(), buckets };
+    if (cacheTtlMs > 0) {
+      agyQuotaCache.set(cacheKey, { expiresAtMs: Date.now() + cacheTtlMs, snapshot });
+    }
+    return snapshot;
+  })();
+
+  agyQuotaInFlight.set(cacheKey, pending);
+  try {
+    return await pending;
+  } finally {
+    if (agyQuotaInFlight.get(cacheKey) === pending) agyQuotaInFlight.delete(cacheKey);
+  }
 }

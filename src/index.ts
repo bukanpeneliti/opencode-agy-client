@@ -2,6 +2,7 @@ import type { AcpDiscoveredModel } from "./acp-client.js";
 import type { McpForwardOptions } from "./code-mode-config.js";
 import { DelegationBroker } from "./delegate-broker.js";
 import { fetchAgyQuota, scrubSecrets } from "./binary.js";
+import { startAgyQuotaBridge, type AgyQuotaBridgeHandle } from "./quota-bridge.js";
 import {
   ACP_PROVIDER_ID,
   sanitizeForAcpModel,
@@ -81,6 +82,15 @@ export default {
       delegateBroker,
       delegateWarning,
     });
+
+    let quotaBridge: AgyQuotaBridgeHandle | undefined;
+    try {
+      quotaBridge = await startAgyQuotaBridge({
+        getAgyVersion: () => bridge.getAgyVersion(),
+        authMethod: typeof rawOpts.authMethod === "string" ? rawOpts.authMethod : undefined,
+        cwd: ctx.location.directory,
+      });
+    } catch {}
 
     await ctx.provider.transform((editor: any) => {
       if (editor.get(ACP_PROVIDER_ID)) editor.remove(ACP_PROVIDER_ID);
@@ -321,6 +331,7 @@ export default {
       clearTimeout(resumeTimer);
       lifecycleAbort.abort();
       await bridge.disposeAll();
+      await quotaBridge?.close().catch(() => {});
       await delegateBroker?.dispose().catch(() => {});
     };
   },

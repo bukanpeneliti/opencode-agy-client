@@ -381,6 +381,12 @@ export function normalizeToolInput(raw: unknown, displayName?: string): unknown 
     case "shell": {
       moveFirst("command", ["CommandLine"]);
       moveFirst("workdir", ["Cwd"]);
+      if (obj.IsDaemon === true && out.background === undefined) out.background = true;
+      delete out.IsDaemon;
+      delete out.WaitMsBeforeAsync;
+      delete out.NotificationTimeoutSeconds;
+      delete out.BypassSandbox;
+      delete out.SafeToAutoRun;
       if (summary && out.description === undefined) out.description = summary;
       break;
     }
@@ -398,6 +404,15 @@ export function normalizeToolInput(raw: unknown, displayName?: string): unknown 
     case "grep": {
       moveFirst("pattern", ["Query"]);
       moveFirst("path", ["SearchPath", "Path"]);
+      if (out.include === undefined) {
+        if (typeof obj.Includes === "string" && obj.Includes.trim()) {
+          out.include = obj.Includes.trim();
+          delete out.Includes;
+        } else if (Array.isArray(obj.Includes) && obj.Includes.length === 1 && typeof obj.Includes[0] === "string" && obj.Includes[0].trim()) {
+          out.include = obj.Includes[0].trim();
+          delete out.Includes;
+        }
+      }
       break;
     }
     case "glob": {
@@ -405,9 +420,18 @@ export function normalizeToolInput(raw: unknown, displayName?: string): unknown 
       moveFirst("path", ["SearchDirectory", "DirectoryPath", "Path"]);
       break;
     }
-    case "edit":
+    case "edit": {
+      moveFirst("path", ["Path", "TargetFile", "AbsolutePath"]);
+      moveFirst("oldString", ["Target", "TargetContent"]);
+      moveFirst("newString", ["Replacement", "ReplacementContent"]);
+      delete out.AllowMultiple;
+      break;
+    }
     case "write": {
       moveFirst("path", ["Path", "TargetFile", "AbsolutePath"]);
+      moveFirst("content", ["Content", "CodeContent"]);
+      delete out.Overwrite;
+      delete out.EmptyFile;
       break;
     }
     case "webfetch": {
@@ -775,6 +799,13 @@ function createSessionFormViaCli(
 }
 
 /** ACP session bridge for Antigravity without outer system prompt injection. */
+export function isInteractionPermissionRequest(params: AcpPermissionRequestParams): boolean {
+  const opts = params.options ?? [];
+  if (opts.length === 0) return false;
+  if (/^interaction_/i.test(String(params.toolCall?.toolCallId ?? ""))) return true;
+  return opts.some((o) => /^interaction_/i.test(o.optionId));
+}
+
 export class AgySessionBridge {
   private sessions = new Map<string, BridgeSession>();
   private catalog: readonly AcpDiscoveredModel[] = FALLBACK_MODELS;
@@ -1162,6 +1193,33 @@ export class AgySessionBridge {
 
     const baseTitle = String(params.toolCall?.title ?? toolName);
     const title = warningText ? `${baseTitle} [Security warning: ${warningText}]` : baseTitle;
+    if (isInteractionPermissionRequest(params) && typeof this.ctx.session?.form?.create === "function") {
+      const outcome = await this.handleElicitationRequest(s, {
+        sessionId: params.sessionId,
+        toolCallId: params.toolCall?.toolCallId,
+        mode: "form",
+        message: title,
+        requestedSchema: {
+          type: "object",
+          required: ["choice"],
+          properties: {
+            choice: {
+              type: "string",
+              title: baseTitle,
+              oneOf: opts.map((o) => ({
+                const: o.optionId,
+                title: typeof o.name === "string" && o.name.trim() ? o.name.trim() : o.optionId,
+              })),
+            },
+          },
+        },
+      });
+      if (outcome.action === "accept") {
+        const choice = typeof outcome.content?.choice === "string" ? outcome.content.choice : "";
+        if (opts.some((o) => o.optionId === choice)) return { outcome: "selected", optionId: choice };
+      }
+      return { outcome: "cancelled" };
+    }
     const resources: string[] = [];
     if (codeMode) {
       resources.push(s.cwd);

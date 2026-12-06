@@ -465,6 +465,10 @@ export class AcpProcess {
     return this.request("session/resume", { sessionId, cwd, mcpServers: this.options.mcpServers ?? [] }, 20_000);
   }
 
+  forkSession(sessionId: string, cwd: string): Promise<any> {
+    return this.request("session/fork", { sessionId, cwd, mcpServers: this.options.mcpServers ?? [] }, 20_000);
+  }
+
   setModel(sessionId: string, modelId: string): Promise<any> {
     return this.request("session/set_model", { sessionId, modelId }, 10_000);
   }

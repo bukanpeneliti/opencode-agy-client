@@ -226,7 +226,7 @@ export default {
                 else if (evt.type === "session.revert.staged") bridge.markRevertStaged(sid, true);
                 else if (evt.type === "session.revert.cleared") bridge.markRevertStaged(sid, false);
                 else if (evt.type === "session.revert.committed") await bridge.resetSession(sid, { reason: "Session reverted" });
-                else if (evt.type === "session.forked") await bridge.resetSession(sid, { reason: "Session forked" });
+                else if (evt.type === "session.forked") await bridge.handleSessionForked(sid, evt?.data);
                 else if (evt.type === "session.moved") await bridge.handleSessionMoved(sid, evt?.data?.location?.directory);
                 else if ((evt.type === "session.execution.interrupted" || evt.type === "session.execution.failed") && bridge.hasSession(sid)) {
                   await bridge.handleInterrupt(sid, evt.type === "session.execution.interrupted" ? "Interrupted by user" : "Session execution failed");

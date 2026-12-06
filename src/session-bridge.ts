@@ -287,6 +287,7 @@ export function normalizeToolDisplayName(rawName: string): string {
   const lower = trimmed.toLowerCase();
   if (lower === "mcp_opencode-delegate_run") return "subagent";
   if (lower === "mcp_opencode-delegate_cancel") return "subagent_cancel";
+  if (lower === "exit_plan_mode") return "plan_handoff";
   if (isCodeModeToolName(trimmed)) return "code_mode";
   if (lower.startsWith("mcp_")) {
     const rest = trimmed.slice(4);
@@ -300,6 +301,9 @@ function deriveToolTitle(update: AcpSessionUpdate, fallbackName: string, isCodeM
   const raw = update.rawInput ?? update.args;
   const rawObj = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : undefined;
   const rawTitle = typeof update.title === "string" ? update.title.trim() : "";
+  if (fallbackName === "plan_handoff" && (!rawTitle || /^(?:run\s+)?exit_plan_mode$/i.test(rawTitle))) {
+    return "Hand off plan to execution";
+  }
   if (isCodeMode && (!rawTitle || /^(?:code|execute|code_mode|mcp_code_execute|Code Mode)$/i.test(rawTitle)) && typeof rawObj?.code === "string") {
     const firstComment = /^\s*\/\/\s*(.+)$/.exec(rawObj.code.trimStart().split(/\r?\n/, 1)[0] ?? "")?.[1]?.trim();
     if (firstComment) return scrubSecrets(firstComment).slice(0, 120);
@@ -803,12 +807,17 @@ export class AgySessionBridge {
       let sessionState: "resumed" | "fresh" = "fresh";
       const startPromise = (async () => {
         let sessionInfoModelId: string | undefined;
+        let forkParentId: string | undefined;
         try {
           const info = await this.ctx.session.get({ sessionID: s.sessionID });
           const dir = info?.location?.directory ?? info?.directory;
           if (typeof dir === "string" && dir) s.cwd = dir;
           const rawModel = info?.model?.id ?? info?.model?.modelID;
           if (typeof rawModel === "string" && rawModel.trim()) sessionInfoModelId = rawModel.trim();
+          const forkInfo = info?.fork ?? info?.data?.fork;
+          if (forkInfo?.boundary?.type === "through" && typeof forkInfo?.sessionID === "string" && forkInfo.sessionID.trim()) {
+            forkParentId = forkInfo.sessionID.trim();
+          }
           const rawTitle = info?.title ?? info?.data?.title;
           await this.hydrateTitleState(s, typeof rawTitle === "string" ? rawTitle : undefined);
         } catch {
@@ -856,6 +865,19 @@ export class AgySessionBridge {
               resumeFailed = true;
             }
             if (res?.sessionId) sessionState = "resumed";
+          }
+          if (!res?.sessionId && !storedId && forkParentId) {
+            const parentAcpId =
+              this.sessions.get(forkParentId)?.acpSessionId ??
+              (await this.ctx.storage.get(`${STORAGE_KEY_PREFIX}${forkParentId}`).catch(() => undefined));
+            if (typeof parentAcpId === "string" && parentAcpId) {
+              try {
+                res = await proc.withAuthRetry(() => proc.forkSession(parentAcpId, s.cwd), authed);
+              } catch {
+                res = undefined;
+              }
+              if (res?.sessionId) sessionState = "resumed";
+            }
           }
           if (!res?.sessionId) {
             res = await proc.withAuthRetry(() => proc.newSession(s.cwd), authed);
@@ -1334,6 +1356,30 @@ export class AgySessionBridge {
     if (!s || s.cwd !== newDirectory) await this.resetSession(sessionID, { cwd: newDirectory, reason: "Session moved" });
   }
 
+  async handleSessionForked(
+    sessionID: string,
+    data?: { readonly parentID?: string; readonly boundary?: { readonly type?: string; readonly messageID?: string } },
+  ): Promise<void> {
+    if (!sessionID || this.disposed || data?.boundary?.type !== "through") return;
+    const parentID = typeof data?.parentID === "string" ? data.parentID.trim() : "";
+    if (!parentID || parentID === sessionID) return;
+    const parent = this.sessions.get(parentID);
+    if (!parent?.proc || parent.proc.isClosed || !parent.acpSessionId) return;
+    let cwd = parent.cwd || this.defaultCwd;
+    try {
+      const info = await this.ctx.session.get({ sessionID });
+      const dir = info?.location?.directory ?? info?.data?.location?.directory ?? info?.directory;
+      if (typeof dir === "string" && dir) cwd = dir;
+    } catch {}
+    try {
+      const forked = await parent.proc.forkSession(parent.acpSessionId, cwd);
+      if (typeof forked?.sessionId === "string" && forked.sessionId) {
+        await this.ctx.storage.set(`${STORAGE_KEY_PREFIX}${sessionID}`, forked.sessionId).catch(() => {});
+        await parent.proc.closeSession(forked.sessionId);
+      }
+    } catch {}
+  }
+
   setPendingCommandReply(sessionID: string, text: string): void {
     if (sessionID) this.pendingCommandReplies.set(sessionID, text);
   }
@@ -1561,7 +1607,12 @@ export class AgySessionBridge {
         this.emitPart(turn, { type: "tool-input-end", id: callId });
         this.emitPart(turn, { type: "tool-call", toolCallId: callId, toolName: displayName, input: jsonInput, providerExecuted: true, dynamic: true, providerMetadata: acpMeta });
       } else {
-        if (typeof update.title === "string" && update.title.trim()) toolState.title = scrubSecrets(update.title.trim()).slice(0, 120);
+        if (typeof update.title === "string" && update.title.trim()) {
+          const trimmedTitle = update.title.trim();
+          if (!(toolState.displayName === "plan_handoff" && /^(?:run\s+)?exit_plan_mode$/i.test(trimmedTitle))) {
+            toolState.title = scrubSecrets(trimmedTitle).slice(0, 120);
+          }
+        }
         if (!terminal && Array.isArray(update.content) && update.content.length > 0 && toolState.chunkChars < 65_536) {
           const chunk = extractToolContentText({ ...update, rawOutput: undefined });
           const str = typeof chunk === "string" ? chunk : JSON.stringify(chunk);

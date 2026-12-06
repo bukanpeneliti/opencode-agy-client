@@ -219,7 +219,24 @@ export function buildUsage(raw?: AcpPromptResult["usage"], activeContextUsed?: n
   };
 }
 
-const SUBAGENT_BG_RESULT_RE = /<background-result\b[^>]*\bkind="subagent"[^>]*\bsessionID="([^"]+)"[^>]*>[\s\S]*?<\/background-result>/g;
+const SUBAGENT_BG_RESULT_RE = /<background-result\b([^>]*)>[\s\S]*?<\/background-result>/g;
+const BG_RESULT_ATTR_RE = /\b([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+const isUntitledPlaceholder = (title: string): boolean => /^\(?untitled\)?$/i.test(title);
+
+function parseBackgroundResultAttrs(attrText: string): { readonly kind?: string; readonly sessionID?: string; readonly state?: string } {
+  let kind: string | undefined;
+  let sessionID: string | undefined;
+  let state: string | undefined;
+  BG_RESULT_ATTR_RE.lastIndex = 0;
+  for (const m of attrText.matchAll(BG_RESULT_ATTR_RE)) {
+    const key = m[1];
+    const val = (m[2] ?? m[3] ?? "").trim();
+    if (key === "kind") kind = val;
+    else if (key === "sessionID") sessionID = val;
+    else if (key === "state") state = val;
+  }
+  return { kind, sessionID, state };
+}
 
 function filterSettledBackgroundPrompt(
   prompt: readonly any[],
@@ -233,30 +250,40 @@ function filterSettledBackgroundPrompt(
   const trailingSet = new Set<any>(trailing);
 
   const ids: string[] = [];
+  const cancelledIds = new Set<string>();
   for (const msg of trailing) {
     if (!Array.isArray(msg?.content)) continue;
     for (const part of msg.content) {
       if (part?.type !== "text" || typeof part.text !== "string" || !part.text) continue;
       SUBAGENT_BG_RESULT_RE.lastIndex = 0;
       for (const m of part.text.matchAll(SUBAGENT_BG_RESULT_RE)) {
-        const id = m[1]?.trim();
-        if (id) ids.push(id);
+        const attrs = parseBackgroundResultAttrs(m[1] ?? "");
+        if (attrs.kind !== "subagent" || !attrs.sessionID) continue;
+        ids.push(attrs.sessionID);
+        if (attrs.state === "cancelled") cancelledIds.add(attrs.sessionID);
       }
     }
   }
   if (ids.length === 0) return { suppressTurn: false, prompt };
 
+  const uniqueIds = [...new Set(ids)];
   let settled: Set<string>;
   if (typeof broker.consumeSettledChildIds === "function") {
-    settled = broker.consumeSettledChildIds(ids);
+    settled = broker.consumeSettledChildIds(uniqueIds);
   } else {
     const allMatch =
       typeof broker.consumeSettledChildNotices === "function"
-        ? broker.consumeSettledChildNotices(ids)
-        : ids.length === 1 && broker.consumeSettledChildNotice(ids[0]);
-    settled = allMatch ? new Set(ids) : new Set();
+        ? broker.consumeSettledChildNotices(uniqueIds)
+        : uniqueIds.length === 1 && broker.consumeSettledChildNotice(uniqueIds[0]);
+    settled = allMatch ? new Set(uniqueIds) : new Set();
   }
-  if (settled.size === 0) return { suppressTurn: false, prompt };
+  const suppressedCancelled = new Set<string>();
+  if (typeof broker.shouldSuppressCancelledNotice === "function") {
+    for (const id of cancelledIds) {
+      if (!settled.has(id) && broker.shouldSuppressCancelledNotice(id)) suppressedCancelled.add(id);
+    }
+  }
+  if (settled.size === 0 && suppressedCancelled.size === 0) return { suppressTurn: false, prompt };
 
   let hasRemainingContent = false;
   const filteredPrompt = prompt.map((msg) => {
@@ -269,9 +296,15 @@ function filterSettledBackgroundPrompt(
     for (const part of msg.content) {
       if (part?.type === "text" && typeof part.text === "string") {
         SUBAGENT_BG_RESULT_RE.lastIndex = 0;
-        const cleaned = part.text.replace(SUBAGENT_BG_RESULT_RE, (full: string, id: string) =>
-          settled.has(String(id ?? "").trim()) ? "" : full,
-        ).trim();
+        const cleaned = part.text
+          .replace(SUBAGENT_BG_RESULT_RE, (full: string, attrText: string) => {
+            const attrs = parseBackgroundResultAttrs(attrText ?? "");
+            if (attrs.kind !== "subagent" || !attrs.sessionID) return full;
+            if (settled.has(attrs.sessionID)) return "";
+            if (attrs.state === "cancelled" && suppressedCancelled.has(attrs.sessionID)) return "";
+            return full;
+          })
+          .trim();
         if (cleaned) {
           hasRemainingContent = true;
           nextContent.push({ ...part, text: cleaned });
@@ -1072,7 +1105,11 @@ export class AgySessionBridge {
             forkParentId = forkInfo.sessionID.trim();
           }
           const rawTitle = info?.title ?? info?.data?.title;
-          await this.hydrateTitleState(s, typeof rawTitle === "string" ? rawTitle : undefined);
+          const rawTitleStr = typeof rawTitle === "string" ? rawTitle : undefined;
+          await this.hydrateTitleState(s, rawTitleStr);
+          if (!s.userRenamedTitle && s.lastAcpTitle && rawTitleStr?.trim() !== s.lastAcpTitle) {
+            this.pushAcpTitle(s, s.lastAcpTitle, true);
+          }
         } catch {
           await this.hydrateTitleState(s, undefined).catch(() => {});
         }
@@ -1587,10 +1624,14 @@ export class AgySessionBridge {
       }
     }
     const current = typeof currentSessionTitle === "string" ? currentSessionTitle.trim() : "";
-    if (
+    const autoTs = current ? this.recentAutoTitles.get(current) : undefined;
+    if (autoTs !== undefined && Date.now() - autoTs <= 60_000) {
+      if (!s.lastAutoTitle) s.lastAutoTitle = current;
+      this.saveTitleState(s.sessionID, { autoTitle: current });
+    } else if (
       !s.userRenamedTitle &&
       current &&
-      current.toLowerCase() !== "untitled" &&
+      !isUntitledPlaceholder(current) &&
       (s.lastAcpTitle || s.lastAutoTitle) &&
       current !== s.lastAcpTitle &&
       current !== s.lastAutoTitle
@@ -1647,13 +1688,11 @@ export class AgySessionBridge {
     const s = this.sessions.get(sessionID);
     const autoTs = this.recentAutoTitles.get(trimmed);
     if (autoTs !== undefined && Date.now() - autoTs <= 60_000) {
-      this.recentAutoTitles.delete(trimmed);
-      if (s) {
-        s.lastAutoTitle = trimmed;
-        this.saveTitleState(sessionID, { autoTitle: trimmed });
-        if (!s.userRenamedTitle && s.lastAcpTitle && s.lastAcpTitle !== trimmed) {
-          this.pushAcpTitle(s, s.lastAcpTitle, true);
-        }
+      const target = this.getOrCreateSession(sessionID);
+      target.lastAutoTitle = trimmed;
+      this.saveTitleState(sessionID, { autoTitle: trimmed });
+      if (!target.userRenamedTitle && target.lastAcpTitle && target.lastAcpTitle !== trimmed) {
+        this.pushAcpTitle(target, target.lastAcpTitle, true);
       }
       return;
     }
@@ -1665,8 +1704,10 @@ export class AgySessionBridge {
         return;
       }
       if (s.lastTitleSent === trimmed || s.pendingTitleUpdate === trimmed || s.lastAcpTitle === trimmed) return;
+      if (isUntitledPlaceholder(trimmed)) return;
       s.userRenamedTitle = trimmed;
     }
+    if (isUntitledPlaceholder(trimmed)) return;
     this.saveTitleState(sessionID, { userRenamed: trimmed });
   }
 
@@ -1897,10 +1938,12 @@ export class AgySessionBridge {
   private handleAcpUpdate(s: BridgeSession, update: AcpSessionUpdate): void {
     s.lastActivityAt = Date.now();
     const kind = update.sessionUpdate;
-    if (kind === "session_info_update" && typeof update.title === "string" && update.title.trim()) {
+    if (kind === "session_info_update" && typeof update.title === "string") {
       const title = update.title.trim();
-      s.lastAcpTitle = title;
-      this.pushAcpTitle(s, title);
+      if (title && !isUntitledPlaceholder(title)) {
+        s.lastAcpTitle = title;
+        this.pushAcpTitle(s, title);
+      }
       return;
     }
     if (kind === "available_commands_update" && Array.isArray((update as any).availableCommands)) {

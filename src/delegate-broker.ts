@@ -459,6 +459,7 @@ export class DelegationBroker {
   private readonly parentDelegations = new Map<string, Set<string>>();
   private readonly childRuns = new Map<string, Delegation>();
   private readonly settledChildren = new Map<string, number>();
+  private readonly reloadCancelledChildren = new Map<string, number>();
   private readonly completedRuns = new Map<string, CompletedRunRecord>();
   private readonly subagentCache = new Map<string, { expiresAt: number; data: ReadonlyMap<string, SubagentTarget> }>();
   private readonly registrations: { dispose(): Promise<void> | void }[] = [];
@@ -601,6 +602,31 @@ export class DelegationBroker {
     return this.settledChildren.has(childSessionID);
   }
 
+  shouldSuppressCancelledNotice(childSessionID: string): boolean {
+    this.pruneMapByAge(this.reloadCancelledChildren, (t, now) => now - t > RELOAD_RESUME_TTL_MS);
+    return this.reloadCancelledChildren.has(childSessionID) || this.childRuns.has(childSessionID);
+  }
+
+  /** Hydrates recently reload-interrupted child IDs immediately on startup so early parent notifications are suppressed before restore runs. */
+  async hydrateReloadCancelledChildren(): Promise<void> {
+    if (this.disposed || !this.options.enabled || typeof this.ctx.storage?.get !== "function") return;
+    const raw = (await this.ctx.storage.get(INTERRUPTED_DELEGATIONS_STORAGE_KEY).catch(() => undefined)) as
+      | { savedAt?: unknown; runs?: unknown }
+      | undefined;
+    if (!raw || typeof raw !== "object") return;
+    if (typeof raw.savedAt !== "number" || !Number.isFinite(raw.savedAt) || Date.now() - raw.savedAt > RELOAD_RESUME_TTL_MS) {
+      return;
+    }
+    if (!Array.isArray(raw.runs) || raw.runs.length === 0) return;
+    this.pruneMapByAge(this.reloadCancelledChildren, (t, now) => now - t > RELOAD_RESUME_TTL_MS);
+    const now = Date.now();
+    for (const item of raw.runs) {
+      if (!isRecord(item)) continue;
+      const childSessionID = typeof item.childSessionID === "string" ? item.childSessionID.trim() : "";
+      if (childSessionID) this.reloadCancelledChildren.set(childSessionID, now);
+    }
+  }
+
   hasActiveRuns(parentSessionID: string): boolean {
     return (this.parentDelegations.get(parentSessionID)?.size ?? 0) > 0;
   }
@@ -689,6 +715,7 @@ export class DelegationBroker {
         await this.cancelRun(childRun, "AGENT_DRIFT", "Delegated child changed away from the configured agent");
       } else if (type === "session.execution.interrupted" || type === "session.execution.failed" || type === "session.deleted") {
         childRun.childSettled = true;
+        this.reloadCancelledChildren.delete(sessionID);
         const map: Record<string, [string, string]> = {
           "session.execution.interrupted": ["CHILD_INTERRUPTED", "Delegated child session was interrupted"],
           "session.execution.failed": ["CHILD_FAILED", "Delegated child session execution failed"],
@@ -736,8 +763,10 @@ export class DelegationBroker {
     this.mcpServer.capabilities.clear();
     if (this.startPromise) await this.startPromise.catch(() => {});
     const persisted: PersistedInterruptedDelegation[] = [];
+    const now = Date.now();
     for (const run of this.delegations.values()) {
       if (typeof run.childSessionID === "string" && run.childSessionID && !run.childSettled && !run.controller.signal.aborted) {
+        this.reloadCancelledChildren.set(run.childSessionID, now);
         persisted.push({
           delegationID: run.delegationID,
           parentSessionID: run.parentSessionID,
@@ -760,6 +789,7 @@ export class DelegationBroker {
     this.parentDelegations.clear();
     this.childRuns.clear();
     this.settledChildren.clear();
+    this.reloadCancelledChildren.clear();
     this.completedRuns.clear();
     this.subagentCache.clear();
   }
@@ -847,6 +877,7 @@ export class DelegationBroker {
       }
       parentSet.add(run.delegationID);
       this.childRuns.set(childSessionID, run);
+      this.reloadCancelledChildren.set(childSessionID, Date.now());
 
       const resumeText = "[OpenCode plugin reloaded; continue your delegated task from where you left off.]";
       try {
@@ -1502,7 +1533,10 @@ export class DelegationBroker {
       parentSet.delete(run.delegationID);
       if (parentSet.size === 0) this.parentDelegations.delete(run.parentSessionID);
     }
-    if (run.childSessionID && this.childRuns.get(run.childSessionID) === run) this.childRuns.delete(run.childSessionID);
+    if (run.childSessionID) {
+      if (run.succeeded) this.reloadCancelledChildren.delete(run.childSessionID);
+      if (this.childRuns.get(run.childSessionID) === run) this.childRuns.delete(run.childSessionID);
+    }
   }
 
   private async disposeHooks(): Promise<void> {

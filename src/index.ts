@@ -70,6 +70,7 @@ export default {
         ctx.location.directory,
         rawOpts.delegate === false ? { enabled: false } : rawOpts.delegate ?? {},
       );
+      await delegateBroker.hydrateReloadCancelledChildren().catch(() => {});
     } catch (error) {
       delegateWarning = error instanceof Error ? error.message : String(error);
     }

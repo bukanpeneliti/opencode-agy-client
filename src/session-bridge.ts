@@ -227,7 +227,9 @@ export function buildUsage(raw?: AcpPromptResult["usage"], activeContextUsed?: n
 
 const SUBAGENT_BG_RESULT_RE = /<background-result\b([^>]*)>[\s\S]*?<\/background-result>/g;
 const BG_RESULT_ATTR_RE = /\b([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
-const isUntitledPlaceholder = (title: string): boolean => /^\(?untitled\)?$/i.test(title);
+const DEFAULT_SESSION_TITLE_RE =
+  /^(?:\(?untitled\)?|(?:new|child)\s+session(?:\s*-\s*\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)?)$/i;
+export const isDefaultSessionTitle = (title: string): boolean => DEFAULT_SESSION_TITLE_RE.test(title.trim());
 
 function parseBackgroundResultAttrs(attrText: string): { readonly kind?: string; readonly sessionID?: string; readonly state?: string } {
   let kind: string | undefined;
@@ -1653,19 +1655,31 @@ export class AgySessionBridge {
   }
 
   async hydrateTitleState(s: BridgeSession, currentSessionTitle?: string): Promise<void> {
+    let clearStoredUserRenamed = false;
     const raw = await this.ctx.storage.get(`${TITLE_STORAGE_KEY_PREFIX}${s.sessionID}`).catch(() => undefined);
     if (raw && typeof raw === "object") {
       const stored = raw as Record<string, unknown>;
-      if (!s.lastAcpTitle && typeof stored.acpTitle === "string" && stored.acpTitle.trim()) {
-        s.lastAcpTitle = stored.acpTitle.trim();
-        s.lastTitleSent ??= s.lastAcpTitle;
+      if (!s.lastAcpTitle && typeof stored.acpTitle === "string") {
+        const storedAcpTitle = stored.acpTitle.trim();
+        if (storedAcpTitle && !isDefaultSessionTitle(storedAcpTitle)) {
+          s.lastAcpTitle = storedAcpTitle;
+          s.lastTitleSent ??= s.lastAcpTitle;
+        }
       }
       if (!s.lastAutoTitle && typeof stored.autoTitle === "string" && stored.autoTitle.trim()) {
         s.lastAutoTitle = stored.autoTitle.trim();
       }
-      if (!s.userRenamedTitle && typeof stored.userRenamed === "string" && stored.userRenamed.trim()) {
-        s.userRenamedTitle = stored.userRenamed.trim();
+      const storedUserRenamed = typeof stored.userRenamed === "string" ? stored.userRenamed.trim() : "";
+      if (storedUserRenamed) {
+        if (isDefaultSessionTitle(storedUserRenamed) || (s.lastAutoTitle && storedUserRenamed === s.lastAutoTitle)) {
+          clearStoredUserRenamed = true;
+        } else if (!s.userRenamedTitle) {
+          s.userRenamedTitle = storedUserRenamed;
+        }
       }
+    }
+    if (clearStoredUserRenamed) {
+      this.saveTitleState(s.sessionID, {});
     }
     const current = typeof currentSessionTitle === "string" ? currentSessionTitle.trim() : "";
     const autoTs = current ? this.recentAutoTitles.get(current) : undefined;
@@ -1675,7 +1689,7 @@ export class AgySessionBridge {
     } else if (
       !s.userRenamedTitle &&
       current &&
-      !isUntitledPlaceholder(current) &&
+      !isDefaultSessionTitle(current) &&
       (s.lastAcpTitle || s.lastAutoTitle) &&
       current !== s.lastAcpTitle &&
       current !== s.lastAutoTitle
@@ -1748,10 +1762,10 @@ export class AgySessionBridge {
         return;
       }
       if (s.lastTitleSent === trimmed || s.pendingTitleUpdate === trimmed || s.lastAcpTitle === trimmed) return;
-      if (isUntitledPlaceholder(trimmed)) return;
+      if (isDefaultSessionTitle(trimmed)) return;
       s.userRenamedTitle = trimmed;
     }
-    if (isUntitledPlaceholder(trimmed)) return;
+    if (isDefaultSessionTitle(trimmed)) return;
     this.saveTitleState(sessionID, { userRenamed: trimmed });
   }
 
@@ -1985,8 +1999,9 @@ export class AgySessionBridge {
     const kind = update.sessionUpdate;
     if (kind === "session_info_update" && typeof update.title === "string") {
       const title = update.title.trim();
-      if (title && !isUntitledPlaceholder(title)) {
+      if (title && !isDefaultSessionTitle(title)) {
         s.lastAcpTitle = title;
+        if (!s.userRenamedTitle) this.saveTitleState(s.sessionID, { acpTitle: title });
         this.pushAcpTitle(s, title);
       }
       return;

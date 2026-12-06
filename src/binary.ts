@@ -1,4 +1,4 @@
-import { execFile, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -272,20 +272,77 @@ function runAgyUsage(
   timeoutMs: number,
 ): Promise<string> {
   return new Promise<string>((resolve, reject) => {
-    execFile(
-      binary,
-      [...args],
-      { cwd, env, shell: false, windowsHide: true, timeout: timeoutMs, maxBuffer: 1024 * 1024 },
-      (err, stdout, stderr) => {
-        if (err) {
-          if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return reject(new AgyNotFoundError(binary));
-          const stderrTail = scrubSecrets(String(stderr ?? "").trim().slice(-600));
-          const detail = (err as { killed?: boolean }).killed ? `agy ${args.join(" ")} timed out after ${timeoutMs}ms` : scrubSecrets(err.message);
-          return reject(new Error(stderrTail ? `${detail}\n${stderrTail}` : detail));
-        }
-        resolve(String(stdout ?? ""));
-      },
-    );
+    const maxBuffer = 1024 * 1024;
+    const child = spawn(binary, [...args], {
+      cwd,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+      shell: false,
+      windowsHide: true,
+      detached: false,
+    });
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let settled = false;
+
+    const stderrTail = () => scrubSecrets(Buffer.concat(stderrChunks).toString("utf8").trim().slice(-600));
+    const finishError = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    };
+    const finishSuccess = (text: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(text);
+    };
+
+    const timer = setTimeout(() => {
+      const tail = stderrTail();
+      const detail = `agy ${args.join(" ")} timed out after ${timeoutMs}ms`;
+      void terminateProcessTree(child, 0);
+      finishError(new Error(tail ? `${detail}\n${tail}` : detail));
+    }, timeoutMs);
+    timer.unref?.();
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > maxBuffer) {
+        void terminateProcessTree(child, 0);
+        finishError(new Error(`agy ${args.join(" ")} stdout exceeded ${maxBuffer} bytes`));
+        return;
+      }
+      stdoutChunks.push(chunk);
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (settled || stderrBytes >= maxBuffer) return;
+      const slice = chunk.length > maxBuffer - stderrBytes ? chunk.subarray(0, maxBuffer - stderrBytes) : chunk;
+      stderrBytes += slice.length;
+      stderrChunks.push(slice);
+    });
+    child.stdout.on("error", () => {});
+    child.stderr.on("error", () => {});
+    child.once("error", (err) => {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        finishError(new AgyNotFoundError(binary));
+        return;
+      }
+      finishError(new Error(scrubSecrets(err.message)));
+    });
+    child.once("close", (code, signal) => {
+      if (code === 0) {
+        finishSuccess(Buffer.concat(stdoutChunks).toString("utf8"));
+        return;
+      }
+      const tail = stderrTail();
+      const detail = signal ? `agy ${args.join(" ")} terminated by signal ${signal}` : `agy ${args.join(" ")} exited with code ${code ?? "unknown"}`;
+      finishError(new Error(tail ? `${detail}\n${tail}` : detail));
+    });
   });
 }
 

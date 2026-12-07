@@ -416,7 +416,7 @@ function buildDelegateInstructions(
     (hasGeneral
       ? 'When the user requests a specific OpenCode model that is not a named subagent (for example, opencode/tinsel-alpha-free#max), call run with agent set to "general" (or "explore" for read-only work) and model set to "provider/model" or "provider/model#variant" (never "opencode-agy-client/*"). '
       : "") +
-    "Multiple independent calls can run concurrently. Subagents always start asynchronously in the background immediately and notify this session via <background-result kind=\"subagent\"> when idle; " +
+    "Multiple independent calls can run concurrently. When launching parallel subagents, specify a concise structured output format in each prompt so returned summaries stay compact. Subagents always start asynchronously in the background immediately and notify this session via <background-result kind=\"subagent\"> when idle; " +
     "pass sessionID to continue a previous subagent session. " +
     "DO NOT poll or duplicate a running subagent's work; end your response or work on non-overlapping tasks while waiting. " +
     "Use cancel with a child sessionID only when the user asks or to stop and redirect a running subagent before sending a new prompt. " +
@@ -689,6 +689,26 @@ export class DelegationBroker {
 
   hasActiveRuns(parentSessionID: string): boolean {
     return (this.parentDelegations.get(parentSessionID)?.size ?? 0) > 0;
+  }
+
+  /** Returns true when `parentSessionID` has at least one unsettled active run outside `completedChildIds`. */
+  hasOtherActiveRuns(parentSessionID: string, completedChildIds: readonly string[]): boolean {
+    const ids = this.parentDelegations.get(parentSessionID);
+    if (!ids?.size) return false;
+    const completed = new Set(completedChildIds);
+    for (const delegationID of ids) {
+      const run = this.delegations.get(delegationID);
+      if (!run || run.childSettled) continue;
+      if (!run.childSessionID || !completed.has(run.childSessionID)) return true;
+    }
+    return false;
+  }
+
+  /** Returns true when `childSessionID` is a known active or recently completed delegation of `parentSessionID`. */
+  ownsChildSession(parentSessionID: string, childSessionID: string): boolean {
+    if (this.childRuns.get(childSessionID)?.parentSessionID === parentSessionID) return true;
+    this.pruneMapByAge(this.completedRuns, (rec, now) => now - rec.finishedAt > COMPLETED_RUN_TTL_MS);
+    return this.completedRuns.get(childSessionID)?.parentSessionID === parentSessionID;
   }
 
   private pruneMapByAge<V>(map: Map<string, V>, isExpired: (val: V, now: number) => boolean): void {

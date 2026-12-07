@@ -5,6 +5,7 @@ import { scrubSecrets } from "./binary.js";
 
 export const ACP_PROVIDER_ID = "opencode-agy-client";
 export const DEFAULT_HANDOFF_MAX_CHARS = 64_000;
+export const DEFAULT_BACKGROUND_RESULT_MAX_BYTES = 32_768;
 
 export const API_ERROR_ABORT_PATTERN =
   /API error \(attempt \d+\)|RESOURCE_EXHAUSTED|Individual quota reached|\(code 429\)|\(code 403\)|PERMISSION_DENIED/i;
@@ -91,6 +92,27 @@ export function extractTrailingUserMessages(prompt: readonly any[]): any[] {
   return nonSystem.slice(idx);
 }
 
+/** Caps oversized `<background-result kind="subagent">` blocks while preserving child session pointers. */
+export function capSubagentBackgroundResults(text: string, maxBytes = DEFAULT_BACKGROUND_RESULT_MAX_BYTES): string {
+  if (!text.includes("<background-result")) return text;
+  const re = /<background-result\b([^>]*)>([\s\S]*?)<\/background-result>/g;
+  return text.replace(re, (full, attrText: string, body: string) => {
+    const kindMatch = /\bkind\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(attrText);
+    const kind = (kindMatch?.[1] ?? kindMatch?.[2] ?? "").trim();
+    if (kind !== "subagent") return full;
+    if (Buffer.byteLength(body, "utf8") <= maxBytes) return full;
+    const idMatch = /\bsessionID\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(attrText);
+    const sessionID = (idMatch?.[1] ?? idMatch?.[2] ?? "").trim();
+    const footer = `\n... [truncated to ${maxBytes} bytes; full output remains in OpenCode child session ${sessionID || "unknown"}]\n`;
+    const footerBytes = Buffer.byteLength(footer, "utf8");
+    const budget = Math.max(0, maxBytes - footerBytes);
+    let trimmed = Buffer.from(body, "utf8").subarray(0, budget).toString("utf8");
+    while (Buffer.byteLength(trimmed, "utf8") > budget) trimmed = trimmed.slice(0, -1);
+    trimmed = trimmed.replace(/\uFFFD+$/u, "");
+    return `<background-result${attrText}>${trimmed}${footer}</background-result>`;
+  });
+}
+
 /** Extracts trailing user messages' text, images, and optional embedded resources; excludes system/prior turns. */
 export function buildThinPromptBlocks(prompt: readonly any[], options?: { readonly embeddedContext?: boolean }): AcpContentBlock[] {
   const allowEmbedded = options?.embeddedContext !== false;
@@ -99,7 +121,7 @@ export function buildThinPromptBlocks(prompt: readonly any[], options?: { readon
     if (!Array.isArray(userMsg?.content)) continue;
     for (const part of userMsg.content) {
       if (part?.type === "text" && typeof part.text === "string" && part.text.length > 0) {
-        blocks.push({ type: "text", text: part.text });
+        blocks.push({ type: "text", text: capSubagentBackgroundResults(part.text) });
         continue;
       }
       if (part?.type !== "file") continue;

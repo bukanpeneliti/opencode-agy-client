@@ -25,6 +25,7 @@ import {
   API_ERROR_ABORT_PATTERN,
   buildPlainTextHandoffBlock,
   buildThinPromptBlocks,
+  capSubagentBackgroundResults,
   extractPriorPromptMessages,
   extractTrailingUserMessages,
   hasNonAcpAssistantHistory,
@@ -126,6 +127,9 @@ interface BridgeSession {
   delegateAttached?: boolean;
   delegateAgent?: string;
   injectedAgentInstructions?: string;
+  bufferedBackgroundResults?: string[];
+  batchFlushTimer?: ReturnType<typeof setTimeout>;
+  pendingBatchFlush?: boolean;
   availableCommands?: ReadonlySet<string>;
   supportsEmbeddedContext?: boolean;
   lastError: string | null;
@@ -149,9 +153,12 @@ type CooldownBucket = QuotaBucket | "global";
 
 const STORAGE_KEY_PREFIX = "opencode-agy-client:session:";
 const TITLE_STORAGE_KEY_PREFIX = "opencode-agy-client:title:";
+const AGENT_STORAGE_KEY_PREFIX = "opencode-agy-client:agent:";
 const COOLDOWN_STORAGE_KEY = "opencode-agy-client:cooldowns:v1";
 const INTERRUPTED_TURNS_STORAGE_KEY = "opencode-agy-client:interrupted-turns";
 const RELOAD_RESUME_TTL_MS = 60_000;
+const BATCH_COALESCE_MAX_WAIT_MS = 120_000;
+const BATCH_FLUSH_MARKER = "[opencode-agy-client:batch-flush]";
 
 interface StoredTitleState {
   readonly acpTitle?: string;
@@ -244,6 +251,76 @@ function parseBackgroundResultAttrs(attrText: string): { readonly kind?: string;
     else if (key === "state") state = val;
   }
   return { kind, sessionID, state };
+}
+
+function extractTrailingUserText(prompt: readonly any[]): string {
+  const trailing = extractTrailingUserMessages(prompt);
+  const chunks: string[] = [];
+  for (const msg of trailing) {
+    if (typeof msg?.content === "string") {
+      chunks.push(msg.content);
+      continue;
+    }
+    if (!Array.isArray(msg?.content)) continue;
+    for (const part of msg.content) {
+      if (part?.type === "text" && typeof part.text === "string") chunks.push(part.text);
+    }
+  }
+  return chunks.join("\n").trim();
+}
+
+function inspectBackgroundOnlyPrompt(prompt: readonly any[]): {
+  readonly isBackgroundOnly: boolean;
+  readonly childIds: string[];
+  readonly hasNonCompleted: boolean;
+  readonly rawBlocks: string[];
+} {
+  const trailing = extractTrailingUserMessages(prompt);
+  if (trailing.length === 0) {
+    return { isBackgroundOnly: false, childIds: [], hasNonCompleted: false, rawBlocks: [] };
+  }
+  const childIds: string[] = [];
+  const rawBlocks: string[] = [];
+  let hasNonCompleted = false;
+  let hasOtherContent = false;
+
+  const scanText = (text: string) => {
+    const re = /<background-result\b([^>]*)>[\s\S]*?<\/background-result>/g;
+    const remainder = text.replace(re, (full, attrText: string) => {
+      const attrs = parseBackgroundResultAttrs(attrText ?? "");
+      if (attrs.kind === "subagent" && attrs.sessionID) {
+        childIds.push(attrs.sessionID);
+        rawBlocks.push(full);
+        if (attrs.state !== "completed") hasNonCompleted = true;
+        return "";
+      }
+      hasOtherContent = true;
+      return full;
+    });
+    if (remainder.trim()) hasOtherContent = true;
+  };
+
+  for (const msg of trailing) {
+    if (typeof msg?.content === "string") {
+      scanText(msg.content);
+      continue;
+    }
+    if (!Array.isArray(msg?.content)) {
+      hasOtherContent = true;
+      continue;
+    }
+    for (const part of msg.content) {
+      if (part?.type === "text" && typeof part.text === "string") scanText(part.text);
+      else if (part) hasOtherContent = true;
+    }
+  }
+
+  return {
+    isBackgroundOnly: !hasOtherContent && rawBlocks.length > 0 && childIds.length > 0,
+    childIds: [...new Set(childIds)],
+    hasNonCompleted,
+    rawBlocks,
+  };
 }
 
 function filterSettledBackgroundPrompt(
@@ -872,7 +949,7 @@ export class AgySessionBridge {
   private activeProcs = new Set<AcpProcess>();
   private intentionallyDisposed = new WeakSet<AcpProcess>();
   private reaperTimer?: ReturnType<typeof setInterval>;
-  private pendingCommandReplies = new Map<string, string>();
+  private pendingCommandReplies = new Map<string, { readonly commandText: string; readonly reply: string }>();
   private readonly recentAutoTitles = new Map<string, number>();
   private pendingForms = new Map<
     string,
@@ -1221,6 +1298,10 @@ export class AgySessionBridge {
           if (this.disposed) throw new Error("Antigravity thin plugin was disposed");
           s.proc = proc;
           s.acpSessionId = String(res.sessionId);
+          if (sessionState === "resumed" && s.injectedAgentInstructions === undefined) {
+            const storedAgent = await this.ctx.storage.get(`${AGENT_STORAGE_KEY_PREFIX}${s.sessionID}`).catch(() => undefined);
+            if (typeof storedAgent === "string" && storedAgent.trim()) s.injectedAgentInstructions = storedAgent.trim();
+          }
           s.delegateAttached = includeDelegate;
           s.delegateAgent = includeDelegate ? s.agent : undefined;
           s.lastActivityAt = Date.now();
@@ -1570,6 +1651,7 @@ export class AgySessionBridge {
     await this.revokeSessionCapabilities(sessionID);
     const s = this.sessions.get(sessionID);
     if (s) {
+      this.clearBatchBuffer(s);
       if (options?.cwd) s.cwd = options.cwd;
       await this.clearSessionProc(s, s.proc, { closeAcpId: s.acpSessionId });
       Object.assign(s, {
@@ -1593,6 +1675,7 @@ export class AgySessionBridge {
     await Promise.allSettled([
       this.ctx.storage.remove(`${STORAGE_KEY_PREFIX}${sessionID}`),
       this.ctx.storage.remove(`${TITLE_STORAGE_KEY_PREFIX}${sessionID}`),
+      this.ctx.storage.remove(`${AGENT_STORAGE_KEY_PREFIX}${sessionID}`),
     ]);
   }
 
@@ -1795,19 +1878,58 @@ export class AgySessionBridge {
       const forked = await parent.proc.forkSession(parent.acpSessionId, cwd);
       if (typeof forked?.sessionId === "string" && forked.sessionId) {
         await this.ctx.storage.set(`${STORAGE_KEY_PREFIX}${sessionID}`, forked.sessionId).catch(() => {});
+        if (parent.injectedAgentInstructions) {
+          await this.ctx.storage.set(`${AGENT_STORAGE_KEY_PREFIX}${sessionID}`, parent.injectedAgentInstructions).catch(() => {});
+        }
         await parent.proc.closeSession(forked.sessionId);
       }
     } catch {}
   }
 
-  setPendingCommandReply(sessionID: string, text: string): void {
-    if (sessionID) this.pendingCommandReplies.set(sessionID, text);
+  setPendingCommandReply(sessionID: string, commandName: string, reply: string): void {
+    if (!sessionID) return;
+    const normalized = commandName.trim().replace(/^\/+/, "");
+    if (!normalized) return;
+    this.pendingCommandReplies.set(sessionID, { commandText: `/${normalized}`, reply });
   }
 
-  consumePendingCommandReply(sessionID: string): string | undefined {
-    const reply = this.pendingCommandReplies.get(sessionID);
-    if (reply !== undefined) this.pendingCommandReplies.delete(sessionID);
-    return reply;
+  consumePendingCommandReply(sessionID: string, prompt?: readonly any[]): string | undefined {
+    const entry = this.pendingCommandReplies.get(sessionID);
+    if (!entry) return undefined;
+    if (prompt !== undefined && extractTrailingUserText(prompt) !== entry.commandText) return undefined;
+    this.pendingCommandReplies.delete(sessionID);
+    return entry.reply;
+  }
+
+  private clearBatchBuffer(s: BridgeSession): string[] {
+    if (s.batchFlushTimer) {
+      clearTimeout(s.batchFlushTimer);
+      s.batchFlushTimer = undefined;
+    }
+    s.pendingBatchFlush = false;
+    const drained = s.bufferedBackgroundResults ? [...s.bufferedBackgroundResults] : [];
+    s.bufferedBackgroundResults = undefined;
+    return drained;
+  }
+
+  private scheduleBatchFlush(s: BridgeSession): void {
+    if (s.batchFlushTimer || this.disposed || typeof this.ctx.session?.synthetic !== "function") return;
+    s.batchFlushTimer = setTimeout(() => {
+      s.batchFlushTimer = undefined;
+      if (this.disposed || !s.bufferedBackgroundResults?.length) return;
+      s.pendingBatchFlush = true;
+      void this.ctx.session
+        .synthetic!({
+          sessionID: s.sessionID,
+          text: BATCH_FLUSH_MARKER,
+          description: "opencode-agy-client batch flush",
+          resume: true,
+        })
+        .catch(() => {
+          s.pendingBatchFlush = false;
+        });
+    }, BATCH_COALESCE_MAX_WAIT_MS);
+    s.batchFlushTimer.unref?.();
   }
 
   async deleteSession(sessionID: string): Promise<void> {
@@ -1833,6 +1955,7 @@ export class AgySessionBridge {
     }
     const jobs: Promise<void>[] = [];
     for (const s of this.sessions.values()) {
+      this.clearBatchBuffer(s);
       const hadActiveTurn = Boolean(s.activeTurn);
       if (s.activeTurn) {
         this.emitFinishTurn(
@@ -2241,19 +2364,46 @@ export class AgySessionBridge {
         if (!sessionID) return { stream: bridge.immediateStream("session_required", "Refused request: missing x-opencode-session-id header.") };
 
         const prevCtx = bridge.sessions.get(sessionID)?.lastContextUsed;
-        const pendingReply = bridge.consumePendingCommandReply(sessionID);
+        const pendingReply = bridge.consumePendingCommandReply(sessionID, options?.prompt);
         if (pendingReply !== undefined) return { stream: bridge.immediateStream("local_command", pendingReply, prevCtx) };
 
-        const bgFilter = filterSettledBackgroundPrompt(options?.prompt ?? [], bridge.bridgeOptions.delegateBroker);
+        const broker = bridge.bridgeOptions.delegateBroker;
+        const bgFilter = filterSettledBackgroundPrompt(options?.prompt ?? [], broker);
+        const s = bridge.getOrCreateSession(sessionID);
+        let flushBufferedOnly = false;
         if (bgFilter.suppressTurn) {
-          return { stream: bridge.immediateStream("delegate_background_suppressed", undefined, prevCtx) };
+          if (s.bufferedBackgroundResults?.length && !broker?.hasOtherActiveRuns(sessionID, [])) {
+            flushBufferedOnly = true;
+          } else {
+            return { stream: bridge.immediateStream("delegate_background_suppressed", undefined, prevCtx) };
+          }
         }
         const effectivePrompt = bgFilter.prompt;
+        if (!flushBufferedOnly && s.pendingBatchFlush && extractTrailingUserText(effectivePrompt) === BATCH_FLUSH_MARKER) {
+          if (s.bufferedBackgroundResults?.length) {
+            flushBufferedOnly = true;
+          } else {
+            s.pendingBatchFlush = false;
+            return { stream: bridge.immediateStream("delegate_batch_flushed", undefined, prevCtx) };
+          }
+        }
+        if (!flushBufferedOnly && broker) {
+          const bgInfo = inspectBackgroundOnlyPrompt(effectivePrompt);
+          if (
+            bgInfo.isBackgroundOnly &&
+            !bgInfo.hasNonCompleted &&
+            bgInfo.childIds.every((id) => broker.ownsChildSession(sessionID, id)) &&
+            broker.hasOtherActiveRuns(sessionID, bgInfo.childIds)
+          ) {
+            (s.bufferedBackgroundResults ??= []).push(...bgInfo.rawBlocks.map((b) => capSubagentBackgroundResults(b)));
+            bridge.scheduleBatchFlush(s);
+            return { stream: bridge.immediateStream("delegate_batch_waiting", undefined, prevCtx) };
+          }
+        }
 
         const reqAgent = String(hdrs["x-opencode-agent"] ?? "").trim();
         const rawVar = String(hdrs["x-opencode-variant"] ?? "").trim();
         const variant = rawVar && rawVar.toLowerCase() !== "default" ? rawVar : undefined;
-        const s = bridge.getOrCreateSession(sessionID);
         if (reqAgent) {
           s.agent = reqAgent;
           s.agentExplicit = true;
@@ -2338,7 +2488,13 @@ export class AgySessionBridge {
           }
           if (abortSignal?.aborted) throw new Error("Aborted");
 
-          promptBlocks = buildThinPromptBlocks(effectivePrompt, { embeddedContext: s.supportsEmbeddedContext === true });
+          const flushed = bridge.clearBatchBuffer(s);
+          promptBlocks = flushBufferedOnly
+            ? [{ type: "text", text: flushed.join("\n\n") }]
+            : buildThinPromptBlocks(effectivePrompt, { embeddedContext: s.supportsEmbeddedContext === true });
+          if (!flushBufferedOnly && flushed.length > 0) {
+            promptBlocks = [{ type: "text", text: flushed.join("\n\n") }, ...promptBlocks];
+          }
           if (sessionState === "fresh" || history.hasExternalHistory) {
             const priorPrompt = extractPriorPromptMessages(effectivePrompt);
             if (sessionState === "fresh") {
@@ -2372,6 +2528,7 @@ export class AgySessionBridge {
               ];
             }
             s.injectedAgentInstructions = s.agent;
+            void bridge.ctx.storage.set(`${AGENT_STORAGE_KEY_PREFIX}${sessionID}`, s.agent).catch(() => {});
           }
           if (abortSignal?.aborted) throw new Error("Aborted");
         } catch (err) {

@@ -55,11 +55,15 @@ export default {
           ? rawOpts.codeMode
           : undefined;
     let openCodeMcpServers: ReadonlyArray<readonly [string, any]> = [];
-    if (typeof ctx.mcp?.transform === "function") {
-      await ctx.mcp.transform((editor: any) => {
-        openCodeMcpServers = editor.list();
-      });
-    }
+    const refreshOpenCodeMcpServers = async () => {
+      if (typeof ctx.mcp?.transform !== "function") return;
+      await ctx.mcp
+        .transform((editor: any) => {
+          openCodeMcpServers = editor.list();
+        })
+        .catch(() => {});
+    };
+    await refreshOpenCodeMcpServers();
     const mcpForward: McpForwardOptions | undefined =
       rawOpts.mcpForward && typeof rawOpts.mcpForward === "object" ? (rawOpts.mcpForward as McpForwardOptions) : undefined;
     let delegateBroker: DelegationBroker | undefined;
@@ -165,7 +169,7 @@ export default {
         const info = await ctx.session.get({ sessionID }).catch(() => undefined);
         const providerID = info?.model?.providerID ?? info?.data?.model?.providerID;
         if (providerID === ACP_PROVIDER_ID) {
-          bridge.setPendingCommandReply(sessionID, text);
+          bridge.setPendingCommandReply(sessionID, commandName, text);
           await ctx.session
             .synthetic({ sessionID, text: `/${commandName}`, description: `opencode-agy-client /${commandName}`, resume: true })
             .catch(() => bridge.consumePendingCommandReply(sessionID));
@@ -269,12 +273,17 @@ export default {
                 "session.execution.interrupted", "session.execution.failed", "session.deleted", "session.archived",
                 "session.model.selected", "session.renamed", "session.revert.staged", "session.revert.cleared",
                 "session.revert.committed", "session.forked", "session.moved",
-                "form.replied", "form.cancelled",
+                "form.replied", "form.cancelled", "mcp.status.changed",
               ],
               signal: lifecycleAbort.signal,
             });
             for await (const evt of events) {
               if (stopped || lifecycleAbort.signal.aborted) break;
+              if (evt.type === "mcp.status.changed") {
+                received = true;
+                await refreshOpenCodeMcpServers();
+                continue;
+              }
               if (evt.type === "form.replied" || evt.type === "form.cancelled") {
                 received = true;
                 try {

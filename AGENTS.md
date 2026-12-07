@@ -20,6 +20,19 @@
 - `src/session-bridge.ts`: Implements AI SDK v3 `LanguageModelV3`, native tool event streaming, tool input/output normalization, permission forwarding, native compaction, context usage preservation, batch subagent notice suppression, interrupt recovery, and cooldown circuit breakers.
 - `src/prompt-guard.ts`: Enforces thin prompt extraction (including image, PDF, and file link attachments), local title derivation, cross-model history checks, and capped plain-text handoff formatting.
 - `src/binary.ts`: Resolves the `agy` binary path, prepares child environment variables, terminates process trees, and formats `agy usage` quota output.
+- `src/quota-bridge.ts`: Serves the loopback quota HTTP bridge (`quota-v1` responses over a per-session token), exposing structured `agy` quota to the local `/agy-quota` command path.
+- `scripts/bump-version.mjs`: Bumps the plain semver version in `package.json`, `src/**` literals, and `README.md` (never CHANGELOG history), ensures a `## Unreleased` heading exists, and supports `--dry-run`.
+- `scripts/release-check.mjs`: Release gate checking package metadata, version sync across `src/**`, the CHANGELOG heading, git cleanliness/tag position, `npm pack` contents, and (with `--online`) registry state. Exits nonzero on any FAIL.
+- `RELEASING.md`: Maintainer release checklist, one-time trusted-publishing setup, manual stage fallback, and rollback rules.
+- `.github/workflows/release.yml`: Tag-triggered trusted-publishing workflow that verifies tag equals package version, runs the release check, publishes to npm via OIDC, and ensures the GitHub Release exists.
+
+## Release Process
+
+- Follow `RELEASING.md` for any release. Use plain `X.Y.Z` tags only, never `vX.Y.Z`.
+- Bump versions only via `scripts/bump-version.mjs`. `release-check` must PASS before tagging.
+- Trusted publishing (GitHub Actions OIDC) is the default publish path. The stage-only granular token plus npmjs.com website approval flow in `RELEASING.md` is the fallback while trusted publishing is not configured, or as a manual fallback.
+- Stop before any public push, tag push, release creation, or publish action without explicit maintainer approval. Existing approval policy still applies to committing, pushing, tagging, and publishing.
+- Never reuse a published version number. Ship the next patch instead.
 
 ## Antigravity ToS Section 6 (Verbatim)
 

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Added release automation: `RELEASING.md`, `scripts/bump-version.mjs`, and `scripts/release-check.mjs`.
+- Added the GitHub Actions trusted-publishing release workflow (`.github/workflows/release.yml`).
+
 ## 0.2.0
 
 First public release.

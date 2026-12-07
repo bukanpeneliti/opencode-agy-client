@@ -1,0 +1,109 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "[0-9]+.[0-9]+.[0-9]+"
+  release:
+    types:
+      - published
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Plain version tag to release (for example 0.3.0, no leading v)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false
+
+      # Trusted publishing requires npm CLI 11.5.1 or later (Node 22.14.0+).
+      - name: Ensure current npm CLI
+        run: |
+          npm install -g npm@latest
+          npm --version
+
+      - name: Verify tag matches package version
+        id: meta
+        shell: bash
+        env:
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG="${TAG_NAME#v}"
+          VERSION="$(node -p "JSON.parse(require('fs').readFileSync('package.json', 'utf8')).version")"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          if [ "$TAG" != "$VERSION" ]; then
+            echo "::error::Tag '${TAG_NAME}' does not match package.json version '${VERSION}'"
+            exit 1
+          fi
+          echo "Tag and package version agree: ${VERSION}"
+
+      # --skip-git in CI: the checkout is clean by construction, and a shallow
+      # checkout may not carry the local tag ref the git tag-vs-HEAD check
+      # needs (notably for workflow_dispatch retries). The explicit
+      # tag == package version step above stays fail-closed.
+      - name: Run release check
+        run: node scripts/release-check.mjs --skip-git
+
+      - name: Check whether this version is already on npm
+        id: npm-check
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          if npm view "opencode-agy-client@${VERSION}" version >/dev/null 2>&1; then
+            echo "already=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::opencode-agy-client@${VERSION} is already published; skipping publish (idempotent retry)."
+          else
+            echo "already=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Trusted publishing (OIDC) authenticates this publish; no NPM_TOKEN
+      # secret is involved. Provenance attestations are generated
+      # automatically for trusted-publishing publishes from GitHub Actions.
+      - name: Publish to npm
+        if: steps.npm-check.outputs.already != 'true'
+        run: npm publish --access public --provenance
+
+      - name: Ensure GitHub Release exists
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            echo "GitHub Release ${VERSION} already exists."
+          else
+            awk -v ver="$VERSION" '
+              $0 == "## " ver { in_section = 1; next }
+              /^## / { in_section = 0 }
+              in_section { print }
+            ' CHANGELOG.md > /tmp/release-notes.md
+            if [ ! -s /tmp/release-notes.md ]; then
+              echo "Release ${VERSION}" > /tmp/release-notes.md
+            fi
+            gh release create "$VERSION" --title "$VERSION" --notes-file /tmp/release-notes.md
+          fi

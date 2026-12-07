@@ -1,5 +1,7 @@
 # opencode-agy-client
 
+[![npm version](https://img.shields.io/npm/v/opencode-agy-client?style=flat-square)](https://www.npmjs.com/package/opencode-agy-client) [![npm downloads](https://img.shields.io/npm/dm/opencode-agy-client?style=flat-square&label=downloads%2Fmonth)](https://www.npmjs.com/package/opencode-agy-client) ![Windows tested](https://img.shields.io/badge/Windows-tested-2ea44f?style=flat-square) ![OpenCode tested](https://img.shields.io/badge/OpenCode-v2.4.5%20tested-2563eb?style=flat-square)
+
 This plugin runs Antigravity models inside OpenCode. It registers the `opencode-agy-client` provider and runs sessions through the unmodified Antigravity harness (`agy acp`). Native Antigravity tools, permissions, and compaction stream into OpenCode as usual.
 
 Two optional bridges connect an `agy` session to your OpenCode setup:
@@ -53,6 +55,23 @@ Follow these steps to load the plugin from a local directory:
 {
   "plugins": ["./plugins/opencode-agy-client"]
 }
+```
+
+### For OpenCode users: copy-paste prompt
+
+Send this prompt to your OpenCode agent to install and use `opencode-agy-client`:
+
+```text
+Install and verify opencode-agy-client for me.
+
+1. Check prerequisites: confirm agy is installed, signed in, version 1.5.1 or later, and on PATH.
+2. Report the exact version, or stop and show me the error if a check fails.
+3. Ask whether I want the npm or GitHub install route, then run `opencode plugin add` for that route.
+4. Restart OpenCode if required, select an opencode-agy-client/* model, and run /agy-status.
+5. Show me the binary path, auth source, and model catalog lines from /agy-status so I can confirm all three look healthy.
+6. For optional bridges, ask me which MCP servers to allow and which delegate model to use.
+7. Edit only the plugin options block with my answers, and leave out example server names and model names from documentation.
+8. Report anything unchanged that still needs my decision, and confirm when I can open normal sessions with an opencode-agy-client/* model.
 ```
 
 ## Optional OpenCode bridges

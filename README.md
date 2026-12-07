@@ -16,7 +16,7 @@ Platform support: Windows is tested. macOS and Linux code paths exist in the sou
 GitHub route:
 
 ```sh
-opencode plugin add github:bukanpeneliti/opencode-agy-client#v0.2.0
+opencode plugin add github:bukanpeneliti/opencode-agy-client#0.2.0
 ```
 
 npm route:

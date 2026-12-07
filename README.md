@@ -1,17 +1,33 @@
 # opencode-agy-client
 
-`opencode-agy-client` is an OpenCode v2 plugin that registers the `opencode-agy-client` provider. The provider runs the unmodified Antigravity harness through `agy acp` and streams its native tools, permissions, and compaction behavior into OpenCode. It also adds a read-only Code Mode worker and a delegation broker for OpenCode subagents.
+This plugin runs Antigravity models inside OpenCode. It registers the `opencode-agy-client` provider and runs sessions through the unmodified Antigravity harness (`agy acp`). Native Antigravity tools, permissions, and compaction stream into OpenCode as usual.
 
-## Prerequisites
+Two optional bridges connect an `agy` session to your OpenCode setup:
 
-- Antigravity CLI (`agy`) installed, signed in, and available on `PATH`. Set `AGY_BIN` to override the binary path. `AGY_BIN` is trimmed, one pair of surrounding single or double quotes is stripped, and the result must point to an executable file.
-- `agy` version 1.5.1 or later for ACP. `agy` version 1.5.22 or later for JSON quota output.
-- OpenCode v2.4.5 tested.
-- Node.js or Bun on `PATH` for Code Mode workers, or disable Code Mode in the options.
+- **Code Mode** gives `agy` a sandboxed `execute` tool with read-only file and web tools, plus proxied calls to allowed MCP servers.
+- **Delegation** lets `agy` start OpenCode subagent sessions on a model you choose.
 
-Platform support: Windows is tested. macOS and Linux code paths exist in the source and remain untested.
+Both bridges ship disabled by default. You can enable them manually or with your agent's help (see "Set up with your agent" below).
 
-## Install
+## Before you start
+
+Verify these requirements before you install the plugin:
+
+- Install Antigravity CLI (`agy`), sign in, and place `agy` on `PATH`. You can set `AGY_BIN` to override the binary path. The plugin trims outer spaces, removes one pair of surrounding quotes, and requires the result to point to an executable file.
+- Use `agy` version `1.5.1` or later for ACP.
+- Use `agy` version `1.5.22` or later for JSON quota output.
+- OpenCode `v2.4.5` is tested.
+- Place Node.js or Bun on `PATH` for Code Mode workers. You can also disable Code Mode in the plugin options.
+
+Platform support varies by operating system. Windows is tested. Code paths for macOS and Linux exist in the source code and remain untested.
+
+## Quick start
+
+Follow these steps to install and verify the plugin:
+
+1. Install Antigravity CLI.
+2. Run `agy` once and complete the interactive sign-in.
+3. Add the plugin to OpenCode with one of these commands:
 
 GitHub route:
 
@@ -25,7 +41,13 @@ npm route:
 opencode plugin add opencode-agy-client@0.2.1
 ```
 
-Local directory route: add a relative path entry in `opencode.jsonc`.
+4. Start OpenCode and select an `opencode-agy-client/*` model.
+5. Run `/agy-status`. A healthy installation shows the resolved `agy` binary path and your model catalog.
+
+Follow these steps to load the plugin from a local directory:
+
+1. Open `opencode.jsonc`.
+2. Add a relative path entry to `plugins`:
 
 ```jsonc
 {
@@ -33,7 +55,55 @@ Local directory route: add a relative path entry in `opencode.jsonc`.
 }
 ```
 
-Complete `opencode.jsonc` example with options (example values only; `delegate.model` has no shipped default):
+## Optional OpenCode bridges
+
+This section explains Delegation, Code Mode, and MCP forwarding, and shows how to configure them.
+
+### Delegation
+
+The `agy` agent can start a child OpenCode session and run a configured subagent inside it. The default subagent is `explore`.
+
+Set `delegate.model` to select the child model. The child session runs on a regular OpenCode provider. The plugin rejects `opencode-agy-client` for `delegate.model`, which prevents `agy` from delegating to `agy` in a loop.
+
+Delegation depth stays at one level. Each child session requires your explicit permission decision (`opencode_agy_client.delegate`) before it starts. When `delegate.model` is unset, delegation stays off.
+
+### Code Mode and MCP forwarding
+
+Two separate allowlists decide which OpenCode MCP servers an `agy` session can call:
+
+- `codeMode.mcpAllow` supplies servers to the sandbox worker. Calls run on the host through a read-only proxy, and tools that change data are filtered out. When this list is empty, the worker still runs with `read`, `glob`, `grep`, and `webfetch`.
+- `mcpForward.allow` passes servers into the Antigravity session as native `agy` MCP tools for direct calls in the `agy` tool loop. Setting `mcpForward.enabled` to `true` with an empty allowlist forwards nothing.
+
+Server names in these lists must match your OpenCode MCP server names exactly.
+
+### Set up with your agent
+
+You can let your agent write this configuration for you. Follow these steps:
+
+1. Paste this prompt to your agent:
+
+```text
+Set up the optional bridges for opencode-agy-client in my opencode config.
+
+1. Read my existing opencode config. List my MCP server names.
+2. Ask me which servers to put in codeMode.mcpAllow and in
+   mcpForward.allow. Wait for my answers.
+3. Ask me for a delegate model: a provider outside
+   opencode-agy-client, and a model my account is entitled to use.
+4. Edit only the opencode-agy-client plugin options block. Use my
+   answers. Example server names and model names in documentation
+   belong to the maintainer's machine. Leave them out.
+5. Run /agy-status and show me the binary path, auth source, and
+   delegation model lines.
+```
+
+2. Answer the agent's questions with your MCP server names and delegate model.
+3. Review the options block before you approve the edit. The config file usually lives outside the workspace, so the agent may ask for external-directory permission first.
+
+<details>
+<summary>Example config</summary>
+
+This full example shows maintainer values. Replace every server name, the delegate model, and the quota port with your own choices.
 
 ```jsonc
 {
@@ -67,79 +137,173 @@ Complete `opencode.jsonc` example with options (example values only; `delegate.m
 }
 ```
 
+A minimal install needs only the package entry shown under Quick start. Each bridge opens when you add its options.
+
+</details>
+
 ## Authentication
 
-By default the plugin reuses the cached login from interactive `agy` sign-in. Set `authMethod` in the plugin options, or the `ANTIGRAVITY_ACP_AUTH_METHOD` environment variable, to select an explicit method. Accepted values are `oauth-personal`, `oauth-business`, `gemini-api-key`, and `agent-platform`.
+By default, the plugin reuses the cached login from interactive `agy` sign-in. To choose an explicit method, set `authMethod` in the plugin options or set the `ANTIGRAVITY_ACP_AUTH_METHOD` environment variable. Accepted values are `oauth-personal`, `oauth-business`, `gemini-api-key`, and `agent-platform`.
 
-`GEMINI_API_KEY` is required only for the `gemini-api-key` method. In the spawned `agy` child environment, the plugin retains `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and `GOOGLE_APPLICATION_CREDENTIALS` for `gemini-api-key`, retains `GOOGLE_APPLICATION_CREDENTIALS` for `agent-platform`, and removes the colliding keys the selected method does not use. It always scrubs the quota bridge token.
+Environment variables passed to the spawned `agy` child process depend on the selected method:
 
-An unknown `authMethod` option value or `ANTIGRAVITY_ACP_AUTH_METHOD` value is ignored. `/agy-status` shows `auth warning: Unknown authMethod "<value>" ignored; using cached agy login.` Resolution then continues to the next source and otherwise uses the cached `agy` login.
+- `GEMINI_API_KEY` is required only for `gemini-api-key`.
+- For `gemini-api-key`, the `agy` child keeps `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and `GOOGLE_APPLICATION_CREDENTIALS`.
+- For `agent-platform`, the `agy` child keeps only `GOOGLE_APPLICATION_CREDENTIALS`.
+- Keys outside the selected method are removed.
+- The quota bridge token is always removed from the child environment.
 
-## Options
+An unknown `authMethod` value is ignored. When this happens, `/agy-status` displays `auth warning: Unknown authMethod "<value>" ignored; using cached agy login.`. Resolution continues to the next source and ends with the cached `agy` login.
+
+<details>
+<summary>Options reference</summary>
+
+The table below lists all plugin configuration options.
 
 | Option | Description |
 | --- | --- |
-| `authMethod` | ACP auth method: `oauth-personal`, `oauth-business`, `gemini-api-key`, or `agent-platform`. Omit the option to reuse the cached `agy` login. |
-| `codeMode` | `false` disables Code Mode. An object enables it with optional `enabled`, `mcpAllow`, and `mcpDeny` fields. |
+| `authMethod` | ACP auth method: `oauth-personal`, `oauth-business`, `gemini-api-key`, or `agent-platform`. Omit this option to reuse the cached `agy` login. |
+| `codeMode` | Set to `false` to disable Code Mode. Use an object to enable it with optional `enabled`, `mcpAllow`, and `mcpDeny` fields. |
 | `codeMode.mcpAllow` | OpenCode MCP server names eligible for host-side read-only proxying. Default: none. |
 | `codeMode.mcpDeny` | OpenCode MCP server names removed from the Code Mode allowlist. Default: empty. |
-| `mcpForward` | Object forwarded to Antigravity as ACP MCP servers. Default allowlist: none. |
-| `mcpForward.allow` / `mcpForward.deny` | Allow and deny lists for forwarded servers. `mcpForward.enabled` set to `true` with no `allow` list forwards nothing. |
-| `delegate` | `false` disables delegation. An object enables the delegation broker when `delegate.model` is configured; without it, delegation stays disabled. |
-| `delegate.model` | Child session model as `{ providerID, id, variant }`. No shipped default: delegation stays disabled until `delegate.model` is configured. The `opencode-agy-client` provider is rejected here. |
+| `mcpForward` | Object that configures MCP servers forwarded to Antigravity as ACP MCP servers. Default allowlist: none. |
+| `mcpForward.allow` / `mcpForward.deny` | Allow and deny lists for forwarded servers. Setting `mcpForward.enabled` to `true` with no `allow` list forwards nothing. |
+| `delegate` | Set to `false` to disable delegation. Use an object to enable delegation when `delegate.model` is configured. |
+| `delegate.model` | Child session model as `{ providerID, id, variant }`. There is no shipped default. The `opencode-agy-client` provider is rejected here. |
 | `delegate.defaultAgent` | Subagent used when a delegation call omits `agent`. Default: `explore`. |
 | `quotaBridge` | Loopback quota bridge options, served on `127.0.0.1` at `/quota`. |
 | `quotaBridge.enabled` | Set to `false` to disable the quota bridge. Any other value keeps it enabled. |
-| `quotaBridge.port` | Integer port from 0 to 65535. `0` selects an ephemeral port. Precedence: this option, then `OPENCODE_AGY_QUOTA_BRIDGE_PORT` (valid range 1 to 65535), then the ephemeral default `0`. Invalid values are ignored with a startup warning in `/agy-status`. When a configured nonzero port is busy (`EADDRINUSE`), startup retries once on an ephemeral port and `/agy-status` marks the result `(fallback port)`. |
-| `quotaBridge.token` | Non-empty string token for the quota bridge. Precedence: this option, then `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN`, then a generated token. Invalid values are ignored with a startup warning in `/agy-status`. |
+| `quotaBridge.port` | Integer port from `0` to `65535`. `0` selects an ephemeral port. Precedence order: this option, then `OPENCODE_AGY_QUOTA_BRIDGE_PORT` (valid range `1` to `65535`), then the ephemeral default `0`. Invalid values are ignored with a startup warning in `/agy-status`. When a configured nonzero port is busy (`EADDRINUSE`), startup retries once on an ephemeral port and `/agy-status` marks the result `(fallback port)`. |
+| `quotaBridge.token` | Non-empty string token for the quota bridge. Precedence order: this option, then `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN`, then a generated token. Invalid values are ignored with a startup warning in `/agy-status`. |
 
-## Environment variables
+</details>
+
+<details>
+<summary>Environment variables</summary>
+
+The table below lists all supported environment variables.
 
 | Variable | Description |
 | --- | --- |
 | `AGY_BIN` | Path to the `agy` binary. Takes precedence over `PATH` lookup. The value is trimmed, one pair of surrounding quotes is stripped, and it must point to an executable file. |
 | `ANTIGRAVITY_ACP_AUTH_METHOD` | ACP auth method override. The `authMethod` plugin option takes precedence when both are set. |
 | `OPENCODE_AGY_CLIENT_NODE_BIN` | Path to a Node.js or Bun executable for Code Mode workers. |
-| `OPENCODE_AGY_QUOTA_BRIDGE_PORT` | Loopback quota bridge port, valid range 1 to 65535. Default: ephemeral (`0`), unless `quotaBridge.port` is configured. |
-| `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN` | Token for the loopback quota bridge. The plugin generates one when the variable and `quotaBridge.token` are unset. |
+| `OPENCODE_AGY_QUOTA_BRIDGE_PORT` | Loopback quota bridge port. Valid range is `1` to `65535`. Default is ephemeral (`0`), unless `quotaBridge.port` is configured. |
+| `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN` | Token for the loopback quota bridge. The plugin generates a token when both this variable and `quotaBridge.token` are unset. |
 | `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `http_proxy`, `https_proxy`, `no_proxy`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` | Copied from the parent environment to Code Mode workers when present. |
+
+</details>
 
 ## Commands
 
+The plugin provides local commands and forwarded Antigravity workflow commands.
+
 Local commands:
 
-- `/agy-status`: show ACP session, process, model catalog, and cooldown status, plus the resolved `agy` binary path (or its resolution error), auth method with source (`option`, `environment`, or `cached-login`) and any auth warning, Code Mode worker Node and worker paths (or `not built yet`), quota bridge state and URL, startup warnings, and the delegation model when configured.
-- `/agy-quota`: show formatted Antigravity quota from `agy usage`.
-- `/agy-reset`: reset the current session's ACP process and stored ACP session ID.
+- `/agy-status`: Displays ACP session, process, model catalog, and cooldown status. It also shows the resolved `agy` binary path (or its resolution error), auth method with source (`option`, `environment`, or `cached-login`) and any auth warning, Code Mode worker Node and worker paths (or `not built yet`), quota bridge state and URL, startup warnings, and the delegation model when configured.
+- `/agy-quota`: Displays formatted Antigravity quota from `agy usage`.
+- `/agy-reset`: Resets the current session's ACP process and stored ACP session ID.
 
-Workflow commands forward to Antigravity ACP and require an `opencode-agy-client/*` model on the session: `/agy-goal`, `/plan`, `/grill-me`, `/browser`, `/schedule`, `/teamwork`, `/learn`, `/boost`, `/swarm`.
+Workflow commands forward to Antigravity ACP and require an `opencode-agy-client/*` model on the session:
 
-## Permissions
+- `/agy-goal`
+- `/plan`
+- `/grill-me`
+- `/browser`
+- `/schedule`
+- `/teamwork`
+- `/learn`
+- `/boost`
+- `/swarm`
 
-Native Antigravity tools map to OpenCode permissions: `read` and `search` map to `read`; `edit`, `delete`, and `move` map to `edit`; `execute` maps to `shell`; `fetch` maps to `webfetch`. Other tool kinds map to `antigravity.<kind>`.
+<details>
+<summary>Permissions</summary>
 
-Code Mode `execute` requests map to `antigravity.opencode_execute`. Delegation requests map to `opencode_agy_client.delegate` and require an explicit decision before a child session is created.
+Native Antigravity tools map to OpenCode permissions as follows:
 
-Orchestrator models omit the delegation tools by design.
+- `read` and `search` map to `read`.
+- `edit`, `delete`, and `move` map to `edit`.
+- `execute` maps to `shell`.
+- `fetch` maps to `webfetch`.
+- Other tool kinds map to `antigravity.<kind>`.
 
-## Troubleshooting
+Bridge tools use dedicated permissions:
 
-- `agy` missing: the plugin reports `Antigravity CLI ("<binary>") was not found. Install Antigravity CLI, sign in with "agy", and ensure "agy" is in PATH (or set AGY_BIN).` Install Antigravity CLI, sign in, and put `agy` on `PATH` or set `AGY_BIN`.
-- Invalid `AGY_BIN`: the plugin reports `AGY_BIN does not point to an executable file: <value>. Set AGY_BIN to the agy executable path or unset it.` Set `AGY_BIN` to the native `agy` executable path, or unset it to use `PATH` lookup.
-- Windows `agy` shim only: when `PATH` contains only a `.cmd`, `.bat`, or `.ps1` shim, the plugin reports `Found agy shim at <path>, but a native agy executable is required. Install the native executable (agy.exe) on PATH or set AGY_BIN to it.` Windows lookup also searches `PATHEXT` extensions and prefers a native `.EXE` match in any `PATH` directory over shim matches.
-- Unknown auth method: `/agy-status` shows `auth warning: Unknown authMethod "<value>" ignored; using cached agy login.` Use one of `oauth-personal`, `oauth-business`, `gemini-api-key`, or `agent-platform`.
-- `agy` below 1.5.1: upgrade Antigravity CLI. ACP sessions require version 1.5.1 or later, and JSON quota output requires version 1.5.22 or later.
-- Code Mode worker missing: add Node.js or Bun to `PATH`, set `OPENCODE_AGY_CLIENT_NODE_BIN` to the executable, or disable Code Mode with `"codeMode": false`.
-- Quota port collision: a configured nonzero `quotaBridge.port` or `OPENCODE_AGY_QUOTA_BRIDGE_PORT` retries once on an ephemeral port, and `/agy-status` shows `(fallback port)`. Set `quotaBridge.port` or the environment variable to a free loopback port to pin a specific port.
-- Delegate model entitlement errors: the configured `delegate.model` account lacks access to that model. Pick a model entitled for the account that runs OpenCode subagents, and keep the provider outside `opencode-agy-client`.
+- Code Mode `execute` requests map to `antigravity.opencode_execute`.
+- Delegation requests map to `opencode_agy_client.delegate` and require an explicit decision before a child session is created.
+
+Orchestrator models omit delegation tools by design.
+
+</details>
+
+<details>
+<summary>Troubleshooting</summary>
+
+Use the errors and steps below to resolve common setup issues.
+
+**`agy` missing**
+
+- Error: `Antigravity CLI ("<binary>") was not found. Install Antigravity CLI, sign in with "agy", and ensure "agy" is in PATH (or set AGY_BIN).`
+- Fix: Install Antigravity CLI. Sign in with `agy`. Add `agy` to `PATH`, or set `AGY_BIN` to the executable path.
+
+**Invalid `AGY_BIN`**
+
+- Error: `AGY_BIN does not point to an executable file: <value>. Set AGY_BIN to the agy executable path or unset it.`
+- Fix: Set `AGY_BIN` to the native `agy` executable path, or unset `AGY_BIN` to use `PATH` lookup.
+
+**Windows `agy` shim only**
+
+- Cause: `PATH` contains only a `.cmd`, `.bat`, or `.ps1` shim.
+- Error: `Found agy shim at <path>, but a native agy executable is required. Install the native executable (agy.exe) on PATH or set AGY_BIN to it.`
+- Note: Windows lookup also searches `PATHEXT` extensions and prefers a native `.EXE` match in any `PATH` directory over shim matches.
+- Fix: Install the native `agy.exe` executable on `PATH`, or set `AGY_BIN` to point to it.
+
+**Unknown auth method**
+
+- Error in `/agy-status`: `auth warning: Unknown authMethod "<value>" ignored; using cached agy login.`
+- Fix: Set `authMethod` or `ANTIGRAVITY_ACP_AUTH_METHOD` to `oauth-personal`, `oauth-business`, `gemini-api-key`, or `agent-platform`.
+
+**`agy` below 1.5.1**
+
+- Cause: Your Antigravity CLI version is below the minimum requirement. ACP sessions require version `1.5.1` or later, and JSON quota output requires version `1.5.22` or later.
+- Fix: Upgrade Antigravity CLI to version `1.5.22` or later, or to at least `1.5.1` if you need only ACP.
+
+**Code Mode worker missing**
+
+- Fix: Add Node.js or Bun to `PATH`, set `OPENCODE_AGY_CLIENT_NODE_BIN` to the executable, or disable Code Mode with `"codeMode": false`.
+
+**Quota port collision**
+
+- Behavior: When a configured nonzero `quotaBridge.port` or `OPENCODE_AGY_QUOTA_BRIDGE_PORT` is busy, startup retries once on an ephemeral port and `/agy-status` shows `(fallback port)`.
+- Fix: Set `quotaBridge.port` or `OPENCODE_AGY_QUOTA_BRIDGE_PORT` to a free loopback port to pin a specific port.
+
+**Delegate model entitlement errors**
+
+- Cause: The account configured for `delegate.model` lacks access to that model.
+- Fix: Pick a model entitled for the account that runs OpenCode subagents. Keep the provider outside `opencode-agy-client`.
+
+</details>
 
 ## Terms notice
 
-Each user signs in with an individual Antigravity account through `agy`. Credentials stay inside the `agy` runtime. Sharing or pooling Antigravity entitlements across users is prohibited. See the Antigravity terms for the full policy.
+Each user signs in with an individual Antigravity account through `agy`. Credentials stay inside the `agy` runtime. Sharing or pooling Antigravity entitlements across users is prohibited. Read the Antigravity terms for the full policy.
 
 ## Update and uninstall
 
-Update with `opencode plugin update`. Pin an exact version in the package spec (for example `opencode-agy-client@0.2.1`) to hold that version. Disable the plugin by prefixing its `plugins` entry with `-`.
+Use these steps to update, pin, or disable the plugin.
+
+To update the plugin:
+
+1. Run `opencode plugin update`.
+
+To hold a specific version:
+
+1. Pin an exact version in the package spec (for example, `opencode-agy-client@0.2.1`).
+
+To disable the plugin:
+
+1. Open your OpenCode config file.
+2. Prefix the plugin entry in `plugins` with `-`.
 
 ## License
 

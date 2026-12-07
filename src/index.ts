@@ -114,7 +114,7 @@ export default {
     let quotaBridgeToken: string | undefined;
     if (quotaBridgeRaw && quotaBridgeRaw.token !== undefined) {
       const t = quotaBridgeRaw.token;
-      if (typeof t === "string" && t.length > 0) {
+      if (typeof t === "string" && t.length >= 32) {
         quotaBridgeToken = t;
       } else {
         bridge.addStartupWarning("quota bridge", "Invalid quotaBridge.token; ignoring it and using the default token resolution.");

@@ -2,6 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 
 import { fetchAgyQuotaStructured, scrubSecrets, type AgyQuotaBucket } from "./binary.js";
+import { isAllowedLoopbackOrigin, isLoopbackHostHeader } from "./mcp-http.js";
 
 export const DEFAULT_QUOTA_BRIDGE_PORT = 0;
 export const QUOTA_BRIDGE_PORT_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_PORT";
@@ -116,9 +117,9 @@ function listenOnce(server: Server, port: number): Promise<void> {
 }
 
 function resolveToken(optionsToken: string | undefined): string {
-  if (optionsToken) return optionsToken;
+  if (typeof optionsToken === "string" && optionsToken.length >= 32) return optionsToken;
   const fromEnv = process.env[QUOTA_BRIDGE_TOKEN_ENV];
-  if (fromEnv) return fromEnv;
+  if (typeof fromEnv === "string" && fromEnv.length >= 32) return fromEnv;
   const token = randomBytes(32).toString("hex");
   process.env[QUOTA_BRIDGE_TOKEN_ENV] = token;
   return token;
@@ -145,6 +146,9 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
   const tokenHash = sha256(token);
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    if (!isLoopbackHostHeader(req.headers.host)) return writeJson(res, 403, { error: "Forbidden host" });
+    if (!isAllowedLoopbackOrigin(req.headers.origin)) return writeJson(res, 403, { error: "Forbidden origin" });
+
     const auth = req.headers.authorization;
     const bearer = typeof auth === "string" && auth.startsWith("Bearer ") ? auth.slice(7) : "";
     if (!bearer || !timingSafeEqual(sha256(bearer), tokenHash)) {

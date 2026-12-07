@@ -307,6 +307,7 @@ function isPrivateAddress(address) {
   return family === 4 ? isPrivateIpv4(address) : family === 6 ? isPrivateIpv6(address) : true;
 }
 
+// Accepted limitation: fetch re-resolves the hostname after this DNS check, leaving a check-then-connect re-resolution window.
 async function assertPublicUrl(rawUrl) {
   const url = new URL(rawUrl);
   if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("webfetch only supports http and https URLs");

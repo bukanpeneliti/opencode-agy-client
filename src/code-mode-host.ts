@@ -247,18 +247,12 @@ class StdioMcpProxyClient {
     onExit: (client: StdioMcpProxyClient) => void,
   ): Promise<StdioMcpProxyClient> {
     const resolved = resolveStdioSpawn(target.command, target.args);
-    const childEnv: NodeJS.ProcessEnv = { ...process.env };
-    for (const key of Object.keys(childEnv)) {
-      if (process.platform === "win32" ? key.toLowerCase() === "opencode_agy_quota_bridge_token" : key === "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN") {
-        delete childEnv[key];
-      }
-    }
     const proc = spawn(resolved.command, [...resolved.args], {
       cwd: defaultCwd,
       windowsHide: true,
       shell: false,
       stdio: ["pipe", "pipe", "pipe"],
-      env: { ...childEnv, ...target.env },
+      env: buildSanitizedEnv(process.env, target.env),
     });
     const client = new StdioMcpProxyClient(target, proc, maxTransportBytes, () => onExit(client));
     try {

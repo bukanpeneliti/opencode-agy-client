@@ -312,6 +312,8 @@ export class AcpProcess {
   private binary: string;
   private readonly stderrSecrets: readonly string[];
   private _agentVersion?: string;
+  private _protocolVersion?: number;
+  private _agentCapabilities?: Record<string, any>;
 
   constructor(private readonly options: AcpProcessOptions) {
     const baseEnv = options.env ?? process.env;
@@ -378,6 +380,42 @@ export class AcpProcess {
 
   get agentVersion(): string | undefined {
     return this._agentVersion;
+  }
+
+  get protocolVersion(): number | undefined {
+    return this._protocolVersion;
+  }
+
+  get agentCapabilities(): Record<string, any> | undefined {
+    return this._agentCapabilities;
+  }
+
+  supportsResumeSession(): boolean {
+    const sc = this._agentCapabilities?.sessionCapabilities;
+    if (sc && typeof sc === "object") return Boolean(sc.resume);
+    return true;
+  }
+
+  supportsForkSession(): boolean {
+    const sc = this._agentCapabilities?.sessionCapabilities;
+    if (sc && typeof sc === "object") return Boolean(sc.fork);
+    return true;
+  }
+
+  supportsCloseSession(): boolean {
+    const sc = this._agentCapabilities?.sessionCapabilities;
+    if (sc && typeof sc === "object") return Boolean(sc.close);
+    return true;
+  }
+
+  supportsImage(): boolean {
+    const pc = this._agentCapabilities?.promptCapabilities;
+    if (pc && typeof pc === "object") return Boolean(pc.image);
+    return true;
+  }
+
+  supportsEmbeddedContext(): boolean {
+    return Boolean(this._agentCapabilities?.promptCapabilities?.embeddedContext);
   }
 
   private destroyStreams(): void {
@@ -520,6 +558,12 @@ export class AcpProcess {
       },
       15_000,
     );
+    if (typeof res?.protocolVersion === "number" && Number.isFinite(res.protocolVersion)) {
+      this._protocolVersion = res.protocolVersion;
+    }
+    if (res?.agentCapabilities && typeof res.agentCapabilities === "object") {
+      this._agentCapabilities = res.agentCapabilities as Record<string, any>;
+    }
     const ver = typeof res?.agentInfo?.version === "string" ? res.agentInfo.version.trim() : undefined;
     if (ver) {
       this._agentVersion = ver;

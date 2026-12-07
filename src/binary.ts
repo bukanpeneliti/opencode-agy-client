@@ -96,6 +96,7 @@ export function resolveExplicitAcpAuthMethod(
 }
 
 const OAUTH_COLLIDING_ENV_KEYS = ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"];
+const CHILD_SCRUBBED_ENV_KEYS = ["OPENCODE_AGY_QUOTA_BRIDGE_TOKEN"];
 
 /** Builds child env for spawning `agy`, scrubbing colliding API-key vars unless `gemini-api-key` auth is selected. */
 export function buildAgySpawnEnv(
@@ -104,11 +105,14 @@ export function buildAgySpawnEnv(
   configuredMethod?: string,
 ): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...source };
+  const doomed = new Set(CHILD_SCRUBBED_ENV_KEYS.map((k) => (platform === "win32" ? k.toLowerCase() : k)));
   if (resolveExplicitAcpAuthMethod(source, configuredMethod, platform) !== "gemini-api-key") {
-    const doomed = new Set(OAUTH_COLLIDING_ENV_KEYS.map((k) => (platform === "win32" ? k.toLowerCase() : k)));
-    for (const key of Object.keys(env)) {
-      if (doomed.has(platform === "win32" ? key.toLowerCase() : key)) delete env[key];
+    for (const k of OAUTH_COLLIDING_ENV_KEYS) {
+      doomed.add(platform === "win32" ? k.toLowerCase() : k);
     }
+  }
+  for (const key of Object.keys(env)) {
+    if (doomed.has(platform === "win32" ? key.toLowerCase() : key)) delete env[key];
   }
   return env;
 }

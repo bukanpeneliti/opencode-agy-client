@@ -24,23 +24,27 @@ const ACP_WORKFLOW_COMMANDS = [
 ] as const;
 
 function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGeneration: string): any[] {
-  return models.map((m) => ({
-    id: m.id,
-    modelID: m.id,
-    providerID: ACP_PROVIDER_ID,
-    type: "chat",
-    family: m.family ?? m.id,
-    name: m.name,
-    package: "aisdk:opencode-agy-client",
-    settings: { opencodeAgyClientBridgeGeneration: bridgeGeneration },
-    capabilities: { tools: true, input: ["text", "image", "pdf"], output: ["text"] },
-    variants: m.variants.map((v) => ({ id: v.id })),
-    time: { released: 0 },
-    cost: [],
-    status: "active",
-    enabled: true,
-    limit: { context: m.id.toLowerCase().includes("claude") ? 1_000_000 : 1_048_576, output: 65536 },
-  }));
+  return models.map((m) => {
+    const context = m.id.toLowerCase().includes("claude") ? 1_000_000 : 1_048_576;
+    const output = 65_536;
+    return {
+      id: m.id,
+      modelID: m.id,
+      providerID: ACP_PROVIDER_ID,
+      type: "chat",
+      family: m.family ?? m.id,
+      name: m.name,
+      package: "aisdk:opencode-agy-client",
+      settings: { opencodeAgyClientBridgeGeneration: bridgeGeneration },
+      capabilities: { tools: true, input: ["text", "image", "pdf"], output: ["text"] },
+      variants: m.variants.map((v) => ({ id: v.id })),
+      time: { released: 0 },
+      cost: [],
+      status: "active",
+      enabled: true,
+      limit: { context, input: context - output, output },
+    };
+  });
 }
 
 export default {
@@ -87,6 +91,7 @@ export default {
       delegateBroker,
       delegateWarning,
     });
+    await bridge.hydrateCatalog().catch(() => {});
 
     let quotaBridge: AgyQuotaBridgeHandle | undefined;
     try {

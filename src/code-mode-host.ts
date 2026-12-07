@@ -178,6 +178,20 @@ class StdioMcpProxyClient {
           return;
         }
         if (msg?.id === undefined || msg?.id === null) return;
+        if (typeof msg.method === "string") {
+          if (!this.closed && this.proc.stdin.writable) {
+            try {
+              this.proc.stdin.write(
+                `${JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: msg.id,
+                  error: { code: -32601, message: `Unsupported client method: ${msg.method}` },
+                })}\n`,
+              );
+            } catch {}
+          }
+          return;
+        }
         const entry = this.pending.get(Number(msg.id));
         if (!entry) return;
         this.pending.delete(Number(msg.id));
@@ -233,12 +247,18 @@ class StdioMcpProxyClient {
     onExit: (client: StdioMcpProxyClient) => void,
   ): Promise<StdioMcpProxyClient> {
     const resolved = resolveStdioSpawn(target.command, target.args);
+    const childEnv: NodeJS.ProcessEnv = { ...process.env };
+    for (const key of Object.keys(childEnv)) {
+      if (process.platform === "win32" ? key.toLowerCase() === "opencode_agy_quota_bridge_token" : key === "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN") {
+        delete childEnv[key];
+      }
+    }
     const proc = spawn(resolved.command, [...resolved.args], {
       cwd: defaultCwd,
       windowsHide: true,
       shell: false,
       stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, ...target.env },
+      env: { ...childEnv, ...target.env },
     });
     const client = new StdioMcpProxyClient(target, proc, maxTransportBytes, () => onExit(client));
     try {

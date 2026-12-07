@@ -114,8 +114,12 @@ export function capSubagentBackgroundResults(text: string, maxBytes = DEFAULT_BA
 }
 
 /** Extracts trailing user messages' text, images, and optional embedded resources; excludes system/prior turns. */
-export function buildThinPromptBlocks(prompt: readonly any[], options?: { readonly embeddedContext?: boolean }): AcpContentBlock[] {
+export function buildThinPromptBlocks(
+  prompt: readonly any[],
+  options?: { readonly embeddedContext?: boolean; readonly image?: boolean },
+): AcpContentBlock[] {
   const allowEmbedded = options?.embeddedContext !== false;
+  const allowImage = options?.image !== false;
   const blocks: AcpContentBlock[] = [];
   for (const userMsg of extractTrailingUserMessages(prompt)) {
     if (!Array.isArray(userMsg?.content)) continue;
@@ -133,7 +137,7 @@ export function buildThinPromptBlocks(prompt: readonly any[], options?: { readon
           : typeof part.url === "string" && part.url.startsWith("file://")
             ? part.url
             : localPathToFileUri(part.data) ?? localPathToFileUri(part.url);
-      if (typeof part.mediaType === "string" && part.mediaType.startsWith("image/") && b64) {
+      if (allowImage && typeof part.mediaType === "string" && part.mediaType.startsWith("image/") && b64) {
         blocks.push({ type: "image", data: b64, mimeType: part.mediaType });
       } else if (allowEmbedded && rawUri) {
         blocks.push({

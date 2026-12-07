@@ -51,6 +51,47 @@ export interface LoopbackMcpHttpServerOptions<TCap extends McpSessionCapability>
   readonly onNotification?: (cap: TCap, message: any) => Promise<void> | void;
 }
 
+const ALLOWED_LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
+
+function extractHostHeaderHostname(host: string): string | undefined {
+  const trimmed = host.trim().toLowerCase();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith("[")) {
+    const endBracket = trimmed.indexOf("]");
+    if (endBracket <= 1) return undefined;
+    const after = trimmed.slice(endBracket + 1);
+    if (after && !/^:\d+$/.test(after)) return undefined;
+    return trimmed.slice(1, endBracket);
+  }
+  const colonIdx = trimmed.indexOf(":");
+  if (colonIdx === -1) return trimmed;
+  if (trimmed.indexOf(":", colonIdx + 1) !== -1) return trimmed === "::1" ? "::1" : undefined;
+  const port = trimmed.slice(colonIdx + 1);
+  if (!/^\d+$/.test(port)) return undefined;
+  return trimmed.slice(0, colonIdx);
+}
+
+/** Validates that a Host header, if present, targets a loopback hostname regardless of port. */
+export function isLoopbackHostHeader(host: string | undefined): boolean {
+  if (host === undefined) return true;
+  const hostname = extractHostHeaderHostname(host);
+  return Boolean(hostname && ALLOWED_LOOPBACK_HOSTS.has(hostname));
+}
+
+/** Validates that an Origin header, if present, is an http/https loopback origin. */
+export function isAllowedLoopbackOrigin(origin: string | undefined): boolean {
+  if (origin === undefined || origin.trim() === "") return true;
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  return ALLOWED_LOOPBACK_HOSTS.has(hostname);
+}
+
 /** Isolated loopback HTTP MCP transport serving `/mcp/:sessionID` with Bearer token authentication. */
 export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
   readonly capabilities = new Map<string, TCap>();
@@ -155,6 +196,11 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
   }
 
   private async handleHttpRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const hostHeader = Array.isArray(req.headers.host) ? req.headers.host[0] : req.headers.host;
+    if (!isLoopbackHostHeader(hostHeader)) return this.writeJson(res, 403, { error: "Forbidden host" });
+    const originHeader = Array.isArray(req.headers.origin) ? req.headers.origin[0] : req.headers.origin;
+    if (!isAllowedLoopbackOrigin(originHeader)) return this.writeJson(res, 403, { error: "Forbidden origin" });
+
     const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
     const match = /^\/mcp\/([^/]+)$/.exec(pathname);
     if (!match) return this.writeJson(res, 404, { error: "Not found" });

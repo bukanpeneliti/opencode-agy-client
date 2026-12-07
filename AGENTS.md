@@ -24,13 +24,13 @@
 - `scripts/bump-version.mjs`: Bumps the plain semver version in `package.json`, `src/**` literals, and `README.md` (never CHANGELOG history), ensures a `## Unreleased` heading exists, and supports `--dry-run`.
 - `scripts/release-check.mjs`: Release gate checking package metadata, version sync across `src/**`, the CHANGELOG heading, git cleanliness/tag position, `npm pack` contents, and (with `--online`) registry state. Exits nonzero on any FAIL.
 - `RELEASING.md`: Maintainer release checklist, one-time trusted-publishing setup, manual stage fallback, and rollback rules.
-- `.github/workflows/release.yml`: Tag-triggered trusted-publishing workflow that verifies tag equals package version, runs the release check, publishes to npm via OIDC, and ensures the GitHub Release exists.
+- `.github/workflows/release.yml`: Tag-triggered trusted-publishing workflow that verifies tag equals package version, runs the release check, and stages the package on npm via OIDC for maintainer npmjs.com approval.
 
 ## Release Process
 
 - Follow `RELEASING.md` for any release. Use plain `X.Y.Z` tags only, never `vX.Y.Z`.
 - Bump versions only via `scripts/bump-version.mjs`. `release-check` must PASS before tagging.
-- Trusted publishing (GitHub Actions OIDC) is the default publish path. The stage-only granular token plus npmjs.com website approval flow in `RELEASING.md` is the fallback while trusted publishing is not configured, or as a manual fallback.
+- Trusted publishing (GitHub Actions OIDC) is stage-only: the workflow stages each version via OIDC, a maintainer approves each staged version on npmjs.com with 2FA, and direct publish stays disallowed. The stage-only granular token plus npmjs.com website approval flow in `RELEASING.md` is the manual fallback, differing only in credential source.
 - Stop before any public push, tag push, release creation, or publish action without explicit maintainer approval. Existing approval policy still applies to committing, pushing, tagging, and publishing.
 - Never reuse a published version number. Ship the next patch instead.
 

@@ -2,8 +2,11 @@
 
 ## Unreleased
 
+## 0.2.1 - 2026-12-07
+
 - Added release automation: `RELEASING.md`, `scripts/bump-version.mjs`, and `scripts/release-check.mjs`.
 - Added the GitHub Actions trusted-publishing release workflow (`.github/workflows/release.yml`).
+- Validate stage-only npm trusted publishing. No runtime changes since 0.2.0.
 
 ## 0.2.0
 

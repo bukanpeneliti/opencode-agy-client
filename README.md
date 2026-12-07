@@ -16,13 +16,13 @@ Platform support: Windows is tested. macOS and Linux code paths exist in the sou
 GitHub route:
 
 ```sh
-opencode plugin add github:bukanpeneliti/opencode-agy-client#0.2.0
+opencode plugin add github:bukanpeneliti/opencode-agy-client#0.2.1
 ```
 
 npm route:
 
 ```sh
-opencode plugin add opencode-agy-client@0.2.0
+opencode plugin add opencode-agy-client@0.2.1
 ```
 
 Local directory route: add a relative path entry in `opencode.jsonc`.
@@ -39,7 +39,7 @@ Complete `opencode.jsonc` example with options (example values only; `delegate.m
 {
   "plugins": [
     {
-      "package": "opencode-agy-client@0.2.0",
+      "package": "opencode-agy-client@0.2.1",
       "options": {
         "authMethod": "oauth-personal",
         "codeMode": {
@@ -139,7 +139,7 @@ Each user signs in with an individual Antigravity account through `agy`. Credent
 
 ## Update and uninstall
 
-Update with `opencode plugin update`. Pin an exact version in the package spec (for example `opencode-agy-client@0.2.0`) to hold that version. Disable the plugin by prefixing its `plugins` entry with `-`.
+Update with `opencode plugin update`. Pin an exact version in the package spec (for example `opencode-agy-client@0.2.1`) to hold that version. Disable the plugin by prefixing its `plugins` entry with `-`.
 
 ## License
 

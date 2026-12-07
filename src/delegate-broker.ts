@@ -185,7 +185,7 @@ class DelegationFailure extends Error {
   }
 }
 
-const SERVER_VERSION = "0.2.0";
+const SERVER_VERSION = "0.2.1";
 const MAX_REQUEST_BYTES = 256 * 1024;
 const MAX_PROMPT_BYTES = 128 * 1024;
 const DELEGATE_MAX_OUTPUT_BYTES = 32_768;

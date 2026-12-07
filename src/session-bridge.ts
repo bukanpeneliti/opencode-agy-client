@@ -14,7 +14,7 @@ import {
   type AcpPromptResult,
   type AcpSessionUpdate,
 } from "./acp-client.js";
-import { AgyNotFoundError, scrubSecrets } from "./binary.js";
+import { AgyNotFoundError, resolveAgyBinaryDiagnostic, resolveAuthMethodDetailed, scrubSecrets } from "./binary.js";
 import { buildForwardedMcpServers, type AcpMcpServer, type CodeModeOptions, type McpForwardOptions } from "./code-mode-config.js";
 import { CodeModeHost } from "./code-mode-host.js";
 import type { DelegationBroker } from "./delegate-broker.js";
@@ -89,6 +89,16 @@ export interface AgyBridgeOptions {
   readonly getOpenCodeMcpServers?: () => ReadonlyArray<readonly [string, any]>;
   readonly delegateBroker?: DelegationBroker;
   readonly delegateWarning?: string;
+}
+
+/** Status snapshot of the loopback quota bridge, without credentials. */
+export interface QuotaBridgeStatusInfo {
+  readonly enabled: boolean;
+  readonly active: boolean;
+  readonly port?: number;
+  readonly url?: string;
+  readonly requestedPort?: number;
+  readonly fallback?: boolean;
 }
 
 interface ActiveNativeToolState {
@@ -994,6 +1004,8 @@ export class AgySessionBridge {
   >();
   private codeModeWarning?: string;
   private delegateWarning?: string;
+  private quotaBridgeInfo: QuotaBridgeStatusInfo = { enabled: true, active: false };
+  private startupWarnings: Array<{ readonly category: string; readonly message: string }> = [];
   private forwardedMcpNames: string[] = [];
   private lastKnownCommandCount?: number;
   private lastKnownAgyVersion?: string;
@@ -1170,6 +1182,16 @@ export class AgySessionBridge {
     return this.lastKnownAgyVersion;
   }
 
+  setQuotaBridgeInfo(info: QuotaBridgeStatusInfo): void {
+    this.quotaBridgeInfo = { ...info };
+  }
+
+  addStartupWarning(category: string, message: string): void {
+    const cleanMessage = scrubSecrets(message ?? "").replace(/\s*\r?\n\s*/g, " ").replace(/\s+/g, " ").trim().slice(0, 200);
+    const cleanCategory = scrubSecrets(category ?? "").replace(/\s*\r?\n\s*/g, " ").replace(/\s+/g, " ").trim().slice(0, 50) || "startup";
+    if (cleanMessage) this.startupWarnings.push({ category: cleanCategory, message: cleanMessage });
+  }
+
   hasSession(sessionID: string): boolean {
     return this.sessions.has(sessionID);
   }
@@ -1297,13 +1319,47 @@ export class AgySessionBridge {
         : this.bridgeOptions.getOpenCodeMcpServers
           ? buildForwardedMcpServers(this.bridgeOptions.getOpenCodeMcpServers(), this.bridgeOptions.mcpForward).names
           : [];
+    let agyLine: string;
+    try {
+      const diagnostic = resolveAgyBinaryDiagnostic();
+      agyLine = diagnostic.error ? `agy: ${scrubSecrets(diagnostic.error)}` : `agy: ${diagnostic.path ?? "not found"}.`;
+    } catch (err) {
+      agyLine = `agy: ${scrubSecrets(err instanceof Error ? err.message : String(err))}`;
+    }
+    let authDetail: ReturnType<typeof resolveAuthMethodDetailed>;
+    try {
+      authDetail = resolveAuthMethodDetailed(this.bridgeOptions.authMethod);
+    } catch {
+      authDetail = { source: "cached-login" };
+    }
+    const workerNode = this.codeModeHost?.nodeBinary;
+    const workerPath = this.codeModeHost?.workerPath;
+    const codeModeWorkerLine =
+      workerNode && workerPath ? `code mode worker: ${workerNode}; worker: ${workerPath}.` : "code mode worker: not built yet.";
+    const quotaInfo = this.quotaBridgeInfo;
+    const quotaBridgeLine = !quotaInfo.enabled
+      ? "quota bridge: disabled."
+      : quotaInfo.active && quotaInfo.url
+        ? `quota bridge: active ${quotaInfo.url}${
+            quotaInfo.fallback ||
+            (quotaInfo.requestedPort !== undefined && quotaInfo.port !== undefined && quotaInfo.requestedPort !== quotaInfo.port)
+              ? " (fallback port)"
+              : ""
+          }.`
+        : "quota bridge: inactive.";
     const lines = [
       `opencode-agy-client status: ${this.sessions.size} tracked session(s), ${this.activeProcs.size} live ACP process(es), ${this.catalog.length} model(s).`,
       `Code Mode: ${codeModeStatus}.`,
-      `Delegation: ${this.delegateWarning ? `unavailable (${this.delegateWarning})` : this.bridgeOptions.delegateBroker ? this.bridgeOptions.delegateBroker.getStatusSummary() : "disabled"}.`,
+      `Delegation: ${this.delegateWarning ? `unavailable (${this.delegateWarning})` : this.bridgeOptions.delegateBroker ? (this.bridgeOptions.delegateBroker.hasConfiguredModel ? this.bridgeOptions.delegateBroker.getStatusSummary() : "disabled (no delegate.model configured)") : "disabled"}.`,
       `Forwarded MCP: ${forwardedNames.length > 0 ? forwardedNames.join(", ") : "disabled"}.`,
       ...(this.lastKnownAgyVersion ? [`agy CLI: v${this.lastKnownAgyVersion}.`] : []),
       ...(typeof this.lastKnownCommandCount === "number" ? [`ACP native commands: ${this.lastKnownCommandCount} discovered.`] : []),
+      agyLine,
+      `auth: ${authDetail.method ?? "cached agy login"} (source: ${authDetail.source}).`,
+      ...(authDetail.warning ? [`auth warning: ${scrubSecrets(authDetail.warning)}`] : []),
+      codeModeWorkerLine,
+      quotaBridgeLine,
+      ...this.startupWarnings.map((w) => `warning: ${w.category}: ${w.message}`),
     ];
     const target = sessionID ? this.sessions.get(sessionID) : this.sessions.size === 1 ? [...this.sessions.values()][0] : undefined;
     if (target) {

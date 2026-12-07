@@ -41,35 +41,129 @@ export function findExecutableInPath(
   return undefined;
 }
 
+function stripSurroundingQuotes(value: string): string {
+  if (value.length >= 2) {
+    const first = value[0];
+    const last = value[value.length - 1];
+    if ((first === '"' || first === "'") && first === last) return value.slice(1, -1);
+  }
+  return value;
+}
+
+/** Result of diagnostic `agy` binary resolution: either a path or an actionable error. */
+export interface AgyBinaryDiagnostic {
+  readonly path: string | null;
+  readonly error: string | null;
+}
+
+function windowsPathExtensions(env: NodeJS.ProcessEnv): string[] {
+  const raw = Object.entries(env).find(([k]) => k.toLowerCase() === "pathext")?.[1];
+  const source = typeof raw === "string" && raw.trim() ? raw : ".EXE;.CMD;.BAT;.COM";
+  const exts = source
+    .split(";")
+    .map((part) => part.trim().toLowerCase())
+    .filter(Boolean)
+    .map((part) => (part.startsWith(".") ? part : `.${part}`));
+  if (!exts.includes(".ps1")) exts.push(".ps1");
+  return [...new Set(exts)];
+}
+
+function searchWindowsPathForAgy(env: NodeJS.ProcessEnv): {
+  readonly exe?: string;
+  readonly other?: string;
+  readonly extensionless?: string;
+  readonly shim?: string;
+} {
+  const exts = windowsPathExtensions(env);
+  let exe: string | undefined;
+  let other: string | undefined;
+  let extensionless: string | undefined;
+  let shim: string | undefined;
+  for (const dirEntry of (env.PATH ?? env.Path ?? "").split(path.delimiter)) {
+    const dir = dirEntry.trim().replace(/^"(.*)"$/, "$1");
+    if (!dir) continue;
+    for (const ext of exts) {
+      const candidate = path.join(dir, `agy${ext}`);
+      if (!isExecutableFile(candidate, true)) continue;
+      if (ext === ".exe") exe ??= candidate;
+      else if (ext === ".cmd" || ext === ".bat" || ext === ".ps1") shim ??= candidate;
+      else other ??= candidate;
+    }
+    const bare = path.join(dir, "agy");
+    if (!extensionless && isExecutableFile(bare, true)) extensionless = bare;
+  }
+  return { exe, other, extensionless, shim };
+}
+
+/** Resolves the `agy` binary without throwing for AGY_BIN or Windows shim problems, for status display. */
+export function resolveAgyBinaryDiagnostic(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): AgyBinaryDiagnostic {
+  try {
+    const isWin = platform === "win32";
+    const rawOverride = typeof env.AGY_BIN === "string" ? env.AGY_BIN.trim() : "";
+    if (rawOverride) {
+      const override = stripSurroundingQuotes(rawOverride);
+      if (override && isExecutableFile(override, isWin)) return { path: override, error: null };
+      return {
+        path: null,
+        error: `AGY_BIN does not point to an executable file: ${override}. Set AGY_BIN to the agy executable path or unset it.`,
+      };
+    }
+
+    let shimPath: string | undefined;
+    if (isWin) {
+      const found = searchWindowsPathForAgy(env);
+      if (found.exe) return { path: found.exe, error: null };
+      if (found.other) return { path: found.other, error: null };
+      if (found.extensionless) return { path: found.extensionless, error: null };
+      shimPath = found.shim;
+    } else {
+      const inPath = findExecutableInPath(["agy"], env, isWin);
+      if (inPath) return { path: inPath, error: null };
+    }
+
+    const home = env.HOME || env.USERPROFILE || os.homedir();
+    const fallbackPaths = isWin
+      ? [
+          ...(env.LOCALAPPDATA
+            ? [
+                path.join(env.LOCALAPPDATA, "agy", "bin", "agy.exe"),
+                path.join(env.LOCALAPPDATA, "Programs", "Antigravity", "bin", "agy.exe"),
+              ]
+            : []),
+          ...(home ? [path.join(home, ".local", "bin", "agy.exe")] : []),
+        ]
+      : [
+          ...(home ? [path.join(home, ".local", "bin", "agy"), path.join(home, "bin", "agy")] : []),
+          "/opt/homebrew/bin/agy",
+          "/usr/local/bin/agy",
+          "/usr/bin/agy",
+        ];
+    const fallback = fallbackPaths.find((candidate) => isExecutableFile(candidate, isWin));
+    if (fallback) return { path: fallback, error: null };
+
+    if (shimPath) {
+      return {
+        path: null,
+        error: `Found agy shim at ${shimPath}, but a native agy executable is required. Install the native executable (agy.exe) on PATH or set AGY_BIN to it.`,
+      };
+    }
+    return { path: "agy", error: null };
+  } catch (err) {
+    return { path: null, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 /** Resolves the Antigravity CLI binary path from AGY_BIN, PATH, or standard install locations. */
 export function resolveAgyBinary(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): string {
-  const override = env.AGY_BIN?.trim();
-  if (override) return override;
-  const isWin = platform === "win32";
-  const inPath = findExecutableInPath(isWin ? ["agy.exe", "agy"] : ["agy"], env, isWin);
-  if (inPath) return inPath;
-
-  const home = env.HOME || env.USERPROFILE || os.homedir();
-  const fallbackPaths = isWin
-    ? [
-        ...(env.LOCALAPPDATA
-          ? [
-              path.join(env.LOCALAPPDATA, "agy", "bin", "agy.exe"),
-              path.join(env.LOCALAPPDATA, "Programs", "Antigravity", "bin", "agy.exe"),
-            ]
-          : []),
-        ...(home ? [path.join(home, ".local", "bin", "agy.exe")] : []),
-      ]
-    : [
-        ...(home ? [path.join(home, ".local", "bin", "agy"), path.join(home, "bin", "agy")] : []),
-        "/opt/homebrew/bin/agy",
-        "/usr/local/bin/agy",
-        "/usr/bin/agy",
-      ];
-  return fallbackPaths.find((candidate) => isExecutableFile(candidate, isWin)) ?? "agy";
+  const diagnostic = resolveAgyBinaryDiagnostic(env, platform);
+  if (diagnostic.error) throw new Error(diagnostic.error);
+  return diagnostic.path ?? "agy";
 }
 
 /** Redacts common credential shapes and known secret values before surfacing child output. */
@@ -79,23 +173,66 @@ export function scrubSecrets(text: string, secrets?: Iterable<string>): string {
 
 const KNOWN_AUTH_METHODS = new Set(["oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"]);
 
+/** Detailed result of ACP auth method resolution, including source and unknown-value warnings. */
+export interface ResolvedAuthMethodDetailed {
+  readonly method?: string;
+  readonly source: "option" | "environment" | "cached-login";
+  readonly warning?: string;
+}
+
+const KNOWN_PLATFORMS = new Set(["win32", "darwin", "linux", "aix", "android", "cygwin", "freebsd", "openbsd", "sunos"]);
+
+/** Resolves the ACP auth method with its source, warning when a configured value is unknown. */
+export function resolveAuthMethodDetailed(
+  explicitOrEnv?: string | NodeJS.ProcessEnv,
+  envOrPlatform?: NodeJS.ProcessEnv | NodeJS.Platform,
+  platformArg?: NodeJS.Platform,
+): ResolvedAuthMethodDetailed {
+  let explicit: string | undefined;
+  let env: NodeJS.ProcessEnv = process.env;
+  let platform: NodeJS.Platform = process.platform;
+  if (typeof explicitOrEnv === "string" || explicitOrEnv === undefined) {
+    explicit = explicitOrEnv;
+    if (envOrPlatform && typeof envOrPlatform === "object") env = envOrPlatform;
+    else if (typeof envOrPlatform === "string") platform = envOrPlatform;
+  } else {
+    env = explicitOrEnv;
+    if (typeof envOrPlatform === "string") {
+      if (KNOWN_PLATFORMS.has(envOrPlatform)) platform = envOrPlatform;
+      else explicit = envOrPlatform;
+    }
+  }
+  if (platformArg) platform = platformArg;
+
+  let warning: string | undefined;
+  const configured = typeof explicit === "string" ? explicit.trim() : "";
+  if (configured) {
+    if (KNOWN_AUTH_METHODS.has(configured)) return { method: configured, source: "option" };
+    warning = `Unknown authMethod "${configured}" ignored; using cached agy login.`;
+  }
+  const rawEnv =
+    platform === "win32"
+      ? Object.entries(env).find(([k]) => k.toLowerCase() === "antigravity_acp_auth_method")?.[1]
+      : env.ANTIGRAVITY_ACP_AUTH_METHOD;
+  const trimmed = typeof rawEnv === "string" ? rawEnv.trim() : "";
+  if (trimmed) {
+    if (KNOWN_AUTH_METHODS.has(trimmed)) {
+      return { method: trimmed, source: "environment", ...(warning ? { warning } : {}) };
+    }
+    warning ??= `Unknown authMethod "${trimmed}" ignored; using cached agy login.`;
+  }
+  return { source: "cached-login", ...(warning ? { warning } : {}) };
+}
+
 /** Returns an explicitly configured ACP auth method (option or env), or undefined to reuse cached login. */
 export function resolveExplicitAcpAuthMethod(
   env: NodeJS.ProcessEnv = process.env,
   configuredMethod?: string,
   platform: NodeJS.Platform = process.platform,
 ): string | undefined {
-  const configured = configuredMethod?.trim();
-  if (configured && KNOWN_AUTH_METHODS.has(configured)) return configured;
-  const rawEnv =
-    platform === "win32"
-      ? Object.entries(env).find(([k]) => k.toLowerCase() === "antigravity_acp_auth_method")?.[1]
-      : env.ANTIGRAVITY_ACP_AUTH_METHOD;
-  const trimmed = typeof rawEnv === "string" ? rawEnv.trim() : "";
-  return trimmed && KNOWN_AUTH_METHODS.has(trimmed) ? trimmed : undefined;
+  return resolveAuthMethodDetailed(configuredMethod, env, platform).method;
 }
 
-const OAUTH_COLLIDING_ENV_KEYS = ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"];
 const CHILD_SCRUBBED_ENV_KEYS = ["OPENCODE_AGY_QUOTA_BRIDGE_TOKEN"];
 
 /** Builds child env for spawning `agy`, scrubbing colliding API-key vars unless `gemini-api-key` auth is selected. */
@@ -106,9 +243,13 @@ export function buildAgySpawnEnv(
 ): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...source };
   const doomed = new Set(CHILD_SCRUBBED_ENV_KEYS.map((k) => (platform === "win32" ? k.toLowerCase() : k)));
-  if (resolveExplicitAcpAuthMethod(source, configuredMethod, platform) !== "gemini-api-key") {
-    for (const k of OAUTH_COLLIDING_ENV_KEYS) {
+  const method = resolveExplicitAcpAuthMethod(source, configuredMethod, platform);
+  if (method !== "gemini-api-key") {
+    for (const k of ["GEMINI_API_KEY", "GOOGLE_API_KEY"]) {
       doomed.add(platform === "win32" ? k.toLowerCase() : k);
+    }
+    if (method !== "agent-platform") {
+      doomed.add(platform === "win32" ? "google_application_credentials" : "GOOGLE_APPLICATION_CREDENTIALS");
     }
   }
   for (const key of Object.keys(env)) {

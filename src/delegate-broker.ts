@@ -18,11 +18,6 @@ export const DELEGATE_SERVER_NAME = "opencode-delegate";
 export const DELEGATE_TOOL_NAME = "run";
 export const DELEGATE_CANCEL_TOOL_NAME = "cancel";
 export const DELEGATE_PERMISSION_ACTION = "opencode_agy_client.delegate";
-export const DELEGATE_DEFAULT_MODEL: DelegateModel = Object.freeze({
-  providerID: "opencode-go",
-  id: "deepseek-v4.1-flash",
-  variant: "max",
-});
 
 export interface DelegateModel {
   readonly providerID: string;
@@ -32,7 +27,7 @@ export interface DelegateModel {
 
 export interface DelegateOptions {
   readonly enabled: boolean;
-  readonly model: DelegateModel;
+  readonly model?: DelegateModel;
   readonly defaultAgent: string;
 }
 
@@ -409,12 +404,12 @@ function buildDelegateInstructions(
   const hasGeneral = sorted.some((a) => a.id === "general");
   return (
     "Delegate scoped tasks to OpenCode subagents. When the user addresses an OpenCode subagent with @<agent-name> " +
-    "(for example, @explore or @deepseek-flash), invoke run with agent set to that name (without @) and a self-contained prompt. " +
+    "(for example, @explore), invoke run with agent set to that name (without @) and a self-contained prompt. " +
     (options?.isCustomSubagentPolicy
       ? 'In this agent, this tool (opencode-delegate run) is the OpenCode "subagent" tool; use it for all OpenCode subagent delegations. '
       : "") +
     (hasGeneral
-      ? 'When the user requests a specific OpenCode model that is not a named subagent (for example, opencode/tinsel-alpha-free#max), call run with agent set to "general" (or "explore" for read-only work) and model set to "provider/model" or "provider/model#variant" (never "opencode-agy-client/*"). '
+      ? 'When the user requests a specific OpenCode model that is not a named subagent (for example, the configured delegate.model), call run with agent set to "general" (or "explore" for read-only work) and model set to "provider/model" or "provider/model#variant" (never "opencode-agy-client/*"). '
       : "") +
     "Multiple independent calls can run concurrently. When launching parallel subagents, specify a concise structured output format in each prompt so returned summaries stay compact. Subagents always start asynchronously in the background immediately and notify this session via <background-result kind=\"subagent\"> when idle; " +
     "pass sessionID to continue a previous subagent session. " +
@@ -451,7 +446,7 @@ function buildDelegateTools(subagents: readonly SubagentTarget[]) {
             type: "string",
             minLength: 3,
             maxLength: 160,
-            description: 'Optional non-opencode-agy-client model override in "provider/model" or "provider/model#variant" format (for example, "opencode/tinsel-alpha-free#max"). Use with agent "general" or "explore" when the requested model has no named subagent.',
+            description: 'Optional non-opencode-agy-client model override in "provider/model" or "provider/model#variant" format (for example, the configured delegate.model). Use with agent "general" or "explore" when the requested model has no named subagent.',
           },
           sessionID: { ...sessionIdProp, description: "Child session ID to continue an earlier subagent conversation." },
         },
@@ -474,7 +469,7 @@ function buildDelegateTools(subagents: readonly SubagentTarget[]) {
 /** Validates and normalizes `delegate` plugin options. */
 export function normalizeDelegateOptions(raw: unknown): NormalizedDelegateOptions {
   const input = isRecord(raw) ? raw : {};
-  let model: DelegateModel = { ...DELEGATE_DEFAULT_MODEL };
+  let model: DelegateModel | undefined;
   if (input.model !== undefined) {
     if (!isRecord(input.model)) throw new TypeError("delegate.model must be an object");
     const providerID = typeof input.model.providerID === "string" ? input.model.providerID.trim() : "";
@@ -498,7 +493,7 @@ export function normalizeDelegateOptions(raw: unknown): NormalizedDelegateOption
     : "explore";
   return Object.freeze({
     enabled: input.enabled !== false,
-    model: Object.freeze(model),
+    ...(model ? { model: Object.freeze(model) } : {}),
     defaultAgent,
   });
 }
@@ -541,7 +536,11 @@ export class DelegationBroker {
   }
 
   get isEnabled(): boolean {
-    return this.options.enabled && !this.disposed;
+    return this.options.enabled && this.options.model !== undefined && !this.disposed;
+  }
+
+  get hasConfiguredModel(): boolean {
+    return this.options.model !== undefined;
   }
 
   async start(): Promise<void> {
@@ -549,7 +548,7 @@ export class DelegationBroker {
     if (this.started) return;
     if (this.startPromise) return this.startPromise;
     this.startPromise = (async () => {
-      if (!this.options.enabled) {
+      if (!this.isEnabled) {
         this.started = true;
         return;
       }
@@ -576,6 +575,7 @@ export class DelegationBroker {
   async issueCapability(parentSessionID: string, cwd: string, parentAgent?: string): Promise<DelegateCapability> {
     if (this.disposed) throw new DelegationFailure("DISPOSED", "Delegation broker was disposed");
     if (!this.options.enabled) throw new DelegationFailure("DISABLED", "Delegation is disabled");
+    if (!this.options.model) throw new DelegationFailure("DISABLED", "Delegation is disabled (no delegate.model configured)");
     if (!parentSessionID) throw new DelegationFailure("INVALID_PARENT", "A parent session ID is required");
     if (typeof cwd !== "string" || !cwd.trim()) throw new DelegationFailure("INVALID_WORKSPACE", "A workspace directory is required");
     const normalizedCwd = canonicalPath(cwd);
@@ -619,7 +619,7 @@ export class DelegationBroker {
   }
 
   async buildMcpServer(parentSessionID: string, cwd: string, parentAgent?: string): Promise<AcpHttpMcpServer | undefined> {
-    if (!this.options.enabled) return undefined;
+    if (!this.isEnabled) return undefined;
     await this.start();
     const capability = await this.issueCapability(parentSessionID, cwd, parentAgent);
     return {
@@ -742,7 +742,7 @@ export class DelegationBroker {
           if (entry.hidden === true) continue;
           if (entry.mode !== "subagent" && id !== "explore" && id !== "general") continue;
 
-          let model: DelegateModel = this.options.model;
+          let model: DelegateModel | undefined;
           if (isRecord(entry.model)) {
             const providerID = typeof entry.model.providerID === "string" ? entry.model.providerID.trim() : "";
             const modelID = typeof entry.model.id === "string" ? entry.model.id.trim() : "";
@@ -753,6 +753,8 @@ export class DelegationBroker {
               model = variant ? { providerID, id: modelID, variant } : { providerID, id: modelID };
             }
           }
+          model ??= this.options.model;
+          if (!model) continue;
           const deniesEdit = evaluateExplicitPermission(permissions, "edit", "*") === "deny";
           const description = sanitizeText(String(entry?.description ?? "").replace(/\s+/g, " "), [], 160);
           subagents.set(id, { id, model, readOnly: id === "explore" || deniesEdit, description });
@@ -763,8 +765,11 @@ export class DelegationBroker {
       } catch {}
     }
 
-    subagents.set("explore", { id: "explore", model: this.options.model, readOnly: true, description: "Fast read-only codebase exploration subagent." });
-    subagents.set("general", { id: "general", model: this.options.model, readOnly: false, description: "General-purpose coding and editing subagent." });
+    const fallbackModel = this.options.model;
+    if (fallbackModel) {
+      subagents.set("explore", { id: "explore", model: fallbackModel, readOnly: true, description: "Fast read-only codebase exploration subagent." });
+      subagents.set("general", { id: "general", model: fallbackModel, readOnly: false, description: "General-purpose coding and editing subagent." });
+    }
     const fallbackCatalog: AgentCatalog = { subagents, primaryAgents };
     this.agentCatalogCache.set(key, { expiresAt: Date.now() + CATALOG_CACHE_TTL_MS, data: fallbackCatalog });
     return fallbackCatalog;
@@ -851,11 +856,19 @@ export class DelegationBroker {
   }
 
   getStatusSummary(): string {
+    const configuredModel = this.options.model;
+    if (this.options.enabled && !this.disposed && !configuredModel) {
+      return [
+        "delegation: disabled (no delegate.model configured)",
+        `max output: ${DELEGATE_MAX_OUTPUT_BYTES} bytes`,
+        `model: none (no delegate.model configured); default agent: ${this.options.defaultAgent}`,
+      ].join("\n");
+    }
     const state = this.disposed ? "disposed" : !this.options.enabled ? "disabled" : this.started ? "running" : "stopped";
     return [
       `opencode-agy-client delegation: ${state} (${DELEGATE_SERVER_NAME}, HTTP MCP), active delegations: ${this.delegations.size}`,
       `max output: ${DELEGATE_MAX_OUTPUT_BYTES} bytes`,
-      `model: ${formatModel(this.options.model)}; default agent: ${this.options.defaultAgent}`,
+      `model: ${configuredModel ? formatModel(configuredModel) : "none (no delegate.model configured)"}; default agent: ${this.options.defaultAgent}`,
     ].join("\n");
   }
 
@@ -1054,7 +1067,7 @@ export class DelegationBroker {
       if (toolName !== DELEGATE_TOOL_NAME && toolName !== DELEGATE_CANCEL_TOOL_NAME) {
         throw new RpcError(-32602, `Unknown tool: ${String(toolName)}`);
       }
-      if (!this.options.enabled) return this.formatMcpErrorResult("DISABLED", "Delegation is disabled", capability.token);
+      if (!this.options.enabled || !this.options.model) return this.formatMcpErrorResult("DISABLED", this.options.model ? "Delegation is disabled" : "Delegation is disabled (no delegate.model configured)", capability.token);
 
       try {
         const validated = this.validateInput(isRecord(params.arguments) ? { ...params.arguments, action: toolName } : { action: toolName });

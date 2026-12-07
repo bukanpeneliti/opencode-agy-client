@@ -3,7 +3,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 
 import { fetchAgyQuotaStructured, scrubSecrets, type AgyQuotaBucket } from "./binary.js";
 
-export const DEFAULT_QUOTA_BRIDGE_PORT = 47921;
+export const DEFAULT_QUOTA_BRIDGE_PORT = 0;
 export const QUOTA_BRIDGE_PORT_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_PORT";
 export const QUOTA_BRIDGE_TOKEN_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN";
 
@@ -34,6 +34,7 @@ export interface AgyQuotaBridgeOptions {
 export interface AgyQuotaBridgeHandle {
   readonly url: string;
   readonly port: number;
+  readonly requestedPort: number;
   readonly token: string;
   readonly active: boolean;
   readonly close: () => Promise<void>;
@@ -85,14 +86,33 @@ export function toQuotaV1Payload(buckets: readonly AgyQuotaBucket[]): QuotaV1Res
   return { version: "quota-v1", entries };
 }
 
+/** Resolves the quota bridge port: explicit option, then env, then ephemeral default 0. */
 function resolvePort(optionsPort: number | undefined): number {
-  if (optionsPort !== undefined) return optionsPort;
+  if (optionsPort !== undefined && Number.isInteger(optionsPort) && optionsPort >= 0 && optionsPort <= 65535) {
+    return optionsPort;
+  }
   const raw = process.env[QUOTA_BRIDGE_PORT_ENV];
   if (raw !== undefined) {
     const parsed = Number(raw);
     if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) return parsed;
   }
-  return DEFAULT_QUOTA_BRIDGE_PORT;
+  return DEFAULT_QUOTA_BRIDGE_PORT; // 0 = ephemeral fallback
+}
+
+function listenOnce(server: Server, port: number): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const onError = (err: Error) => {
+      server.off("listening", onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      server.off("error", onError);
+      resolve();
+    };
+    server.once("error", onError);
+    server.once("listening", onListening);
+    server.listen(port, "127.0.0.1");
+  });
 }
 
 function resolveToken(optionsToken: string | undefined): string {
@@ -120,7 +140,7 @@ function writeJson(res: ServerResponse, status: number, payload: unknown): void 
 
 /** Starts a loopback HTTP bridge serving agy quota data as `quota-v1` JSON at `/quota`. */
 export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promise<AgyQuotaBridgeHandle> {
-  const port = resolvePort(options.port);
+  const requestedPort = resolvePort(options.port);
   const token = resolveToken(options.token);
   const tokenHash = sha256(token);
 
@@ -162,36 +182,19 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
   const server: Server = createServer((req, res) => void handleRequest(req, res));
 
   try {
-    await new Promise<void>((resolve, reject) => {
-      const onError = (err: Error) => {
-        server.off("listening", onListening);
-        reject(err);
-      };
-      const onListening = () => {
-        server.off("error", onError);
-        resolve();
-      };
-      server.once("error", onError);
-      server.once("listening", onListening);
-      server.listen(port, "127.0.0.1");
-    });
+    await listenOnce(server, requestedPort);
   } catch (err) {
-    if ((err as { readonly code?: unknown })?.code === "EADDRINUSE") {
-      return {
-        url: `http://127.0.0.1:${port}/quota`,
-        port,
-        token,
-        active: false,
-        close: async () => {},
-      };
+    if ((err as { readonly code?: unknown })?.code === "EADDRINUSE" && requestedPort !== 0) {
+      await listenOnce(server, 0);
+    } else {
+      throw err;
     }
-    throw err;
   }
 
   server.unref();
 
   const address = server.address();
-  const boundPort = address && typeof address === "object" ? address.port : port;
+  const boundPort = address && typeof address === "object" ? address.port : requestedPort;
 
   let closed = false;
   const close = async (): Promise<void> => {
@@ -212,6 +215,7 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
   return {
     url: `http://127.0.0.1:${boundPort}/quota`,
     port: boundPort,
+    requestedPort,
     token,
     active: true,
     close,

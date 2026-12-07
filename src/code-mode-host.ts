@@ -306,6 +306,7 @@ export class CodeModeHost {
   private readonly proxiedClients = new Map<string, StdioMcpProxyClient>();
   private readonly proxiedConnectLocks = new Map<string, Promise<StdioMcpProxyClient>>();
   private reaperTimer?: ReturnType<typeof setInterval>;
+  private lastResolvedNodeBinary?: string;
 
   constructor(
     private readonly defaultCwd: string,
@@ -336,6 +337,14 @@ export class CodeModeHost {
     return this.limits.enabled;
   }
 
+  get workerPath(): string {
+    return WORKER_PATH;
+  }
+
+  get nodeBinary(): string | undefined {
+    return this.lastResolvedNodeBinary;
+  }
+
   getProxiedMcpNames(): string[] {
     if (!this.limits.enabled) return [];
     return this.resolveMcpTargets().map((t) => t.name);
@@ -358,7 +367,7 @@ export class CodeModeHost {
     if (!fs.existsSync(WORKER_PATH)) {
       throw new Error(`opencode-agy-client Code Mode worker is missing: ${WORKER_PATH}`);
     }
-    resolveNodeBinary();
+    this.lastResolvedNodeBinary = resolveNodeBinary();
     await this.server.ensureStarted();
     const existing = this.server.capabilities.get(sessionID);
     const token = existing?.token ?? crypto.randomBytes(24).toString("hex");

@@ -91,16 +91,61 @@ export default {
       delegateBroker,
       delegateWarning,
     });
-    await bridge.hydrateCatalog().catch(() => {});
+    await bridge.hydrateCatalog().catch((err) => {
+      bridge.addStartupWarning("model catalog", scrubSecrets(err instanceof Error ? err.message : String(err)));
+    });
 
-    let quotaBridge: AgyQuotaBridgeHandle | undefined;
-    try {
-      quotaBridge = await startAgyQuotaBridge({
-        getAgyVersion: () => bridge.getAgyVersion(),
-        authMethod: typeof rawOpts.authMethod === "string" ? rawOpts.authMethod : undefined,
-        cwd: ctx.location.directory,
-      });
-    } catch {}
+    const quotaBridgeRaw =
+      rawOpts.quotaBridge && typeof rawOpts.quotaBridge === "object" ? (rawOpts.quotaBridge as Record<string, unknown>) : undefined;
+    const quotaBridgeEnabled = quotaBridgeRaw?.enabled !== false;
+    let quotaBridgePort: number | undefined;
+    if (quotaBridgeRaw && quotaBridgeRaw.port !== undefined) {
+      const p = quotaBridgeRaw.port;
+      if (typeof p === "number" && Number.isInteger(p) && p >= 0 && p <= 65535) {
+        quotaBridgePort = p;
+      } else {
+        const shown = typeof p === "string" || typeof p === "number" ? ` "${scrubSecrets(String(p))}"` : "";
+        bridge.addStartupWarning(
+          "quota bridge",
+          `Invalid quotaBridge.port${shown}; ignoring it and using the default port resolution.`,
+        );
+      }
+    }
+    let quotaBridgeToken: string | undefined;
+    if (quotaBridgeRaw && quotaBridgeRaw.token !== undefined) {
+      const t = quotaBridgeRaw.token;
+      if (typeof t === "string" && t.length > 0) {
+        quotaBridgeToken = t;
+      } else {
+        bridge.addStartupWarning("quota bridge", "Invalid quotaBridge.token; ignoring it and using the default token resolution.");
+      }
+    }
+
+    let quotaBridgeHandle: AgyQuotaBridgeHandle | undefined;
+    if (quotaBridgeEnabled) {
+      try {
+        quotaBridgeHandle = await startAgyQuotaBridge({
+          getAgyVersion: () => bridge.getAgyVersion(),
+          authMethod: typeof rawOpts.authMethod === "string" ? rawOpts.authMethod : undefined,
+          cwd: ctx.location.directory,
+          port: quotaBridgePort,
+          token: quotaBridgeToken,
+        });
+        bridge.setQuotaBridgeInfo({
+          enabled: true,
+          active: quotaBridgeHandle.active,
+          port: quotaBridgeHandle.port,
+          url: quotaBridgeHandle.url,
+          requestedPort: quotaBridgeHandle.requestedPort,
+          ...(quotaBridgeHandle.requestedPort !== quotaBridgeHandle.port ? { fallback: true } : {}),
+        });
+      } catch (err) {
+        bridge.addStartupWarning("quota bridge", scrubSecrets(err instanceof Error ? err.message : String(err)));
+        bridge.setQuotaBridgeInfo({ enabled: true, active: false });
+      }
+    } else {
+      bridge.setQuotaBridgeInfo({ enabled: false, active: false });
+    }
 
     await ctx.provider.transform((editor: any) => {
       if (editor.get(ACP_PROVIDER_ID)) editor.remove(ACP_PROVIDER_ID);
@@ -346,7 +391,7 @@ export default {
       clearTimeout(resumeTimer);
       lifecycleAbort.abort();
       await bridge.disposeAll();
-      await quotaBridge?.close().catch(() => {});
+      await quotaBridgeHandle?.close().catch(() => {});
       await delegateBroker?.dispose().catch(() => {});
     };
   },

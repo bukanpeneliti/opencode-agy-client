@@ -4,8 +4,8 @@ import { findExecutableInPath, isExecutableFile } from "./binary.js";
 
 export const CODE_MODE_SERVER_NAME = "code";
 export const CODE_MODE_TOOL_NAME = "execute";
-export const DEFAULT_CODE_MODE_MCP_ALLOW = ["onesearch", "osm-mcp-server", "firecrawl"] as const;
-export const DEFAULT_MCP_FORWARD_ALLOW = ["browse"] as const;
+export const DEFAULT_CODE_MODE_MCP_ALLOW = [] as const;
+export const DEFAULT_MCP_FORWARD_ALLOW = [] as const;
 
 export interface AcpStdioMcpServer {
   readonly type?: "stdio";
@@ -200,7 +200,7 @@ export function buildForwardedMcpServers(
     const allowList = filterNonEmptyStrings(options.allow);
     if (allowList.length === 0) return { servers: [], names: [] };
     allowSet = new Set(allowList);
-  } else if (options?.enabled !== true) {
+  } else {
     allowSet = new Set(DEFAULT_MCP_FORWARD_ALLOW);
   }
 

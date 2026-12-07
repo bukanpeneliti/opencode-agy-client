@@ -4,7 +4,7 @@ Principle: the version lives in `package.json`. `scripts/bump-version.mjs` propa
 
 ## One-time setup: npm trusted publishing
 
-Status: trusted publishing is pending user approval on npmjs.com until this setup is done. Until then, use the manual fallback below.
+Status: trusted publishing is configured and validated by the 0.2.1 staged publish approved on 2026-12-07.
 
 On npmjs.com, open the `opencode-agy-client` package settings and add a Trusted Publisher (GitHub Actions) with these fields:
 
@@ -17,7 +17,7 @@ On npmjs.com, open the `opencode-agy-client` package settings and add a Trusted 
 
 Requirements (per npm docs): npm CLI 11.5.1 or later, Node 22.14.0 or later, GitHub-hosted runners, and `id-token: write` in the workflow. Provenance attestations are generated automatically for trusted-publishing publishes from GitHub Actions; no token secret is stored in the repository.
 
-Also confirm the maintainer npm account has 2FA with auth-and-writes enabled. Pending validation expiry rule: the first stage+approval must complete before the deadline npm displays (for the current config: Dec 9, 2026, 12:20 PM UTC); if expired, redo this same setup.
+Also confirm the maintainer npm account has 2FA with auth-and-writes enabled. Expiry rule: a newly created trusted-publisher configuration must complete its first publish within 2 days or it expires and must be recreated.
 
 ## Normal release steps
 

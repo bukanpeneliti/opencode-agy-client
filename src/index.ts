@@ -5,6 +5,7 @@ import { fetchAgyQuota, scrubSecrets } from "./binary.js";
 import { startAgyQuotaBridge, type AgyQuotaBridgeHandle } from "./quota-bridge.js";
 import {
   ACP_PROVIDER_ID,
+  PLUGIN_ID,
   sanitizeForAcpModel,
   sanitizeForNonAcpModel,
   summarizeTitleFromMessages,
@@ -48,7 +49,7 @@ function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGenerati
 }
 
 export default {
-  id: ACP_PROVIDER_ID,
+  id: PLUGIN_ID,
   async setup(ctx: any) {
     const bridgeGeneration = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
     const rawOpts = ctx.options && typeof ctx.options === "object" ? ctx.options : {};

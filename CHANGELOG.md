@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.3.0 - 2026-12-08
+
+- Renamed the provider ID from `opencode-agy-client` to `agy-client`. Select an `agy-client/*` model after upgrading, and update any config that references the old provider (for example `delegate.model` or a subagent `model`).
+- Enabled Antigravity models as OpenCode subagents: subagent-mode agent instructions now reach the fresh ACP session, so a non-agy primary can delegate to a model-named subagent such as `hydrogen-low`. See the README for configuration and caveats.
+- Kept the plugin ID `opencode-agy-client` separate from the provider slug: the plugin export uses a dedicated `PLUGIN_ID` constant while provider registration uses `agy-client`.
+
 ## 0.2.1 - 2026-12-07
 
 - Added release automation: `RELEASING.md`, `scripts/bump-version.mjs`, and `scripts/release-check.mjs`.

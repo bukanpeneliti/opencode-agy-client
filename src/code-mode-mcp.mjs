@@ -337,7 +337,7 @@ async function webfetchTool(input, limits) {
       response = await fetch(url, {
         signal: controller.signal,
         redirect: "manual",
-        headers: { Accept: "text/html,application/xhtml+xml,application/json,text/plain,*/*", "User-Agent": "code/0.2.1" },
+        headers: { Accept: "text/html,application/xhtml+xml,application/json,text/plain,*/*", "User-Agent": "code/0.3.0" },
       });
       const location = response.headers.get("location");
       if (![301, 302, 303, 307, 308].includes(response.status) || !location) break;

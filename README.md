@@ -34,13 +34,13 @@ Follow these steps to install and verify the plugin:
 GitHub route:
 
 ```sh
-opencode plugin add github:bukanpeneliti/opencode-agy-client#0.2.1
+opencode plugin add github:bukanpeneliti/opencode-agy-client#0.3.0
 ```
 
 npm route:
 
 ```sh
-opencode plugin add opencode-agy-client@0.2.1
+opencode plugin add opencode-agy-client@0.3.0
 ```
 
 4. Start OpenCode and select an `agy-client/*` model.
@@ -154,7 +154,7 @@ This full example shows maintainer values. Replace every server name, the delega
 {
   "plugins": [
     {
-      "package": "opencode-agy-client@0.2.1",
+      "package": "opencode-agy-client@0.3.0",
       "options": {
         "authMethod": "oauth-personal",
         "codeMode": {
@@ -343,7 +343,7 @@ To update the plugin:
 
 To hold a specific version:
 
-1. Pin an exact version in the package spec (for example, `opencode-agy-client@0.2.1`).
+1. Pin an exact version in the package spec (for example, `opencode-agy-client@0.3.0`).
 
 To disable the plugin:
 

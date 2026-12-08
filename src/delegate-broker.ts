@@ -217,7 +217,7 @@ const BLOCKED_DELEGATION_NAMES = new Set([
   "mcp_opencode-delegate_status",
   "mcp_opencode-delegate_cancel",
 ]);
-const BLOCKED_DELEGATION_NAMESPACES = new Set(["opencode-delegate", "opencode_delegate", "opencode-agy-client", "subagent"]);
+const BLOCKED_DELEGATION_NAMESPACES = new Set(["opencode-delegate", "opencode_delegate", "opencode-agy-client", "agy-client", "subagent"]);
 const AGY_COMMAND_PATTERN =
   /(?:^|[;&|(\n`]|(?:\$\()|\b(?:start-process|cmd(?:\.exe)?\s+\/c|pwsh(?:\.exe)?\s+-[a-z]*c\w*|powershell(?:\.exe)?\s+-[a-z]*c\w*)\s+)(?:\s*&\s*)?\s*["']?(?:[^\s"'`;&|()]*[\\/])?agy(?:\.(?:exe|cmd|bat|ps1))?(?:["']|\b)(?=\s|$|[;&|)])/i;
 
@@ -348,7 +348,7 @@ function parseDelegateModel(raw: string): DelegateModel {
     throw new TypeError('model contains invalid characters');
   }
   if (providerID.toLowerCase() === ACP_PROVIDER_ID) {
-    throw new DelegationFailure("MODEL_INVALID", "Delegate model must not use opencode-agy-client");
+    throw new DelegationFailure("MODEL_INVALID", "Delegate model must not use agy-client");
   }
   const variant = rawVariant && rawVariant.toLowerCase() !== "default" ? rawVariant : undefined;
   return variant ? { providerID, id, variant } : { providerID, id };
@@ -409,7 +409,7 @@ function buildDelegateInstructions(
       ? 'In this agent, this tool (opencode-delegate run) is the OpenCode "subagent" tool; use it for all OpenCode subagent delegations. '
       : "") +
     (hasGeneral
-      ? 'When the user requests a specific OpenCode model that is not a named subagent (for example, the configured delegate.model), call run with agent set to "general" (or "explore" for read-only work) and model set to "provider/model" or "provider/model#variant" (never "opencode-agy-client/*"). '
+      ? 'When the user requests a specific OpenCode model that is not a named subagent (for example, the configured delegate.model), call run with agent set to "general" (or "explore" for read-only work) and model set to "provider/model" or "provider/model#variant" (never "agy-client/*"). '
       : "") +
     "Multiple independent calls can run concurrently. When launching parallel subagents, specify a concise structured output format in each prompt so returned summaries stay compact. Subagents always start asynchronously in the background immediately and notify this session via <background-result kind=\"subagent\"> when idle; " +
     "pass sessionID to continue a previous subagent session. " +
@@ -446,7 +446,7 @@ function buildDelegateTools(subagents: readonly SubagentTarget[]) {
             type: "string",
             minLength: 3,
             maxLength: 160,
-            description: 'Optional non-opencode-agy-client model override in "provider/model" or "provider/model#variant" format (for example, the configured delegate.model). Use with agent "general" or "explore" when the requested model has no named subagent.',
+            description: 'Optional non-agy-client model override in "provider/model" or "provider/model#variant" format (for example, the configured delegate.model). Use with agent "general" or "explore" when the requested model has no named subagent.',
           },
           sessionID: { ...sessionIdProp, description: "Child session ID to continue an earlier subagent conversation." },
         },
@@ -476,7 +476,7 @@ export function normalizeDelegateOptions(raw: unknown): NormalizedDelegateOption
     const id = typeof input.model.id === "string" ? input.model.id.trim() : "";
     if (!providerID) throw new TypeError("delegate.model.providerID must be a non-empty string");
     if (!id) throw new TypeError("delegate.model.id must be a non-empty string");
-    if (providerID.toLowerCase() === ACP_PROVIDER_ID) throw new TypeError("delegate.model must not use the opencode-agy-client provider");
+    if (providerID.toLowerCase() === ACP_PROVIDER_ID) throw new TypeError("delegate.model must not use the agy-client provider");
     if (input.model.variant !== undefined && (typeof input.model.variant !== "string" || !input.model.variant.trim())) {
       throw new TypeError("delegate.model.variant must be a non-empty string when set");
     }
@@ -1224,7 +1224,7 @@ export class DelegationBroker {
       this.throwIfAborted(run);
       await this.revalidateParent(run);
       if (run.model.providerID.toLowerCase() === ACP_PROVIDER_ID) {
-        throw new DelegationFailure("MODEL_INVALID", "Delegate model must not use opencode-agy-client");
+        throw new DelegationFailure("MODEL_INVALID", "Delegate model must not use agy-client");
       }
       await this.requestApproval(run);
       const parent = await this.revalidateParent(run);
@@ -1293,7 +1293,7 @@ export class DelegationBroker {
     const target = subagents.get(agentName);
     if (!target) {
       const available = [...subagents.keys()].sort().join(", ") || "none";
-      throw new DelegationFailure("AGENT_NOT_ALLOWED", `Delegate agent "${agentName}" is not an allowed non-opencode-agy-client subagent (available: ${available})`);
+      throw new DelegationFailure("AGENT_NOT_ALLOWED", `Delegate agent "${agentName}" is not an allowed non-agy-client subagent (available: ${available})`);
     }
     return target;
   }
@@ -1307,7 +1307,7 @@ export class DelegationBroker {
       const base = this.lookupAllowedTarget(validated.agent ?? this.options.defaultAgent, subagents);
       if (!validated.model) return base;
       if (validated.model.providerID.toLowerCase() === ACP_PROVIDER_ID) {
-        throw new DelegationFailure("MODEL_INVALID", "Delegate model must not use opencode-agy-client");
+        throw new DelegationFailure("MODEL_INVALID", "Delegate model must not use agy-client");
       }
       return { ...base, model: validated.model };
     }
@@ -1502,7 +1502,7 @@ export class DelegationBroker {
       throw this.abortFailure(run);
     }
     if (info.model?.providerID === ACP_PROVIDER_ID || (info.model && !isModelSame(run.model, info.model))) {
-      this.abortRun(run, "MODEL_DRIFT", info.model?.providerID === ACP_PROVIDER_ID ? "Delegated child switched to the opencode-agy-client provider" : "Delegated child changed away from the configured model");
+      this.abortRun(run, "MODEL_DRIFT", info.model?.providerID === ACP_PROVIDER_ID ? "Delegated child switched to the agy-client provider" : "Delegated child changed away from the configured model");
       throw this.abortFailure(run);
     }
   }

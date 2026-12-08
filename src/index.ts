@@ -34,7 +34,7 @@ function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGenerati
       type: "chat",
       family: m.family ?? m.id,
       name: m.name,
-      package: "aisdk:opencode-agy-client",
+      package: "aisdk:agy-client",
       settings: { opencodeAgyClientBridgeGeneration: bridgeGeneration },
       capabilities: { tools: true, input: ["text", "image", "pdf"], output: ["text"] },
       variants: m.variants.map((v) => ({ id: v.id })),
@@ -150,7 +150,7 @@ export default {
     await ctx.provider.transform((editor: any) => {
       if (editor.get(ACP_PROVIDER_ID)) editor.remove(ACP_PROVIDER_ID);
       editor.add({
-        info: { id: ACP_PROVIDER_ID, name: "Antigravity Client (ACP)", activation: "enabled", package: "aisdk:opencode-agy-client" },
+        info: { id: ACP_PROVIDER_ID, name: "Antigravity Client (ACP)", activation: "enabled", package: "aisdk:agy-client" },
         models: buildModelEntries(bridge.getModels(), bridgeGeneration),
       });
     });
@@ -244,7 +244,7 @@ export default {
           await emitCommandOutput(
             sessionID,
             cmd.name,
-            `/${cmd.name} requires an opencode-agy-client/* model. Switch this session's model to Antigravity to run /${cmd.acpCommand}.`,
+            `/${cmd.name} requires an agy-client/* model. Switch this session's model to Antigravity to run /${cmd.acpCommand}.`,
           );
           return;
         }

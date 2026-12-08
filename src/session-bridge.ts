@@ -178,6 +178,7 @@ const BATCH_COALESCE_MAX_WAIT_MS = 120_000;
 const BATCH_FLUSH_MARKER = "[opencode-agy-client:batch-flush]";
 const REVERSE_REQUEST_TIMEOUT_MS = 5 * 60_000;
 const MAX_CONCURRENT_ACP_TURNS = 3;
+const AGENT_SYSTEM_MODES = new Set(["primary", "subagent", "all"]);
 
 export type UnifiedFinishReason = "stop" | "length" | "content-filter" | "error" | "other";
 
@@ -1213,7 +1214,7 @@ export class AgySessionBridge {
     return s;
   }
 
-  private async loadPrimaryAgentSystem(cwd: string, agentId: string): Promise<string | undefined> {
+  private async loadAgentSystems(cwd: string, agentId: string): Promise<string | undefined> {
     if (!agentId || typeof this.ctx.agent?.list !== "function") return undefined;
     const key = path.resolve(cwd);
     const cached = this.primaryAgentSystemCache.get(key);
@@ -1223,7 +1224,7 @@ export class AgySessionBridge {
       const map = new Map<string, string>();
       for (const entry of Array.isArray(res?.data) ? res.data : []) {
         const id = typeof entry?.id === "string" ? entry.id.trim() : "";
-        if (!id || entry?.mode !== "primary" || typeof entry?.system !== "string") continue;
+        if (!id || !AGENT_SYSTEM_MODES.has(entry?.mode) || typeof entry?.system !== "string") continue;
         const sys = entry.system.trim();
         if (sys) map.set(id, sys.slice(0, 16_000));
       }
@@ -2684,7 +2685,7 @@ export class AgySessionBridge {
         const hdrs = options?.headers ?? {};
         const kind = String(hdrs["x-opencode-request-kind"] ?? "").trim();
         if (kind !== "primary") {
-          return { stream: bridge.immediateStream("auxiliary_refused", `Refused auxiliary request (${kind || "unspecified"}): opencode-agy-client runs primary user prompts only.`) };
+          return { stream: bridge.immediateStream("auxiliary_refused", `Refused auxiliary request (${kind || "unspecified"}): agy-client runs primary user prompts only.`) };
         }
         const sessionID = String(hdrs["x-opencode-session-id"] ?? "").trim();
         if (!sessionID) return { stream: bridge.immediateStream("session_required", "Refused request: missing x-opencode-session-id header.") };
@@ -2897,7 +2898,7 @@ export class AgySessionBridge {
           }
           if (sessionState === "fresh") s.injectedAgentInstructions = undefined;
           if (s.injectedAgentInstructions !== s.agent) {
-            const customSystem = await bridge.loadPrimaryAgentSystem(s.cwd, s.agent).catch(() => undefined);
+            const customSystem = await bridge.loadAgentSystems(s.cwd, s.agent).catch(() => undefined);
             if (customSystem) {
               promptBlocks = [
                 {

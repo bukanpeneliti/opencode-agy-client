@@ -1,6 +1,6 @@
 # AGENTS.md
 
-`opencode-agy-client` is a local OpenCode v2 plugin providing a strict thin-client Antigravity provider (`opencode-agy-client/*` over `agy acp`) and read-only Code Mode over MCP.
+`agy-client` is a local OpenCode v2 plugin providing a strict thin-client Antigravity provider (`agy-client/*` over `agy acp`) and read-only Code Mode over MCP.
 
 ## Policy References
 
@@ -9,7 +9,7 @@
 
 ## Module Roles
 
-- `src/index.ts`: Registers the `opencode-agy-client` provider, session hooks, and local utility commands (`/agy-status`, `/agy-quota`, `/agy-reset`).
+- `src/index.ts`: Registers the `agy-client` provider, session hooks, and local utility commands (`/agy-status`, `/agy-quota`, `/agy-reset`).
 - `src/acp-client.ts`: Spawns and communicates with `agy acp --stdio` over NDJSON JSON-RPC and passes MCP servers on session creation, resume, and fork.
 - `src/code-mode-config.ts`: Validates Code Mode options and MCP allow/deny lists, resolves proxied read-only MCP targets, and converts opt-in OpenCode MCP servers to ACP entries.
 - `src/code-mode-host.ts`: Serves the lazy loopback HTTP MCP server (`code`), manages isolated single-use workers and in-memory read-only MCP tool connections, and proxies allowlisted OpenCode stdio MCP tools host-side.
@@ -46,7 +46,7 @@
 - Block loopback, private, link-local, and cloud-metadata addresses in `webfetch`, including redirects. Sanitize the worker environment before executing scripts.
 - Map `code` / `execute` (`mcp_code_execute`) permission requests to `antigravity.opencode_execute`, omit script text from permission metadata, and scrub and cap streamed Code Mode inputs and results.
 - Keep the Code Mode HTTP host and its per-session Bearer token separate from `opencode-delegate`. Pass only the workspace path and numeric limits in the isolated worker environment; keep upstream MCP credentials, provider settings, session administration data, and account-routing controls strictly out of workers.
-- Keep delegation on a separate `opencode-delegate` loopback HTTP MCP server, omitted from Antigravity Orchestrator model sessions and rejected for Orchestrator parent sessions in `DelegationBroker`. Bind each per-session capability to one root `opencode-agy-client` session and workspace, and keep its HTTP endpoint and token out of Code Mode workers.
-- Require an explicit `opencode_agy_client.delegate` permission decision before creating a child session. Support configured non-`opencode-agy-client` OpenCode subagents (including `@agent-name` routing via MCP instructions), enforce depth one in the broker, reject recursive or non-root callers, and force a non-`opencode-agy-client` chat model (from the subagent config or an explicit non-`opencode-agy-client` model override).
+- Keep delegation on a separate `opencode-delegate` loopback HTTP MCP server, omitted from Antigravity Orchestrator model sessions and rejected for Orchestrator parent sessions in `DelegationBroker`. Bind each per-session capability to one root `agy-client` session and workspace, and keep its HTTP endpoint and token out of Code Mode workers.
+- Require an explicit `opencode_agy_client.delegate` permission decision before creating a child session. Support configured non-`agy-client` OpenCode subagents (including `@agent-name` routing via MCP instructions), enforce depth one in the broker, reject recursive or non-root callers, and force a non-`agy-client` chat model (from the subagent config or an explicit non-`agy-client` model override).
 - Block recursive subagents and delegation, `agy` invocation, credential/sensitive paths, and edits on read-only agents in delegated children; let OpenCode agent and workspace permissions and policies govern remaining tools (`shell`, Code Mode `execute`, MCP tools, external directories). Remove blocked tools from child context, count tool calls, scrub output, launch delegated runs asynchronously in the background, and abort on model drift or parent lifecycle events.
 - Keep the unmodified `agy acp` runtime, default Antigravity agent, built-in tools, and native agent loop enabled. Code Mode and delegation are additional MCP tools, not an external agent loop or raw model proxy.

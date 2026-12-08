@@ -2,7 +2,7 @@
 
 [![npm version](https://img.shields.io/npm/v/opencode-agy-client?style=flat-square)](https://www.npmjs.com/package/opencode-agy-client) [![npm downloads](https://img.shields.io/npm/dm/opencode-agy-client?style=flat-square&label=downloads%2Fmonth)](https://www.npmjs.com/package/opencode-agy-client) ![Windows tested](https://img.shields.io/badge/Windows-tested-2ea44f?style=flat-square) ![OpenCode tested](https://img.shields.io/badge/OpenCode-v2.4.5%20tested-2563eb?style=flat-square)
 
-This plugin runs Antigravity models inside OpenCode. It registers the `opencode-agy-client` provider and runs sessions through the unmodified Antigravity harness (`agy acp`). Native Antigravity tools, permissions, and compaction stream into OpenCode as usual.
+This plugin runs Antigravity models inside OpenCode. It registers the `agy-client` provider and runs sessions through the unmodified Antigravity harness (`agy acp`). Native Antigravity tools, permissions, and compaction stream into OpenCode as usual. The provider was previously named `opencode-agy-client`, so select an `agy-client/*` model after upgrading.
 
 Two optional bridges connect an `agy` session to your OpenCode setup:
 
@@ -43,7 +43,7 @@ npm route:
 opencode plugin add opencode-agy-client@0.2.1
 ```
 
-4. Start OpenCode and select an `opencode-agy-client/*` model.
+4. Start OpenCode and select an `agy-client/*` model.
 5. Run `/agy-status`. A healthy installation shows the resolved `agy` binary path and your model catalog.
 
 Follow these steps to load the plugin from a local directory:
@@ -67,11 +67,11 @@ Install and verify opencode-agy-client for me.
 1. Check prerequisites: confirm agy is installed, signed in, version 1.5.1 or later, and on PATH.
 2. Report the exact version, or stop and show me the error if a check fails.
 3. Ask whether I want the npm or GitHub install route, then run `opencode plugin add` for that route.
-4. Restart OpenCode if required, select an opencode-agy-client/* model, and run /agy-status.
+4. Restart OpenCode if required, select an agy-client/* model, and run /agy-status.
 5. Show me the binary path, auth source, and model catalog lines from /agy-status so I can confirm all three look healthy.
 6. For optional bridges, ask me which MCP servers to allow and which delegate model to use.
 7. Edit only the plugin options block with my answers, and leave out example server names and model names from documentation.
-8. Report anything unchanged that still needs my decision, and confirm when I can open normal sessions with an opencode-agy-client/* model.
+8. Report anything unchanged that still needs my decision, and confirm when I can open normal sessions with an agy-client/* model.
 ```
 
 ## Optional OpenCode bridges
@@ -82,9 +82,35 @@ This section explains Delegation, Code Mode, and MCP forwarding, and shows how t
 
 The `agy` agent can start a child OpenCode session and run a configured subagent inside it. The default subagent is `explore`.
 
-Set `delegate.model` to select the child model. The child session runs on a regular OpenCode provider. The plugin rejects `opencode-agy-client` for `delegate.model`, which prevents `agy` from delegating to `agy` in a loop.
+Set `delegate.model` to select the child model. The child session runs on a regular OpenCode provider. The plugin rejects `agy-client` for `delegate.model`, which prevents `agy` from delegating to `agy` in a loop.
 
 Delegation depth stays at one level. Each child session requires your explicit permission decision (`opencode_agy_client.delegate`) before it starts. When `delegate.model` is unset, delegation stays off.
+
+### Calling agy models as OpenCode subagents
+
+A non-agy OpenCode primary can launch a configured subagent through the core `subagent` tool or an `@agent` mention. The child session runs on its configured `agy-client/<model>` model, so the turn goes through this provider over `agy acp`.
+
+Configure the subagent under the V2 `agents` key. This example uses a placeholder model slug. Confirm the real slug with `agy models`.
+
+```jsonc
+{
+  "agents": {
+    "agy-reader": {
+      "description": "Read-only repository analysis through Antigravity",
+      "mode": "subagent",
+      "model": "agy-client/<model-slug>"
+    }
+  }
+}
+```
+
+The Markdown form uses the same frontmatter fields in `.opencode/agents/<name>.md` for a project or `~/.config/opencode/agents/<name>.md` globally. The document body becomes the agent system prompt.
+
+Use a new agent name for ACP models. Overriding the built-in `explore` or `general` agent with an ACP model also removes that agent from the delegate broker catalog (src/delegate-broker.ts:749), which changes reverse delegation from `agy` to OpenCode. Do not name an ACP-model agent `orchestrator`; that combination is refused at src/session-bridge.ts (around line 2738).
+
+When the child session starts, the plugin injects the agent system instructions into the fresh ACP session. `agy` then runs its native tool loop and tools. OpenCode permission requests are forwarded for actions `agy` asks about, with partial mapping; calls `agy` allows internally follow the `agy` settings. The plugin caps concurrent ACP turns at 3 across all sessions. The existing delegation broker gates remain unchanged: `agy` as primary to a non-agy child, at depth one.
+
+As a smoke test, launch the new subagent on a small read-only task and confirm the child result returns to the parent session.
 
 ### Code Mode and MCP forwarding
 
@@ -188,7 +214,7 @@ The table below lists all plugin configuration options.
 | `mcpForward` | Object that configures MCP servers forwarded to Antigravity as ACP MCP servers. Default allowlist: none. |
 | `mcpForward.allow` / `mcpForward.deny` | Allow and deny lists for forwarded servers. Setting `mcpForward.enabled` to `true` with no `allow` list forwards nothing. |
 | `delegate` | Set to `false` to disable delegation. Use an object to enable delegation when `delegate.model` is configured. |
-| `delegate.model` | Child session model as `{ providerID, id, variant }`. There is no shipped default. The `opencode-agy-client` provider is rejected here. |
+| `delegate.model` | Child session model as `{ providerID, id, variant }`. There is no shipped default. The `agy-client` provider is rejected here. |
 | `delegate.defaultAgent` | Subagent used when a delegation call omits `agent`. Default: `explore`. |
 | `quotaBridge` | Loopback quota bridge options, served on `127.0.0.1` at `/quota`. |
 | `quotaBridge.enabled` | Set to `false` to disable the quota bridge. Any other value keeps it enabled. |
@@ -223,7 +249,7 @@ Local commands:
 - `/agy-quota`: Displays formatted Antigravity quota from `agy usage`.
 - `/agy-reset`: Resets the current session's ACP process and stored ACP session ID.
 
-Workflow commands forward to Antigravity ACP and require an `opencode-agy-client/*` model on the session:
+Workflow commands forward to Antigravity ACP and require an `agy-client/*` model on the session:
 
 - `/agy-goal`
 - `/plan`
@@ -299,7 +325,7 @@ Use the errors and steps below to resolve common setup issues.
 **Delegate model entitlement errors**
 
 - Cause: The account configured for `delegate.model` lacks access to that model.
-- Fix: Pick a model entitled for the account that runs OpenCode subagents. Keep the provider outside `opencode-agy-client`.
+- Fix: Pick a model entitled for the account that runs OpenCode subagents. Keep the provider outside `agy-client`.
 
 </details>
 

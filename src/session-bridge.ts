@@ -129,6 +129,7 @@ interface ActiveTurn {
   readonly emittedStepCallIds: Set<string>;
   readonly pendingStepCallIds: Set<string>;
   hasStreamedContent: boolean;
+  trimNextTextLeadingNewlines?: boolean;
   promptPromise?: Promise<void>;
   heartbeatTimer?: ReturnType<typeof setInterval>;
   promptInFlight?: boolean;
@@ -644,10 +645,15 @@ export function deriveToolTitle(update: AcpSessionUpdate, fallbackName: string, 
     if (calls.length < 4 && /\bsearch\s*\(/.test(rawObj.code) && !calls.includes("search")) calls.push("search");
     if (calls.length > 0) return calls.join(" + ");
   }
+  const rawName = typeof update.name === "string" ? update.name.trim() : "";
+  const rawSummary = typeof rawObj?.toolSummary === "string" ? rawObj.toolSummary.trim() : "";
+  const isGenericTitle =
+    !rawTitle ||
+    (rawName.length > 0 &&
+      (rawTitle.toLowerCase() === rawName.toLowerCase() || rawTitle.toLowerCase() === `run ${rawName.toLowerCase()}`));
+  if (rawSummary && isGenericTitle) return scrubSecrets(rawSummary).slice(0, 120);
   if (rawTitle) return scrubSecrets(rawTitle).slice(0, 120);
-  if (typeof rawObj?.toolSummary === "string" && rawObj.toolSummary.trim()) {
-    return scrubSecrets(rawObj.toolSummary.trim()).slice(0, 120);
-  }
+  if (rawSummary) return scrubSecrets(rawSummary).slice(0, 120);
   for (const key of ["CommandLine", "command", "TargetFile", "AbsolutePath", "path", "Query", "url"]) {
     const val = rawObj?.[key];
     if (typeof val === "string" && val.trim()) return scrubSecrets(val.trim()).slice(0, 120);
@@ -682,7 +688,6 @@ export function normalizeToolInput(raw: unknown, displayName?: string): unknown 
       delete out.NotificationTimeoutSeconds;
       delete out.BypassSandbox;
       delete out.SafeToAutoRun;
-      if (summary && out.description === undefined) out.description = summary;
       break;
     }
     case "read": {
@@ -745,6 +750,7 @@ export function normalizeToolInput(raw: unknown, displayName?: string): unknown 
       break;
     }
   }
+  if (summary && out.description === undefined) out.description = summary;
   return out;
 }
 
@@ -2711,6 +2717,7 @@ export class AgySessionBridge {
 
     turn.hasStreamedContent = true;
     this.closeOpenBlocks(turn);
+    turn.trimNextTextLeadingNewlines = true;
     this.emitPart(turn, { type: "tool-input-start", id: callId, toolName: "steps", providerExecuted: true, dynamic: true, title });
     this.emitPart(turn, { type: "tool-input-delta", id: callId, delta: jsonInput });
     this.emitPart(turn, { type: "tool-input-end", id: callId });
@@ -2783,11 +2790,17 @@ export class AgySessionBridge {
         this.emitPart(turn, { type: "reasoning-delta", id: turn.openReasoningId, delta: text });
       } else {
         this.closeOpenBlocks(turn, "reasoning");
+        let deltaText = text;
+        if (!turn.openTextId && turn.trimNextTextLeadingNewlines) {
+          deltaText = text.replace(/^(?:\r?\n)+/, "");
+          if (!deltaText) return;
+          turn.trimNextTextLeadingNewlines = false;
+        }
         if (!turn.openTextId) {
           turn.openTextId = `t_${++turn.partSeq}`;
           this.emitPart(turn, { type: "text-start", id: turn.openTextId, providerMetadata: acpMeta });
         }
-        this.emitPart(turn, { type: "text-delta", id: turn.openTextId, delta: text });
+        this.emitPart(turn, { type: "text-delta", id: turn.openTextId, delta: deltaText });
       }
       return;
     }
@@ -2820,6 +2833,7 @@ export class AgySessionBridge {
         turn.hasStreamedContent = true;
         const rawKind = typeof update.kind === "string" ? update.kind : undefined;
         this.closeOpenBlocks(turn);
+        turn.trimNextTextLeadingNewlines = true;
         const isCodeMode = isCodeModeToolName(rawName);
         const displayName = normalizeToolDisplayName(rawName, rawKind);
         const title = deriveToolTitle(update, displayName, isCodeMode);

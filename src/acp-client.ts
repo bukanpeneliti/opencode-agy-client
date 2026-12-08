@@ -85,6 +85,7 @@ export interface AcpSessionUpdate {
   readonly locations?: unknown;
   readonly used?: number;
   readonly size?: number;
+  readonly entries?: ReadonlyArray<unknown>;
   readonly [key: string]: unknown;
 }
 

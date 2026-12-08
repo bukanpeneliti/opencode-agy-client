@@ -126,6 +126,8 @@ interface ActiveTurn {
   openReasoningId?: string;
   partSeq: number;
   readonly activeNativeTools: Map<string, ActiveNativeToolState>;
+  readonly emittedStepCallIds: Set<string>;
+  readonly pendingStepCallIds: Set<string>;
   hasStreamedContent: boolean;
   promptPromise?: Promise<void>;
   heartbeatTimer?: ReturnType<typeof setInterval>;
@@ -173,6 +175,8 @@ interface BridgeSession {
   cancelWaitLock?: Promise<void>;
   lastContextUsed?: number;
   lastContextSize?: number;
+  lastSteps?: readonly NormalizedStep[];
+  lastStepsSignature?: string;
   permissionWaits?: PermissionWaitLogEntry[];
 }
 
@@ -510,6 +514,7 @@ export function normalizeToolDisplayName(rawName: string, kind?: string): string
     return (kindKey && ACP_KIND_DISPLAY_NAME_MAP[kindKey]) || "tool";
   }
   const lower = trimmed.toLowerCase();
+  if (lower === "update_steps") return "steps";
   if (lower === "mcp_opencode-delegate_run") return "subagent";
   if (lower === "mcp_opencode-delegate_cancel") return "subagent cancel";
   if (lower === "exit_plan_mode") return "plan handoff";
@@ -524,7 +529,103 @@ export function normalizeToolDisplayName(rawName: string, kind?: string): string
   return toWords(trimmed) || "tool";
 }
 
-const SUPPRESSED_ACP_UI_TOOLS = new Set(["update_steps", "update_focus"]);
+export type NormalizedStepStatus = "pending" | "in_progress" | "done" | "skipped" | "failed";
+
+export interface NormalizedStep {
+  readonly title: string;
+  readonly status: NormalizedStepStatus;
+}
+
+const MAX_NORMALIZED_STEPS = 50;
+
+const STEP_STATUS_GLYPH: Readonly<Record<NormalizedStepStatus, string>> = {
+  done: "[x]",
+  in_progress: "[~]",
+  pending: "[ ]",
+  skipped: "[-]",
+  failed: "[!]",
+};
+
+const SUPPRESSED_ACP_UI_TOOLS = new Set(["update_focus"]);
+
+function normalizeStepStatus(raw: unknown): NormalizedStepStatus {
+  const value = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  switch (value) {
+    case "done":
+    case "completed":
+    case "complete":
+      return "done";
+    case "in_progress":
+    case "in-progress":
+    case "inprogress":
+    case "running":
+    case "active":
+      return "in_progress";
+    case "skipped":
+    case "cancelled":
+    case "canceled":
+      return "skipped";
+    case "failed":
+    case "error":
+      return "failed";
+    default:
+      return "pending";
+  }
+}
+
+export function extractStepsFromPayload(raw: unknown): NormalizedStep[] | undefined {
+  let rawList: readonly unknown[] | undefined;
+  if (Array.isArray(raw)) {
+    rawList = raw;
+  } else if (raw && typeof raw === "object") {
+    const obj = raw as Record<string, unknown>;
+    rawList = Array.isArray(obj.steps) ? obj.steps : Array.isArray(obj.entries) ? obj.entries : undefined;
+  }
+  if (rawList === undefined) return undefined;
+  const steps: NormalizedStep[] = [];
+  for (const item of rawList) {
+    if (steps.length >= MAX_NORMALIZED_STEPS) break;
+    if (!item || typeof item !== "object") continue;
+    const record = item as Record<string, unknown>;
+    const rawTitle =
+      typeof record.title === "string" ? record.title : typeof record.content === "string" ? record.content : "";
+    const title = scrubSecrets(rawTitle).replace(/\s+/g, " ").trim().slice(0, 200);
+    if (!title) continue;
+    steps.push({ title, status: normalizeStepStatus(record.status) });
+  }
+  return steps;
+}
+
+export function stepsSignature(steps: readonly NormalizedStep[]): string {
+  return JSON.stringify(steps);
+}
+
+export function formatStepsTitle(steps: readonly NormalizedStep[]): string {
+  if (steps.length === 0) return "Steps";
+  const total = steps.length;
+  const active = steps.map((step, index) => ({ step, num: index + 1 })).filter((x) => x.step.status === "in_progress");
+  const doneCount = steps.filter((s) => s.status === "done").length;
+  const skippedCount = steps.filter((s) => s.status === "skipped").length;
+  const failed = steps.filter((s) => s.status === "failed");
+  let raw: string;
+  if (active.length === 1) {
+    raw = `${active[0].num}/${total} · ${active[0].step.title}`;
+  } else if (active.length > 1) {
+    raw = `${doneCount}/${total} done · ${active.length} active: ${active.map((x) => x.step.title).join(", ")}`;
+  } else if (failed.length > 0) {
+    raw = `${doneCount}/${total} done · Failed: ${failed[0].title}`;
+  } else if (doneCount + skippedCount === total) {
+    raw = skippedCount > 0 ? `${doneCount}/${total} done (${skippedCount} skipped)` : `${doneCount}/${total} · All steps done`;
+  } else {
+    const next = steps.find((s) => s.status === "pending");
+    raw = `${doneCount}/${total} done${next ? ` · Next: ${next.title}` : ""}`;
+  }
+  return scrubSecrets(raw).slice(0, 120);
+}
+
+export function formatStepsChecklist(steps: readonly NormalizedStep[]): string {
+  return steps.map((s) => `${STEP_STATUS_GLYPH[s.status]} ${s.title}`).join("\n");
+}
 
 export function deriveToolTitle(update: AcpSessionUpdate, fallbackName: string, isCodeMode = false): string {
   const raw = update.rawInput ?? update.args;
@@ -1391,6 +1492,9 @@ export class AgySessionBridge {
             : `context: ${target.lastContextUsed.toLocaleString("en-US")} tokens`,
         );
       }
+      if (target.lastSteps && target.lastSteps.length > 0) {
+        parts.push(`steps: ${formatStepsTitle(target.lastSteps)}`);
+      }
       if (target.permissionWaits && target.permissionWaits.length > 0) {
         const recent = target.permissionWaits
           .slice(-3)
@@ -1993,6 +2097,8 @@ export class AgySessionBridge {
         revertStaged: false,
         lastContextUsed: undefined,
         lastContextSize: undefined,
+        lastSteps: undefined,
+        lastStepsSignature: undefined,
         lastError: null,
       });
     }
@@ -2578,6 +2684,49 @@ export class AgySessionBridge {
     this.emitFinishTurn(s, turn, "quota_cooldown", "stop", true, `${prefix}\n${errorText.trim()}`);
   }
 
+  private emitStepsUpdate(
+    s: BridgeSession,
+    turn: ActiveTurn,
+    steps: readonly NormalizedStep[],
+    explicitCallId?: string,
+  ): boolean {
+    if (steps.length === 0) {
+      s.lastSteps = undefined;
+      s.lastStepsSignature = undefined;
+      return false;
+    }
+    const sig = stepsSignature(steps);
+    if (sig === s.lastStepsSignature) return false;
+    s.lastSteps = steps;
+    s.lastStepsSignature = sig;
+
+    const callId = explicitCallId || `steps_${++turn.partSeq}`;
+    const title = formatStepsTitle(steps);
+    const checklist = formatStepsChecklist(steps);
+    const jsonInput = serializeCappedToolInput(
+      { summary: title, steps },
+      { scrub: true, maxChars: DEFAULT_TOOL_INPUT_MAX_CHARS },
+    );
+    const acpMeta = { [ACP_PROVIDER_ID]: { acp: true } };
+
+    turn.hasStreamedContent = true;
+    this.closeOpenBlocks(turn);
+    this.emitPart(turn, { type: "tool-input-start", id: callId, toolName: "steps", providerExecuted: true, dynamic: true, title });
+    this.emitPart(turn, { type: "tool-input-delta", id: callId, delta: jsonInput });
+    this.emitPart(turn, { type: "tool-input-end", id: callId });
+    this.emitPart(turn, { type: "tool-call", toolCallId: callId, toolName: "steps", input: jsonInput, providerExecuted: true, dynamic: true, providerMetadata: acpMeta });
+    this.emitPart(turn, {
+      type: "tool-result",
+      toolCallId: callId,
+      toolName: "steps",
+      result: checklist,
+      isError: false,
+      dynamic: true,
+      providerMetadata: acpMeta,
+    });
+    return true;
+  }
+
   private handleAcpUpdate(s: BridgeSession, update: AcpSessionUpdate): void {
     s.lastActivityAt = Date.now();
     const kind = update.sessionUpdate;
@@ -2612,6 +2761,11 @@ export class AgySessionBridge {
     const turn = s.activeTurn;
     if (!turn || turn.abortedOnApiError) return;
     const acpMeta = { [ACP_PROVIDER_ID]: { acp: true } };
+    if (kind === "plan") {
+      const steps = extractStepsFromPayload(update);
+      if (steps !== undefined) this.emitStepsUpdate(s, turn, steps);
+      return;
+    }
 
     if (kind === "agent_thought_chunk" || kind === "agent_message_chunk") {
       const text = (update.content as any)?.text;
@@ -2643,6 +2797,21 @@ export class AgySessionBridge {
       if (!callId) return;
       const status = String(update.status ?? "");
       const terminal = status === "completed" || status === "failed" || status === "error" || status === "cancelled";
+      const normalizedRawName = String(update.name ?? "").trim().toLowerCase();
+      if (normalizedRawName === "update_steps" || turn.emittedStepCallIds.has(callId) || turn.pendingStepCallIds.has(callId)) {
+        if (turn.emittedStepCallIds.has(callId)) return;
+        const steps = extractStepsFromPayload(update.rawInput ?? update.args);
+        if (steps !== undefined) {
+          turn.pendingStepCallIds.delete(callId);
+          turn.emittedStepCallIds.add(callId);
+          this.emitStepsUpdate(s, turn, steps, callId);
+        } else if (kind === "tool_call" && !terminal) {
+          turn.pendingStepCallIds.add(callId);
+        } else if (terminal) {
+          turn.pendingStepCallIds.delete(callId);
+        }
+        return;
+      }
       let toolState = turn.activeNativeTools.get(callId);
       if (toolState === undefined) {
         if (kind !== "tool_call") return;
@@ -3063,7 +3232,7 @@ export class AgySessionBridge {
 
         const { proc, acpSessionId } = ensured;
         const queueAbortController = new AbortController();
-        const turn: ActiveTurn = { modelID, partSeq: 0, activeNativeTools: new Map(), hasStreamedContent: false, queueAbortController };
+        const turn: ActiveTurn = { modelID, partSeq: 0, activeNativeTools: new Map(), emittedStepCallIds: new Set(), pendingStepCallIds: new Set(), hasStreamedContent: false, queueAbortController };
         s.lastActivityAt = Date.now();
         s.activeTurn = turn;
 

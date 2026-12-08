@@ -101,12 +101,21 @@ export interface QuotaBridgeStatusInfo {
   readonly fallback?: boolean;
 }
 
+interface PermissionWaitLogEntry {
+  readonly tool: string;
+  readonly durationMs: number;
+  readonly outcome: "allowed" | "denied" | "cancelled";
+  readonly startedAt: number;
+}
+
 interface ActiveNativeToolState {
   readonly displayName: string;
   readonly isCodeMode: boolean;
   title?: string;
   readonly chunks: string[];
   chunkChars: number;
+  readonly startedAt: number;
+  lastHeartbeatAt?: number;
 }
 
 interface ActiveTurn {
@@ -119,6 +128,7 @@ interface ActiveTurn {
   readonly activeNativeTools: Map<string, ActiveNativeToolState>;
   hasStreamedContent: boolean;
   promptPromise?: Promise<void>;
+  heartbeatTimer?: ReturnType<typeof setInterval>;
   promptInFlight?: boolean;
   queueAbortController?: AbortController;
   releaseTurnSlot?: () => void;
@@ -163,6 +173,7 @@ interface BridgeSession {
   cancelWaitLock?: Promise<void>;
   lastContextUsed?: number;
   lastContextSize?: number;
+  permissionWaits?: PermissionWaitLogEntry[];
 }
 
 type CooldownBucket = QuotaBucket | "global";
@@ -178,6 +189,13 @@ const BATCH_COALESCE_MAX_WAIT_MS = 120_000;
 const BATCH_FLUSH_MARKER = "[opencode-agy-client:batch-flush]";
 const REVERSE_REQUEST_TIMEOUT_MS = 5 * 60_000;
 const MAX_CONCURRENT_ACP_TURNS = 3;
+const TOOL_HEARTBEAT_FIRST_MS = 60_000;
+const TOOL_HEARTBEAT_INTERVAL_MS = 60_000;
+const TOOL_HEARTBEAT_CHECK_MS = 15_000;
+const PERMISSION_WAIT_LOG_MAX = 50;
+const PERMISSION_WAIT_PERSIST_MIN_MS = 1_000;
+const PERMISSION_WAIT_PART_MIN_MS = 30_000;
+const PERMISSION_WAIT_STORAGE_KEY_PREFIX = "opencode-agy-client:permission-waits:";
 const AGENT_SYSTEM_MODES = new Set(["primary", "subagent", "all"]);
 
 export type UnifiedFinishReason = "stop" | "length" | "content-filter" | "error" | "other";
@@ -1373,6 +1391,13 @@ export class AgySessionBridge {
             : `context: ${target.lastContextUsed.toLocaleString("en-US")} tokens`,
         );
       }
+      if (target.permissionWaits && target.permissionWaits.length > 0) {
+        const recent = target.permissionWaits
+          .slice(-3)
+          .map((w) => `${w.tool} ${this.formatWaitDuration(w.durationMs)} (${w.outcome})`)
+          .join(", ");
+        parts.push(`recent permission waits: ${recent}`);
+      }
       lines.push(`${parts.join(", ")}.`);
     }
     const now = Date.now();
@@ -1459,11 +1484,13 @@ export class AgySessionBridge {
           const rawTitle = info?.title ?? info?.data?.title;
           const rawTitleStr = typeof rawTitle === "string" ? rawTitle : undefined;
           await this.hydrateTitleState(s, rawTitleStr);
+          await this.hydratePermissionWaits(s);
           if (!s.userRenamedTitle && s.lastAcpTitle && rawTitleStr?.trim() !== s.lastAcpTitle) {
             this.pushAcpTitle(s, s.lastAcpTitle, true);
           }
         } catch {
           await this.hydrateTitleState(s, undefined).catch(() => {});
+          await this.hydratePermissionWaits(s).catch(() => {});
         }
 
         const includeDelegate = this.isDelegateBrokerEnabled() && !isOrchestratorModel(knownModelId ?? sessionInfoModelId);
@@ -1637,6 +1664,7 @@ export class AgySessionBridge {
     const displayName = normalizeToolDisplayName(String(params.toolCall?.name ?? ""), typeof params.toolCall?.kind === "string" ? params.toolCall.kind : undefined);
     if (this.disposed) return { outcome: "cancelled" };
     const token = Symbol("acp-permission");
+    const assertedAt = Date.now();
     const assertPromise = this.ctx.permission.assert({
       sessionID: s.sessionID,
       agent: s.agent,
@@ -1657,6 +1685,13 @@ export class AgySessionBridge {
         settled = true;
         this.pendingPermissions.delete(token);
         if (timer) clearTimeout(timer);
+        const waitOutcome: PermissionWaitLogEntry["outcome"] =
+          outcome.outcome === "cancelled"
+            ? "cancelled"
+            : denyOpt && outcome.optionId === denyOpt.optionId
+              ? "denied"
+              : "allowed";
+        this.recordPermissionWait(s, scrubSecrets(displayName).slice(0, 120), Date.now() - assertedAt, waitOutcome, assertedAt);
         resolve(outcome);
       };
       this.pendingPermissions.set(token, {
@@ -2250,6 +2285,7 @@ export class AgySessionBridge {
     const jobs: Promise<void>[] = [];
     for (const s of this.sessions.values()) {
       this.clearBatchBuffer(s);
+      if (s.activeTurn) this.clearToolHeartbeatTimer(s.activeTurn);
       const hadActiveTurn = Boolean(s.activeTurn);
       if (s.activeTurn) {
         this.emitFinishTurn(
@@ -2322,6 +2358,103 @@ export class AgySessionBridge {
     } catch {}
   }
 
+  private emitReasoningNote(turn: ActiveTurn, text: string): void {
+    if (!turn.controller) return;
+    this.closeOpenBlocks(turn);
+    const id = `r_${++turn.partSeq}`;
+    const meta = { [ACP_PROVIDER_ID]: { acp: true } };
+    this.emitPart(turn, { type: "reasoning-start", id, providerMetadata: meta });
+    this.emitPart(turn, { type: "reasoning-delta", id, delta: text });
+    this.emitPart(turn, { type: "reasoning-end", id, providerMetadata: meta });
+  }
+
+  private clearToolHeartbeatTimer(turn: ActiveTurn): void {
+    if (turn.heartbeatTimer) {
+      clearInterval(turn.heartbeatTimer);
+      turn.heartbeatTimer = undefined;
+    }
+  }
+
+  private ensureToolHeartbeatTimer(s: BridgeSession, turn: ActiveTurn): void {
+    if (turn.heartbeatTimer || this.disposed) return;
+    const timer = setInterval(() => this.checkToolHeartbeats(s, turn), TOOL_HEARTBEAT_CHECK_MS);
+    timer.unref?.();
+    turn.heartbeatTimer = timer;
+  }
+
+  private checkToolHeartbeats(s: BridgeSession, turn: ActiveTurn): void {
+    if (
+      this.disposed ||
+      s.activeTurn !== turn ||
+      turn.abortedOnApiError ||
+      !turn.controller ||
+      turn.activeNativeTools.size === 0
+    ) {
+      this.clearToolHeartbeatTimer(turn);
+      return;
+    }
+    const now = Date.now();
+    const due: Array<{ readonly state: ActiveNativeToolState; readonly elapsedMs: number }> = [];
+    for (const state of turn.activeNativeTools.values()) {
+      const elapsedMs = now - state.startedAt;
+      if (elapsedMs < TOOL_HEARTBEAT_FIRST_MS) continue;
+      if (state.lastHeartbeatAt !== undefined && now - state.lastHeartbeatAt < TOOL_HEARTBEAT_INTERVAL_MS) continue;
+      due.push({ state, elapsedMs });
+    }
+    if (due.length === 0) return;
+    for (const entry of due) entry.state.lastHeartbeatAt = now;
+    const text = due
+      .map((entry) => `${entry.state.displayName} (${Math.round(entry.elapsedMs / 1000)}s elapsed, no update from Antigravity)`)
+      .join("; ");
+    this.emitReasoningNote(turn, `Tool still running: ${text}.`);
+  }
+
+  private formatWaitDuration(durationMs: number): string {
+    return durationMs >= 1000 ? `${(durationMs / 1000).toFixed(1)}s` : `${Math.round(durationMs)}ms`;
+  }
+
+  private recordPermissionWait(
+    s: BridgeSession,
+    tool: string,
+    durationMs: number,
+    outcome: PermissionWaitLogEntry["outcome"],
+    startedAt: number,
+  ): void {
+    const entry: PermissionWaitLogEntry = { tool, durationMs: Math.round(durationMs), outcome, startedAt };
+    const waits = s.permissionWaits ?? [];
+    waits.push(entry);
+    while (waits.length > PERMISSION_WAIT_LOG_MAX) waits.shift();
+    s.permissionWaits = waits;
+    if (durationMs >= PERMISSION_WAIT_PERSIST_MIN_MS) {
+      void this.ctx.storage.set(`${PERMISSION_WAIT_STORAGE_KEY_PREFIX}${s.sessionID}`, waits).catch(() => {});
+    }
+    if (durationMs >= PERMISSION_WAIT_PART_MIN_MS && s.activeTurn && !s.activeTurn.abortedOnApiError) {
+      this.emitReasoningNote(s.activeTurn, `Permission wait for ${tool}: ${this.formatWaitDuration(durationMs)} (${outcome}).`);
+    }
+  }
+
+  private async hydratePermissionWaits(s: BridgeSession): Promise<void> {
+    if (s.permissionWaits !== undefined) return;
+    const raw = await this.ctx.storage.get(`${PERMISSION_WAIT_STORAGE_KEY_PREFIX}${s.sessionID}`).catch(() => undefined);
+    if (!Array.isArray(raw)) return;
+    const valid: PermissionWaitLogEntry[] = [];
+    for (const item of raw) {
+      if (!item || typeof item !== "object") continue;
+      const e = item as Record<string, unknown>;
+      if (typeof e.tool !== "string" || !e.tool) continue;
+      if (typeof e.durationMs !== "number" || !Number.isFinite(e.durationMs) || e.durationMs < 0) continue;
+      if (e.outcome !== "allowed" && e.outcome !== "denied" && e.outcome !== "cancelled") continue;
+      valid.push({
+        tool: e.tool.slice(0, 120),
+        durationMs: Math.round(e.durationMs),
+        outcome: e.outcome,
+        startedAt:
+          typeof e.startedAt === "number" && Number.isFinite(e.startedAt) ? e.startedAt : Date.now() - e.durationMs,
+      });
+    }
+    if (valid.length > 0) s.permissionWaits = valid.slice(-PERMISSION_WAIT_LOG_MAX);
+  }
+
   private detachController(turn: ActiveTurn): ReadableStreamDefaultController<any> | undefined {
     const ctrl = turn.controller;
     turn.controller = undefined;
@@ -2343,6 +2476,7 @@ export class AgySessionBridge {
   }
 
   private finishControllerWithError(turn: ActiveTurn, error: Error): void {
+    this.clearToolHeartbeatTimer(turn);
     this.closeOpenBlocks(turn);
     for (const [toolCallId, state] of turn.activeNativeTools) {
       this.emitPart(turn, {
@@ -2380,6 +2514,7 @@ export class AgySessionBridge {
     local: boolean,
     text?: string,
   ): void {
+    this.clearToolHeartbeatTimer(turn);
     this.closeOpenBlocks(turn);
     for (const [toolCallId, state] of turn.activeNativeTools) {
       this.emitPart(turn, {
@@ -2519,8 +2654,9 @@ export class AgySessionBridge {
         const isCodeMode = isCodeModeToolName(rawName);
         const displayName = normalizeToolDisplayName(rawName, rawKind);
         const title = deriveToolTitle(update, displayName, isCodeMode);
-        toolState = { displayName, isCodeMode, title, chunks: [], chunkChars: 0 };
+        toolState = { displayName, isCodeMode, title, chunks: [], chunkChars: 0, startedAt: Date.now() };
         turn.activeNativeTools.set(callId, toolState);
+        this.ensureToolHeartbeatTimer(s, turn);
         const jsonInput = serializeCappedToolInput(normalizeToolInput(update.rawInput ?? update.args ?? {}, displayName), {
           scrub: true,
           maxChars: DEFAULT_TOOL_INPUT_MAX_CHARS,

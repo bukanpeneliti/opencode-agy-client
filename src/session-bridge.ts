@@ -108,10 +108,21 @@ interface PermissionWaitLogEntry {
   readonly startedAt: number;
 }
 
+export interface ResolvedQuestionItem {
+  readonly question: string;
+  readonly answers: readonly string[];
+}
+
+interface ResolvedQuestionResult {
+  readonly action: "accept" | "cancel";
+  readonly items: readonly ResolvedQuestionItem[];
+}
+
 interface ActiveNativeToolState {
   readonly displayName: string;
   readonly isCodeMode: boolean;
   title?: string;
+  readonly rawQuestions?: readonly string[];
   readonly chunks: string[];
   chunkChars: number;
   readonly startedAt: number;
@@ -128,6 +139,8 @@ interface ActiveTurn {
   readonly activeNativeTools: Map<string, ActiveNativeToolState>;
   readonly emittedStepCallIds: Set<string>;
   readonly pendingStepCallIds: Set<string>;
+  readonly resolvedQuestionsByCallId: Map<string, ResolvedQuestionResult>;
+  readonly resolvedQuestionQueue: Array<{ readonly callId?: string; readonly resolved: ResolvedQuestionResult }>;
   hasStreamedContent: boolean;
   trimNextTextLeadingNewlines?: boolean;
   promptPromise?: Promise<void>;
@@ -489,6 +502,7 @@ const ACP_TOOL_DISPLAY_NAME_MAP: Readonly<Record<string, string>> = {
   write_to_file: "write",
   search_web: "websearch",
   read_url_content: "webfetch",
+  ask_question: "question",
 };
 
 const ACP_KIND_DISPLAY_NAME_MAP: Readonly<Record<string, string>> = {
@@ -1069,6 +1083,78 @@ export function mapFormAnswerToElicitationContent(
   return out;
 }
 
+function extractRawQuestionTexts(raw: unknown): string[] | undefined {
+  const list = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>).questions : undefined;
+  if (!Array.isArray(list)) return undefined;
+  const out: string[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const q = (item as Record<string, unknown>).question;
+    if (typeof q === "string" && q.trim()) out.push(q.trim());
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+/** Extracts displayable question/answer entries from OpenCode form fields and raw form answers. */
+export function extractQuestionAnswersFromForm(fields: readonly any[], answer: Record<string, unknown>): ResolvedQuestionItem[] {
+  const items: ResolvedQuestionItem[] = [];
+  for (const field of fields) {
+    if (!field || typeof field !== "object") continue;
+    const key = typeof field.key === "string" ? field.key : "";
+    if (!key) continue;
+    const labelByValue = new Map<string, string>();
+    if (Array.isArray(field.options)) {
+      for (const opt of field.options) {
+        if (!opt || typeof opt !== "object") continue;
+        if (typeof opt.value === "string") {
+          const label = typeof opt.label === "string" && opt.label.trim() ? opt.label.trim() : opt.value;
+          labelByValue.set(opt.value, label);
+        }
+      }
+    }
+    const raw = answer?.[key];
+    const answers: string[] = [];
+    if (Array.isArray(raw)) {
+      for (const v of raw) {
+        const str = String(v).trim();
+        if (str) answers.push(labelByValue.get(str) ?? str);
+      }
+    } else if (typeof raw === "string") {
+      const str = raw.trim();
+      if (str) answers.push(labelByValue.get(str) ?? str);
+    } else if (typeof raw === "boolean" || typeof raw === "number") {
+      answers.push(String(raw));
+    }
+    const question = typeof field.title === "string" && field.title.trim() ? field.title.trim() : key;
+    items.push({ question, answers });
+  }
+  return items;
+}
+
+/** Formats answered questions into OpenCode's canonical question tool output string. */
+export function formatQuestionToolOutput(items: readonly ResolvedQuestionItem[]): string {
+  const pairs = items.map((item) => {
+    const q = scrubSecrets(item.question).replace(/\s+/g, " ").trim();
+    const a = item.answers.length > 0 ? scrubSecrets(item.answers.join(", ")).replace(/\s+/g, " ").trim() : "Unanswered";
+    return `"${q}"="${a}"`;
+  });
+  return `User has answered your questions: ${pairs.join(", ")}.`;
+}
+
+/** Formats answered questions as a Markdown blockquote displayed below the completed question tool row. */
+export function formatQuestionAnswersMarkdown(items: readonly ResolvedQuestionItem[]): string {
+  if (items.length === 0) return "";
+  const clean = (s: string) => scrubSecrets(s).replace(/\r?\n+/g, " ").trim();
+  return items
+    .map((item) => {
+      const q = clean(item.question);
+      const rawA = item.answers.length > 0 ? clean(item.answers.join(", ")) : "Unanswered";
+      const a = rawA.replace(/\*/g, "\\*");
+      return `> ${q}  \n> **${a}**`;
+    })
+    .join("\n>\n");
+}
+
 // OpenCode 2.4.5 ctx.session.form.create omits Location.Service on form.created SSE events, so Desktop drops them until reload.
 function createSessionFormViaCli(
   sessionID: string,
@@ -1118,13 +1204,14 @@ export class AgySessionBridge {
   private reaperTimer?: ReturnType<typeof setInterval>;
   private pendingCommandReplies = new Map<string, { readonly commandText: string; readonly reply: string }>();
   private readonly recentAutoTitles = new Map<string, number>();
+  private readonly recentUserRenames = new Map<string, string>();
   private pendingForms = new Map<
     string,
     {
       readonly sessionID: string;
       readonly formID: string;
-      readonly foldedOtherKeys: ReadonlyMap<string, FoldedOtherMeta>;
-      readonly resolve: (outcome: AcpElicitationOutcome) => void;
+      readonly resolveAccept: (rawAnswer: Record<string, unknown>) => void;
+      readonly resolveCancel: () => void;
       readonly cleanup: () => void;
     }
   >();
@@ -1732,26 +1819,30 @@ export class AgySessionBridge {
     const baseTitle = String(params.toolCall?.title ?? toolName);
     const title = warningText ? `${baseTitle} [Security warning: ${warningText}]` : baseTitle;
     if (isInteractionPermissionRequest(params) && typeof this.ctx.session?.form?.create === "function") {
-      const outcome = await this.handleElicitationRequest(s, {
-        sessionId: params.sessionId,
-        toolCallId: params.toolCall?.toolCallId,
-        mode: "form",
-        message: title,
-        requestedSchema: {
-          type: "object",
-          required: ["choice"],
-          properties: {
-            choice: {
-              type: "string",
-              title: baseTitle,
-              oneOf: opts.map((o) => ({
-                const: o.optionId,
-                title: typeof o.name === "string" && o.name.trim() ? o.name.trim() : o.optionId,
-              })),
+      const outcome = await this.handleElicitationRequest(
+        s,
+        {
+          sessionId: params.sessionId,
+          toolCallId: params.toolCall?.toolCallId,
+          mode: "form",
+          message: title,
+          requestedSchema: {
+            type: "object",
+            required: ["choice"],
+            properties: {
+              choice: {
+                type: "string",
+                title: baseTitle,
+                oneOf: opts.map((o) => ({
+                  const: o.optionId,
+                  title: typeof o.name === "string" && o.name.trim() ? o.name.trim() : o.optionId,
+                })),
+              },
             },
           },
         },
-      });
+        { recordForQuestionTool: false },
+      );
       if (outcome.action === "accept") {
         const choice = typeof outcome.content?.choice === "string" ? outcome.content.choice : "";
         if (opts.some((o) => o.optionId === choice)) return { outcome: "selected", optionId: choice };
@@ -1823,12 +1914,17 @@ export class AgySessionBridge {
     }
   }
 
-  private async handleElicitationRequest(s: BridgeSession, params: AcpElicitationRequestParams): Promise<AcpElicitationOutcome> {
+  private async handleElicitationRequest(
+    s: BridgeSession,
+    params: AcpElicitationRequestParams,
+    options?: { readonly recordForQuestionTool?: boolean },
+  ): Promise<AcpElicitationOutcome> {
     if (this.disposed || typeof this.ctx.session?.form?.create !== "function" || (params.mode && params.mode !== "form")) {
       return { action: "cancel" };
     }
     const { title, fields, foldedOtherKeys } = mapElicitationToOpenCodeForm(params);
     const isQuestionForm = fields.length > 0 && fields.every((f) => f.type === "string" || f.type === "multiselect");
+    const recordForQuestionTool = options?.recordForQuestionTool !== false && isQuestionForm;
     const metadata: Record<string, unknown> = {
       kind: isQuestionForm ? "question" : "mcp-elicitation",
       source: ACP_PROVIDER_ID,
@@ -1865,6 +1961,12 @@ export class AgySessionBridge {
           timeoutTimer = undefined;
         }
       };
+      const recordQuestionOutcome = (result: ResolvedQuestionResult) => {
+        if (!recordForQuestionTool || !s.activeTurn) return;
+        const callId = typeof params.toolCallId === "string" && params.toolCallId.trim() ? params.toolCallId.trim() : undefined;
+        if (callId) s.activeTurn.resolvedQuestionsByCallId.set(callId, result);
+        s.activeTurn.resolvedQuestionQueue.push({ callId, resolved: result });
+      };
       const settle = (outcome: AcpElicitationOutcome) => {
         if (settled) return;
         settled = true;
@@ -1872,17 +1974,27 @@ export class AgySessionBridge {
         cleanup();
         resolve(outcome);
       };
+      const settleAccept = (rawAnswer: Record<string, unknown>) => {
+        if (settled) return;
+        recordQuestionOutcome({ action: "accept", items: extractQuestionAnswersFromForm(fields, rawAnswer) });
+        settle({ action: "accept", content: mapFormAnswerToElicitationContent(rawAnswer, foldedOtherKeys) });
+      };
+      const settleCancel = () => {
+        if (settled) return;
+        recordQuestionOutcome({ action: "cancel", items: [] });
+        settle({ action: "cancel" });
+      };
 
       this.pendingForms.set(formID, {
         sessionID: s.sessionID,
         formID,
-        foldedOtherKeys,
-        resolve: settle,
+        resolveAccept: settleAccept,
+        resolveCancel: settleCancel,
         cleanup,
       });
 
       timeoutTimer = setTimeout(() => {
-        settle({ action: "cancel" });
+        settleCancel();
         if (typeof this.ctx.session?.form?.cancel === "function") {
           void this.ctx.session.form.cancel({ sessionID: s.sessionID, formID }).catch(() => {});
         }
@@ -1897,9 +2009,9 @@ export class AgySessionBridge {
               const detail = res?.data ?? res;
               const state = detail?.state;
               if (state?.status === "answered" && state.answer && typeof state.answer === "object") {
-                settle({ action: "accept", content: mapFormAnswerToElicitationContent(state.answer, foldedOtherKeys) });
+                settleAccept(state.answer as Record<string, unknown>);
               } else if (state?.status === "cancelled") {
-                settle({ action: "cancel" });
+                settleCancel();
               }
             })
             .catch(() => {});
@@ -1919,16 +2031,16 @@ export class AgySessionBridge {
       const rawAnswer = event.data?.answer && typeof event.data.answer === "object" && !Array.isArray(event.data.answer)
         ? (event.data.answer as Record<string, unknown>)
         : {};
-      entry.resolve({ action: "accept", content: mapFormAnswerToElicitationContent(rawAnswer, entry.foldedOtherKeys) });
+      entry.resolveAccept(rawAnswer);
     } else if (event.type === "form.cancelled") {
-      entry.resolve({ action: "cancel" });
+      entry.resolveCancel();
     }
   }
 
   private async cancelPendingForms(sessionID?: string): Promise<void> {
     const targets = [...this.pendingForms.values()].filter((e) => !sessionID || e.sessionID === sessionID);
     if (targets.length === 0) return;
-    for (const entry of targets) entry.resolve({ action: "cancel" });
+    for (const entry of targets) entry.resolveCancel();
     if (typeof this.ctx.session?.form?.cancel === "function") {
       await Promise.allSettled(targets.map((e) => this.ctx.session.form!.cancel!({ sessionID: e.sessionID, formID: e.formID })));
     }
@@ -2200,6 +2312,20 @@ export class AgySessionBridge {
     if (clearStoredUserRenamed) {
       this.saveTitleState(s.sessionID, {});
     }
+    const recentRenamed = this.recentUserRenames.get(s.sessionID);
+    if (recentRenamed !== undefined) {
+      this.recentUserRenames.delete(s.sessionID);
+      if (
+        !s.userRenamedTitle &&
+        recentRenamed &&
+        !isDefaultSessionTitle(recentRenamed) &&
+        recentRenamed !== s.lastAcpTitle &&
+        recentRenamed !== s.lastAutoTitle
+      ) {
+        s.userRenamedTitle = recentRenamed;
+        this.saveTitleState(s.sessionID, { userRenamed: recentRenamed });
+      }
+    }
     const current = typeof currentSessionTitle === "string" ? currentSessionTitle.trim() : "";
     const autoTs = current ? this.recentAutoTitles.get(current) : undefined;
     if (autoTs !== undefined && Date.now() - autoTs <= 60_000) {
@@ -2209,7 +2335,6 @@ export class AgySessionBridge {
       !s.userRenamedTitle &&
       current &&
       !isDefaultSessionTitle(current) &&
-      (s.lastAcpTitle || s.lastAutoTitle) &&
       current !== s.lastAcpTitle &&
       current !== s.lastAutoTitle
     ) {
@@ -2283,8 +2408,16 @@ export class AgySessionBridge {
       if (s.lastTitleSent === trimmed || s.pendingTitleUpdate === trimmed || s.lastAcpTitle === trimmed) return;
       if (isDefaultSessionTitle(trimmed)) return;
       s.userRenamedTitle = trimmed;
+      this.recentUserRenames.delete(sessionID);
     }
     if (isDefaultSessionTitle(trimmed)) return;
+    if (!s) {
+      if (this.recentUserRenames.size >= 64) {
+        const oldestKey = this.recentUserRenames.keys().next().value;
+        if (oldestKey !== undefined) this.recentUserRenames.delete(oldestKey);
+      }
+      this.recentUserRenames.set(sessionID, trimmed);
+    }
     this.saveTitleState(sessionID, { userRenamed: trimmed });
   }
 
@@ -2378,6 +2511,7 @@ export class AgySessionBridge {
     this.disposed = true;
     this.pendingCommandReplies.clear();
     this.recentAutoTitles.clear();
+    this.recentUserRenames.clear();
     for (const waiter of this.turnSlotWaiters.splice(0)) {
       waiter.cleanup();
       waiter.reject(new Error("Antigravity thin plugin was disposed"));
@@ -2508,6 +2642,7 @@ export class AgySessionBridge {
     const now = Date.now();
     const due: Array<{ readonly state: ActiveNativeToolState; readonly elapsedMs: number }> = [];
     for (const state of turn.activeNativeTools.values()) {
+      if (state.displayName === "question") continue;
       const elapsedMs = now - state.startedAt;
       if (elapsedMs < TOOL_HEARTBEAT_FIRST_MS) continue;
       if (state.lastHeartbeatAt !== undefined && now - state.lastHeartbeatAt < TOOL_HEARTBEAT_INTERVAL_MS) continue;
@@ -2739,9 +2874,9 @@ export class AgySessionBridge {
     const kind = update.sessionUpdate;
     if (kind === "session_info_update" && typeof update.title === "string") {
       const title = update.title.trim();
-      if (title && !isDefaultSessionTitle(title)) {
+      if (title && !isDefaultSessionTitle(title) && !s.userRenamedTitle && !s.lastAcpTitle) {
         s.lastAcpTitle = title;
-        if (!s.userRenamedTitle) this.saveTitleState(s.sessionID, { acpTitle: title });
+        this.saveTitleState(s.sessionID, { acpTitle: title });
         this.pushAcpTitle(s, title);
       }
       return;
@@ -2837,7 +2972,16 @@ export class AgySessionBridge {
         const isCodeMode = isCodeModeToolName(rawName);
         const displayName = normalizeToolDisplayName(rawName, rawKind);
         const title = deriveToolTitle(update, displayName, isCodeMode);
-        toolState = { displayName, isCodeMode, title, chunks: [], chunkChars: 0, startedAt: Date.now() };
+        const rawQuestions = displayName === "question" ? extractRawQuestionTexts(update.rawInput ?? update.args) : undefined;
+        toolState = {
+          displayName,
+          isCodeMode,
+          title,
+          ...(rawQuestions ? { rawQuestions } : {}),
+          chunks: [],
+          chunkChars: 0,
+          startedAt: Date.now(),
+        };
         turn.activeNativeTools.set(callId, toolState);
         this.ensureToolHeartbeatTimer(s, turn);
         const jsonInput = serializeCappedToolInput(normalizeToolInput(update.rawInput ?? update.args ?? {}, displayName), {
@@ -2867,6 +3011,60 @@ export class AgySessionBridge {
       }
       if (terminal) {
         turn.activeNativeTools.delete(callId);
+        if (toolState.displayName === "question") {
+          let resolved = turn.resolvedQuestionsByCallId.get(callId);
+          if (resolved) {
+            turn.resolvedQuestionsByCallId.delete(callId);
+            const qIdx = turn.resolvedQuestionQueue.findIndex((entry) => entry.callId === callId && entry.resolved === resolved);
+            if (qIdx !== -1) turn.resolvedQuestionQueue.splice(qIdx, 1);
+          } else if (turn.resolvedQuestionQueue.length > 0) {
+            const shifted = turn.resolvedQuestionQueue.shift();
+            if (shifted) {
+              resolved = shifted.resolved;
+              if (shifted.callId) turn.resolvedQuestionsByCallId.delete(shifted.callId);
+            }
+          }
+          if (resolved?.action === "cancel" || status === "cancelled") {
+            this.emitPart(turn, {
+              type: "tool-result",
+              toolCallId: callId,
+              toolName: toolState.displayName,
+              result: "The user dismissed this question",
+              isError: true,
+              dynamic: true,
+              providerMetadata: acpMeta,
+            });
+            return;
+          }
+          if (resolved?.action === "accept" && resolved.items.length > 0) {
+            const mergedItems: ResolvedQuestionItem[] = resolved.items.map((item, idx) => ({
+              question:
+                toolState.rawQuestions && toolState.rawQuestions.length === resolved.items.length && toolState.rawQuestions[idx]
+                  ? toolState.rawQuestions[idx]
+                  : item.question,
+              answers: item.answers,
+            }));
+            this.emitPart(turn, {
+              type: "tool-result",
+              toolCallId: callId,
+              toolName: toolState.displayName,
+              result: formatQuestionToolOutput(mergedItems),
+              isError: false,
+              dynamic: true,
+              providerMetadata: acpMeta,
+            });
+            const qaMarkdown = formatQuestionAnswersMarkdown(mergedItems);
+            if (qaMarkdown) {
+              this.closeOpenBlocks(turn);
+              const qaTextId = `t_${++turn.partSeq}`;
+              this.emitPart(turn, { type: "text-start", id: qaTextId, providerMetadata: acpMeta });
+              this.emitPart(turn, { type: "text-delta", id: qaTextId, delta: qaMarkdown });
+              this.emitPart(turn, { type: "text-end", id: qaTextId, providerMetadata: acpMeta });
+              turn.trimNextTextLeadingNewlines = true;
+            }
+            return;
+          }
+        }
         const hasDirect = update.rawOutput !== undefined || (Array.isArray(update.content) && update.content.length > 0);
         const rawPayload = hasDirect ? extractToolContentText(update) : toolState.chunks.length > 0 ? toolState.chunks.join("\n") : { status, title: toolState.title ?? update.title };
         const exitCode = toolState.displayName === "shell" ? extractToolExitCode(update, rawPayload) : undefined;
@@ -3246,7 +3444,17 @@ export class AgySessionBridge {
 
         const { proc, acpSessionId } = ensured;
         const queueAbortController = new AbortController();
-        const turn: ActiveTurn = { modelID, partSeq: 0, activeNativeTools: new Map(), emittedStepCallIds: new Set(), pendingStepCallIds: new Set(), hasStreamedContent: false, queueAbortController };
+        const turn: ActiveTurn = {
+          modelID,
+          partSeq: 0,
+          activeNativeTools: new Map(),
+          emittedStepCallIds: new Set(),
+          pendingStepCallIds: new Set(),
+          resolvedQuestionsByCallId: new Map(),
+          resolvedQuestionQueue: [],
+          hasStreamedContent: false,
+          queueAbortController,
+        };
         s.lastActivityAt = Date.now();
         s.activeTurn = turn;
 

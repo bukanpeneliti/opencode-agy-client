@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { AcpContentBlock } from "./acp-client.js";
@@ -18,6 +19,22 @@ export const ACP_STREAM_WARNING_RATE_LIMIT_PATTERN =
   /^\s*⚠\uFE0F?\s*(?:API error \(attempt \d+\):[^\n]*|RESOURCE_EXHAUSTED\s*\(code 429\)[^\n]*|(?:5-hour\s+(?:third-party\s+)?)?usage limit reached[^\n]*|[^\n]*disabled in this account for violation of Terms of Service[^\n]*)\s*$/i;
 
 export type QuotaBucket = "claude-gpt" | "gemini" | "other";
+
+export interface HistoryCheckpoint {
+  readonly hash: string;
+  readonly role: "user" | "assistant" | "tool";
+}
+
+export interface HistoryGroup extends HistoryCheckpoint {
+  readonly start: number;
+  readonly end: number;
+}
+
+export type HistorySyncDecision =
+  | { readonly kind: "untracked" }
+  | { readonly kind: "continue" }
+  | { readonly kind: "catch-up"; readonly deltaStart: number }
+  | { readonly kind: "changed" };
 
 export function defaultContextLimitForModel(modelID: string): number {
   return (modelID ?? "").toLowerCase().includes("claude") ? 1_000_000 : 1_048_576;
@@ -231,6 +248,251 @@ export function sliceDeltaMessages(priorPrompt: readonly any[], trailingExternal
   let startIdx = indices[Math.max(0, indices.length - trailingExternalAssistantCount)];
   while (startIdx > 0 && priorPrompt[startIdx - 1]?.role === "user") startIdx--;
   return priorPrompt.slice(startIdx);
+}
+
+function canonicalJsonInner(value: unknown, seen: Set<object>): string | undefined {
+  if (value === null) return "null";
+  if (typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "number") return Number.isFinite(value) ? JSON.stringify(value) : "null";
+  if (typeof value === "boolean") return JSON.stringify(value);
+  if (typeof value === "bigint") return JSON.stringify(String(value));
+  if (typeof value === "undefined" || typeof value === "function" || typeof value === "symbol") return undefined;
+  if (value instanceof URL) return JSON.stringify(value.href);
+  if (value instanceof Date) return JSON.stringify(value.toISOString());
+  if (value instanceof Uint8Array) return JSON.stringify(Buffer.from(value).toString("base64"));
+  if (value instanceof ArrayBuffer) return JSON.stringify(Buffer.from(new Uint8Array(value)).toString("base64"));
+  if (typeof value !== "object") return undefined;
+  if (seen.has(value)) return JSON.stringify("[Circular]");
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return `[${value.map((item) => canonicalJsonInner(item, seen) ?? "null").join(",")}]`;
+    }
+    const keys = Object.keys(value).sort();
+    const entries: string[] = [];
+    for (const key of keys) {
+      const encoded = canonicalJsonInner((value as Record<string, unknown>)[key], seen);
+      if (encoded !== undefined) entries.push(`${JSON.stringify(key)}:${encoded}`);
+    }
+    return `{${entries.join(",")}}`;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+/** Serializes a value as deterministic JSON with sorted object keys. */
+export function canonicalJson(value: unknown): string {
+  return canonicalJsonInner(value, new Set()) ?? "null";
+}
+
+/** Returns the SHA-256 hex digest of the canonical JSON encoding of a value. */
+export function sha256Hex(value: unknown): string {
+  return createHash("sha256").update(canonicalJson(value)).digest("hex");
+}
+
+function stripProviderOptions(value: unknown, seen: Set<object> = new Set()): unknown {
+  if (Array.isArray(value)) {
+    if (seen.has(value)) return value;
+    seen.add(value);
+    try {
+      return value.map((item) => stripProviderOptions(item, seen));
+    } finally {
+      seen.delete(value);
+    }
+  }
+  if (value && typeof value === "object") {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) return value;
+    if (seen.has(value)) return value;
+    seen.add(value);
+    try {
+      const out: Record<string, unknown> = {};
+      for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+        if (key !== "providerOptions") out[key] = stripProviderOptions(val, seen);
+      }
+      return out;
+    } finally {
+      seen.delete(value);
+    }
+  }
+  return value;
+}
+
+function normalizeFileData(data: unknown): unknown {
+  if (data instanceof URL) return data.href;
+  if (data instanceof Uint8Array) return Buffer.from(data).toString("base64");
+  if (data instanceof ArrayBuffer) return Buffer.from(new Uint8Array(data)).toString("base64");
+  return data ?? null;
+}
+
+/** Returns the visible, hashable parts of a prompt message. */
+export function visibleMessageParts(msg: any): unknown[] {
+  if (!msg || typeof msg !== "object") return [];
+  if (typeof msg.content === "string") return msg.content ? [{ type: "text", text: msg.content }] : [];
+  if (!Array.isArray(msg.content)) return [];
+  const out: unknown[] = [];
+  let textBuffer = "";
+  const flushText = (): void => {
+    if (textBuffer) {
+      out.push({ type: "text", text: textBuffer });
+      textBuffer = "";
+    }
+  };
+  for (const part of msg.content) {
+    if (typeof part === "string") {
+      textBuffer += part;
+      continue;
+    }
+    if (!part || typeof part !== "object") continue;
+    switch (part.type) {
+      case "reasoning":
+        continue;
+      case "text":
+        if (typeof part.text === "string") textBuffer += part.text;
+        else if (typeof part.content === "string") textBuffer += part.content;
+        continue;
+      case "file":
+      case "image":
+        flushText();
+        out.push({
+          type: "file",
+          mediaType: part.mediaType ?? part.mimeType ?? null,
+          filename: part.filename ?? null,
+          data: normalizeFileData(part.data ?? part.file ?? part.url ?? part.source),
+        });
+        continue;
+      case "tool-call":
+        flushText();
+        out.push({
+          type: "tool-call",
+          id: part.toolCallId ?? part.id ?? null,
+          name: part.toolName ?? part.name ?? null,
+          input: part.input ?? part.args ?? part.arguments ?? null,
+        });
+        continue;
+      case "tool-result":
+        flushText();
+        out.push({
+          type: "tool-result",
+          id: part.toolCallId ?? part.id ?? null,
+          name: part.toolName ?? part.name ?? null,
+          output: stripProviderOptions(part.output ?? part.result ?? null),
+        });
+        continue;
+      default:
+        continue;
+    }
+  }
+  flushText();
+  return out;
+}
+
+/** Returns true for an OpenCode tool-media attachment user message. */
+export function isToolMediaMessage(msg: any): boolean {
+  if (!msg || msg.role !== "user" || !Array.isArray(msg.content) || msg.content.length < 2) return false;
+  const first = msg.content[0];
+  if (!first || first.type !== "text" || typeof first.text !== "string") return false;
+  if (!first.text.trim().startsWith("Attached media from tool result:")) return false;
+  return msg.content.slice(1).every((part: any) => part?.type === "file");
+}
+
+function groupHash(role: HistoryCheckpoint["role"], members: readonly unknown[]): string {
+  const sorted = [...members].sort((a, b) => {
+    const left = canonicalJson(a);
+    const right = canonicalJson(b);
+    return left < right ? -1 : left > right ? 1 : 0;
+  });
+  return sha256Hex({ role, members: sorted });
+}
+
+/** Fingerprints a prompt into ordered history groups, using prefix checkpoints to preserve user boundaries. */
+export function fingerprintPromptGroups(prompt: readonly any[], prefix: readonly HistoryCheckpoint[] = []): HistoryGroup[] {
+  interface MutableGroup {
+    hash: string;
+    role: HistoryCheckpoint["role"];
+    start: number;
+    end: number;
+    members: unknown[][];
+  }
+  const groups: MutableGroup[] = [];
+  const isSkipped = (msg: any): boolean =>
+    !msg ||
+    typeof msg !== "object" ||
+    msg.role === "system" ||
+    (msg.role !== "user" && msg.role !== "assistant" && msg.role !== "tool") ||
+    isLocalStatusMessage(msg);
+  let i = 0;
+  while (i < prompt.length) {
+    const msg = prompt[i] as any;
+    if (isSkipped(msg)) {
+      i++;
+      continue;
+    }
+    const parts = visibleMessageParts(msg);
+    if (parts.length === 0) {
+      i++;
+      continue;
+    }
+    const role = msg.role as HistoryCheckpoint["role"];
+    if (role === "user" && isToolMediaMessage(msg) && groups.length > 0 && groups[groups.length - 1].role === "tool") {
+      const group = groups[groups.length - 1];
+      group.members.push(parts.filter((part: any) => part?.type === "file"));
+      group.end = i + 1;
+      group.hash = groupHash(group.role, group.members);
+      i++;
+      continue;
+    }
+    if (role === "user") {
+      const start = i;
+      const members: unknown[][] = [];
+      let end = i + 1;
+      let hash = "";
+      while (i < prompt.length) {
+        const current = prompt[i] as any;
+        if (isSkipped(current)) {
+          i++;
+          continue;
+        }
+        if (current.role !== "user") break;
+        if (members.length > 0 && isToolMediaMessage(current)) break;
+        const currentParts = visibleMessageParts(current);
+        if (currentParts.length === 0) {
+          i++;
+          continue;
+        }
+        members.push(currentParts);
+        end = i + 1;
+        i++;
+        hash = groupHash("user", members);
+        const expected = prefix[groups.length];
+        if (expected && expected.role === "user" && expected.hash === hash) break;
+      }
+      groups.push({ hash: hash || groupHash("user", members), role: "user", start, end, members });
+      continue;
+    }
+    groups.push({ hash: groupHash(role, [parts]), role, start: i, end: i + 1, members: [parts] });
+    i++;
+  }
+  return groups.map(({ hash, role, start, end }) => ({ hash, role, start, end }));
+}
+
+/** Decides whether live ACP history matches persisted checkpoints or needs delta catch-up. */
+export function decideHistorySync(priorPrompt: readonly any[], saved: readonly HistoryCheckpoint[]): HistorySyncDecision {
+  if (!Array.isArray(saved) || saved.length === 0) return { kind: "untracked" };
+  const priorGroups = fingerprintPromptGroups(priorPrompt, saved);
+  if (priorGroups.length < saved.length) return { kind: "changed" };
+  for (let idx = 0; idx < saved.length; idx++) {
+    if (priorGroups[idx].hash !== saved[idx].hash || priorGroups[idx].role !== saved[idx].role) return { kind: "changed" };
+  }
+  let idx = saved.length;
+  while (idx < priorGroups.length && priorGroups[idx].role === "assistant") {
+    const slice = priorPrompt.slice(priorGroups[idx].start, priorGroups[idx].end);
+    const nonLocal = slice.filter((msg: any) => !isLocalStatusMessage(msg));
+    if (!nonLocal.every((msg: any) => hasAcpMarker(msg))) break;
+    idx++;
+  }
+  if (idx >= priorGroups.length) return { kind: "continue" };
+  return { kind: "catch-up", deltaStart: priorGroups[idx].start };
 }
 
 function extractPlainTextFromHandoffMessage(msg: any): string {

@@ -28,14 +28,17 @@ import {
   buildThinPromptBlocks,
   capSubagentBackgroundResults,
   defaultContextLimitForModel,
+  decideHistorySync,
   extractPriorPromptMessages,
   extractTrailingUserMessages,
+  fingerprintPromptGroups,
   hasNonAcpAssistantHistory,
   isGlobalBreakerError,
   isOrchestratorModel,
   isTosDisabledError,
   quotaBucketForModel,
   sliceDeltaMessages,
+  type HistoryCheckpoint,
   type QuotaBucket,
 } from "./prompt-guard.js";
 
@@ -219,6 +222,7 @@ interface BridgeSession {
   subagentWarning?: string;
   revertStaged?: boolean;
   pendingRevertCommitAck?: boolean;
+  historyCheckpoints?: readonly HistoryCheckpoint[];
   compactCapture?: string[];
   activeTurn?: ActiveTurn;
   startLock?: Promise<void>;
@@ -235,6 +239,7 @@ type CooldownBucket = QuotaBucket | "global";
 const STORAGE_KEY_PREFIX = "opencode-agy-client:session:";
 const TITLE_STORAGE_KEY_PREFIX = "opencode-agy-client:title:";
 const AGENT_STORAGE_KEY_PREFIX = "opencode-agy-client:agent:";
+const HISTORY_STORAGE_KEY_PREFIX = "opencode-agy-client:history:";
 const CATALOG_STORAGE_KEY = "opencode-agy-client:catalog:v1";
 const INTEGRATION_MIGRATED_STORAGE_KEY = "opencode-agy-client:integration-migrated:v1";
 const COOLDOWN_STORAGE_KEY = "opencode-agy-client:cooldowns:v1";
@@ -252,6 +257,21 @@ const PERMISSION_WAIT_PERSIST_MIN_MS = 1_000;
 const PERMISSION_WAIT_PART_MIN_MS = 30_000;
 const PERMISSION_WAIT_STORAGE_KEY_PREFIX = "opencode-agy-client:permission-waits:";
 const AGENT_SYSTEM_MODES = new Set(["primary", "subagent", "all"]);
+
+function parseHistoryCheckpoints(raw: unknown): HistoryCheckpoint[] {
+  if (!Array.isArray(raw)) return [];
+  const out: HistoryCheckpoint[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const hash = (entry as { readonly hash?: unknown }).hash;
+    const role = (entry as { readonly role?: unknown }).role;
+    if (typeof hash !== "string" || !hash) continue;
+    if (role !== "user" && role !== "assistant" && role !== "tool") continue;
+    out.push({ hash, role });
+    if (out.length >= 512) break;
+  }
+  return out;
+}
 
 export type UnifiedFinishReason = "stop" | "length" | "content-filter" | "error" | "other";
 
@@ -2143,6 +2163,16 @@ export class AgySessionBridge {
               }
             }
           }
+          if (sessionState === "resumed" && forkedFromParentId) {
+            const inheritedHistoryRaw =
+              this.sessions.get(forkedFromParentId)?.historyCheckpoints ??
+              (await this.ctx.storage.get(`${HISTORY_STORAGE_KEY_PREFIX}${forkedFromParentId}`).catch(() => undefined));
+            const inheritedHistory = parseHistoryCheckpoints(inheritedHistoryRaw);
+            if (inheritedHistory.length > 0) {
+              s.historyCheckpoints = inheritedHistory;
+              await this.ctx.storage.set(`${HISTORY_STORAGE_KEY_PREFIX}${s.sessionID}`, inheritedHistory).catch(() => {});
+            }
+          }
           s.subagentAttached = includeSubagents;
           s.subagentAgent = includeSubagents ? s.agent : undefined;
           s.lastActivityAt = Date.now();
@@ -2562,6 +2592,8 @@ export class AgySessionBridge {
         if (s.lastContextUsed === undefined) s.lastContextUsed = prevContextUsed;
         return { compacted: false, summary: "" };
       }
+      s.historyCheckpoints = undefined;
+      await this.ctx.storage.remove(`${HISTORY_STORAGE_KEY_PREFIX}${sessionID}`).catch(() => {});
       return { compacted: true, summary: summary || "Antigravity natively compacted the ACP session." };
     } catch {
       if (s.lastContextUsed === undefined) s.lastContextUsed = prevContextUsed;
@@ -2594,6 +2626,19 @@ export class AgySessionBridge {
     await this.resetSession(sessionID, { reason: "Session reverted" });
   }
 
+  private async loadHistoryCheckpoints(s: BridgeSession): Promise<readonly HistoryCheckpoint[]> {
+    if (s.historyCheckpoints !== undefined) return s.historyCheckpoints;
+    const raw = await this.ctx.storage.get(`${HISTORY_STORAGE_KEY_PREFIX}${s.sessionID}`).catch(() => undefined);
+    const parsed = parseHistoryCheckpoints(raw);
+    s.historyCheckpoints = parsed;
+    return parsed;
+  }
+
+  private saveHistoryCheckpoints(s: BridgeSession, checkpoints: readonly HistoryCheckpoint[]): void {
+    s.historyCheckpoints = checkpoints;
+    void this.ctx.storage.set(`${HISTORY_STORAGE_KEY_PREFIX}${s.sessionID}`, checkpoints).catch(() => {});
+  }
+
   async resetSession(sessionID: string, options?: { readonly cwd?: string; readonly reason?: string; readonly clearTitle?: boolean; readonly preserveRevertCommitAck?: boolean }): Promise<void> {
     await this.handleInterrupt(sessionID, options?.reason ?? "Session reset");
     await this.revokeSessionCapabilities(sessionID);
@@ -2619,6 +2664,7 @@ export class AgySessionBridge {
         injectedAgentInstructions: undefined,
         compactCapture: undefined,
         revertStaged: false,
+        historyCheckpoints: undefined,
         ...(!options?.preserveRevertCommitAck ? { pendingRevertCommitAck: false } : {}),
         lastContextUsed: undefined,
         lastContextSize: undefined,
@@ -2631,6 +2677,7 @@ export class AgySessionBridge {
       this.ctx.storage.remove(`${STORAGE_KEY_PREFIX}${sessionID}`),
       ...(options?.clearTitle ? [this.ctx.storage.remove(`${TITLE_STORAGE_KEY_PREFIX}${sessionID}`)] : []),
       this.ctx.storage.remove(`${AGENT_STORAGE_KEY_PREFIX}${sessionID}`),
+      this.ctx.storage.remove(`${HISTORY_STORAGE_KEY_PREFIX}${sessionID}`),
     ]);
   }
 
@@ -2892,6 +2939,13 @@ export class AgySessionBridge {
               (await this.ctx.storage.get(`${AGENT_STORAGE_KEY_PREFIX}${parentID}`).catch(() => undefined));
             if (typeof inheritedAgent === "string" && inheritedAgent.trim()) {
               await this.ctx.storage.set(`${AGENT_STORAGE_KEY_PREFIX}${sessionID}`, inheritedAgent.trim()).catch(() => {});
+            }
+            const inheritedHistoryRaw =
+              parent.historyCheckpoints ??
+              (await this.ctx.storage.get(`${HISTORY_STORAGE_KEY_PREFIX}${parentID}`).catch(() => undefined));
+            const inheritedHistory = parseHistoryCheckpoints(inheritedHistoryRaw);
+            if (inheritedHistory.length > 0) {
+              await this.ctx.storage.set(`${HISTORY_STORAGE_KEY_PREFIX}${sessionID}`, inheritedHistory).catch(() => {});
             }
           }
           if (parent.proc.supportsCloseSession()) await parent.proc.closeSession(forked.sessionId);
@@ -3737,6 +3791,9 @@ export class AgySessionBridge {
         }
 
         const history = await bridge.inspectExternalHistory(sessionID, effectivePrompt);
+        const priorPrompt = extractPriorPromptMessages(effectivePrompt);
+        let savedHistory = await bridge.loadHistoryCheckpoints(s);
+        let historyDecision = decideHistorySync(priorPrompt, savedHistory);
         await bridge.loadPersistedCooldown();
         const cooldown = bridge.cooldownForModel(modelID);
         if (cooldown) {
@@ -3761,10 +3818,16 @@ export class AgySessionBridge {
         if (abortSignal?.aborted) return { stream: errorStream(new Error("Aborted")) };
 
         if (s.activeTurn) await bridge.handleInterrupt(sessionID, "Superseded by new prompt");
-        if (s.revertStaged) {
+        if (s.revertStaged || historyDecision.kind === "changed") {
+          const hadStagedRevert = Boolean(s.revertStaged);
           s.revertStaged = false;
-          s.pendingRevertCommitAck = true;
-          await bridge.resetSession(sessionID, { reason: "Session reverted", preserveRevertCommitAck: true });
+          if (hadStagedRevert) s.pendingRevertCommitAck = true;
+          await bridge.resetSession(sessionID, {
+            reason: hadStagedRevert ? "Session reverted" : "Session history changed",
+            preserveRevertCommitAck: hadStagedRevert,
+          });
+          savedHistory = [];
+          historyDecision = { kind: "untracked" };
         }
 
         const raceAbort = <T>(p: Promise<T>): Promise<T> =>
@@ -3883,17 +3946,17 @@ export class AgySessionBridge {
           if (!flushBufferedOnly && flushed.length > 0) {
             promptBlocks = [{ type: "text", text: flushed.join("\n\n") }, ...promptBlocks];
           }
-          if (sessionState === "fresh" || history.hasExternalHistory) {
-            const priorPrompt = extractPriorPromptMessages(effectivePrompt);
-            if (sessionState === "fresh") {
-              const handoff =
-                buildPlainTextHandoffBlock(priorPrompt, { mode: "full" }) ??
-                buildPlainTextHandoffBlock(await bridge.loadPriorMessagesFromContext(sessionID, history.contextList), { mode: "full" });
-              if (handoff) promptBlocks = [handoff, ...promptBlocks];
-            } else if (history.trailingExternalAssistantCount > 0) {
-              const handoff = buildPlainTextHandoffBlock(sliceDeltaMessages(priorPrompt, history.trailingExternalAssistantCount), { mode: "delta" });
-              if (handoff) promptBlocks = [handoff, ...promptBlocks];
-            }
+          if (sessionState === "fresh") {
+            const handoff =
+              buildPlainTextHandoffBlock(priorPrompt, { mode: "full" }) ??
+              buildPlainTextHandoffBlock(await bridge.loadPriorMessagesFromContext(sessionID, history.contextList), { mode: "full" });
+            if (handoff) promptBlocks = [handoff, ...promptBlocks];
+          } else if (historyDecision.kind === "catch-up") {
+            const handoff = buildPlainTextHandoffBlock(priorPrompt.slice(historyDecision.deltaStart), { mode: "delta" });
+            if (handoff) promptBlocks = [handoff, ...promptBlocks];
+          } else if (historyDecision.kind === "untracked" && history.hasExternalHistory && history.trailingExternalAssistantCount > 0) {
+            const handoff = buildPlainTextHandoffBlock(sliceDeltaMessages(priorPrompt, history.trailingExternalAssistantCount), { mode: "delta" });
+            if (handoff) promptBlocks = [handoff, ...promptBlocks];
           }
           if (sessionState === "fresh") s.injectedAgentInstructions = undefined;
           if (s.injectedAgentInstructions !== s.agent) {
@@ -3925,6 +3988,9 @@ export class AgySessionBridge {
         }
 
         const { proc, acpSessionId } = ensured;
+        const submittedCheckpoints = flushBufferedOnly
+          ? undefined
+          : fingerprintPromptGroups(effectivePrompt, savedHistory).map(({ hash, role }) => ({ hash, role }));
         const queueAbortController = new AbortController();
         const turn: ActiveTurn = {
           modelID,
@@ -3966,6 +4032,9 @@ export class AgySessionBridge {
                   }
                   turn.promptInFlight = true;
                   const res = await proc.prompt(acpSessionId, promptBlocks);
+                  if (submittedCheckpoints && submittedCheckpoints.length > 0 && !turn.abortedOnApiError && !bridge.disposed) {
+                    bridge.saveHistoryCheckpoints(s, submittedCheckpoints);
+                  }
                   if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) return;
                   turn.promptResult = res;
                   s.lastError = null;

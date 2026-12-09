@@ -314,6 +314,7 @@ interface PendingRpc {
 
 const MAX_STDOUT_BUFFER_BYTES = 16 * 1024 * 1024;
 const MAX_STDERR_LINES = 200;
+const MAX_STDERR_BUFFER_CHARS = 64 * 1024;
 
 export function collectMcpEnvSecrets(servers?: readonly AcpMcpServer[]): readonly string[] {
   const values = new Set<string>();
@@ -378,6 +379,9 @@ export class AcpProcess {
     this.proc.stdout.on("data", (chunk: Buffer) => this.stdoutParser.push(chunk));
     this.proc.stderr.on("data", (chunk: Buffer) => {
       this.stderrBuffer += this.stderrDecoder.write(chunk);
+      if (this.stderrBuffer.length > MAX_STDERR_BUFFER_CHARS) {
+        this.stderrBuffer = this.stderrBuffer.slice(-MAX_STDERR_BUFFER_CHARS);
+      }
       const lines = this.stderrBuffer.split(/\r?\n/);
       this.stderrBuffer = lines.pop() ?? "";
       for (const line of lines) {
@@ -491,13 +495,26 @@ export class AcpProcess {
       const entry = this.settlePending(Number(msg.id));
       if (!entry) return;
       if (msg.error) {
-        const err = new Error(
+        const rawMessage =
           typeof msg.error.message === "string"
             ? `${msg.error.message}${msg.error.code !== undefined ? ` (ACP code ${msg.error.code})` : ""}`
-            : JSON.stringify(msg.error),
-        );
+            : JSON.stringify(msg.error);
+        const err = new Error(scrubSecrets(rawMessage, this.stderrSecrets));
         (err as any).acpCode = msg.error.code;
-        (err as any).acpData = msg.error.data;
+        if (msg.error.data !== undefined) {
+          if (typeof msg.error.data === "string") {
+            (err as any).acpData = scrubSecrets(msg.error.data, this.stderrSecrets);
+          } else {
+            const scrubbedData = scrubSecrets(JSON.stringify(msg.error.data), this.stderrSecrets);
+            try {
+              (err as any).acpData = JSON.parse(scrubbedData);
+            } catch {
+              (err as any).acpData = scrubbedData;
+            }
+          }
+        } else {
+          (err as any).acpData = msg.error.data;
+        }
         entry.reject(err);
       } else {
         entry.resolve(msg.result);

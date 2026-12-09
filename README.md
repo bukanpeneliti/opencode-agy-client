@@ -9,7 +9,7 @@ Two optional bridges connect an `agy` session to your OpenCode setup:
 - **Code Mode** gives `agy` a sandboxed `execute` tool with read-only file and web tools, plus proxied calls to allowed MCP servers.
 - **OpenCode subagents** lets `agy` start OpenCode subagent sessions on a model you choose.
 
-Both bridges ship disabled by default. You can enable them manually or with your agent's help (see "Set up with your agent" below).
+Code Mode is enabled by default. It runs scripts in a confined `psychoscript` interpreter inside an isolated worker, with no external MCP servers proxied until you add them to `codeMode.mcpAllow`. Set `"codeMode": false` to disable it. OpenCode subagents stay disabled by default until you configure `subagents.model` (see "Set up with your agent" below).
 
 ## Before you start
 
@@ -19,7 +19,7 @@ Verify these requirements before you install the plugin:
 - Use `agy` version `1.5.1` or later for ACP.
 - Use `agy` version `1.5.22` or later for JSON quota output.
 - OpenCode `v2.4.5` is tested.
-- Place Node.js or Bun on `PATH` for Code Mode workers. You can also disable Code Mode in the plugin options.
+- Place Node.js 24+ or Bun 1.4+ on `PATH` for Code Mode workers. You can also disable Code Mode in the plugin options.
 
 Platform support varies by operating system. Windows is tested. Code paths for macOS and Linux exist in the source code and remain untested.
 
@@ -211,6 +211,7 @@ Environment variables passed to the spawned `agy` child process depend on the se
 - For `gemini-api-key`, the `agy` child keeps `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and `GOOGLE_APPLICATION_CREDENTIALS`.
 - For `agent-platform`, the `agy` child keeps only `GOOGLE_APPLICATION_CREDENTIALS`.
 - Keys outside the selected method are removed.
+- Unrelated third-party provider and cloud API keys (such as `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GITHUB_TOKEN`, and `AWS_*` variables) are also stripped from the spawned `agy` environment.
 - The quota bridge token is always removed from the child environment.
 
 An unknown `authMethod` value is ignored. When this happens, `/agy-status` displays `auth warning: Unknown authMethod "<value>" ignored; using cached agy login.`. Resolution continues to the next source and ends with the cached `agy` login.
@@ -226,6 +227,7 @@ The table below lists all plugin configuration options.
 | `codeMode` | Set to `false` to disable Code Mode. Use an object to enable it with optional `enabled`, `mcpAllow`, and `mcpDeny` fields. |
 | `codeMode.mcpAllow` | OpenCode MCP server names eligible for host-side read-only proxying. Default: none. |
 | `codeMode.mcpDeny` | OpenCode MCP server names removed from the Code Mode allowlist. Default: empty. |
+| `codeMode.mcpAllowUnannotated` | Optional list of MCP server names allowed to fall back to name-based read-only filtering when upstream tools omit `annotations.readOnlyHint`. By default Code Mode requires `readOnlyHint: true`. Default: empty. |
 | `mcpForward` | Object that configures MCP servers forwarded to Antigravity as ACP MCP servers. Default allowlist: none. |
 | `mcpForward.allow` / `mcpForward.deny` | Allow and deny lists for forwarded servers. Setting `mcpForward.enabled` to `true` with no `allow` list forwards nothing. |
 | `subagents` | Set to `false` to disable subagents. Use an object to enable subagents when `subagents.model` is configured. Renamed from `delegate` in `0.3.0` with no `delegate` alias. |
@@ -262,7 +264,7 @@ Unpatched `@slkiser/opencode-quota` displays custom providers under `Custom prov
 
 Set up the integration in two steps:
 
-1. Pin a fixed port with `quotaBridge.port` (or `OPENCODE_AGY_QUOTA_BRIDGE_PORT`) because the default `0` selects an ephemeral port on each restart. Leave `quotaBridge.token` unset (or export `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN` in the environment) so `@slkiser/opencode-quota` running in the same OpenCode server process can read `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN`. Standalone `opencode-quota` CLI commands outside the OpenCode server process require `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN` to be exported in the shell.
+1. Pin a fixed port with `quotaBridge.port` (or `OPENCODE_AGY_QUOTA_BRIDGE_PORT`) because the default `0` selects an ephemeral port on each restart. Leave `quotaBridge.token` unset (or export `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN` in the environment) so `@slkiser/opencode-quota` running in the same OpenCode server process can read `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN`. Standalone `opencode-quota` CLI commands outside the OpenCode server process require `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN` to be exported in the shell. When the plugin generates `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN`, it clears the variable on bridge shutdown. While the bridge runs, OpenCode shell tools inherit `process.env`, so set `quotaBridge.token` to avoid writing the token to `process.env`.
 2. Add a `providers.custom` entry to `opencode-quota/settings.jsonc` matching the pinned port:
 
 ```jsonc

@@ -117,13 +117,13 @@ function listenOnce(server: Server, port: number): Promise<void> {
   });
 }
 
-function resolveToken(optionsToken: string | undefined): string {
-  if (typeof optionsToken === "string" && optionsToken.length >= 32) return optionsToken;
+function resolveToken(optionsToken: string | undefined): { readonly token: string; readonly wroteEnvToken: boolean } {
+  if (typeof optionsToken === "string" && optionsToken.length >= 32) return { token: optionsToken, wroteEnvToken: false };
   const fromEnv = process.env[QUOTA_BRIDGE_TOKEN_ENV];
-  if (typeof fromEnv === "string" && fromEnv.length >= 32) return fromEnv;
+  if (typeof fromEnv === "string" && fromEnv.length >= 32) return { token: fromEnv, wroteEnvToken: false };
   const token = randomBytes(32).toString("hex");
   process.env[QUOTA_BRIDGE_TOKEN_ENV] = token;
-  return token;
+  return { token, wroteEnvToken: true };
 }
 
 function sha256(value: string): Buffer {
@@ -143,10 +143,17 @@ function writeJson(res: ServerResponse, status: number, payload: unknown): void 
 /** Starts a loopback HTTP bridge serving agy quota data as `quota-v1` JSON at `/quota`. */
 export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promise<AgyQuotaBridgeHandle> {
   const requestedPort = resolvePort(options.port);
-  const token = resolveToken(options.token);
+  const { token, wroteEnvToken } = resolveToken(options.token);
   const tokenHash = sha256(token);
 
+  const clearGeneratedEnvToken = (): void => {
+    if (wroteEnvToken && process.env[QUOTA_BRIDGE_TOKEN_ENV] === token) {
+      delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
+    }
+  };
+
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    try {
     if (!isLoopbackHostHeader(req.headers.host)) return writeJson(res, 403, { error: "Forbidden host" });
     if (!isAllowedLoopbackOrigin(req.headers.origin)) return writeJson(res, 403, { error: "Forbidden origin" });
 
@@ -192,6 +199,9 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
         error: scrubSecrets(err instanceof Error ? err.message : String(err), apiKey ? [apiKey] : undefined),
       });
     }
+    } catch {
+      writeJson(res, 500, { error: "Internal server error" });
+    }
   };
 
   const server: Server = createServer((req, res) => void handleRequest(req, res));
@@ -200,8 +210,14 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
     await listenOnce(server, requestedPort);
   } catch (err) {
     if ((err as { readonly code?: unknown })?.code === "EADDRINUSE" && requestedPort !== 0) {
-      await listenOnce(server, 0);
+      try {
+        await listenOnce(server, 0);
+      } catch (fallbackErr) {
+        clearGeneratedEnvToken();
+        throw fallbackErr;
+      }
     } else {
+      clearGeneratedEnvToken();
       throw err;
     }
   }
@@ -215,6 +231,7 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
   const close = async (): Promise<void> => {
     if (closed) return;
     closed = true;
+    clearGeneratedEnvToken();
     try {
       server.closeIdleConnections?.();
     } catch {}

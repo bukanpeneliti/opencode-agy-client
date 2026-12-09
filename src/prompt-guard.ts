@@ -1,7 +1,7 @@
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { AcpContentBlock } from "./acp-client.js";
-import { scrubSecrets } from "./binary.js";
+import { scrubSecrets } from "./security.mjs";
 
 export const ACP_PROVIDER_ID = "agy-client";
 export const PLUGIN_ID = "opencode-agy-client";
@@ -415,13 +415,13 @@ export function sanitizeForNonAcpModel(messages: any[]): void {
         if (callId) rewrittenCallIds.add(callId);
         nextContent.push({
           type: "text",
-          text: `[Antigravity tool call \`${toolName}\`: ${stringifyCompact(part.input ?? part.args, 1200)}]`,
+          text: scrubSecrets(`[Antigravity tool call \`${toolName}\`: ${stringifyCompact(part.input ?? part.args, 1200)}]`),
         });
       } else if (isAcpToolResult) {
         changed = true;
         nextContent.push({
           type: "text",
-          text: `[Antigravity tool \`${toolName}\` result: ${summarizeToolResultValue(part.result ?? part.output ?? part.content)}]`,
+          text: scrubSecrets(`[Antigravity tool \`${toolName}\` result: ${summarizeToolResultValue(part.result ?? part.output ?? part.content)}]`),
         });
       } else {
         nextContent.push(part);

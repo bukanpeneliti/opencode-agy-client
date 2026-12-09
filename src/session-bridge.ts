@@ -557,7 +557,7 @@ function filterSettledBackgroundPrompt(
   return { suppressTurn: false, prompt: filteredPrompt };
 }
 
-const isCodeModeToolName = (name: string): boolean => /^(?:mcp_)?code_execute$|opencode[_-]execute|opencode-code-mode/i.test(name);
+const isCodeModeToolName = (name: string): boolean => /^(?:(?:mcp_)?code_execute|(?:mcp_)?opencode[-_]code[-_]mode(?:[_-]execute)?|(?:antigravity\.)?opencode[_-]execute)$/i.test(name.trim());
 
 const QUESTION_TOOL_DISPLAY_NAME = "ask question";
 
@@ -1733,7 +1733,7 @@ export class AgySessionBridge {
         this.codeModeWarning = undefined;
         if (server) servers.push(server);
       } catch (error) {
-        this.codeModeWarning = error instanceof Error ? error.message : String(error);
+        this.codeModeWarning = scrubSecrets(error instanceof Error ? error.message : String(error));
         await this.codeModeHost.revokeSession(sessionID).catch(() => {});
       }
     }
@@ -1744,7 +1744,7 @@ export class AgySessionBridge {
           subagentWarning = undefined;
           if (server) servers.push(server);
         } catch (error) {
-          subagentWarning = error instanceof Error ? error.message : String(error);
+          subagentWarning = scrubSecrets(error instanceof Error ? error.message : String(error));
           await this.bridgeOptions.subagentBroker.revokeSession(sessionID).catch(() => {});
         }
       } else {
@@ -2127,12 +2127,14 @@ export class AgySessionBridge {
       sessionID: s.sessionID,
       agent: s.agent,
       action: mappedAction,
-      resources,
+      resources: resources.map((r) => scrubSecrets(r)),
       metadata: {
         tool: toolName,
-        title,
+        title: scrubSecrets(title),
         ...(warningText ? { securityWarning: warningText } : {}),
-        ...(codeMode ? { readOnly: true, network: true } : { rawInput: normalizeToolInput(params.toolCall?.rawInput, displayName) }),
+        ...(codeMode
+          ? { readOnly: true, network: true }
+          : { rawInput: scrubUnknownValue(normalizeToolInput(params.toolCall?.rawInput, displayName), true) }),
       },
     });
     return new Promise<AcpPermissionOutcome>((resolve) => {
@@ -3373,11 +3375,15 @@ export class AgySessionBridge {
         if (typeof resultPayload === "string") {
           resultPayload = scrubSecrets(resultPayload).slice(0, TOOL_OUTPUT_MAX_CHARS);
         } else {
-          const serialized = JSON.stringify(resultPayload) ?? "{}";
-          if (toolState.isCodeMode) {
-            resultPayload = scrubSecrets(serialized).slice(0, TOOL_OUTPUT_MAX_CHARS);
-          } else if (serialized.length > TOOL_OUTPUT_MAX_CHARS) {
-            resultPayload = scrubSecrets(serialized).slice(0, TOOL_OUTPUT_MAX_CHARS);
+          const serialized = scrubSecrets(JSON.stringify(resultPayload) ?? "{}");
+          if (toolState.isCodeMode || serialized.length > TOOL_OUTPUT_MAX_CHARS) {
+            resultPayload = serialized.slice(0, TOOL_OUTPUT_MAX_CHARS);
+          } else {
+            try {
+              resultPayload = JSON.parse(serialized);
+            } catch {
+              resultPayload = serialized.slice(0, TOOL_OUTPUT_MAX_CHARS);
+            }
           }
         }
         this.emitPart(turn, {

@@ -34,12 +34,14 @@ export interface CodeModeOptions {
   readonly enabled?: boolean;
   readonly mcpAllow?: readonly string[];
   readonly mcpDeny?: readonly string[];
+  readonly mcpAllowUnannotated?: readonly string[];
 }
 
 export interface NormalizedCodeModeOptions {
   readonly enabled: boolean;
   readonly mcpAllow: readonly string[];
   readonly mcpDeny: readonly string[];
+  readonly mcpAllowUnannotated: readonly string[];
 }
 
 export type CodeModeProxiedMcpTarget =
@@ -124,6 +126,7 @@ export function normalizeCodeModeOptions(options?: CodeModeOptions): NormalizedC
     enabled: options?.enabled !== false,
     mcpAllow: Array.isArray(options?.mcpAllow) ? filterNonEmptyStrings(options.mcpAllow) : [...DEFAULT_CODE_MODE_MCP_ALLOW],
     mcpDeny: filterNonEmptyStrings(options?.mcpDeny),
+    mcpAllowUnannotated: filterNonEmptyStrings(options?.mcpAllowUnannotated),
   };
 }
 
@@ -166,6 +169,16 @@ function collectEligibleMcpEntries(
       });
     } else if (includeRemote && config.type === "remote") {
       if ((config.oauth && config.oauth !== false) || typeof config.url !== "string" || !config.url.trim()) continue;
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(config.url.trim());
+      } catch {
+        continue;
+      }
+      const hostname = parsedUrl.hostname.toLowerCase().replace(/^\[/, "").replace(/\]$/, "");
+      const isLoopbackHttp =
+        parsedUrl.protocol === "http:" && (hostname === "127.0.0.1" || hostname === "localhost" || hostname === "::1");
+      if (parsedUrl.protocol !== "https:" && !isLoopbackHttp) continue;
       targets.push({
         type: "http",
         name,

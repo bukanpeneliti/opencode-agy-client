@@ -239,7 +239,29 @@ export function resolveExplicitAcpAuthMethod(
   return resolveAuthMethodDetailed(configuredMethod, env, platform).method;
 }
 
-const CHILD_SCRUBBED_ENV_KEYS = ["OPENCODE_AGY_QUOTA_BRIDGE_TOKEN"];
+const CHILD_SCRUBBED_ENV_KEYS = [
+  "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN",
+  "OPENAI_API_KEY",
+  "ANTHROPIC_API_KEY",
+  "OPENROUTER_API_KEY",
+  "MISTRAL_API_KEY",
+  "GROQ_API_KEY",
+  "DEEPSEEK_API_KEY",
+  "XAI_API_KEY",
+  "PERPLEXITY_API_KEY",
+  "COHERE_API_KEY",
+  "TOGETHER_API_KEY",
+  "FIRECRAWL_API_KEY",
+  "CONTEXT7_API_KEY",
+  "GITHUB_TOKEN",
+  "GH_TOKEN",
+  "NPM_TOKEN",
+  "NODE_AUTH_TOKEN",
+  "AWS_ACCESS_KEY_ID",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN",
+  "AZURE_OPENAI_API_KEY",
+];
 
 /** Builds child env for spawning `agy`, scrubbing colliding API-key vars unless `gemini-api-key` auth is selected. */
 export function buildAgySpawnEnv(
@@ -293,7 +315,8 @@ export function terminateProcessTree(proc: ChildProcess, graceMs = 1500): Promis
       killTimer = setTimeout(finish, isWin ? 2_000 : 500);
       killTimer.unref?.();
       if (isWin && proc.pid !== undefined) {
-        execFile("taskkill", ["/PID", String(proc.pid), "/T", "/F"], { windowsHide: true }, () => finish());
+        const taskkillPath = path.join(process.env.SystemRoot || process.env.WINDIR || "C:\\Windows", "System32", "taskkill.exe");
+        execFile(taskkillPath, ["/PID", String(proc.pid), "/T", "/F"], { windowsHide: true }, () => finish());
         return;
       }
       try {

@@ -15,8 +15,11 @@
     "check-release": "node scripts/release-check.mjs",
     "release-notes": "node scripts/extract-release-notes.mjs"
   },
+  "dependencies": {
+    "psychoscript": "^0.16.0"
+  },
   "engines": {
-    "node": ">=20"
+    "node": ">=24"
   },
   "repository": {
     "type": "git",

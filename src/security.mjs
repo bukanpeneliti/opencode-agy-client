@@ -49,9 +49,10 @@ export function scrubSecrets(text, secrets) {
     for (const value of values) scrubbed = scrubbed.split(value).join("[REDACTED]");
   }
   return scrubbed
-    .replace(/(?:\b[A-Za-z0-9_]*key["']?\s*[:=]\s*)?["']?\s*-----BEGIN[A-Z ]*-----[\s\S]*?-----END [A-Z ]+-----["']?/gi, "[REDACTED]")
+    .replace(/(?:\b[A-Za-z0-9_]*key["']?\s*[:=]\s*)?["']?\s*-----BEGIN[A-Z ]*-----[\s\S]{0,16384}?-----END [A-Z ]+-----["']?/gi, "[REDACTED]")
+    .replace(/([a-z][a-z0-9+.-]{0,31}:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, "$1[REDACTED]:[REDACTED]@")
     .replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]")
-    .replace(/\b(authorization|x-api-key)\s*:\s*([^\r\n]+)/gi, (_m, h) => `${h}: [REDACTED]`)
+    .replace(/\b(authorization|proxy-authorization|x-api-key|cookie|set-cookie)\s*:\s*([^\r\n]+)/gi, (_m, h) => `${h}: [REDACTED]`)
     .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]")
     .replace(/\bya29\.[A-Za-z0-9._-]{10,}\b/g, "[REDACTED]")
     .replace(/\b1\/\/[A-Za-z0-9._-]{10,}\b/g, "[REDACTED]")
@@ -59,6 +60,10 @@ export function scrubSecrets(text, secrets) {
     .replace(/\bAIza[0-9A-Za-z_-]{6,}/g, "[REDACTED]")
     .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,}/g, "[REDACTED]")
     .replace(/\bgithub_pat_[A-Za-z0-9_]{22,}/g, "[REDACTED]")
+    .replace(/\bsk_(?:live|test)_[A-Za-z0-9]{10,}\b/g, "[REDACTED]")
+    .replace(/\bnpm_[A-Za-z0-9]{16,}\b/g, "[REDACTED]")
+    .replace(/\bhf_[A-Za-z0-9]{16,}\b/g, "[REDACTED]")
+    .replace(/\bglpat-[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
     .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED]")
     .replace(/\bxox[baprs]-[A-Za-z0-9-]{4,}/g, "[REDACTED]")
     .replace(
@@ -73,13 +78,13 @@ export const SENSITIVE_DIRECTORIES = new Set([
   ".kube", ".secrets", ".ssh", "credentials", "credential", "secrets", "gcloud",
 ]);
 export const SENSITIVE_BASENAMES = new Set([
-  ".env", ".envrc", ".git-credentials", ".netrc", ".npmrc", ".pypirc", ".vault-token",
-  "application_default_credentials.json", "credentials", "credentials.json", "id_dsa",
+  ".env", ".envrc", ".git-credentials", ".htpasswd", ".my.cnf", ".netrc", ".npmrc", ".pgpass", ".pypirc", ".vault-token",
+  "application_default_credentials.json", "auth.json", "credentials", "credentials.json", "id_dsa",
   "id_ecdsa", "id_ed25519", "id_rsa", "known_hosts", "ntuser.dat", "oauth_creds.json",
   "secrets.json", "service-account.json", "service_account.json",
 ]);
 export const SENSITIVE_EXTENSIONS = new Set([
-  ".jks", ".kdbx", ".key", ".keystore", ".mobileconfig", ".ovpn", ".p12", ".pem", ".pfx",
+  ".jks", ".kdbx", ".key", ".keystore", ".mobileconfig", ".ovpn", ".p12", ".p8", ".pem", ".pfx", ".ppk", ".tfvars",
 ]);
 
 /** Checks whether `candidate` resolves within `root`. */
@@ -90,26 +95,33 @@ export function isPathInsideRoot(root, candidate) {
 
 /** Checks whether a workspace-relative path targets a sensitive directory or credential file. */
 export function isSensitiveRelativePath(relativePath, options = {}) {
-  const segments = String(relativePath ?? "").replaceAll("\\", "/").toLowerCase().split("/").filter(Boolean);
+  let normalizedPath = String(relativePath ?? "").replaceAll("\\", "/");
+  if (options.allowDrivePrefix === true) {
+    normalizedPath = normalizedPath.replace(/^\/?[a-z]:\//i, "");
+  }
+  const segments = normalizedPath.toLowerCase().split("/").filter(Boolean);
   if (segments.length === 0) return false;
   const hasParentTraversal = segments.includes("..");
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i];
+    if (seg.includes(":")) return true;
+    const normalizedSeg = seg.replace(/[. ]+$/, "");
     if (
-      seg === ".gemini" &&
+      normalizedSeg === ".gemini" &&
       !hasParentTraversal &&
       segments[i + 1] === "config" &&
       segments[i + 2] === "skills"
     ) {
       continue;
     }
-    if (SENSITIVE_DIRECTORIES.has(seg)) return true;
-    if (options.blockGitDir && seg === ".git") return true;
-    if ((seg === ".env" || seg.startsWith(".env.")) && !ENV_TEMPLATE_BASENAMES.has(seg)) return true;
-    if (/^(?:id_rsa|id_dsa|id_ecdsa|id_ed25519)(?:\.|$)/i.test(seg)) return true;
+    if (SENSITIVE_DIRECTORIES.has(normalizedSeg)) return true;
+    if (options.blockGitDir && normalizedSeg === ".git") return true;
+    if ((normalizedSeg === ".env" || normalizedSeg.startsWith(".env.")) && !ENV_TEMPLATE_BASENAMES.has(normalizedSeg)) return true;
+    if (/^(?:id_rsa|id_dsa|id_ecdsa|id_ed25519)(?:\.|$)/i.test(normalizedSeg)) return true;
   }
-  const base = segments[segments.length - 1];
+  const base = segments[segments.length - 1].replace(/[. ]+$/, "");
   if (SENSITIVE_BASENAMES.has(base)) return true;
+  if (/^terraform\.tfstate(?:\.|$)/i.test(base)) return true;
   if (/^(?:service[-_]?account|token).+\.json$/i.test(base) || base === "token.json") return true;
   for (const ext of SENSITIVE_EXTENSIONS) {
     if (base.endsWith(ext)) return true;
@@ -143,9 +155,11 @@ export function isSensitiveResource(resource) {
     norm === "/etc/shadow" ||
     norm === "/etc/passwd" ||
     norm.includes("/appdata/local/microsoft/credentials") ||
-    norm.includes("/appdata/roaming/microsoft/credentials")
+    norm.includes("/appdata/roaming/microsoft/credentials") ||
+    /^\/proc\/[^/]+\/environ$/i.test(norm) ||
+    /\/proc\/[^/]+\/environ$/i.test(norm)
   ) {
     return true;
   }
-  return isSensitiveRelativePath(norm, { blockGitDir: true });
+  return isSensitiveRelativePath(norm, { blockGitDir: true, allowDrivePrefix: true });
 }

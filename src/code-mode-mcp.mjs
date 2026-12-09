@@ -1,10 +1,12 @@
 import dns from "node:dns/promises";
 import fs from "node:fs/promises";
+import http from "node:http";
+import https from "node:https";
 import net from "node:net";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
-import vm from "node:vm";
+import { Host, Runtime } from "psychoscript";
 import { isPathInsideRoot, isSensitiveRelativePath, sanitizeProcessEnv, scrubSecrets } from "./security.mjs";
 
 const MAX_INPUT_BYTES = 4 * 1024 * 1024;
@@ -63,11 +65,17 @@ const boundedNumber = (value, fallback, min, max) =>
 
 function assertReadablePath(root, absolute) {
   const relative = path.relative(root, absolute);
-  if (isSensitiveRelativePath(relative)) throw new Error(`Refusing to read a sensitive file: ${relative}`);
+  if (isSensitiveRelativePath(relative, { blockGitDir: true })) throw new Error(`Refusing to read a sensitive file: ${relative}`);
+}
+
+function assertNoColonPath(candidate) {
+  const withoutDrivePrefix = String(candidate).replace(/^[A-Za-z]:(?:[\\/]|$)/, "");
+  if (withoutDrivePrefix.includes(":")) throw new Error(`Refusing to access colon/ADS path: ${candidate}`);
 }
 
 async function resolveExistingPath(root, candidate) {
   if (typeof candidate !== "string" || !candidate.trim()) throw new TypeError("path must be a non-empty string");
+  assertNoColonPath(candidate);
   const absolute = path.resolve(root, candidate);
   if (!isPathInsideRoot(root, absolute)) throw new Error(`Path is outside the workspace: ${candidate}`);
   assertReadablePath(root, absolute);
@@ -94,7 +102,7 @@ async function* iterateSafeFiles(root, start, pattern) {
   const startStat = await fs.stat(start);
   if (startStat.isFile()) {
     const rel = path.relative(root, start);
-    if (!isSensitiveRelativePath(rel)) yield { full: start, rel: rel.split(path.sep).join("/"), stat: startStat };
+    if (!isSensitiveRelativePath(rel, { blockGitDir: true })) yield { full: start, rel: rel.split(path.sep).join("/"), stat: startStat };
     return;
   }
   if (!startStat.isDirectory()) return;
@@ -109,14 +117,14 @@ async function* iterateSafeFiles(root, start, pattern) {
     }
     if (!st.isFile() || st.isSymbolicLink()) continue;
     const relative = path.relative(root, full);
-    if (isSensitiveRelativePath(relative)) continue;
+    if (isSensitiveRelativePath(relative, { blockGitDir: true })) continue;
     let real;
     try {
       real = await fs.realpath(full);
     } catch {
       continue;
     }
-    if (!isPathInsideRoot(root, real) || isSensitiveRelativePath(path.relative(root, real))) continue;
+    if (!isPathInsideRoot(root, real) || isSensitiveRelativePath(path.relative(root, real), { blockGitDir: true })) continue;
     yield { full, rel: relative.split(path.sep).join("/"), stat: st };
   }
 }
@@ -133,13 +141,14 @@ async function readTextFile(root, absolute, maxFileBytes) {
 
 async function readTool(input, root, limits) {
   const absolute = await resolveExistingPath(root, requiredString(input, "path"));
-  const lines = (await readTextFile(root, absolute, limits.maxFileBytes)).split(/\r?\n/);
+  const fullText = scrubSecrets(await readTextFile(root, absolute, limits.maxFileBytes));
+  const lines = fullText.split(/\r?\n/);
   const offset = boundedNumber(input.offset, 1, 1, 1_000_000);
   const limit = boundedNumber(input.limit, 2_000, 1, 20_000);
   const selected = lines.slice(offset - 1, offset - 1 + limit);
   return {
     path: path.relative(root, absolute).split(path.sep).join("/"),
-    content: scrubSecrets(selected.join("\n")),
+    content: selected.join("\n"),
     totalLines: lines.length,
     truncated: offset - 1 + selected.length < lines.length,
   };
@@ -298,7 +307,15 @@ function isPrivateIpv6(address) {
     (bytes[0] === 0xfe && (bytes[1] & 0xc0) === 0x80) ||
     (bytes[0] & 0xfe) === 0xfc ||
     bytes[0] === 0xff ||
-    (bytes[0] === 0x20 && bytes[1] === 0x01 && bytes[2] === 0x0d && bytes[3] === 0xb8)
+    (bytes[0] === 0x20 && bytes[1] === 0x01 && bytes[2] === 0x0d && bytes[3] === 0xb8) ||
+    bytes.slice(0, 12).every((x) => x === 0) ||
+    (bytes.slice(0, 8).every((x) => x === 0) && bytes[8] === 0xff && bytes[9] === 0xff && bytes[10] === 0 && bytes[11] === 0) ||
+    (bytes[0] === 0x00 && bytes[1] === 0x64 && bytes[2] === 0xff && bytes[3] === 0x9b && bytes.slice(4, 12).every((x) => x === 0)) ||
+    (bytes[0] === 0x00 && bytes[1] === 0x64 && bytes[2] === 0xff && bytes[3] === 0x9b && bytes[4] === 0x00 && bytes[5] === 0x01) ||
+    (bytes[0] === 0xfe && (bytes[1] & 0xc0) === 0xc0) ||
+    (bytes[0] === 0x20 && bytes[1] === 0x02) ||
+    (bytes[0] === 0x20 && bytes[1] === 0x01 && bytes[2] === 0x00 && bytes[3] === 0x00) ||
+    (bytes[0] === 0x01 && bytes[1] === 0x00 && bytes.slice(2, 8).every((x) => x === 0))
   );
 }
 
@@ -307,19 +324,92 @@ function isPrivateAddress(address) {
   return family === 4 ? isPrivateIpv4(address) : family === 6 ? isPrivateIpv6(address) : true;
 }
 
-// Accepted limitation: fetch re-resolves the hostname after this DNS check, leaving a check-then-connect re-resolution window.
 async function assertPublicUrl(rawUrl) {
-  const url = new URL(rawUrl);
+  const url = rawUrl instanceof URL ? rawUrl : new URL(rawUrl);
   if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("webfetch only supports http and https URLs");
   if (url.username || url.password) throw new Error("webfetch URLs cannot contain credentials");
-  const hostname = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  const hostname = url.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
   if (hostname === "localhost" || hostname.endsWith(".localhost") || hostname.endsWith(".local") || hostname.endsWith(".internal")) {
     throw new Error(`webfetch blocked a local or private host: ${hostname}`);
   }
-  const addresses = net.isIP(hostname) ? [hostname] : (await dns.lookup(hostname, { all: true, verbatim: true })).map((e) => e.address);
-  if (addresses.length === 0) throw new Error(`webfetch could not resolve host: ${hostname}`);
-  if (addresses.some(isPrivateAddress)) throw new Error(`webfetch blocked a private address for host: ${hostname}`);
-  return url;
+  let resolved;
+  if (net.isIP(hostname)) {
+    resolved = [{ address: hostname, family: net.isIP(hostname) }];
+  } else {
+    resolved = await dns.lookup(hostname, { all: true, verbatim: true });
+  }
+  if (!resolved || resolved.length === 0) throw new Error(`webfetch could not resolve host: ${hostname}`);
+  if (resolved.some((e) => isPrivateAddress(e.address))) throw new Error(`webfetch blocked a private address for host: ${hostname}`);
+  return { url, address: resolved[0].address, family: resolved[0].family };
+}
+
+function pinnedFetch(validated, signal) {
+  const { url, address, family } = validated;
+  const hostname = url.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  const isHttps = url.protocol === "https:";
+  const transport = isHttps ? https : http;
+  const customLookup = (lookupHostname, options, callback) => {
+    let cb = callback;
+    let opts = options;
+    if (typeof opts === "function") {
+      cb = opts;
+      opts = {};
+    }
+    if (opts && opts.all) {
+      cb(null, [{ address, family }]);
+    } else {
+      cb(null, address, family);
+    }
+  };
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let res;
+    let req;
+    const onAbort = () => {
+      const err = signal.reason instanceof Error ? signal.reason : new Error("webfetch aborted");
+      req?.destroy(err);
+      res?.destroy(err);
+    };
+    const cleanup = () => {
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+    if (signal?.aborted) {
+      onAbort();
+      return fail(signal.reason instanceof Error ? signal.reason : new Error("webfetch aborted"));
+    }
+    const requestOptions = {
+      protocol: url.protocol,
+      hostname,
+      port: url.port ? Number(url.port) : isHttps ? 443 : 80,
+      path: `${url.pathname}${url.search}`,
+      method: "GET",
+      headers: {
+        Accept: "text/html,application/xhtml+xml,application/json,text/plain,*/*",
+        "User-Agent": "code/0.3.0",
+        Host: url.host,
+      },
+      lookup: customLookup,
+    };
+    if (isHttps && !net.isIP(hostname)) {
+      requestOptions.servername = hostname.replace(/^\[|\]$/g, "");
+    }
+    req = transport.request(requestOptions, (response) => {
+      res = response;
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      resolve({ status: response.statusCode ?? 0, headers: response.headers, stream: response, cleanup, onAbort });
+    });
+    signal?.addEventListener("abort", onAbort, { once: true });
+    req.on("error", fail);
+    req.end();
+  });
 }
 
 async function webfetchTool(input, limits) {
@@ -331,46 +421,48 @@ async function webfetchTool(input, limits) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    let url = await assertPublicUrl(rawUrl);
+    let validated = await assertPublicUrl(rawUrl);
     let response;
     for (let redirects = 0; redirects <= 5; redirects += 1) {
-      response = await fetch(url, {
-        signal: controller.signal,
-        redirect: "manual",
-        headers: { Accept: "text/html,application/xhtml+xml,application/json,text/plain,*/*", "User-Agent": "code/0.3.0" },
-      });
-      const location = response.headers.get("location");
-      if (![301, 302, 303, 307, 308].includes(response.status) || !location) break;
-      await response.body?.cancel().catch(() => {});
+      response = await pinnedFetch(validated, controller.signal);
+      const location = response.headers.location;
+      const locationValue = Array.isArray(location) ? location[0] : location;
+      if (![301, 302, 303, 307, 308].includes(response.status) || !locationValue) break;
+      response.stream.on("error", () => {});
+      response.stream.destroy();
       if (redirects === 5) throw new Error("webfetch redirect limit exceeded");
-      url = await assertPublicUrl(new URL(location, url));
+      validated = await assertPublicUrl(new URL(locationValue, validated.url));
     }
-    const contentType = response.headers.get("content-type") ?? "";
-    const reader = response.body?.getReader();
+    const headerValue = response.headers["content-type"];
+    const contentType = Array.isArray(headerValue) ? headerValue[0] ?? "" : headerValue ?? "";
     const chunks = [];
     let received = 0;
     let truncated = false;
-    if (reader) {
-      const decoder = new TextDecoder();
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) {
-          chunks.push(decoder.decode());
-          break;
-        }
-        received += value.byteLength;
+    const decoder = new TextDecoder();
+    const onAbortDuringBody = () => {
+      response.stream.destroy(controller.signal.reason instanceof Error ? controller.signal.reason : new Error("webfetch aborted"));
+    };
+    controller.signal.addEventListener("abort", onAbortDuringBody, { once: true });
+    try {
+      for await (const chunk of response.stream) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        received += buf.byteLength;
         if (received > limits.maxFileBytes) {
           truncated = true;
-          await reader.cancel().catch(() => {});
+          response.stream.destroy();
           break;
         }
-        chunks.push(decoder.decode(value, { stream: true }));
+        chunks.push(decoder.decode(buf, { stream: true }));
       }
+      if (!truncated) chunks.push(decoder.decode());
+    } finally {
+      controller.signal.removeEventListener("abort", onAbortDuringBody);
+      response.cleanup?.();
     }
     let content = scrubSecrets(chunks.join(""));
     if (format === "json") {
       if (truncated) throw new Error(`webfetch JSON response exceeded ${limits.maxFileBytes}-byte read limit`);
-      return { url: response.url, status: response.status, contentType, json: JSON.parse(content), truncated: false };
+      return { url: validated.url.href, status: response.status, contentType, json: JSON.parse(content), truncated: false };
     }
     if (format === "text") {
       if (/html/i.test(contentType)) content = htmlToText(content);
@@ -388,7 +480,7 @@ async function webfetchTool(input, limits) {
       content = Buffer.from(content, "utf8").subarray(0, limits.maxOutputBytes).toString("utf8");
       truncated = true;
     }
-    return { url: response.url, status: response.status, contentType, content, truncated };
+    return { url: validated.url.href, status: response.status, contentType, content, truncated };
   } finally {
     clearTimeout(timer);
   }
@@ -402,38 +494,6 @@ async function executeWorkspaceTool(name, rawInput, root, limits) {
   if (name === "webfetch") return webfetchTool(input, limits);
   throw new Error(`Unknown tool: ${name}`);
 }
-
-const SANDBOX_SETUP = `(() => {
-  const invoke = globalThis.__opencodeAgyClientInvoke;
-  const mcpServers = Array.isArray(globalThis.__opencodeAgyClientMcpServers) ? globalThis.__opencodeAgyClientMcpServers : [];
-  delete globalThis.__opencodeAgyClientInvoke;
-  delete globalThis.__opencodeAgyClientMcpServers;
-  const call = async (name, input) => {
-    const payload = JSON.parse(await invoke(name, input === undefined ? null : JSON.stringify(input)));
-    if (!payload.ok) throw new Error(payload.error);
-    return payload.value;
-  };
-  const log = (...args) => { void invoke("__console", JSON.stringify(args)); };
-  const toolsObj = {
-    read: (input) => call("read", input),
-    glob: (input) => call("glob", input),
-    grep: (input) => call("grep", input),
-    webfetch: (input) => call("webfetch", input),
-    search: (input) => call("__mcp_search", input ?? {}),
-  };
-  for (const serverName of mcpServers) {
-    if (typeof serverName !== "string" || !serverName || serverName in toolsObj) continue;
-    toolsObj[serverName] = new Proxy(Object.create(null), {
-      get(_target, prop) {
-        if (typeof prop !== "string" || prop === "then") return undefined;
-        return (args) => call("__mcp_call", { server: serverName, tool: prop, args: args ?? {} });
-      },
-    });
-  }
-  globalThis.tools = Object.freeze(toolsObj);
-  globalThis.search = toolsObj.search;
-  globalThis.console = Object.freeze({ log, info: log, warn: log, error: log });
-})();`;
 
 function serializeResult(value, maxOutputBytes) {
   let json;
@@ -464,17 +524,21 @@ async function runCodeMode(options, hostBridge) {
   let toolCalls = 0;
   let searchCalls = 0;
 
+  const recordConsole = (args) => {
+    const rendered = scrubSecrets(args.map((v) => (typeof v === "string" ? v : JSON.stringify(v))).join(" "));
+    const size = Buffer.byteLength(rendered, "utf8");
+    if (!logsTruncated && logBytes + size <= limits.maxOutputBytes && logs.length < 100) {
+      logs.push(rendered);
+      logBytes += size;
+    } else {
+      logsTruncated = true;
+    }
+  };
+
   const invoke = async (name, inputJson) => {
     if (name === "__console") {
       const args = inputJson === null ? [] : JSON.parse(inputJson);
-      const rendered = scrubSecrets(args.map((v) => (typeof v === "string" ? v : JSON.stringify(v))).join(" "));
-      const size = Buffer.byteLength(rendered, "utf8");
-      if (!logsTruncated && logBytes + size <= limits.maxOutputBytes && logs.length < 100) {
-        logs.push(rendered);
-        logBytes += size;
-      } else {
-        logsTruncated = true;
-      }
+      recordConsole(args);
       return JSON.stringify({ ok: true, value: null });
     }
     if (name === "__mcp_search") {
@@ -504,16 +568,52 @@ async function runCodeMode(options, hostBridge) {
     }
   };
 
-  const context = vm.createContext(Object.create(null), { codeGeneration: { strings: false, wasm: false } });
-  context.__opencodeAgyClientInvoke = invoke;
-  context.__opencodeAgyClientMcpServers = options.mcpServerNames;
-  vm.runInContext(SANDBOX_SETUP, context, { timeout: 1_000 });
-  delete context.__opencodeAgyClientInvoke;
-  delete context.__opencodeAgyClientMcpServers;
+  const invokeTool = async (name, input) => {
+    const inputJson = input === undefined ? null : JSON.stringify(input);
+    const payload = JSON.parse(await invoke(name, inputJson ?? null));
+    if (!payload.ok) throw new Error(payload.error);
+    return payload.value;
+  };
+  const makeTool = (name) => Host.fn(async ([input]) => invokeTool(name, input), { type: "async" });
+  const searchTool = Host.fn(async ([input]) => invokeTool("__mcp_search", input ?? {}), { type: "async" });
+  const logTool = Host.fn((args) => {
+    recordConsole(args);
+    return undefined;
+  });
+  const toolsObj = {
+    read: makeTool("read"),
+    glob: makeTool("glob"),
+    grep: makeTool("grep"),
+    webfetch: makeTool("webfetch"),
+    search: searchTool,
+  };
+  for (const serverName of options.mcpServerNames ?? []) {
+    if (typeof serverName !== "string" || !serverName || serverName in toolsObj) continue;
+    toolsObj[serverName] = Host.namespace({
+      keys: () => [],
+      resolve: (callPath) =>
+        callPath.length === 1
+          ? Host.fn(async ([args]) => invokeTool("__mcp_call", { server: serverName, tool: callPath[0], args: args ?? {} }), {
+              type: "async",
+            })
+          : Host.missing(`tools.${serverName}.${callPath.join(".")} is not a function`),
+    });
+  }
+  const consoleObj = { log: logTool, info: logTool, warn: logTool, error: logTool };
 
-  const value = await vm.runInContext(`(async () => {\n${options.code}\n})()`, context, { timeout: Math.min(limits.timeoutMs, 10_000) });
+  const runtime = Runtime.make({
+    limits: { timeoutMs: limits.timeoutMs },
+    translate: { functions: "drop", promises: "await" },
+    globals: () => ({
+      tools: toolsObj,
+      search: toolsObj.search,
+      console: consoleObj,
+    }),
+  });
+  const outcome = await runtime.execute(options.code);
+  if (!outcome.ok) throw new Error(outcome.error.message);
   const payload = {
-    result: value === undefined ? null : value,
+    result: outcome.value === undefined ? null : outcome.value,
     ...(logs.length > 0 ? { logs } : {}),
     ...(logsTruncated ? { logsTruncated: true } : {}),
   };

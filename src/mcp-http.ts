@@ -71,9 +71,9 @@ function extractHostHeaderHostname(host: string): string | undefined {
   return trimmed.slice(0, colonIdx);
 }
 
-/** Validates that a Host header, if present, targets a loopback hostname regardless of port. */
+/** Validates that an explicit Host header targets a loopback hostname regardless of port. Missing Host headers are rejected. */
 export function isLoopbackHostHeader(host: string | undefined): boolean {
-  if (host === undefined) return true;
+  if (host === undefined) return false;
   const hostname = extractHostHeaderHostname(host);
   return Boolean(hostname && ALLOWED_LOOPBACK_HOSTS.has(hostname));
 }
@@ -196,86 +196,104 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
   }
 
   private async handleHttpRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    const hostHeader = Array.isArray(req.headers.host) ? req.headers.host[0] : req.headers.host;
-    if (!isLoopbackHostHeader(hostHeader)) return this.writeJson(res, 403, { error: "Forbidden host" });
-    const originHeader = Array.isArray(req.headers.origin) ? req.headers.origin[0] : req.headers.origin;
-    if (!isAllowedLoopbackOrigin(originHeader)) return this.writeJson(res, 403, { error: "Forbidden origin" });
-
-    const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
-    const match = /^\/mcp\/([^/]+)$/.exec(pathname);
-    if (!match) return this.writeJson(res, 404, { error: "Not found" });
-
-    let sessionID: string;
     try {
-      sessionID = decodeURIComponent(match[1]);
-    } catch {
-      return this.writeJson(res, 400, { error: "Invalid session path" });
-    }
+      const hostHeader = Array.isArray(req.headers.host) ? req.headers.host[0] : req.headers.host;
+      if (!isLoopbackHostHeader(hostHeader)) return this.writeJson(res, 403, { error: "Forbidden host" });
+      const originHeader = Array.isArray(req.headers.origin) ? req.headers.origin[0] : req.headers.origin;
+      if (!isAllowedLoopbackOrigin(originHeader)) return this.writeJson(res, 403, { error: "Forbidden origin" });
 
-    const cap = this.capabilities.get(sessionID);
-    const auth = req.headers.authorization;
-    const bearer = typeof auth === "string" && auth.startsWith("Bearer ") ? auth.slice(7) : "";
-    if (!cap || !bearer || !crypto.timingSafeEqual(sha256(bearer), cap.tokenHash)) {
-      return this.writeJson(res, 401, { error: "Unauthorized" });
-    }
-    if (req.method === "DELETE" || req.method === "GET") {
-      return this.writeJson(res, req.method === "DELETE" ? 200 : 405, {});
-    }
-    if (req.method !== "POST") return this.writeJson(res, 405, { error: "Method not allowed" });
-
-    const chunks: Buffer[] = [];
-    let totalBytes = 0;
-    for await (const chunk of req) {
-      const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
-      totalBytes += buf.byteLength;
-      if (totalBytes > this.maxBodyBytes) return this.writeJson(res, 413, { error: "Payload too large" });
-      chunks.push(buf);
-    }
-
-    let message: any;
-    try {
-      message = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    } catch {
-      return this.writeJson(res, 400, {
-        jsonrpc: "2.0",
-        id: null,
-        error: { code: -32700, message: "Parse error" },
-      });
-    }
-    if (!message || message.jsonrpc !== "2.0" || typeof message.method !== "string") {
-      return this.writeJson(res, 400, {
-        jsonrpc: "2.0",
-        id: message?.id ?? null,
-        error: { code: -32600, message: "Invalid Request" },
-      });
-    }
-    if (message.id === undefined || message.id === null) {
+      let pathname: string;
       try {
-        await this.options.onNotification?.(cap, message);
-      } catch {}
-      if (!res.writableEnded && !res.destroyed) {
-        res.writeHead(202);
-        res.end();
+        pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+      } catch {
+        return this.writeJson(res, 400, { error: "Invalid request URL" });
       }
-      return;
-    }
+      const match = /^\/mcp\/([^/]+)$/.exec(pathname);
+      if (!match) return this.writeJson(res, 404, { error: "Not found" });
 
-    const ac = new AbortController();
-    const onClose = () => {
-      if (!res.writableFinished) ac.abort();
-    };
-    res.on("close", onClose);
-    try {
-      const result = await this.options.onRpc(cap, message, ac.signal);
-      this.writeJson(res, 200, { jsonrpc: "2.0", id: message.id, result });
-    } catch (error) {
-      const errPayload =
-        error instanceof RpcError
-          ? { code: error.code, message: error.message, ...(error.data ? { data: error.data } : {}) }
-          : { code: -32603, message: this.options.formatError(error) };
-      this.writeJson(res, 200, { jsonrpc: "2.0", id: message.id, error: errPayload });
-    } finally {
-      res.off("close", onClose);
+      let sessionID: string;
+      try {
+        sessionID = decodeURIComponent(match[1]);
+      } catch {
+        return this.writeJson(res, 400, { error: "Invalid session path" });
+      }
+
+      const cap = this.capabilities.get(sessionID);
+      const auth = req.headers.authorization;
+      const bearer = typeof auth === "string" && auth.startsWith("Bearer ") ? auth.slice(7) : "";
+      if (!cap || !bearer || !crypto.timingSafeEqual(sha256(bearer), cap.tokenHash)) {
+        return this.writeJson(res, 401, { error: "Unauthorized" });
+      }
+      if (req.method === "DELETE" || req.method === "GET") {
+        return this.writeJson(res, req.method === "DELETE" ? 200 : 405, {});
+      }
+      if (req.method !== "POST") return this.writeJson(res, 405, { error: "Method not allowed" });
+
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      let payloadTooLarge = false;
+      try {
+        for await (const chunk of req) {
+          const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+          totalBytes += buf.byteLength;
+          if (totalBytes > this.maxBodyBytes) {
+            payloadTooLarge = true;
+            break;
+          }
+          chunks.push(buf);
+        }
+      } catch {
+        return this.writeJson(res, 400, { error: "Request stream error" });
+      }
+      if (payloadTooLarge) return this.writeJson(res, 413, { error: "Payload too large" });
+
+      let message: any;
+      try {
+        message = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      } catch {
+        return this.writeJson(res, 400, {
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32700, message: "Parse error" },
+        });
+      }
+      if (!message || message.jsonrpc !== "2.0" || typeof message.method !== "string") {
+        return this.writeJson(res, 400, {
+          jsonrpc: "2.0",
+          id: message?.id ?? null,
+          error: { code: -32600, message: "Invalid Request" },
+        });
+      }
+      if (message.id === undefined || message.id === null) {
+        try {
+          await this.options.onNotification?.(cap, message);
+        } catch {}
+        if (!res.writableEnded && !res.destroyed) {
+          res.writeHead(202);
+          res.end();
+        }
+        return;
+      }
+
+      const ac = new AbortController();
+      const onClose = () => {
+        if (!res.writableFinished) ac.abort();
+      };
+      res.on("close", onClose);
+      try {
+        const result = await this.options.onRpc(cap, message, ac.signal);
+        this.writeJson(res, 200, { jsonrpc: "2.0", id: message.id, result });
+      } catch (error) {
+        const errPayload =
+          error instanceof RpcError
+            ? { code: error.code, message: error.message, ...(error.data ? { data: error.data } : {}) }
+            : { code: -32603, message: this.options.formatError(error) };
+        this.writeJson(res, 200, { jsonrpc: "2.0", id: message.id, error: errPayload });
+      } finally {
+        res.off("close", onClose);
+      }
+    } catch {
+      this.writeJson(res, 500, { error: "Internal server error" });
     }
   }
 }

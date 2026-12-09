@@ -3,7 +3,7 @@
 // Usage: node scripts/sync-live.mjs [--target <path>] [--working-tree] [--no-restart] [--dry-run]
 
 import { spawnSync } from "node:child_process";
-import { existsSync, cpSync, rmSync, realpathSync } from "node:fs";
+import { existsSync, cpSync, readFileSync, rmSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -56,6 +56,33 @@ function runInherit(cmd, args, options = {}) {
     windowsHide: true,
     ...options,
   });
+}
+
+function runNpm(npmArgs, options = {}) {
+  const binDir = path.dirname(process.execPath);
+  const candidates = [
+    path.join(binDir, "node_modules", "npm", "bin", "npm-cli.js"),
+    path.join(binDir, "..", "lib", "node_modules", "npm", "bin", "npm-cli.js"),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return spawnSync(process.execPath, [candidate, ...npmArgs], {
+        shell: false,
+        windowsHide: true,
+        ...options,
+      });
+    }
+  }
+  return spawnSync(process.platform === "win32" ? "npm.cmd" : "npm", npmArgs, {
+    shell: false,
+    windowsHide: true,
+    ...options,
+  });
+}
+
+function hasDependencies(packageJsonText) {
+  const pkg = JSON.parse(packageJsonText);
+  return Boolean(pkg?.dependencies && typeof pkg.dependencies === "object" && Object.keys(pkg.dependencies).length > 0);
 }
 
 function checkResult(result, label) {
@@ -144,6 +171,17 @@ if (dryRun) {
     console.log(`dry-run: git -C ${target} checkout --detach --force ${headSha}`);
     console.log(`dry-run: git -C ${target} clean -fd -- src`);
   }
+  let packageHasDependencies = false;
+  if (workingTree) {
+    packageHasDependencies = hasDependencies(readFileSync(repoPackageJson, "utf8"));
+  } else {
+    const headPackageResult = runCapture(gitCmd(), ["-C", repoRoot, "show", `${headSha}:package.json`]);
+    checkResult(headPackageResult, `git -C ${repoRoot} show ${headSha}:package.json`);
+    packageHasDependencies = hasDependencies(headPackageResult.stdout || "");
+  }
+  if (packageHasDependencies) {
+    console.log(`dry-run: run npm install --no-package-lock in ${target}`);
+  }
   if (!noRestart) {
     console.log("dry-run: would run opencode service restart (skipped in dry-run)");
   } else {
@@ -164,6 +202,11 @@ if (workingTree) {
     `git -C ${target} checkout --detach --force ${headSha}`,
   );
   checkResult(runInherit(gitCmd(), ["-C", target, "clean", "-fd", "--", "src"]), `git -C ${target} clean -fd -- src`);
+}
+
+if (existsSync(targetPackageJson) && hasDependencies(readFileSync(targetPackageJson, "utf8"))) {
+  console.log(`Installing dependencies in ${target}`);
+  checkResult(runNpm(["install", "--no-package-lock"], { cwd: target, stdio: "inherit" }), "npm install --no-package-lock");
 }
 
 // --- Restart the OpenCode service --------------------------------------------------

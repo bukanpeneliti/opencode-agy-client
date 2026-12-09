@@ -27,26 +27,51 @@ const ACP_WORKFLOW_COMMANDS = [
   { name: "swarm", acpCommand: "swarm", description: "Run a parallel Antigravity agent swarm (Preview & Quota Heavy, Antigravity ACP)." },
 ] as const;
 
-function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGeneration: string): any[] {
+function lookupCatalogModel(
+  models: unknown,
+  modelId: string,
+): { readonly cost?: unknown; readonly family?: string } | undefined {
+  if (!models || typeof models !== "object") return undefined;
+  const candidate =
+    typeof (models as { get?: unknown }).get === "function"
+      ? (models as { get(key: string): unknown }).get(modelId)
+      : (models as Record<string, unknown>)[modelId];
+  return candidate && typeof candidate === "object" ? (candidate as { readonly cost?: unknown; readonly family?: string }) : undefined;
+}
+
+function inferModelFamily(model: AcpDiscoveredModel, referenceFamily?: string): string {
+  if (typeof model.family === "string" && model.family.trim()) return model.family;
+  if (typeof referenceFamily === "string" && referenceFamily.trim()) return referenceFamily;
+  if (/flash/i.test(model.id)) return "gemini-flash";
+  if (/haiku/i.test(model.id)) return "claude-haiku";
+  return model.id;
+}
+
+export function buildModelEntries(
+  models: readonly AcpDiscoveredModel[],
+  bridgeGeneration: string,
+  options?: { readonly referenceModels?: unknown; readonly includeCost?: boolean },
+): any[] {
   return models.map((m) => {
     const context =
       typeof m.contextLimit === "number" && Number.isFinite(m.contextLimit) && m.contextLimit > 0
         ? Math.trunc(m.contextLimit)
         : defaultContextLimitForModel(m.id);
     const output = Math.min(65_536, Math.max(1, Math.floor(context / 2)));
+    const ref = lookupCatalogModel(options?.referenceModels, m.id);
     return {
       id: m.id,
       modelID: m.id,
       providerID: ACP_PROVIDER_ID,
       type: "chat",
-      family: m.family ?? m.id,
+      family: inferModelFamily(m, ref?.family),
       name: m.name,
       package: "aisdk:agy-client",
       settings: { opencodeAgyClientBridgeGeneration: bridgeGeneration },
       capabilities: { tools: true, temperature: false, input: ["text", "image", "pdf"], output: ["text"] },
       variants: m.variants.map((v) => ({ id: v.id })),
       time: { released: 0 },
-      cost: [],
+      cost: options?.includeCost && Array.isArray(ref?.cost) ? ref.cost : [],
       status: m.deprecated ? "deprecated" : "active",
       enabled: true,
       limit: { context, input: Math.max(0, context - output), output },
@@ -197,6 +222,7 @@ export default Plugin.define({
     await bridge.resolveAuth().catch(() => {});
 
     await ctx.provider.transform((editor: any) => {
+      const googleModels = editor.get("google")?.models;
       if (editor.get(ACP_PROVIDER_ID)) editor.remove(ACP_PROVIDER_ID);
       const sourceConnection = bridge.getSourceConnection();
       editor.add({
@@ -207,7 +233,10 @@ export default Plugin.define({
           integrationID: ACP_PROVIDER_ID,
           package: "aisdk:agy-client",
         },
-        models: buildModelEntries(bridge.getModels(), bridgeGeneration),
+        models: buildModelEntries(bridge.getModels(), bridgeGeneration, {
+          referenceModels: googleModels,
+          includeCost: bridge.isApiKeyAuth(),
+        }),
         ...(sourceConnection ? { sourceConnection } : {}),
       });
     });

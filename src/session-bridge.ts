@@ -1511,6 +1511,15 @@ export class AgySessionBridge {
     return this.activeSourceConnection;
   }
 
+  /**
+   * Reports whether the last resolved auth used a Gemini API key connection.
+   *
+   * @returns `true` for a `gemini-api-key` auth method; subscription, OAuth, and ADC connections return `false`.
+   */
+  isApiKeyAuth(): boolean {
+    return this.lastAuthSummary?.method === "gemini-api-key";
+  }
+
   async resolveAuth(): Promise<ResolvedBridgeAuth> {
     let connection: any;
     try {

@@ -14,14 +14,17 @@
   "scripts": {
     "bump-version": "node scripts/bump-version.mjs",
     "check-release": "node scripts/release-check.mjs",
-    "release-notes": "node scripts/extract-release-notes.mjs"
+    "release-notes": "node scripts/extract-release-notes.mjs",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "psychoscript": "^0.16.0"
   },
   "devDependencies": {
     "@ai-sdk/provider": "^3.0.19",
-    "@opencode/plugin": "^2.5.1"
+    "@opencode/plugin": "^2.5.1",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0"
   },
   "engines": {
     "node": ">=24"

@@ -209,6 +209,22 @@ if (existsSync(changelogPath)) {
   fail(`CHANGELOG.md contains a "## ${pkgVersion}" heading (CHANGELOG.md not found)`);
 }
 
+// --- 3b. Typecheck --------------------------------------------------------------
+const tscPath = join(repoRoot, "node_modules", "typescript", "bin", "tsc");
+if (!existsSync(tscPath)) {
+  warn("typecheck (tsc --noEmit) skipped (typescript is not installed)");
+} else {
+  const tc = run(process.execPath, [tscPath, "--noEmit"]);
+  if (tc.error) {
+    fail(`typecheck (tsc --noEmit) runs (${tc.error.message})`);
+  } else if (tc.status !== 0) {
+    const out = `${tc.stdout || ""}\n${tc.stderr || ""}`.trim().split("\n").slice(0, 5).join(" ");
+    fail(`typecheck (tsc --noEmit) succeeds (exit ${tc.status}${out ? `: ${out}` : ""})`);
+  } else {
+    pass("typecheck (tsc --noEmit)");
+  }
+}
+
 // --- 4. Git ---------------------------------------------------------------------
 if (skipGit) {
   console.log("SKIP git checks (--skip-git)");

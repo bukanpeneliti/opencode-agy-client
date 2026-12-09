@@ -10,6 +10,7 @@
 ## Module Roles
 
 - `src/index.ts`: Registers the `agy-client` provider, session hooks, and local utility commands (`/agy-status`, `/agy-quota`, `/agy-reset`).
+- `src/rpc.ts`: Defines the official OpenCode Plugin RPC contract (`AgyRpc`) for `status`, `quota`, and `reset` methods plus `quota_updated` and `session_reset` events.
 - `src/acp-client.ts`: Spawns and communicates with `agy acp --stdio` over NDJSON JSON-RPC and passes MCP servers on session creation, resume, and fork.
 - `src/code-mode-config.ts`: Validates Code Mode options and MCP allow/deny lists, resolves proxied read-only MCP targets, and converts opt-in OpenCode MCP servers to ACP entries.
 - `src/code-mode-host.ts`: Serves the lazy loopback HTTP MCP server (`code`), manages isolated single-use workers and in-memory read-only MCP tool connections, and proxies allowlisted OpenCode stdio MCP tools host-side.

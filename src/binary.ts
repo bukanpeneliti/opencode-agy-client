@@ -198,7 +198,7 @@ export function resolveAuthMethodDetailed(
   let env: NodeJS.ProcessEnv = process.env;
   let platform: NodeJS.Platform = process.platform;
   if (typeof explicitOrEnv === "string" || explicitOrEnv === undefined) {
-    explicit = explicitOrEnv;
+    explicit = typeof explicitOrEnv === "string" ? explicitOrEnv : undefined;
     if (envOrPlatform && typeof envOrPlatform === "object") env = envOrPlatform;
     else if (typeof envOrPlatform === "string") platform = envOrPlatform;
   } else {
@@ -511,6 +511,24 @@ export function formatAgyQuotaJson(rawJson: string, nowMs = Date.now()): string 
     return formatAgyQuota(parsed.response, nowMs);
   }
   return undefined;
+}
+
+/** Formats structured quota buckets into the same Markdown table as `formatAgyQuotaJson`. */
+export function formatAgyQuotaBuckets(buckets: readonly AgyQuotaBucket[], nowMs = Date.now()): string {
+  if (buckets.length === 0) return "No Antigravity quota data available.";
+  const cell = (v: string) => v.replace(/\|/g, "\\|").replace(/\r?\n/g, " ").trim();
+  const lines = [
+    "## Antigravity Quota",
+    "",
+    "| Model Group | Window | Remaining | Resets |",
+    "| --- | --- | --- | --- |",
+  ];
+  for (const b of buckets) {
+    const pct = `${b.percentRemaining}%`;
+    const reset = formatQuotaReset(b.resetTimeIso, pct, nowMs);
+    lines.push(`| ${cell(b.group)} | ${cell(stripRemainingSuffix(b.window))} | ${cell(pct)} | ${cell(reset)} |`);
+  }
+  return scrubSecrets(lines.join("\n"));
 }
 
 function runAgyUsage(

@@ -161,7 +161,7 @@ function normalizeToolsList(
     const name = String((item as any).name).trim();
     if (allowedNames.has(name)) continue;
     allowedNames.add(name);
-    const schema =
+    const schema: Record<string, unknown> =
       (item as any).inputSchema && typeof (item as any).inputSchema === "object"
         ? { ...((item as any).inputSchema as Record<string, unknown>) }
         : { type: "object", properties: {} };
@@ -300,7 +300,7 @@ class StdioMcpProxyClient {
       windowsHide: true,
       shell: false,
       stdio: ["pipe", "pipe", "pipe"],
-      env: buildSanitizedEnv(process.env, target.env),
+      env: buildSanitizedEnv(process.env, target.env) as NodeJS.ProcessEnv,
     });
     const client = new StdioMcpProxyClient(target, proc, maxTransportBytes, () => onExit(client));
     try {
@@ -692,7 +692,7 @@ export class CodeModeHost {
         OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: String(CODE_MODE_MAX_OUTPUT_BYTES),
         OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: String(CODE_MODE_MAX_FILE_BYTES),
         OPENCODE_AGY_CLIENT_CODE_MODE_MAX_TOOL_CALLS: String(CODE_MODE_MAX_TOOL_CALLS),
-      }),
+      }) as NodeJS.ProcessEnv,
     });
     child.stdin.on("error", () => {});
 

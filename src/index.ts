@@ -3,7 +3,7 @@ import { Plugin } from "@opencode/plugin";
 import type { AcpDiscoveredModel } from "./acp-client.js";
 import type { McpForwardOptions } from "./code-mode-config.js";
 import { SubagentBroker } from "./subagent-broker.js";
-import { fetchAgyQuota, fetchAgyQuotaStructured, scrubSecrets } from "./binary.js";
+import { fetchAgyQuota, fetchAgyQuotaStructured, formatAgyQuotaBuckets, scrubSecrets } from "./binary.js";
 import { startAgyQuotaBridge, toQuotaV1Payload, type AgyQuotaBridgeHandle } from "./quota-bridge.js";
 import {
   ACP_PROVIDER_ID,
@@ -529,21 +529,14 @@ export default Plugin.define({
             const auth = await bridge.resolveAuth().catch(() => undefined);
             const authMethod = auth?.method ?? (typeof rawOpts.authMethod === "string" ? rawOpts.authMethod : undefined);
             try {
-              const [text, snapshot] = await Promise.all([
-                fetchAgyQuota({
-                  authMethod,
-                  apiKey: auth?.apiKey,
-                  cwd: ctx.location.directory,
-                  agyVersion: bridge.getAgyVersion(),
-                }),
-                fetchAgyQuotaStructured({
-                  authMethod,
-                  apiKey: auth?.apiKey,
-                  cwd: ctx.location.directory,
-                  agyVersion: bridge.getAgyVersion(),
-                  timeoutMs: 10_000,
-                }),
-              ]);
+              const snapshot = await fetchAgyQuotaStructured({
+                authMethod,
+                apiKey: auth?.apiKey,
+                cwd: ctx.location.directory,
+                agyVersion: bridge.getAgyVersion(),
+                timeoutMs: 10_000,
+              });
+              const text = formatAgyQuotaBuckets(snapshot.buckets);
               const entries = toQuotaV1Payload(snapshot.buckets).entries.map((entry) => ({
                 name: entry.name,
                 percentRemaining: entry.percentRemaining,

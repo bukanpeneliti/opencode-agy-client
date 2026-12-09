@@ -2205,7 +2205,7 @@ export class AgySessionBridge {
         }
 
         const includeSubagents = this.isSubagentBrokerEnabled() && !isOrchestratorModel(knownModelId ?? sessionInfoModelId);
-        const warmProc = s.proc && !s.proc.isClosed && !s.acpSessionId ? s.proc : undefined;
+        const warmProc = s.proc && !s.proc.isClosed && !s.acpSessionId && (!s.authIdentity || s.authIdentity === auth.identity) ? s.proc : undefined;
         if (s.proc && !warmProc) {
           await this.disposeSessionProcess(s.sessionID).catch(() => {});
         }

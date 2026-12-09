@@ -2622,6 +2622,29 @@ export class AgySessionBridge {
     if (s?.proc) await this.clearSessionProc(s, s.proc);
   }
 
+  /** Retires an idle child session's ACP process immediately while keeping its stored session resumable. */
+  async retireIdleChildSession(sessionID: string, backgroundCount = 0): Promise<boolean> {
+    if (!sessionID || this.disposed || backgroundCount > 0) return false;
+    const s = this.sessions.get(sessionID);
+    if (!s?.proc || s.activeTurn || s.startLock || s.bufferedBackgroundResults?.length) return false;
+    if (this.bridgeOptions.subagentBroker?.hasActiveRuns(sessionID)) return false;
+    const raw = await Promise.resolve(this.ctx.session?.get?.({ sessionID })).catch(() => undefined);
+    const info = raw?.data && typeof raw.data === "object" ? raw.data : raw;
+    if (typeof info?.parentID !== "string" || !info.parentID.trim()) return false;
+    if (
+      this.disposed ||
+      !s.proc ||
+      s.activeTurn ||
+      s.startLock ||
+      s.bufferedBackgroundResults?.length ||
+      this.bridgeOptions.subagentBroker?.hasActiveRuns(sessionID)
+    ) {
+      return false;
+    }
+    await this.disposeSessionProcess(sessionID);
+    return true;
+  }
+
   private async reapIdleSessions(): Promise<void> {
     if (this.disposed) return;
     const now = Date.now();

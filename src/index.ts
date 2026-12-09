@@ -329,6 +329,14 @@ export default {
       input.decision = { retry: false };
     }, { providerID: ACP_PROVIDER_ID });
 
+    await ctx.session
+      .hook("experimental.idle", async (input: any) => {
+        const sid = typeof input?.sessionID === "string" ? input.sessionID : "";
+        const bgCount = Array.isArray(input?.background) ? input.background.length : 0;
+        await bridge.retireIdleChildSession(sid, bgCount).catch(() => {});
+      })
+      .catch(() => {});
+
     if (typeof ctx.command?.transform === "function") {
       const emitCommandOutput = async (sessionID: any, commandName: string, text: string, resolvedProviderID?: string) => {
         if (typeof sessionID !== "string" || !sessionID) {

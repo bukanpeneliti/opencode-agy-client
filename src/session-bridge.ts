@@ -1408,6 +1408,7 @@ export class AgySessionBridge {
   private catalogWriteChain: Promise<void> = Promise.resolve();
   private lastSessionCatalogSource?: { readonly models?: unknown; readonly configOptions?: unknown };
   private pendingPermissions = new Map<symbol, { readonly sessionID: string; readonly cancel: () => void }>();
+  private readonly pendingForks = new Map<string, Promise<void>>();
   private activeTurnSlots = 0;
   private turnSlotWaiters: Array<{
     readonly resolve: (release: () => void) => void;
@@ -2026,17 +2027,18 @@ export class AgySessionBridge {
         let sessionInfoModelId: string | undefined;
         let forkParentId: string | undefined;
         try {
-          const info = await this.ctx.session.get({ sessionID: s.sessionID });
+          const rawInfo = await this.ctx.session.get({ sessionID: s.sessionID });
+          const info = rawInfo?.data && typeof rawInfo.data === "object" ? rawInfo.data : rawInfo;
           if (!s.agentExplicit && typeof info?.agent === "string" && info.agent.trim()) s.agent = info.agent.trim();
           const dir = info?.location?.directory ?? info?.directory;
           if (typeof dir === "string" && dir) s.cwd = dir;
           const rawModel = info?.model?.id ?? info?.model?.modelID;
           if (typeof rawModel === "string" && rawModel.trim()) sessionInfoModelId = rawModel.trim();
-          const forkInfo = info?.fork ?? info?.data?.fork;
+          const forkInfo = info?.fork;
           if (forkInfo?.boundary?.type === "through" && typeof forkInfo?.sessionID === "string" && forkInfo.sessionID.trim()) {
             forkParentId = forkInfo.sessionID.trim();
           }
-          const rawTitle = info?.title ?? info?.data?.title;
+          const rawTitle = info?.title;
           const rawTitleStr = typeof rawTitle === "string" ? rawTitle : undefined;
           await this.hydrateTitleState(s, rawTitleStr);
           await this.hydratePermissionWaits(s);
@@ -2083,9 +2085,12 @@ export class AgySessionBridge {
           s.supportsEmbeddedContext = proc.supportsEmbeddedContext();
           s.supportsImage = proc.supportsImage();
           const authed = await proc.authenticateIfConfigured(auth.method);
+          const pendingFork = this.pendingForks.get(s.sessionID);
+          if (pendingFork) await pendingFork.catch(() => {});
           const storedId = await this.ctx.storage.get(`${STORAGE_KEY_PREFIX}${s.sessionID}`).catch(() => undefined);
           let res: any;
           let resumeFailed = false;
+          let forkedFromParentId: string | undefined;
           if (typeof storedId === "string" && storedId && proc.supportsResumeSession()) {
             try {
               res = await proc.withAuthRetry(() => proc.resumeSession(storedId, s.cwd), authed);
@@ -2107,7 +2112,10 @@ export class AgySessionBridge {
               } catch {
                 res = undefined;
               }
-              if (res?.sessionId) sessionState = "resumed";
+              if (res?.sessionId) {
+                sessionState = "resumed";
+                forkedFromParentId = forkParentId;
+              }
             }
           }
           if (!res?.sessionId) {
@@ -2122,7 +2130,18 @@ export class AgySessionBridge {
           s.hasConfigModelOption = Array.isArray(res?.configOptions) && res.configOptions.some((c: any) => c?.id === "model");
           if (sessionState === "resumed" && s.injectedAgentInstructions === undefined) {
             const storedAgent = await this.ctx.storage.get(`${AGENT_STORAGE_KEY_PREFIX}${s.sessionID}`).catch(() => undefined);
-            if (typeof storedAgent === "string" && storedAgent.trim()) s.injectedAgentInstructions = storedAgent.trim();
+            if (typeof storedAgent === "string" && storedAgent.trim()) {
+              s.injectedAgentInstructions = storedAgent.trim();
+            } else if (forkedFromParentId) {
+              const inheritedRaw =
+                this.sessions.get(forkedFromParentId)?.injectedAgentInstructions ??
+                (await this.ctx.storage.get(`${AGENT_STORAGE_KEY_PREFIX}${forkedFromParentId}`).catch(() => undefined));
+              if (typeof inheritedRaw === "string" && inheritedRaw.trim()) {
+                const inherited = inheritedRaw.trim();
+                s.injectedAgentInstructions = inherited;
+                void this.ctx.storage.set(`${AGENT_STORAGE_KEY_PREFIX}${s.sessionID}`, inherited).catch(() => {});
+              }
+            }
           }
           s.subagentAttached = includeSubagents;
           s.subagentAgent = includeSubagents ? s.agent : undefined;
@@ -2842,28 +2861,48 @@ export class AgySessionBridge {
     sessionID: string,
     data?: { readonly parentID?: string; readonly boundary?: { readonly type?: string; readonly messageID?: string } },
   ): Promise<void> {
-    if (!sessionID || this.disposed || data?.boundary?.type !== "through") return;
+    if (
+      !sessionID ||
+      this.disposed ||
+      data?.boundary?.type !== "through" ||
+      this.sessions.has(sessionID) ||
+      this.pendingForks.has(sessionID)
+    )
+      return;
     const parentID = typeof data?.parentID === "string" ? data.parentID.trim() : "";
     if (!parentID || parentID === sessionID) return;
     const parent = this.sessions.get(parentID);
-    if (parent?.cancelWaitLock) await parent.cancelWaitLock.catch(() => {});
     if (!parent?.proc || parent.proc.isClosed || !parent.acpSessionId || !parent.proc.supportsForkSession()) return;
-    let cwd = parent.cwd || this.defaultCwd;
-    try {
-      const info = await this.ctx.session.get({ sessionID });
-      const dir = info?.location?.directory ?? info?.data?.location?.directory ?? info?.directory;
-      if (typeof dir === "string" && dir) cwd = dir;
-    } catch {}
-    try {
-      const forked = await parent.proc.forkSession(parent.acpSessionId, cwd);
-      if (typeof forked?.sessionId === "string" && forked.sessionId) {
-        await this.ctx.storage.set(`${STORAGE_KEY_PREFIX}${sessionID}`, forked.sessionId).catch(() => {});
-        if (parent.injectedAgentInstructions) {
-          await this.ctx.storage.set(`${AGENT_STORAGE_KEY_PREFIX}${sessionID}`, parent.injectedAgentInstructions).catch(() => {});
+    const task = (async () => {
+      if (parent?.cancelWaitLock) await parent.cancelWaitLock.catch(() => {});
+      if (!parent?.proc || parent.proc.isClosed || !parent.acpSessionId || !parent.proc.supportsForkSession()) return;
+      let cwd = parent.cwd || this.defaultCwd;
+      try {
+        const info = await this.ctx.session.get({ sessionID });
+        const dir = info?.location?.directory ?? info?.data?.location?.directory ?? info?.directory;
+        if (typeof dir === "string" && dir) cwd = dir;
+      } catch {}
+      try {
+        const forked = await parent.proc.forkSession(parent.acpSessionId, cwd);
+        if (typeof forked?.sessionId === "string" && forked.sessionId) {
+          if (!this.disposed && !this.sessions.get(sessionID)?.acpSessionId) {
+            await this.ctx.storage.set(`${STORAGE_KEY_PREFIX}${sessionID}`, forked.sessionId).catch(() => {});
+            const inheritedAgent =
+              parent.injectedAgentInstructions ??
+              (await this.ctx.storage.get(`${AGENT_STORAGE_KEY_PREFIX}${parentID}`).catch(() => undefined));
+            if (typeof inheritedAgent === "string" && inheritedAgent.trim()) {
+              await this.ctx.storage.set(`${AGENT_STORAGE_KEY_PREFIX}${sessionID}`, inheritedAgent.trim()).catch(() => {});
+            }
+          }
+          if (parent.proc.supportsCloseSession()) await parent.proc.closeSession(forked.sessionId);
         }
-        if (parent.proc.supportsCloseSession()) await parent.proc.closeSession(forked.sessionId);
-      }
-    } catch {}
+      } catch {}
+    })();
+    this.pendingForks.set(sessionID, task);
+    void task.finally(() => {
+      if (this.pendingForks.get(sessionID) === task) this.pendingForks.delete(sessionID);
+    });
+    await task;
   }
 
   setPendingCommandReply(sessionID: string, commandName: string, reply: string): void {
@@ -2928,6 +2967,7 @@ export class AgySessionBridge {
 
   async disposeAll(): Promise<void> {
     this.disposed = true;
+    this.pendingForks.clear();
     this.pendingCommandReplies.clear();
     this.recentAutoTitles.clear();
     this.recentUserRenames.clear();

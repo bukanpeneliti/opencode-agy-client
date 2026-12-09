@@ -303,11 +303,11 @@ export class AcpProcess {
   private closed = false;
   private exitNotified = false;
   private binary: string;
-  private readonly stderrSecrets: readonly string[];
+  private stderrSecrets: readonly string[];
   private _agentVersion?: string;
   private _agentCapabilities?: Record<string, any>;
 
-  constructor(private readonly options: AcpProcessOptions) {
+  constructor(private options: AcpProcessOptions) {
     const baseEnv = options.env ?? process.env;
     this.binary = options.command ?? options.binaryPath ?? resolveAgyBinary(baseEnv);
     const apiSecret = typeof options.apiKey === "string" && options.apiKey.trim() ? [options.apiKey.trim()] : [];
@@ -372,6 +372,20 @@ export class AcpProcess {
 
   get isClosed(): boolean {
     return this.closed;
+  }
+
+  /** Rebinds the RPC callbacks so a newly constructed bridge can adopt this warm process. */
+  rebindHandlers(
+    handlers: Pick<AcpProcessOptions, "onUpdate" | "onPermissionRequest" | "onElicitationRequest" | "onExit">,
+  ): void {
+    this.options = { ...this.options, ...handlers };
+  }
+
+  /** Replaces the MCP server list used by subsequent session/create and session/resume calls. */
+  setMcpServers(servers: readonly AcpMcpServer[]): void {
+    this.options = { ...this.options, mcpServers: servers };
+    const apiSecret = typeof this.options.apiKey === "string" && this.options.apiKey.trim() ? [this.options.apiKey.trim()] : [];
+    this.stderrSecrets = [...collectMcpEnvSecrets(servers), ...apiSecret];
   }
 
   get agentVersion(): string | undefined {

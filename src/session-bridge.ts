@@ -132,6 +132,7 @@ export interface AgyBridgeOptions {
   readonly getOpenCodeMcpServers?: () => ReadonlyArray<readonly [string, any]>;
   readonly subagentBroker?: SubagentBroker;
   readonly subagentWarning?: string;
+  readonly disableHandover?: boolean;
 }
 
 /** Status snapshot of the loopback quota bridge, without credentials. */
@@ -264,6 +265,59 @@ const PERMISSION_WAIT_PERSIST_MIN_MS = 1_000;
 const PERMISSION_WAIT_PART_MIN_MS = 30_000;
 const PERMISSION_WAIT_STORAGE_KEY_PREFIX = "opencode-agy-client:permission-waits:";
 const AGENT_SYSTEM_MODES = new Set(["primary", "subagent", "all"]);
+
+export const RELOAD_HANDOVER_MS = 10_000;
+
+interface ParkedProcessEntry {
+  readonly sessionID: string;
+  readonly proc: AcpProcess;
+  readonly cwd: string;
+  readonly authIdentity?: string;
+  readonly lastContextUsed?: number;
+  readonly lastActiveAt: number;
+}
+
+interface HandoverEntry {
+  readonly entries: ParkedProcessEntry[];
+  timer?: ReturnType<typeof setTimeout>;
+  readonly dispose: () => Promise<void>;
+}
+
+// Idle, healthy ACP processes outlive a plugin reload so the next bridge can adopt them
+// instead of cold-spawning `agy acp`. A module-level registry is required because a reload
+// builds a fresh bridge instance in the same process.
+const handoverRegistry = new Map<string, HandoverEntry>();
+
+const handoverLocationKey = (dir: string): string => {
+  const resolved = path.resolve(dir);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+};
+
+function registerHandover(locationKey: string, entries: ParkedProcessEntry[]): void {
+  const prior = handoverRegistry.get(locationKey);
+  handoverRegistry.delete(locationKey);
+  if (prior) void prior.dispose();
+  const entry: HandoverEntry = {
+    entries,
+    dispose: async () => {
+      if (entry.timer) clearTimeout(entry.timer);
+      await Promise.allSettled(entries.map((parked) => parked.proc.dispose()));
+    },
+  };
+  entry.timer = setTimeout(() => {
+    if (handoverRegistry.get(locationKey) === entry) handoverRegistry.delete(locationKey);
+    void entry.dispose();
+  }, RELOAD_HANDOVER_MS);
+  entry.timer.unref?.();
+  handoverRegistry.set(locationKey, entry);
+}
+
+/** Disposes every ACP process parked for a plugin reload and clears the registry. */
+export async function clearReloadHandoverRegistry(): Promise<void> {
+  const entries = [...handoverRegistry.values()];
+  handoverRegistry.clear();
+  await Promise.allSettled(entries.map((entry) => entry.dispose()));
+}
 
 function parseHistoryCheckpoints(raw: unknown): HistoryCheckpoint[] {
   if (!Array.isArray(raw)) return [];
@@ -1452,6 +1506,7 @@ export class AgySessionBridge {
   }> = [];
   private readonly bridgeOptions: AgyBridgeOptions;
   private readonly codeModeHost?: CodeModeHost;
+  private readonly locationKey: string;
   private createProcFn: (options: AcpProcessOptions) => AcpProcess;
 
   constructor(
@@ -1460,6 +1515,7 @@ export class AgySessionBridge {
     options?: AgyBridgeOptions & { readonly createProc?: (options: AcpProcessOptions) => AcpProcess },
   ) {
     this.bridgeOptions = options ?? {};
+    this.locationKey = handoverLocationKey(defaultCwd);
     if (options?.codeMode?.enabled !== false) {
       this.codeModeHost = new CodeModeHost(defaultCwd, options?.codeMode, () => this.bridgeOptions.getOpenCodeMcpServers?.() ?? []);
     }
@@ -1467,6 +1523,35 @@ export class AgySessionBridge {
     this.createProcFn = options?.createProc ?? ((opts) => new AcpProcess(opts));
     this.reaperTimer = setInterval(() => void this.reapIdleSessions(), Math.min(SESSION_IDLE_TIMEOUT_MS, 60_000));
     this.reaperTimer.unref?.();
+    if (options?.disableHandover !== true) this.adoptHandoverProcesses();
+  }
+
+  private adoptHandoverProcesses(): void {
+    const handover = handoverRegistry.get(this.locationKey);
+    if (!handover) return;
+    handoverRegistry.delete(this.locationKey);
+    if (handover.timer) clearTimeout(handover.timer);
+    for (const parked of handover.entries) {
+      const proc = parked.proc;
+      if (proc.isClosed) {
+        void proc.dispose(0).catch(() => {});
+        continue;
+      }
+      const s = this.getOrCreateSession(parked.sessionID);
+      s.cwd = parked.cwd;
+      s.proc = proc;
+      s.acpSessionId = undefined;
+      s.authIdentity = parked.authIdentity;
+      s.lastContextUsed = parked.lastContextUsed;
+      s.lastActivityAt = parked.lastActiveAt;
+      this.activeProcs.add(proc);
+      proc.rebindHandlers({
+        onUpdate: (_sid, update) => this.handleAcpUpdate(s, update),
+        onPermissionRequest: (params) => this.handlePermissionRequest(s, params),
+        onElicitationRequest: typeof this.ctx.session?.form?.create === "function" ? (params) => this.handleElicitationRequest(s, params) : undefined,
+        onExit: (code, signal, tail) => this.handleProcExit(s, proc, code, signal, tail, false),
+      });
+    }
   }
 
   async migrateLegacyIntegrationConnection(): Promise<{ readonly fallbackEnabled: boolean }> {
@@ -2115,7 +2200,8 @@ export class AgySessionBridge {
         }
 
         const includeSubagents = this.isSubagentBrokerEnabled() && !isOrchestratorModel(knownModelId ?? sessionInfoModelId);
-        if (s.proc) {
+        const warmProc = s.proc && !s.proc.isClosed && !s.acpSessionId ? s.proc : undefined;
+        if (s.proc && !warmProc) {
           await this.disposeSessionProcess(s.sessionID).catch(() => {});
         }
 
@@ -2124,7 +2210,7 @@ export class AgySessionBridge {
         try {
           const mcp = await this.buildMcpServers(s.sessionID, s.cwd, includeSubagents, s.agent);
           s.subagentWarning = mcp.subagentWarning;
-          proc = this.createProcFn({
+          proc = warmProc ?? this.createProcFn({
             cwd: s.cwd,
             authMethod: auth.method,
             apiKey: auth.apiKey,
@@ -2135,6 +2221,7 @@ export class AgySessionBridge {
             onElicitationRequest: typeof this.ctx.session?.form?.create === "function" ? (params) => this.handleElicitationRequest(s, params) : undefined,
             onExit: (code, signal, tail) => this.handleProcExit(s, proc, code, signal, tail, disposedByBridge),
           });
+          if (warmProc) warmProc.setMcpServers(mcp.servers);
         } catch (err) {
           await this.revokeSessionCapabilities(s.sessionID);
           throw err;
@@ -2142,7 +2229,7 @@ export class AgySessionBridge {
         this.activeProcs.add(proc);
 
         try {
-          const initRes = await proc.initialize();
+          const initRes: any = warmProc ? undefined : await proc.initialize();
           const agyVer =
             proc.agentVersion ?? (typeof initRes?.agentInfo?.version === "string" ? initRes.agentInfo.version.trim() : undefined);
           if (agyVer) this.lastKnownAgyVersion = agyVer;
@@ -3074,7 +3161,7 @@ export class AgySessionBridge {
     this.sessions.delete(sessionID);
   }
 
-  async disposeAll(): Promise<void> {
+  async disposeAll(options?: { readonly allowHandover?: boolean }): Promise<void> {
     this.disposed = true;
     this.pendingForks.clear();
     this.pendingCommandReplies.clear();
@@ -3097,6 +3184,8 @@ export class AgySessionBridge {
       await this.ctx.storage.set(INTERRUPTED_TURNS_STORAGE_KEY, { savedAt: Date.now(), sessions: interruptedSessionIds }).catch(() => {});
     }
     const jobs: Promise<void>[] = [];
+    const allowHandover = options?.allowHandover === true;
+    const parked: ParkedProcessEntry[] = [];
     for (const s of this.sessions.values()) {
       this.clearBatchBuffer(s);
       if (s.activeTurn) this.clearToolHeartbeatTimer(s.activeTurn);
@@ -3116,6 +3205,25 @@ export class AgySessionBridge {
       if (s.proc) {
         const { proc, acpSessionId: sid } = s;
         if (hadActiveTurn && !proc.isClosed && sid) proc.notifyCancel(sid);
+        if (allowHandover && !hadActiveTurn && !proc.isClosed) {
+          parked.push({
+            sessionID: s.sessionID,
+            proc,
+            cwd: s.cwd,
+            authIdentity: s.authIdentity,
+            lastContextUsed: s.lastContextUsed,
+            lastActiveAt: s.lastActivityAt,
+          });
+          this.activeProcs.delete(proc);
+          s.proc = undefined;
+          proc.rebindHandlers({
+            onUpdate: () => {},
+            onPermissionRequest: async () => ({ outcome: "cancelled" }),
+            onElicitationRequest: undefined,
+            onExit: () => {},
+          });
+          continue;
+        }
         jobs.push(this.clearSessionProc(s, proc));
       }
     }
@@ -3126,6 +3234,7 @@ export class AgySessionBridge {
     await Promise.allSettled(jobs);
     await this.cancelPendingForms();
     await this.codeModeHost?.dispose().catch(() => {});
+    if (parked.length > 0) registerHandover(this.locationKey, parked);
     this.activeProcs.clear();
     this.sessions.clear();
   }

@@ -509,14 +509,14 @@ export default Plugin.define({
     let resumeTimer: ReturnType<typeof setTimeout> | undefined;
     let disposePromise: Promise<void> | undefined;
     const reconnectDelays = [250, 1_000, 3_000, 5_000] as const;
-    const disposePlugin = (): Promise<void> => {
+    const disposePlugin = (opts?: { readonly allowHandover?: boolean }): Promise<void> => {
       if (disposePromise) return disposePromise;
       stopped = true;
       if (resumeTimer) clearTimeout(resumeTimer);
       lifecycleAbort.abort();
       disposePromise = (async () => {
         await subagentBroker?.dispose().catch(() => {});
-        await bridge.disposeAll();
+        await bridge.disposeAll({ allowHandover: opts?.allowHandover === true });
         await quotaBridgeHandle?.close().catch(() => {});
       })();
       return disposePromise;
@@ -559,7 +559,7 @@ export default Plugin.define({
               if (evt.type === "location.shutdown") {
                 received = true;
                 if (matchesCurrentLocation(evt?.location)) {
-                  void disposePlugin();
+                  void disposePlugin({ allowHandover: false });
                   break;
                 }
                 continue;
@@ -634,6 +634,6 @@ export default Plugin.define({
     }, 300);
     resumeTimer.unref?.();
 
-    return disposePlugin;
+    return () => disposePlugin({ allowHandover: true });
   },
 });

@@ -10,7 +10,7 @@
 - **Provider Renamed to `agy-client`**: The provider slug is now `agy-client`, while the plugin ID stays `opencode-agy-client`. Select an `agy-client/*` model after upgrading and update config references to the old slug. ([`42e2e04`](https://github.com/bukanpeneliti/opencode-agy-client/commit/42e2e04), [`cef3ef2`](https://github.com/bukanpeneliti/opencode-agy-client/commit/cef3ef2))
 - **Antigravity Models as OpenCode Subagents**: You can now configure `agy-client/*` models as OpenCode subagents so a non-Antigravity primary agent can delegate turns to them with their subagent instructions intact. ([`42e2e04`](https://github.com/bukanpeneliti/opencode-agy-client/commit/42e2e04))
 - **Inline Step Checklists and Tool Heartbeats**: Antigravity `update_steps` calls and ACP plan updates now render as inline `steps` cards, and native tools running past 60 seconds emit periodic elapsed-time heartbeats. ([`d606a87`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d606a87), [`8388cba`](https://github.com/bukanpeneliti/opencode-agy-client/commit/8388cba))
-- **Inline Q&A Rendering and Protected Session Titles**: Antigravity `ask_question` prompts now map to OpenCode's built-in `question` tool with answered Q&A rendered inline, and explicit or renamed session titles stay intact. ([`389db0a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/389db0a))
+- **Inline Q&A Rendering and Protected Session Titles**: Antigravity `ask_question` prompts now capture answered labels in the `ask question` tool result with Q&A rendered inline, and explicit or renamed session titles stay intact. ([`389db0a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/389db0a))
 
 ### Upgrade notes
 
@@ -28,7 +28,7 @@
 - Enabled Antigravity models as OpenCode subagents by forwarding subagent-mode agent instructions to fresh ACP sessions. ([`42e2e04`](https://github.com/bukanpeneliti/opencode-agy-client/commit/42e2e04))
 - Render Antigravity `update_steps` calls and ACP plan updates as deduplicated inline `steps` tool cards without triggering tool heartbeats or unfinished-tool errors. ([`d606a87`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d606a87))
 - Emit an elapsed-time reasoning heartbeat every 60 seconds when a native tool runs with no update from Antigravity, and note permission waits longer than 30 seconds in the transcript. ([`8388cba`](https://github.com/bukanpeneliti/opencode-agy-client/commit/8388cba))
-- Map `ask_question` to OpenCode's built-in `question` tool, capture answered labels for the tool result, render answered Q&A as a stacked Markdown blockquote directly below the question row, report dismissed forms with OpenCode's dismissal error, and pause 60-second tool heartbeats while waiting on user answers. ([`389db0a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/389db0a))
+- Render `ask_question` as a standard `ask question` tool card with captured answered labels in the tool result and a stacked Markdown Q&A blockquote inline, keep OpenCode's dock question form and dismissal error, and pause 60-second tool heartbeats while waiting on user answers. ([`389db0a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/389db0a))
 - Sync each model's effective context window limit from ACP `usage_update.size` (persisted across catalog reloads) and advertise `capabilities.temperature: false`. ([`338c991`](https://github.com/bukanpeneliti/opencode-agy-client/commit/338c991))
 
 #### Bug fixes
@@ -51,6 +51,10 @@
 #### Improvements
 
 - Renamed the OpenCode subagent bridge from `delegate` (`opencode-delegate`, `opencode_agy_client.delegate`, `src/delegate-broker.ts`) to `subagents` (`opencode-subagent`, `opencode_agy_client.subagent`, `src/subagent-broker.ts`) to match OpenCode v2 and Antigravity terminology. ([`770e09b`](https://github.com/bukanpeneliti/opencode-agy-client/commit/770e09b))
+
+#### Bug fixes
+
+- Preserve reload-interrupted OpenCode subagent child sessions during plugin teardown (skipping `session.remove()` on `DISPOSED`), retain `reloadCancelledChildren` suppression across disposal while disposing `SubagentBroker` before `AgySessionBridge`, and wait for prior child interrupts to settle before resuming in `restoreInterruptedRuns()`.
 
 ### Commands
 

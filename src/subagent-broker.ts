@@ -906,14 +906,13 @@ export class SubagentBroker {
     if (persisted.length > 0 && typeof this.ctx.storage?.set === "function") {
       await this.ctx.storage.set(INTERRUPTED_SUBAGENT_RUNS_STORAGE_KEY, { savedAt: Date.now(), runs: persisted }).catch(() => {});
     }
-    await Promise.allSettled([...this.runs.values()].map((run) => this.cancelRun(run, "DISPOSED", "SubagentRun broker was disposed")));
+    await Promise.allSettled([...this.runs.values()].map((run) => this.cancelRun(run, "DISPOSED", "SubagentRun broker was disposed", { removeIfUnsettled: false })));
     await this.mcpServer.dispose();
     await this.disposeHooks();
     this.runs.clear();
     this.parentRuns.clear();
     this.childRuns.clear();
     this.settledChildren.clear();
-    this.reloadCancelledChildren.clear();
     this.completedRuns.clear();
     this.agentCatalogCache.clear();
   }
@@ -972,6 +971,9 @@ export class SubagentBroker {
 
       const child = await this.ctx.session.get({ sessionID: childSessionID }).catch(() => undefined);
       if (!child || child.time?.archived || child.parentID !== parentSessionID) continue;
+
+      await this.withTimeout(Promise.resolve(this.ctx.session.wait({ sessionID: childSessionID })), CHILD_SETTLE_MS).catch(() => {});
+      if (this.disposed) return;
 
       const messages = await this.ctx.session.context({ sessionID: childSessionID }).catch(() => []);
       const priorAssistantCount = Array.isArray(messages) ? messages.filter((m) => m?.type === "assistant").length : 0;
@@ -1638,16 +1640,17 @@ export class SubagentBroker {
 
   private abortFailure = (run: SubagentRun) => new SubagentFailure(run.abortCode ?? "CANCELLED", run.abortMessage ?? "SubagentRun was cancelled");
 
-  private async cancelRun(run: SubagentRun, code: string, message: string): Promise<void> {
+  private async cancelRun(run: SubagentRun, code: string, message: string, options?: { readonly removeIfUnsettled?: boolean }): Promise<void> {
     this.abortRun(run, code, message);
     if (!run.childSessionID) await this.cleanupApproval(run);
-    await this.settleChild(run);
+    await this.settleChild(run, options);
   }
 
-  private async settleChild(run: SubagentRun): Promise<void> {
+  private async settleChild(run: SubagentRun, options?: { readonly removeIfUnsettled?: boolean }): Promise<void> {
     if (!run.childSessionID || run.childSettled) return;
     if (run.settlePromise) return run.settlePromise;
     run.settlePromise = (async () => {
+      const removeIfUnsettled = options?.removeIfUnsettled ?? run.abortCode !== "DISPOSED";
       const id = run.childSessionID!;
       try {
         const pending = await this.withTimeout(Promise.resolve(this.ctx.permission.list({ sessionID: id })), CHILD_INTERRUPT_MS);
@@ -1661,7 +1664,7 @@ export class SubagentBroker {
         await this.withTimeout(Promise.resolve(this.ctx.session.wait({ sessionID: id })), CHILD_SETTLE_MS);
         settled = true;
       } catch {}
-      if (!settled) await this.withTimeout(Promise.resolve(this.ctx.session.remove({ sessionID: id })), CHILD_SETTLE_MS).catch(() => {});
+      if (!settled && removeIfUnsettled) await this.withTimeout(Promise.resolve(this.ctx.session.remove({ sessionID: id })), CHILD_SETTLE_MS).catch(() => {});
       run.childSettled = true;
     })().finally(() => {
       run.settlePromise = undefined;

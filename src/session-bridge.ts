@@ -559,6 +559,8 @@ function filterSettledBackgroundPrompt(
 
 const isCodeModeToolName = (name: string): boolean => /^(?:mcp_)?code_execute$|opencode[_-]execute|opencode-code-mode/i.test(name);
 
+const QUESTION_TOOL_DISPLAY_NAME = "ask question";
+
 const ACP_TOOL_DISPLAY_NAME_MAP: Readonly<Record<string, string>> = {
   run_command: "shell",
   read_file: "read",
@@ -575,7 +577,7 @@ const ACP_TOOL_DISPLAY_NAME_MAP: Readonly<Record<string, string>> = {
   write_to_file: "write",
   search_web: "websearch",
   read_url_content: "webfetch",
-  ask_question: "question",
+  ask_question: QUESTION_TOOL_DISPLAY_NAME,
 };
 
 const ACP_KIND_DISPLAY_NAME_MAP: Readonly<Record<string, string>> = {
@@ -2930,7 +2932,7 @@ export class AgySessionBridge {
     const now = Date.now();
     const due: Array<{ readonly state: ActiveNativeToolState; readonly elapsedMs: number }> = [];
     for (const state of turn.activeNativeTools.values()) {
-      if (state.displayName === "question") continue;
+      if (state.displayName === QUESTION_TOOL_DISPLAY_NAME) continue;
       const elapsedMs = now - state.startedAt;
       if (elapsedMs < TOOL_HEARTBEAT_FIRST_MS) continue;
       if (state.lastHeartbeatAt !== undefined && now - state.lastHeartbeatAt < TOOL_HEARTBEAT_INTERVAL_MS) continue;
@@ -3271,7 +3273,7 @@ export class AgySessionBridge {
         const isCodeMode = isCodeModeToolName(rawName);
         const displayName = normalizeToolDisplayName(rawName, rawKind);
         const title = deriveToolTitle(update, displayName, isCodeMode);
-        const rawQuestions = displayName === "question" ? extractRawQuestionTexts(update.rawInput ?? update.args) : undefined;
+        const rawQuestions = displayName === QUESTION_TOOL_DISPLAY_NAME ? extractRawQuestionTexts(update.rawInput ?? update.args) : undefined;
         toolState = {
           displayName,
           isCodeMode,
@@ -3310,7 +3312,7 @@ export class AgySessionBridge {
       }
       if (terminal) {
         turn.activeNativeTools.delete(callId);
-        if (toolState.displayName === "question") {
+        if (toolState.displayName === QUESTION_TOOL_DISPLAY_NAME) {
           let resolved = turn.resolvedQuestionsByCallId.get(callId);
           if (resolved) {
             turn.resolvedQuestionsByCallId.delete(callId);

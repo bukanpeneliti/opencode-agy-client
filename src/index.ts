@@ -479,9 +479,9 @@ export default {
       if (resumeTimer) clearTimeout(resumeTimer);
       lifecycleAbort.abort();
       disposePromise = (async () => {
+        await subagentBroker?.dispose().catch(() => {});
         await bridge.disposeAll();
         await quotaBridgeHandle?.close().catch(() => {});
-        await subagentBroker?.dispose().catch(() => {});
       })();
       return disposePromise;
     };

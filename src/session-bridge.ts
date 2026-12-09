@@ -100,7 +100,7 @@ export interface BridgeContext {
     };
   };
   readonly agent?: {
-    list(input: { readonly location: { readonly directory: string } }): Promise<{ readonly data: ReadonlyArray<any> }>;
+    get?(input: { readonly agentID: string; readonly location?: { readonly directory: string } }): Promise<any>;
   };
 }
 
@@ -1297,7 +1297,6 @@ export class AgySessionBridge {
     readonly reject: (err: Error) => void;
     readonly cleanup: () => void;
   }> = [];
-  private readonly primaryAgentSystemCache = new Map<string, { expiresAt: number; data: ReadonlyMap<string, string> }>();
   private readonly bridgeOptions: AgyBridgeOptions;
   private readonly codeModeHost?: CodeModeHost;
   private createProcFn: (options: AcpProcessOptions) => AcpProcess;
@@ -1657,22 +1656,18 @@ export class AgySessionBridge {
     return s;
   }
 
-  private async loadAgentSystems(cwd: string, agentId: string): Promise<string | undefined> {
-    if (!agentId || typeof this.ctx.agent?.list !== "function") return undefined;
-    const key = path.resolve(cwd);
-    const cached = this.primaryAgentSystemCache.get(key);
-    if (cached && cached.expiresAt > Date.now()) return cached.data.get(agentId);
+  private async loadAgentSystem(cwd: string, agentId: string): Promise<string | undefined> {
+    const id = agentId.trim();
+    if (!id || typeof this.ctx.agent?.get !== "function") return undefined;
     try {
-      const res = await this.ctx.agent.list({ location: { directory: cwd } });
-      const map = new Map<string, string>();
-      for (const entry of Array.isArray(res?.data) ? res.data : []) {
-        const id = typeof entry?.id === "string" ? entry.id.trim() : "";
-        if (!id || !AGENT_SYSTEM_MODES.has(entry?.mode) || typeof entry?.system !== "string") continue;
-        const sys = entry.system.trim();
-        if (sys) map.set(id, sys.slice(0, 16_000));
-      }
-      this.primaryAgentSystemCache.set(key, { expiresAt: Date.now() + 30_000, data: map });
-      return map.get(agentId);
+      const res = await this.ctx.agent.get({
+        agentID: id,
+        ...(cwd ? { location: { directory: cwd } } : {}),
+      });
+      const entry = res?.data && typeof res.data === "object" ? res.data : res;
+      if (!entry || !AGENT_SYSTEM_MODES.has(entry.mode) || typeof entry.system !== "string") return undefined;
+      const sys = entry.system.trim();
+      return sys ? sys.slice(0, 16_000) : undefined;
     } catch {
       return undefined;
     }
@@ -2837,7 +2832,6 @@ export class AgySessionBridge {
     await this.codeModeHost?.dispose().catch(() => {});
     this.activeProcs.clear();
     this.sessions.clear();
-    this.primaryAgentSystemCache.clear();
   }
 
   /** Resumes Antigravity turns interrupted by a recent plugin unload within the recovery TTL. */
@@ -3716,7 +3710,7 @@ export class AgySessionBridge {
           }
           if (sessionState === "fresh") s.injectedAgentInstructions = undefined;
           if (s.injectedAgentInstructions !== s.agent) {
-            const customSystem = await bridge.loadAgentSystems(s.cwd, s.agent).catch(() => undefined);
+            const customSystem = await bridge.loadAgentSystem(s.cwd, s.agent).catch(() => undefined);
             if (customSystem) {
               promptBlocks = [
                 {

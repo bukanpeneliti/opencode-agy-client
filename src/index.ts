@@ -454,7 +454,7 @@ export default {
                 } else if (evt.type === "session.renamed") bridge.handleSessionRenamed(sid, evt?.data?.title);
                 else if (evt.type === "session.revert.staged") bridge.markRevertStaged(sid, true);
                 else if (evt.type === "session.revert.cleared") bridge.markRevertStaged(sid, false);
-                else if (evt.type === "session.revert.committed") await bridge.resetSession(sid, { reason: "Session reverted" });
+                else if (evt.type === "session.revert.committed") await bridge.handleRevertCommitted(sid);
                 else if (evt.type === "session.forked") await bridge.handleSessionForked(sid, evt?.data);
                 else if (evt.type === "session.moved") await bridge.handleSessionMoved(sid, evt?.data?.location?.directory);
                 else if ((evt.type === "session.execution.interrupted" || evt.type === "session.execution.failed") && bridge.hasSession(sid)) {

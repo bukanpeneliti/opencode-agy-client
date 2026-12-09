@@ -229,7 +229,7 @@ The table below lists all plugin configuration options.
 | `quotaBridge` | Loopback quota bridge options, served on `127.0.0.1` at `/quota`. |
 | `quotaBridge.enabled` | Set to `false` to disable the quota bridge. Any other value keeps it enabled. |
 | `quotaBridge.port` | Integer port from `0` to `65535`. `0` selects an ephemeral port. Precedence order: this option, then `OPENCODE_AGY_QUOTA_BRIDGE_PORT` (valid range `1` to `65535`), then the ephemeral default `0`. Invalid values are ignored with a startup warning in `/agy-status`. When a configured nonzero port is busy (`EADDRINUSE`), startup retries once on an ephemeral port and `/agy-status` marks the result `(fallback port)`. |
-| `quotaBridge.token` | Non-empty string token for the quota bridge. Precedence order: this option, then `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN`, then a generated token. Invalid values are ignored with a startup warning in `/agy-status`. |
+| `quotaBridge.token` | String token of at least 32 characters for the quota bridge. Precedence order: this option, then `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN`, then a generated token. Invalid values are ignored with a startup warning in `/agy-status`. |
 
 </details>
 
@@ -249,13 +249,43 @@ The table below lists all supported environment variables.
 
 </details>
 
+## Quota bridge (`@slkiser/opencode-quota`)
+
+The plugin starts a loopback HTTP server on `127.0.0.1` serving `GET /quota` in `@slkiser/opencode-quota`'s `quota-v1` JSON format with `Authorization: Bearer <token>` (using `agy usage --json`; `agy` `1.5.22` or later is recommended).
+
+Unpatched `@slkiser/opencode-quota` displays custom providers under `Custom providers (<label>)` by default.
+
+Set up the integration in two steps:
+
+1. Pin a fixed port with `quotaBridge.port` (or `OPENCODE_AGY_QUOTA_BRIDGE_PORT`) because the default `0` selects an ephemeral port on each restart. Leave `quotaBridge.token` unset (or export `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN` in the environment) so `@slkiser/opencode-quota` running in the same OpenCode server process can read `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN`. Standalone `opencode-quota` CLI commands outside the OpenCode server process require `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN` to be exported in the shell.
+2. Add a `providers.custom` entry to `opencode-quota/settings.jsonc` matching the pinned port:
+
+```jsonc
+{
+  "providers": {
+    "custom": [
+      {
+        "id": "antigravity",
+        "providerId": "agy-client",
+        "label": "Antigravity",
+        "mode": "remote-api",
+        "format": "quota-v1",
+        "url": "http://127.0.0.1:47921/quota",
+        "apiKeyEnv": "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN",
+        "minIntervalMs": 60000
+      }
+    ]
+  }
+}
+```
+
 ## Commands
 
 The plugin provides local commands and forwarded Antigravity workflow commands.
 
 Local commands:
 
-- `/agy-status`: Displays ACP session, process, model catalog, and cooldown status. It also shows the resolved `agy` binary path (or its resolution error), auth method with source (`option`, `environment`, or `cached-login`) and any auth warning, Code Mode worker Node and worker paths (or `not built yet`), quota bridge state and URL, startup warnings, and the subagents model when configured.
+- `/agy-status`: Displays ACP session, process, model catalog, and cooldown status. It also shows the resolved `agy` binary path (or its resolution error), auth method with source (`connection`, `option`, `environment`, or `cached-login`) and any auth warning, Code Mode worker Node and worker paths (or `not built yet`), quota bridge state and URL, startup warnings, and the subagents model when configured.
 - `/agy-quota`: Displays formatted Antigravity quota from `agy usage`.
 - `/agy-reset`: Resets the current session's ACP process and stored ACP session ID.
 

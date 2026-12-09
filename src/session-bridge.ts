@@ -218,6 +218,7 @@ interface BridgeSession {
   resumeFallbackWarning?: string;
   subagentWarning?: string;
   revertStaged?: boolean;
+  pendingRevertCommitAck?: boolean;
   compactCapture?: string[];
   activeTurn?: ActiveTurn;
   startLock?: Promise<void>;
@@ -2403,14 +2404,30 @@ export class AgySessionBridge {
 
   markRevertStaged(sessionID: string, staged: boolean): void {
     if (!sessionID) return;
-    if (staged) this.getOrCreateSession(sessionID).revertStaged = true;
-    else {
+    if (staged) {
+      const s = this.getOrCreateSession(sessionID);
+      s.revertStaged = true;
+      s.pendingRevertCommitAck = false;
+    } else {
       const s = this.sessions.get(sessionID);
-      if (s) s.revertStaged = false;
+      if (s) {
+        s.revertStaged = false;
+        s.pendingRevertCommitAck = false;
+      }
     }
   }
 
-  async resetSession(sessionID: string, options?: { readonly cwd?: string; readonly reason?: string }): Promise<void> {
+  async handleRevertCommitted(sessionID: string): Promise<void> {
+    if (!sessionID) return;
+    const s = this.sessions.get(sessionID);
+    if (s?.pendingRevertCommitAck) {
+      s.pendingRevertCommitAck = false;
+      return;
+    }
+    await this.resetSession(sessionID, { reason: "Session reverted" });
+  }
+
+  async resetSession(sessionID: string, options?: { readonly cwd?: string; readonly reason?: string; readonly clearTitle?: boolean; readonly preserveRevertCommitAck?: boolean }): Promise<void> {
     await this.handleInterrupt(sessionID, options?.reason ?? "Session reset");
     await this.revokeSessionCapabilities(sessionID);
     const s = this.sessions.get(sessionID);
@@ -2420,17 +2437,22 @@ export class AgySessionBridge {
       await this.clearSessionProc(s, s.proc, { closeAcpId: s.acpSessionId });
       Object.assign(s, {
         availableCommands: undefined,
-        lastTitleSent: undefined,
-        lastAcpTitle: undefined,
-        pendingTitleUpdate: undefined,
-        lastAutoTitle: undefined,
-        userRenamedTitle: undefined,
+        ...(options?.clearTitle
+          ? {
+              lastTitleSent: undefined,
+              lastAcpTitle: undefined,
+              pendingTitleUpdate: undefined,
+              lastAutoTitle: undefined,
+              userRenamedTitle: undefined,
+            }
+          : {}),
         resumeFallbackWarning: undefined,
         subagentWarning: undefined,
         subagentAgent: undefined,
         injectedAgentInstructions: undefined,
         compactCapture: undefined,
         revertStaged: false,
+        ...(!options?.preserveRevertCommitAck ? { pendingRevertCommitAck: false } : {}),
         lastContextUsed: undefined,
         lastContextSize: undefined,
         lastSteps: undefined,
@@ -2440,7 +2462,7 @@ export class AgySessionBridge {
     }
     await Promise.allSettled([
       this.ctx.storage.remove(`${STORAGE_KEY_PREFIX}${sessionID}`),
-      this.ctx.storage.remove(`${TITLE_STORAGE_KEY_PREFIX}${sessionID}`),
+      ...(options?.clearTitle ? [this.ctx.storage.remove(`${TITLE_STORAGE_KEY_PREFIX}${sessionID}`)] : []),
       this.ctx.storage.remove(`${AGENT_STORAGE_KEY_PREFIX}${sessionID}`),
     ]);
   }
@@ -2721,7 +2743,7 @@ export class AgySessionBridge {
 
   async deleteSession(sessionID: string): Promise<void> {
     this.pendingCommandReplies.delete(sessionID);
-    await this.resetSession(sessionID, { reason: "Session deleted" });
+    await this.resetSession(sessionID, { reason: "Session deleted", clearTitle: true });
     this.sessions.delete(sessionID);
   }
 
@@ -3517,7 +3539,11 @@ export class AgySessionBridge {
         if (abortSignal?.aborted) return { stream: errorStream(new Error("Aborted")) };
 
         if (s.activeTurn) await bridge.handleInterrupt(sessionID, "Superseded by new prompt");
-        if (s.revertStaged) await bridge.resetSession(sessionID, { reason: "Session reverted" });
+        if (s.revertStaged) {
+          s.revertStaged = false;
+          s.pendingRevertCommitAck = true;
+          await bridge.resetSession(sessionID, { reason: "Session reverted", preserveRevertCommitAck: true });
+        }
 
         const raceAbort = <T>(p: Promise<T>): Promise<T> =>
           !abortSignal

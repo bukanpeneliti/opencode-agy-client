@@ -6,7 +6,7 @@
 
 ### Highlights
 
-- **OpenCode Connect Provider Integration**: Connect `Antigravity Client (ACP)` through `/connect` or `opencode auth login agy-client` to choose between personal Google login, Enterprise/Workspace login, a Gemini API key stored by OpenCode, or Vertex AI ADC, with live `needs_auth` status reporting.
+- **OpenCode Connect Provider Integration**: Connect `Antigravity Client (ACP)` through `/connect` or `opencode auth login agy-client` to choose between personal Google login, Enterprise/Workspace login, a Gemini API key stored by OpenCode, or Vertex AI ADC, with live `needs_auth` status reporting. ([`770e09b`](https://github.com/bukanpeneliti/opencode-agy-client/commit/770e09b))
 - **Provider Renamed to `agy-client`**: The provider slug is now `agy-client`, while the plugin ID stays `opencode-agy-client`. Select an `agy-client/*` model after upgrading and update config references to the old slug. ([`42e2e04`](https://github.com/bukanpeneliti/opencode-agy-client/commit/42e2e04), [`cef3ef2`](https://github.com/bukanpeneliti/opencode-agy-client/commit/cef3ef2))
 - **Antigravity Models as OpenCode Subagents**: You can now configure `agy-client/*` models as OpenCode subagents so a non-Antigravity primary agent can delegate turns to them with their subagent instructions intact. ([`42e2e04`](https://github.com/bukanpeneliti/opencode-agy-client/commit/42e2e04))
 - **Inline Step Checklists and Tool Heartbeats**: Antigravity `update_steps` calls and ACP plan updates now render as inline `steps` cards, and native tools running past 60 seconds emit periodic elapsed-time heartbeats. ([`d606a87`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d606a87), [`8388cba`](https://github.com/bukanpeneliti/opencode-agy-client/commit/8388cba))
@@ -14,29 +14,30 @@
 
 ### Upgrade notes
 
-- **`agy-client` now uses OpenCode v2's standard `activation: "auto"` flow.** Existing pre-0.3.0 installations with cached catalog state or an explicit external `authMethod` migrate automatically on first startup to an OpenCode external connection; brand-new installs run `/connect` (or `opencode auth login agy-client`) once to connect **Antigravity Client (ACP)** before selecting an `agy-client/*` model.
-- **Provider ID renamed to `agy-client`.** Select an `agy-client/*` model after upgrading and update any `opencode.jsonc` entries that reference `opencode-agy-client` as a provider (such as `subagents.model` or subagent `model` values). The plugin ID remains `opencode-agy-client`. ([`42e2e04`](https://github.com/bukanpeneliti/opencode-agy-client/commit/42e2e04), [`cef3ef2`](https://github.com/bukanpeneliti/opencode-agy-client/commit/cef3ef2))
-- **`delegate` renamed to `subagents`.** Rename `options.delegate` to `options.subagents` in `opencode.jsonc` and update any `opencode_agy_client.delegate` permission rules to `opencode_agy_client.subagent`. The MCP server is now `opencode-subagent` with no `delegate` alias.
+- **`agy-client` now uses OpenCode v2's standard `activation: "auto"` flow.** Existing pre-0.3.0 installations with cached catalog state or an explicit external `authMethod` migrate automatically on first startup to an OpenCode external connection; brand-new installs run `/connect` (or `opencode auth login agy-client`) once to connect **Antigravity Client (ACP)** before selecting an `agy-client/*` model. ([`770e09b`](https://github.com/bukanpeneliti/opencode-agy-client/commit/770e09b))
+- **Provider ID renamed to `agy-client`.** Select an `agy-client/*` model after upgrading and update any `opencode.jsonc` entries that reference `opencode-agy-client` as a provider (such as `subagents.model`, subagent `model` values, or an `@slkiser/opencode-quota` custom provider `providerId`). The plugin ID remains `opencode-agy-client`. ([`42e2e04`](https://github.com/bukanpeneliti/opencode-agy-client/commit/42e2e04), [`cef3ef2`](https://github.com/bukanpeneliti/opencode-agy-client/commit/cef3ef2))
+- **`delegate` renamed to `subagents`.** Rename `options.delegate` to `options.subagents` in `opencode.jsonc` and update any `opencode_agy_client.delegate` permission rules to `opencode_agy_client.subagent`. The MCP server is now `opencode-subagent` with no `delegate` alias. ([`770e09b`](https://github.com/bukanpeneliti/opencode-agy-client/commit/770e09b))
 - **Quota bridge tokens require at least 32 characters.** Shorter tokens configured via `quotaBridge.token`, `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN`, or direct bridge calls now fall back to a generated token and emit a startup warning. ([`a2917ed`](https://github.com/bukanpeneliti/opencode-agy-client/commit/a2917ed))
 
 ### Provider
 
 #### Improvements
 
-- Registered `Antigravity Client (ACP)` through `ctx.integration` with `activation: "auto"` and `external` plus `key` auth methods, a one-time automatic upgrade migration to an external connection for pre-0.3.0 installations with cached catalog state or an explicit external `authMethod`, live credential switching on `credential.switched` / `credential.updated`, and `needs_auth` connection status reporting when the `agy` binary or credentials are missing.
+- Registered `Antigravity Client (ACP)` through `ctx.integration` with `activation: "auto"` and `external` plus `key` auth methods, a one-time automatic upgrade migration to an external connection for pre-0.3.0 installations with cached catalog state or an explicit external `authMethod`, live credential switching on `credential.switched` / `credential.updated`, and `needs_auth` connection status reporting when the `agy` binary or credentials are missing. ([`770e09b`](https://github.com/bukanpeneliti/opencode-agy-client/commit/770e09b))
 - Renamed the provider slug from `opencode-agy-client` to `agy-client` while keeping the plugin export ID `opencode-agy-client` via a dedicated `PLUGIN_ID` constant. ([`42e2e04`](https://github.com/bukanpeneliti/opencode-agy-client/commit/42e2e04), [`cef3ef2`](https://github.com/bukanpeneliti/opencode-agy-client/commit/cef3ef2))
 - Enabled Antigravity models as OpenCode subagents by forwarding subagent-mode agent instructions to fresh ACP sessions. ([`42e2e04`](https://github.com/bukanpeneliti/opencode-agy-client/commit/42e2e04))
 - Render Antigravity `update_steps` calls and ACP plan updates as deduplicated inline `steps` tool cards without triggering tool heartbeats or unfinished-tool errors. ([`d606a87`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d606a87))
 - Emit an elapsed-time reasoning heartbeat every 60 seconds when a native tool runs with no update from Antigravity, and note permission waits longer than 30 seconds in the transcript. ([`8388cba`](https://github.com/bukanpeneliti/opencode-agy-client/commit/8388cba))
 - Map `ask_question` to OpenCode's built-in `question` tool, capture answered labels for the tool result, render answered Q&A as a stacked Markdown blockquote directly below the question row, report dismissed forms with OpenCode's dismissal error, and pause 60-second tool heartbeats while waiting on user answers. ([`389db0a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/389db0a))
-- Sync each model's effective context window limit from ACP `usage_update.size` (persisted across catalog reloads) and advertise `capabilities.temperature: false`.
+- Sync each model's effective context window limit from ACP `usage_update.size` (persisted across catalog reloads) and advertise `capabilities.temperature: false`. ([`338c991`](https://github.com/bukanpeneliti/opencode-agy-client/commit/338c991))
 
 #### Bug fixes
 
 - Lock pre-existing non-default session titles on turn 1, track manual renames made before the first ACP turn, and apply Antigravity `session_info_update` titles at most once per session so explicit titles and resumed sessions are preserved. ([`389db0a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/389db0a))
 - Trim leading newlines when opening a new text block after a tool or `steps` part, preserve `rawInput.toolSummary` as `description` without overwriting an existing description, and prefer `toolSummary` over generic raw tool titles. ([`d7804d4`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d7804d4))
-- Detect `agy` 1.5.25+ rolling 5-hour usage limits, standalone `⚠` rate-limit stream warnings (including mid-turn), and Terms of Service account-disabled notices so the 60-second cooldown circuit breaker triggers with clear guidance.
-- Dispose active `agy` processes and local bridges on OpenCode's `location.shutdown` event, and update leftover `"Antigravity thin plugin"` unload and disposal messages to `"opencode-agy-client plugin"`.
+- Detect `agy` 1.5.25+ rolling 5-hour usage limits, standalone `⚠` rate-limit stream warnings (including mid-turn), and Terms of Service account-disabled notices so the 60-second cooldown circuit breaker triggers with clear guidance. ([`338c991`](https://github.com/bukanpeneliti/opencode-agy-client/commit/338c991))
+- Dispose active `agy` processes and local bridges on OpenCode's `location.shutdown` event, and update leftover `"Antigravity thin plugin"` unload and disposal messages to `"opencode-agy-client plugin"`. ([`338c991`](https://github.com/bukanpeneliti/opencode-agy-client/commit/338c991))
+- Preserve locked session title state across `resetSession()` (`/undo` reverts, `/agy-reset`, and session moves) while still clearing stored titles on session deletion, and deduplicate `revertStaged` with `session.revert.committed` so `/undo` resets once without wiping titles or revoking freshly minted MCP capabilities.
 
 ### Code Mode
 
@@ -48,7 +49,7 @@
 
 #### Improvements
 
-- Renamed the OpenCode subagent bridge from `delegate` (`opencode-delegate`, `opencode_agy_client.delegate`, `src/delegate-broker.ts`) to `subagents` (`opencode-subagent`, `opencode_agy_client.subagent`, `src/subagent-broker.ts`) to match OpenCode v2 and Antigravity terminology.
+- Renamed the OpenCode subagent bridge from `delegate` (`opencode-delegate`, `opencode_agy_client.delegate`, `src/delegate-broker.ts`) to `subagents` (`opencode-subagent`, `opencode_agy_client.subagent`, `src/subagent-broker.ts`) to match OpenCode v2 and Antigravity terminology. ([`770e09b`](https://github.com/bukanpeneliti/opencode-agy-client/commit/770e09b))
 
 ### Commands
 

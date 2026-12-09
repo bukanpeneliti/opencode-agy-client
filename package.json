@@ -18,6 +18,10 @@
   "dependencies": {
     "psychoscript": "^0.16.0"
   },
+  "devDependencies": {
+    "@ai-sdk/provider": "^3.0.19",
+    "@opencode/plugin": "^2.5.1"
+  },
   "engines": {
     "node": ">=24"
   },

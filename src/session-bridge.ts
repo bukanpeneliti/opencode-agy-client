@@ -1,6 +1,13 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import path from "node:path";
+import type {
+  LanguageModelV3,
+  LanguageModelV3CallOptions,
+  LanguageModelV3FinishReason,
+  LanguageModelV3GenerateResult,
+  LanguageModelV3StreamResult,
+} from "@ai-sdk/provider";
 import {
   AcpProcess,
   FALLBACK_MODELS,
@@ -3693,19 +3700,19 @@ export class AgySessionBridge {
   }
 
   /** Creates an AI SDK v3 `LanguageModelV3` adapter backed by a pure thin-client `agy acp` session. */
-  createLanguageModel(modelID: string): any {
+  createLanguageModel(modelID: string): LanguageModelV3 {
     const bridge = this;
     return {
       specificationVersion: "v3",
       provider: ACP_PROVIDER_ID,
       modelId: modelID,
       supportedUrls: {},
-      async doGenerate(options: any) {
+      async doGenerate(options: LanguageModelV3CallOptions): Promise<LanguageModelV3GenerateResult> {
         const { stream } = await this.doStream(options);
         const reader = stream.getReader();
         const texts: string[] = [];
         const reasonings: string[] = [];
-        let finishReason = { unified: "stop", raw: "stop" };
+        let finishReason: LanguageModelV3FinishReason = { unified: "stop", raw: "stop" };
         let usage = buildUsage();
         while (true) {
           const { done, value } = await reader.read();
@@ -3718,15 +3725,18 @@ export class AgySessionBridge {
           } else if (value.type === "error") throw value.error;
         }
         return {
-          content: [...(reasonings.length > 0 ? [{ type: "reasoning", text: reasonings.join("") }] : []), ...(texts.length > 0 ? [{ type: "text", text: texts.join("") }] : [])],
+          content: [
+            ...(reasonings.length > 0 ? [{ type: "reasoning", text: reasonings.join("") }] : []),
+            ...(texts.length > 0 ? [{ type: "text", text: texts.join("") }] : []),
+          ] as LanguageModelV3GenerateResult["content"],
           finishReason,
           usage,
           warnings: [],
         };
       },
-      async doStream(options: any) {
+      async doStream(options: LanguageModelV3CallOptions): Promise<LanguageModelV3StreamResult> {
         if (bridge.disposed) return { stream: bridge.immediateStream("plugin_disposed", "opencode-agy-client plugin was unloaded. Send a new message to continue.") };
-        const hdrs = options?.headers ?? {};
+        const hdrs: Record<string, string | undefined> = options?.headers ?? {};
         const kind = String(hdrs["x-opencode-request-kind"] ?? "").trim();
         if (kind !== "primary") {
           return { stream: bridge.immediateStream("auxiliary_refused", `Refused auxiliary request (${kind || "unspecified"}): agy-client runs primary user prompts only.`) };
@@ -3802,7 +3812,7 @@ export class AgySessionBridge {
 
         const abortSignal: AbortSignal | undefined = options?.abortSignal;
         const errorStream = (error: Error) =>
-          new ReadableStream({
+          new ReadableStream<any>({
             start: (c) => {
               c.enqueue({ type: "stream-start", warnings: [] });
               c.enqueue({ type: "error", error });
@@ -4007,7 +4017,7 @@ export class AgySessionBridge {
         s.activeTurn = turn;
 
         return {
-          stream: new ReadableStream({
+          stream: new ReadableStream<any>({
             start: (controller) => {
               turn.controller = controller;
               if (abortSignal) {

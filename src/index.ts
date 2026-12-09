@@ -1,4 +1,5 @@
 import path from "node:path";
+import { Plugin } from "@opencode/plugin";
 import type { AcpDiscoveredModel } from "./acp-client.js";
 import type { McpForwardOptions } from "./code-mode-config.js";
 import { SubagentBroker } from "./subagent-broker.js";
@@ -53,11 +54,21 @@ function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGenerati
   });
 }
 
-export default {
+/** Context the OpenCode v2 host passes to `Plugin.define` setup. */
+type OpenCodePluginContext = Parameters<Parameters<typeof Plugin.define>[0]["setup"]>[0];
+
+/** Context this plugin binds to: `aisdk` hooks, integration connect/connection status, and session hooks. */
+type AgyPluginContext = OpenCodePluginContext & {
+  readonly aisdk: OpenCodePluginContext["aisdk"];
+  readonly integration: OpenCodePluginContext["integration"];
+  readonly session: OpenCodePluginContext["session"];
+};
+
+export default Plugin.define({
   id: PLUGIN_ID,
-  async setup(ctx: any) {
+  async setup(ctx: AgyPluginContext) {
     const bridgeGeneration = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-    const rawOpts = ctx.options && typeof ctx.options === "object" ? ctx.options : {};
+    const rawOpts: Record<string, any> = ctx.options && typeof ctx.options === "object" ? ctx.options : {};
     const codeMode =
       rawOpts.codeMode === false
         ? { enabled: false }
@@ -80,7 +91,8 @@ export default {
     let subagentWarning: string | undefined;
     try {
       subagentBroker = new SubagentBroker(
-        ctx,
+        // `SubagentBroker` declares `session.interrupt` as `Promise<void>`; the OpenCode v2 client returns a response.
+        ctx as any,
         ctx.location.directory,
         rawOpts.subagents === false ? { enabled: false } : rawOpts.subagents ?? {},
       );
@@ -585,4 +597,4 @@ export default {
 
     return disposePlugin;
   },
-};
+});

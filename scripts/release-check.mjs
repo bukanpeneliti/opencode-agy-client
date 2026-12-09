@@ -7,6 +7,7 @@ import { readFileSync, readdirSync, existsSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
+import { extractReleaseNotes, validateReleaseNotes } from "./extract-release-notes.mjs";
 
 const VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 
@@ -90,10 +91,6 @@ function run(cmd, cmdArgs) {
     shell: false,
     windowsHide: true,
   });
-}
-
-function escapeRegExp(s) {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 // --- 1. package.json metadata -------------------------------------------------
@@ -189,11 +186,24 @@ for (const s of sites) {
 const changelogPath = join(repoRoot, "CHANGELOG.md");
 if (existsSync(changelogPath)) {
   const changelog = readFileSync(changelogPath, "utf8");
-  const headingRe = new RegExp(`^## ${escapeRegExp(pkgVersion)}(?:\\s.*)?$`, "m");
-  if (headingRe.test(changelog)) {
-    pass(`CHANGELOG.md contains a "## ${pkgVersion}" heading`);
-  } else {
+  const extracted = extractReleaseNotes(changelog, pkgVersion);
+  if (!extracted.found) {
     fail(`CHANGELOG.md contains a "## ${pkgVersion}" heading (rename the Unreleased section first)`);
+  } else if (extracted.duplicateCount > 1) {
+    fail(`CHANGELOG.md has ${extracted.duplicateCount} "## ${pkgVersion}" headings`);
+  } else {
+    pass(`CHANGELOG.md contains a "## ${pkgVersion}" heading`);
+    const result = validateReleaseNotes(extracted.body);
+    for (const w of result.warnings) {
+      warn(`CHANGELOG.md ${pkgVersion}: ${w}`);
+    }
+    if (result.errors.length === 0) {
+      pass(`CHANGELOG.md "${pkgVersion}" matches release notes format (${result.areas.join(", ")}${result.highlights.length ? `; ${result.highlights.length} highlight(s)` : ""})`);
+    } else {
+      for (const e of result.errors) {
+        fail(`CHANGELOG.md ${pkgVersion}: ${e}`);
+      }
+    }
   }
 } else {
   fail(`CHANGELOG.md contains a "## ${pkgVersion}" heading (CHANGELOG.md not found)`);

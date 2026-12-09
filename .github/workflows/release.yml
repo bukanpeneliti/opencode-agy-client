@@ -106,9 +106,8 @@ jobs:
               echo "1. Approve the staged version at npmjs.com Staged Packages with 2FA."
               echo "2. Create the GitHub Release after approval:"
               echo
-              echo '   gh release create <version> --title <version> --notes-file <notes>'
-              echo
-              echo "   Extract <notes> from the '## ${VERSION}' section of CHANGELOG.md."
+              echo "   node scripts/extract-release-notes.mjs ${VERSION} --out release-notes.md"
+              echo "   gh release create ${VERSION} --title ${VERSION} --notes-file release-notes.md"
               echo
               echo "Note: creating the GitHub Release re-runs this workflow via the release published event; the npm-check already-published skip makes that rerun harmless (staging is skipped)."
             fi

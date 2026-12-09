@@ -12,7 +12,8 @@
   },
   "scripts": {
     "bump-version": "node scripts/bump-version.mjs",
-    "check-release": "node scripts/release-check.mjs"
+    "check-release": "node scripts/release-check.mjs",
+    "release-notes": "node scripts/extract-release-notes.mjs"
   },
   "engines": {
     "node": ">=20"

@@ -22,7 +22,8 @@
 - `src/binary.ts`: Resolves the `agy` binary path, prepares child environment variables, terminates process trees, and formats `agy usage` quota output.
 - `src/quota-bridge.ts`: Serves the loopback quota HTTP bridge (`quota-v1` responses over a per-session token), exposing structured `agy` quota to the local `/agy-quota` command path.
 - `scripts/bump-version.mjs`: Bumps the plain semver version in `package.json`, `src/**` literals, and `README.md` (never CHANGELOG history), ensures a `## Unreleased` heading exists, and supports `--dry-run`.
-- `scripts/release-check.mjs`: Release gate checking package metadata, version sync across `src/**`, the CHANGELOG heading, git cleanliness/tag position, `npm pack` contents, and (with `--online`) registry state. Exits nonzero on any FAIL.
+- `scripts/release-check.mjs`: Release gate checking package metadata, version sync across `src/**`, the `CHANGELOG.md` heading and release notes format, git cleanliness/tag position, `npm pack` contents, and (with `--online`) registry state. Exits nonzero on any FAIL.
+- `scripts/extract-release-notes.mjs`: Extracts one `## X.Y.Z` section from `CHANGELOG.md` and validates the split-area release notes format (`### Highlights`, optional `### Upgrade notes`, area sections with `#### Improvements` / `#### Bug fixes`), with `--check` and `--out <path>` modes.
 - `RELEASING.md`: Maintainer release checklist, one-time trusted-publishing setup, manual stage fallback, and rollback rules.
 - `.github/workflows/release.yml`: Tag-triggered trusted-publishing workflow that verifies tag equals package version, runs the release check, and stages the package on npm via OIDC for maintainer npmjs.com approval.
 

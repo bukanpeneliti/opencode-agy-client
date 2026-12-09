@@ -21,7 +21,7 @@ Also confirm the maintainer npm account has 2FA with auth-and-writes enabled. Ex
 
 ## Normal release steps
 
-1. Update `CHANGELOG.md`: move the `## Unreleased` entries under a new `## X.Y.Z` heading with the release date.
+1. Update `CHANGELOG.md`: rename `## Unreleased` to `## X.Y.Z - YYYY-MM-DD` and write the entries in the split-area format (see [Release notes format](#release-notes-format)).
 2. Bump the version: `node scripts/bump-version.mjs X.Y.Z` (plain number, no leading `v`).
 3. Run the full gate: `node scripts/release-check.mjs --online`. It must PASS all checks (a WARN for "tag not created yet" is expected at this point).
 4. Live smoke test on the maintainer machine, in a session that prompts the model:
@@ -35,10 +35,21 @@ Also confirm the maintainer npm account has 2FA with auth-and-writes enabled. Ex
 7. The workflow (`.github/workflows/release.yml`) verifies the tag equals the `package.json` version, runs `scripts/release-check.mjs`, and stages the package on npm with provenance via trusted publishing (stage-only; see One-time setup). The workflow does not publish directly and does not create the GitHub Release.
 8. Maintainer approval and GitHub Release:
    - Approve the staged version on npmjs.com Staged Packages with 2FA.
-   - After approval, create the GitHub Release: `gh release create X.Y.Z --title X.Y.Z --notes-file <notes>`, with notes extracted from the `## X.Y.Z` section of `CHANGELOG.md`. Creating the release re-runs the workflow via the release published event; that rerun skips staging harmlessly via the npm-check already-published skip.
+   - After approval, extract the notes and create the GitHub Release: `node scripts/extract-release-notes.mjs X.Y.Z --out release-notes.md`, then `gh release create X.Y.Z --title X.Y.Z --notes-file release-notes.md`. Creating the release re-runs the workflow via the release published event; that rerun skips staging harmlessly via the npm-check already-published skip.
 9. Verify the outcome:
    - `npm view opencode-agy-client dist-tags.latest` prints `X.Y.Z`.
    - Clean-profile gate: `opencode plugin add opencode-agy-client@X.Y.Z` installs the published package.
+
+## Release notes format
+
+Each `## X.Y.Z` release body uses the OpenCode split-area format.
+
+- Heading hierarchy: `###` for top-level sections inside a release, `####` for `Improvements` and `Bug fixes`. Never use `#` or `##` inside a release body.
+- Section order: optional `### Highlights`, optional `### Upgrade notes`, then split area sections (`### Provider`, `### Code Mode`, `### Delegation`, `### Commands`). Omit empty sections and subsections.
+- `### Highlights`: 2 to 5 user-visible changes (or 1 on a single-fix patch), each written as `- **Short Title**: One or two plain sentences...`. Target a title of 60 characters or fewer and a body of 300 characters or fewer. Repeat every highlight in the detailed sections below. Leave out internal chores and contributor thanks.
+- `### Upgrade notes`: `- **Bold summary sentence.** Actionable migration or opt-out instruction naming the exact config key, command, or slug.`
+- Detailed sections: name exact commands, options, or slugs; group related commits or PRs with trailing links; keep external contributor thanks (`Thanks @handle.`) in the detailed sections.
+- Extraction: run `node scripts/extract-release-notes.mjs X.Y.Z --out <notes>` so the GitHub Release body starts at the first `###` section and excludes the `## X.Y.Z` heading line.
 
 ## Manual fallback (trusted publishing not yet configured)
 

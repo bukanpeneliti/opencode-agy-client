@@ -2,11 +2,50 @@
 
 ## Unreleased
 
-## 0.3.0 - 2026-12-08
+## 0.3.0 - 2026-12-09
 
-- Renamed the provider ID from `opencode-agy-client` to `agy-client`. Select an `agy-client/*` model after upgrading, and update any config that references the old provider (for example `delegate.model` or a subagent `model`).
-- Enabled Antigravity models as OpenCode subagents: subagent-mode agent instructions now reach the fresh ACP session, so a non-agy primary can delegate to a model-named subagent such as `hydrogen-low`. See the README for configuration and caveats.
-- Kept the plugin ID `opencode-agy-client` separate from the provider slug: the plugin export uses a dedicated `PLUGIN_ID` constant while provider registration uses `agy-client`.
+### Highlights
+
+- **Provider Renamed to `agy-client`**: The provider slug is now `agy-client`, while the plugin ID stays `opencode-agy-client`. Select an `agy-client/*` model after upgrading and update config references to the old slug. ([`42e2e04`](https://github.com/bukanpeneliti/opencode-agy-client/commit/42e2e04), [`cef3ef2`](https://github.com/bukanpeneliti/opencode-agy-client/commit/cef3ef2))
+- **Antigravity Models as OpenCode Subagents**: You can now configure `agy-client/*` models as OpenCode subagents so a non-Antigravity primary agent can delegate turns to them with their subagent instructions intact. ([`42e2e04`](https://github.com/bukanpeneliti/opencode-agy-client/commit/42e2e04))
+- **Inline Step Checklists and Tool Heartbeats**: Antigravity `update_steps` calls and ACP plan updates now render as inline `steps` cards, and native tools running past 60 seconds emit periodic elapsed-time heartbeats. ([`d606a87`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d606a87), [`8388cba`](https://github.com/bukanpeneliti/opencode-agy-client/commit/8388cba))
+- **Inline Q&A Rendering and Protected Session Titles**: Antigravity `ask_question` prompts now map to OpenCode's built-in `question` tool with answered Q&A rendered inline, and explicit or renamed session titles stay intact. ([`389db0a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/389db0a))
+
+### Upgrade notes
+
+- **Provider ID renamed to `agy-client`.** Select an `agy-client/*` model after upgrading and update any `opencode.jsonc` entries that reference `opencode-agy-client` as a provider (such as `delegate.model` or subagent `model` values). The plugin ID remains `opencode-agy-client`. ([`42e2e04`](https://github.com/bukanpeneliti/opencode-agy-client/commit/42e2e04), [`cef3ef2`](https://github.com/bukanpeneliti/opencode-agy-client/commit/cef3ef2))
+- **Quota bridge tokens require at least 32 characters.** Shorter tokens configured via `quotaBridge.token`, `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN`, or direct bridge calls now fall back to a generated token and emit a startup warning. ([`a2917ed`](https://github.com/bukanpeneliti/opencode-agy-client/commit/a2917ed))
+
+### Provider
+
+#### Improvements
+
+- Renamed the provider slug from `opencode-agy-client` to `agy-client` while keeping the plugin export ID `opencode-agy-client` via a dedicated `PLUGIN_ID` constant. ([`42e2e04`](https://github.com/bukanpeneliti/opencode-agy-client/commit/42e2e04), [`cef3ef2`](https://github.com/bukanpeneliti/opencode-agy-client/commit/cef3ef2))
+- Enabled Antigravity models as OpenCode subagents by forwarding subagent-mode agent instructions to fresh ACP sessions. ([`42e2e04`](https://github.com/bukanpeneliti/opencode-agy-client/commit/42e2e04))
+- Render Antigravity `update_steps` calls and ACP plan updates as deduplicated inline `steps` tool cards without triggering tool heartbeats or unfinished-tool errors. ([`d606a87`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d606a87))
+- Emit an elapsed-time reasoning heartbeat every 60 seconds when a native tool runs with no update from Antigravity, and note permission waits longer than 30 seconds in the transcript. ([`8388cba`](https://github.com/bukanpeneliti/opencode-agy-client/commit/8388cba))
+- Map `ask_question` to OpenCode's built-in `question` tool, capture answered labels for the tool result, render answered Q&A as a stacked Markdown blockquote directly below the question row, report dismissed forms with OpenCode's dismissal error, and pause 60-second tool heartbeats while waiting on user answers. ([`389db0a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/389db0a))
+
+#### Bug fixes
+
+- Lock pre-existing non-default session titles on turn 1, track manual renames made before the first ACP turn, and apply Antigravity `session_info_update` titles at most once per session so explicit titles and resumed sessions are preserved. ([`389db0a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/389db0a))
+- Trim leading newlines when opening a new text block after a tool or `steps` part, preserve `rawInput.toolSummary` as `description` without overwriting an existing description, and prefer `toolSummary` over generic raw tool titles. ([`d7804d4`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d7804d4))
+
+### Code Mode
+
+#### Bug fixes
+
+- Restrict proxied stdio MCP servers to the sanitized baseline environment plus their configured `env` entries, keeping unrelated host environment variables out of child servers. ([`a2917ed`](https://github.com/bukanpeneliti/opencode-agy-client/commit/a2917ed))
+
+### Commands
+
+#### Improvements
+
+- Show the latest step summary and persisted permission waits longer than 1 second in `/agy-status`. ([`8388cba`](https://github.com/bukanpeneliti/opencode-agy-client/commit/8388cba), [`d606a87`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d606a87))
+
+#### Bug fixes
+
+- Validate `Host` and `Origin` headers on the quota bridge with generic `403` responses, and enforce a 32-character minimum token length with automatic generated-token fallback and a startup warning. ([`a2917ed`](https://github.com/bukanpeneliti/opencode-agy-client/commit/a2917ed))
 
 ## 0.2.1 - 2026-12-07
 

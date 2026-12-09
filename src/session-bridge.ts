@@ -1399,6 +1399,13 @@ export function hasLiveModelSource(source: { readonly models?: unknown; readonly
   );
 }
 
+function connectionKey(conn: unknown): string {
+  if (!conn || typeof conn !== "object") return "";
+  const info = conn as { readonly type?: unknown; readonly id?: unknown; readonly name?: unknown; readonly method?: unknown };
+  const parts = [info.type, info.id, info.name, info.method].map((v) => (typeof v === "string" ? v : ""));
+  return parts.some((p) => p !== "") ? parts.join("|") : "";
+}
+
 export class AgySessionBridge {
   private sessions = new Map<string, BridgeSession>();
   private catalog: readonly AcpDiscoveredModel[] = FALLBACK_MODELS;
@@ -1428,6 +1435,7 @@ export class AgySessionBridge {
   private forwardedMcpNames: string[] = [];
   private lastKnownCommandCount?: number;
   private lastAuthSummary?: { readonly method?: string; readonly source: ResolvedBridgeAuth["source"]; readonly connectionLabel?: string; readonly warning?: string };
+  private activeSourceConnection: unknown = undefined;
   private lastKnownAgyVersion?: string;
   private probedThoughtLevels = new Map<string, readonly string[]>();
   private contextLimitsByModel = new Map<string, number>();
@@ -1499,6 +1507,10 @@ export class AgySessionBridge {
     return { fallbackEnabled: true };
   }
 
+  getSourceConnection(): unknown {
+    return this.activeSourceConnection;
+  }
+
   async resolveAuth(): Promise<ResolvedBridgeAuth> {
     let connection: any;
     try {
@@ -1519,13 +1531,16 @@ export class AgySessionBridge {
         const trimmedKey = credential.key.trim();
         const keyFp = createHash("sha256").update(trimmedKey).digest("hex").slice(0, 16);
         this.lastAuthSummary = { method: "gemini-api-key", source: "connection", ...(connectionLabel ? { connectionLabel } : {}) };
+        this.activeSourceConnection = connection;
         return { method: "gemini-api-key", source: "connection", apiKey: trimmedKey, identity: `conn:${String(connection.id ?? connection.name ?? "key")}#key:${keyFp}`, connection, ...(connectionLabel ? { connectionLabel } : {}) };
       }
       if (credential?.type === "external" && typeof credential.methodID === "string" && isKnownAcpAuthMethod(credential.methodID)) {
         this.lastAuthSummary = { method: credential.methodID, source: "connection", ...(connectionLabel ? { connectionLabel } : {}) };
+        this.activeSourceConnection = connection;
         return { method: credential.methodID, source: "connection", identity: `conn:${String(connection.id ?? connection.name ?? credential.methodID)}:${credential.methodID}`, connection, ...(connectionLabel ? { connectionLabel } : {}) };
       }
     }
+    this.activeSourceConnection = undefined;
     const detail = resolveAuthMethodDetailed(this.bridgeOptions.authMethod);
     this.lastAuthSummary = { ...(detail.method ? { method: detail.method } : {}), source: detail.source, ...(detail.warning ? { warning: detail.warning } : {}) };
     return { ...(detail.method ? { method: detail.method } : {}), source: detail.source, identity: `${detail.source}:${detail.method ?? "cached"}`, ...(detail.warning ? { warning: detail.warning } : {}) };
@@ -1570,8 +1585,16 @@ export class AgySessionBridge {
     await this.publishConnectionStatus(undefined);
   }
 
-  async handleCredentialChanged(integrationID?: string): Promise<void> {
-    if (integrationID && integrationID !== ACP_PROVIDER_ID) return;
+  /**
+   * Re-resolves auth after a credential change, restarts mismatched idle ACP processes, and reloads the
+   * provider catalog when the active integration connection changed.
+   *
+   * @param integrationID Integration that changed; changes for other integrations are ignored.
+   * @returns `true` when the provider catalog was reloaded.
+   */
+  async handleCredentialChanged(integrationID?: string): Promise<boolean> {
+    if (integrationID && integrationID !== ACP_PROVIDER_ID) return false;
+    const prevKey = connectionKey(this.activeSourceConnection);
     const auth = await this.resolveAuth();
     await this.syncConnectionHealth().catch(() => {});
     for (const [sid, s] of [...this.sessions.entries()]) {
@@ -1579,6 +1602,11 @@ export class AgySessionBridge {
         await this.disposeSessionProcess(sid).catch(() => {});
       }
     }
+    if (connectionKey(auth.connection) !== prevKey) {
+      await this.ctx.provider.reload().catch(() => {});
+      return true;
+    }
+    return false;
   }
 
   getModels(): readonly AcpDiscoveredModel[] {

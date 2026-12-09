@@ -194,8 +194,11 @@ export default Plugin.define({
       providerFallbackEnabled = migration.fallbackEnabled;
     }
 
+    await bridge.resolveAuth().catch(() => {});
+
     await ctx.provider.transform((editor: any) => {
       if (editor.get(ACP_PROVIDER_ID)) editor.remove(ACP_PROVIDER_ID);
+      const sourceConnection = bridge.getSourceConnection();
       editor.add({
         info: {
           id: ACP_PROVIDER_ID,
@@ -205,6 +208,7 @@ export default Plugin.define({
           package: "aisdk:agy-client",
         },
         models: buildModelEntries(bridge.getModels(), bridgeGeneration),
+        ...(sourceConnection ? { sourceConnection } : {}),
       });
     });
 
@@ -540,12 +544,12 @@ export default Plugin.define({
               if (evt.type === "credential.switched" || evt.type === "credential.updated") {
                 received = true;
                 const integrationID = typeof evt?.data?.integrationID === "string" ? evt.data.integrationID : undefined;
-                await bridge.handleCredentialChanged(integrationID).catch(() => {});
+                const reloadedByCredentialChange = await bridge.handleCredentialChanged(integrationID).catch(() => false);
                 if (providerFallbackEnabled) {
                   const activeConn = await ctx.integration?.connection?.active?.(ACP_PROVIDER_ID).catch(() => undefined);
                   if (activeConn) {
                     providerFallbackEnabled = false;
-                    await ctx.provider.reload().catch(() => {});
+                    if (!reloadedByCredentialChange) await ctx.provider.reload().catch(() => {});
                   }
                 }
                 continue;

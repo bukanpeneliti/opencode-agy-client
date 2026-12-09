@@ -389,17 +389,17 @@ export default {
                 : "";
         const trimmedArgs = rawArgs.trim();
         const promptText = trimmedArgs ? `/${cmd.acpCommand} ${trimmedArgs}` : `/${cmd.acpCommand}`;
+        const promptInput = input?.prompt && typeof input.prompt === "object" ? input.prompt : undefined;
+        const delivery = input?.delivery !== undefined ? { delivery: input.delivery } : {};
         if (typeof ctx.session?.prompt === "function") {
-          const extras: Record<string, unknown> = {};
-          if (Array.isArray(input?.prompt?.files) && input.prompt.files.length > 0) extras.files = input.prompt.files;
-          if (Array.isArray(input?.prompt?.agents) && input.prompt.agents.length > 0) extras.agents = input.prompt.agents;
-          if (Array.isArray(input?.prompt?.skills) && input.prompt.skills.length > 0) extras.skills = input.prompt.skills;
-          await ctx.session.prompt({ sessionID, text: promptText, ...extras }).catch(() => {});
+          await ctx.session
+            .prompt({ ...promptInput, sessionID, text: promptText, ...delivery })
+            .catch(() => {});
           return;
         }
         if (typeof ctx.session?.synthetic === "function") {
           await ctx.session
-            .synthetic({ sessionID, text: promptText, description: `opencode-agy-client /${cmd.name}`, resume: true })
+            .synthetic({ sessionID, text: promptText, description: `opencode-agy-client /${cmd.name}`, resume: true, ...delivery })
             .catch(() => {});
         }
       };

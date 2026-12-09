@@ -63,7 +63,7 @@ const boundedNumber = (value, fallback, min, max) =>
 
 function assertReadablePath(root, absolute) {
   const relative = path.relative(root, absolute);
-  if (isSensitiveRelativePath(relative, { blockGitDir: true })) throw new Error(`Refusing to read a sensitive file: ${relative}`);
+  if (isSensitiveRelativePath(relative, { blockGitDir: true, blockColonSegments: true })) throw new Error(`Refusing to read a sensitive file: ${relative}`);
 }
 
 function assertNoColonPath(candidate) {

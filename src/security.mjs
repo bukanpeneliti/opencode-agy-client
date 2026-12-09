@@ -104,27 +104,33 @@ export function isSensitiveRelativePath(relativePath, options = {}) {
   const hasParentTraversal = segments.includes("..");
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i];
-    if (seg.includes(":")) return true;
-    const normalizedSeg = seg.replace(/[. ]+$/, "");
-    if (
-      normalizedSeg === ".gemini" &&
-      !hasParentTraversal &&
-      segments[i + 1] === "config" &&
-      segments[i + 2] === "skills"
-    ) {
-      continue;
+    if (options.blockColonSegments === true && seg.includes(":")) return true;
+    const parts = seg.includes(":") ? seg.split(":").filter(Boolean) : [seg];
+    for (const part of parts) {
+      const normalizedSeg = part.replace(/[. ]+$/, "");
+      if (
+        normalizedSeg === ".gemini" &&
+        !hasParentTraversal &&
+        segments[i + 1] === "config" &&
+        segments[i + 2] === "skills"
+      ) {
+        continue;
+      }
+      if (SENSITIVE_DIRECTORIES.has(normalizedSeg)) return true;
+      if (options.blockGitDir && normalizedSeg === ".git") return true;
+      if ((normalizedSeg === ".env" || normalizedSeg.startsWith(".env.")) && !ENV_TEMPLATE_BASENAMES.has(normalizedSeg)) return true;
+      if (/^(?:id_rsa|id_dsa|id_ecdsa|id_ed25519)(?:\.|$)/i.test(normalizedSeg)) return true;
     }
-    if (SENSITIVE_DIRECTORIES.has(normalizedSeg)) return true;
-    if (options.blockGitDir && normalizedSeg === ".git") return true;
-    if ((normalizedSeg === ".env" || normalizedSeg.startsWith(".env.")) && !ENV_TEMPLATE_BASENAMES.has(normalizedSeg)) return true;
-    if (/^(?:id_rsa|id_dsa|id_ecdsa|id_ed25519)(?:\.|$)/i.test(normalizedSeg)) return true;
   }
-  const base = segments[segments.length - 1].replace(/[. ]+$/, "");
-  if (SENSITIVE_BASENAMES.has(base)) return true;
-  if (/^terraform\.tfstate(?:\.|$)/i.test(base)) return true;
-  if (/^(?:service[-_]?account|token).+\.json$/i.test(base) || base === "token.json") return true;
-  for (const ext of SENSITIVE_EXTENSIONS) {
-    if (base.endsWith(ext)) return true;
+  const lastSeg = segments[segments.length - 1];
+  const baseCandidates = (lastSeg.includes(":") ? lastSeg.split(":").filter(Boolean) : [lastSeg]).map((p) => p.replace(/[. ]+$/, ""));
+  for (const base of baseCandidates) {
+    if (SENSITIVE_BASENAMES.has(base)) return true;
+    if (/^terraform\.tfstate(?:\.|$)/i.test(base)) return true;
+    if (/^(?:service[-_]?account|token).+\.json$/i.test(base) || base === "token.json") return true;
+    for (const ext of SENSITIVE_EXTENSIONS) {
+      if (base.endsWith(ext)) return true;
+    }
   }
   return false;
 }

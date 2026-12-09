@@ -476,6 +476,19 @@ export function fingerprintPromptGroups(prompt: readonly any[], prefix: readonly
   return groups.map(({ hash, role, start, end }) => ({ hash, role, start, end }));
 }
 
+/** Reports whether any `tool-call` part in the prompt slice has no matching `tool-result`. */
+export function hasUnmatchedToolCall(messages: readonly any[]): boolean {
+  const pending = new Set<string>();
+  for (const msg of messages) {
+    if (!Array.isArray(msg?.content)) continue;
+    for (const part of msg.content) {
+      if (part?.type === "tool-call" && typeof part.toolCallId === "string") pending.add(part.toolCallId);
+      else if (part?.type === "tool-result" && typeof part.toolCallId === "string") pending.delete(part.toolCallId);
+    }
+  }
+  return pending.size > 0;
+}
+
 /** Decides whether live ACP history matches persisted checkpoints or needs delta catch-up. */
 export function decideHistorySync(priorPrompt: readonly any[], saved: readonly HistoryCheckpoint[]): HistorySyncDecision {
   if (!Array.isArray(saved) || saved.length === 0) return { kind: "untracked" };
@@ -484,6 +497,8 @@ export function decideHistorySync(priorPrompt: readonly any[], saved: readonly H
   for (let idx = 0; idx < saved.length; idx++) {
     if (priorGroups[idx].hash !== saved[idx].hash || priorGroups[idx].role !== saved[idx].role) return { kind: "changed" };
   }
+  const matchedEnd = priorGroups[saved.length - 1]?.end ?? 0;
+  if (matchedEnd > 0 && hasUnmatchedToolCall(priorPrompt.slice(0, matchedEnd))) return { kind: "changed" };
   let idx = saved.length;
   while (idx < priorGroups.length && priorGroups[idx].role === "assistant") {
     const slice = priorPrompt.slice(priorGroups[idx].start, priorGroups[idx].end);

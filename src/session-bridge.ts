@@ -3003,6 +3003,17 @@ export class AgySessionBridge {
     await task;
   }
 
+  /** Forks a not-yet-started session from its OpenCode fork parent before the ACP session exists. */
+  async ensureLazyForkFromParent(sessionID: string, forkParentID: string): Promise<void> {
+    if (!sessionID || !forkParentID || forkParentID === sessionID || this.disposed) return;
+    if (this.pendingForks.has(sessionID)) await this.pendingForks.get(sessionID)?.catch(() => {});
+    if (this.sessions.get(sessionID)?.acpSessionId) return;
+    const storedId = await this.ctx.storage.get(`${STORAGE_KEY_PREFIX}${sessionID}`).catch(() => undefined);
+    if (typeof storedId === "string" && storedId.trim()) return;
+    await this.handleSessionForked(sessionID, { parentID: forkParentID, boundary: { type: "through" } });
+    if (this.pendingForks.has(sessionID)) await this.pendingForks.get(sessionID)?.catch(() => {});
+  }
+
   setPendingCommandReply(sessionID: string, commandName: string, reply: string): void {
     if (!sessionID) return;
     const normalized = commandName.trim().replace(/^\/+/, "");
@@ -3780,6 +3791,10 @@ export class AgySessionBridge {
         }
         const sessionID = String(hdrs["x-opencode-session-id"] ?? "").trim();
         if (!sessionID) return { stream: bridge.immediateStream("session_required", "Refused request: missing x-opencode-session-id header.") };
+        const forkParentID = String(hdrs["x-opencode-fork-session-id"] ?? "").trim();
+        if (forkParentID && !bridge.sessions.get(sessionID)?.acpSessionId) {
+          await bridge.ensureLazyForkFromParent(sessionID, forkParentID).catch(() => {});
+        }
 
         const prevCtx = bridge.sessions.get(sessionID)?.lastContextUsed;
         const pendingReply = bridge.consumePendingCommandReply(sessionID, options?.prompt);

@@ -316,11 +316,17 @@ export default Plugin.define({
       }
     });
 
-    await ctx.session.hook("model.request", (input: any) => {
+    await ctx.session.hook("model.request", async (input: any) => {
       input.headers["x-opencode-session-id"] = input.sessionID;
       input.headers["x-opencode-request-kind"] = input.kind;
       input.headers["x-opencode-agent"] = input.agent;
       input.headers["x-opencode-variant"] = input.model?.variant ?? "";
+      if (input.kind === "primary" && typeof ctx.session?.get === "function") {
+        const raw: any = await Promise.resolve(ctx.session.get({ sessionID: input.sessionID })).catch(() => undefined);
+        const session: any = raw?.data && typeof raw.data === "object" ? raw.data : raw;
+        const forkID = typeof session?.fork?.sessionID === "string" ? session.fork.sessionID.trim() : "";
+        if (forkID) input.headers["x-opencode-fork-session-id"] = forkID;
+      }
     }, { providerID: ACP_PROVIDER_ID });
 
     await ctx.session.hook("compaction", (input: any) => {

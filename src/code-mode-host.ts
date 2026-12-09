@@ -56,6 +56,27 @@ interface McpToolRecord {
   readonly inputSchema: Record<string, unknown>;
 }
 
+export interface CodeModeDiagnostic {
+  readonly kind: string;
+  readonly message: string;
+  readonly location?: { readonly line: number; readonly column: number };
+  readonly suggestions?: readonly string[];
+}
+
+export class CodeModeDiagnosticError extends Error {
+  readonly diagnostic: CodeModeDiagnostic;
+  readonly logs?: readonly string[];
+  readonly logsTruncated?: boolean;
+
+  constructor(diagnostic: CodeModeDiagnostic, logs?: readonly string[], logsTruncated?: boolean) {
+    super(diagnostic.message);
+    this.name = "CodeModeDiagnosticError";
+    this.diagnostic = diagnostic;
+    if (logs !== undefined) this.logs = logs;
+    if (logsTruncated !== undefined) this.logsTruncated = logsTruncated;
+  }
+}
+
 const SECRET_ENV_KEY_PATTERN = /(?:key|token|secret|pass|pwd|auth|credential|cookie|private|bearer|session)/i;
 
 function collectEnvSecrets(env: Readonly<Record<string, string>> | undefined): string[] {
@@ -607,7 +628,9 @@ export class CodeModeHost {
     if (!target) throw new Error(`Unknown or unpermitted MCP server: ${serverName}`);
     const client = await this.getOrConnectProxiedClient(target);
     if (!client.allowedNames.has(toolName)) {
-      throw new Error(`Tool "${toolName}" is unavailable or blocked as non-read-only on server "${serverName}"`);
+      const available = [...client.allowedNames].slice(0, 5);
+      const suffix = available.length > 0 ? `. Available read-only tools: ${available.join(", ")}` : "";
+      throw new Error(`Tool "${toolName}" is unavailable or blocked as non-read-only on server "${serverName}"${suffix}`);
     }
     if (
       toolName === "firecrawl_scrape" &&
@@ -733,7 +756,39 @@ export class CodeModeHost {
           }
           if (!msg || typeof msg !== "object") return;
           if (msg.type === "done") {
-            return msg.ok ? finish(undefined, msg.output) : finish(new Error(typeof msg.error === "string" ? msg.error : "Code Mode execution failed"));
+            if (msg.ok) return finish(undefined, msg.output);
+            if (msg.diagnostic && typeof msg.diagnostic === "object" && typeof msg.diagnostic.kind === "string") {
+              const secrets = this.collectProxiedEnvSecrets();
+              const rawDiagnostic = msg.diagnostic;
+              const location =
+                rawDiagnostic.location &&
+                typeof rawDiagnostic.location.line === "number" &&
+                Number.isFinite(rawDiagnostic.location.line) &&
+                typeof rawDiagnostic.location.column === "number" &&
+                Number.isFinite(rawDiagnostic.location.column)
+                  ? { line: Math.trunc(rawDiagnostic.location.line), column: Math.trunc(rawDiagnostic.location.column) }
+                  : undefined;
+              const suggestions = Array.isArray(rawDiagnostic.suggestions)
+                ? rawDiagnostic.suggestions
+                    .filter((suggestion: unknown): suggestion is string => typeof suggestion === "string")
+                    .map((suggestion: string) => formatError(suggestion, secrets))
+                    .filter((suggestion: string) => suggestion.length > 0)
+                : undefined;
+              const diagnostic: CodeModeDiagnostic = {
+                kind: rawDiagnostic.kind,
+                message: formatError(
+                  typeof rawDiagnostic.message === "string" ? rawDiagnostic.message : String(rawDiagnostic.message ?? msg.error ?? "Code Mode execution failed"),
+                  secrets,
+                ),
+                ...(location ? { location } : {}),
+                ...(suggestions?.length ? { suggestions } : {}),
+              };
+              const scrubbedLogs = Array.isArray(msg.logs)
+                ? msg.logs.filter((entry: unknown): entry is string => typeof entry === "string").map((entry: string) => formatError(entry, secrets))
+                : undefined;
+              return finish(new CodeModeDiagnosticError(diagnostic, scrubbedLogs, Boolean(msg.logsTruncated)));
+            }
+            return finish(new Error(typeof msg.error === "string" ? msg.error : "Code Mode execution failed"));
           }
           if (msg.type === "mcp_search" && typeof msg.id === "number") {
             void this.handleProxiedSearch(msg).then(
@@ -791,6 +846,19 @@ export class CodeModeHost {
       try {
         return this.formatToolResult(await this.runInWorker(cap, (args as any).code, abortSignal));
       } catch (error) {
+        if (error instanceof CodeModeDiagnosticError) {
+          return this.formatToolResult(
+            {
+              error: formatError(error, this.collectProxiedEnvSecrets()),
+              kind: error.diagnostic.kind,
+              ...(error.diagnostic.location ? { location: error.diagnostic.location } : {}),
+              ...(error.diagnostic.suggestions?.length ? { suggestions: error.diagnostic.suggestions } : {}),
+              ...(error.logs?.length ? { logs: error.logs } : {}),
+              ...(error.logsTruncated ? { logsTruncated: true } : {}),
+            },
+            true,
+          );
+        }
         return this.formatToolResult({ error: formatError(error) }, true);
       }
     }

@@ -42,6 +42,70 @@ const readEnvNumber = (name, fallback, min, max) => {
 
 const formatError = (error) => scrubSecrets(error instanceof Error ? error.message : String(error)).slice(0, 4_000);
 
+const DIAGNOSTIC_KINDS = new Set(["ParseError", "UnsupportedSyntax", "UnknownTool", "InvalidToolInput", "InvalidToolOutput", "InvalidDataValue", "ToolCallLimitExceeded", "TimeoutExceeded", "ToolFailure", "ExecutionFailure", "Truncated"]);
+
+function normalizeDiagnostic(raw) {
+  const kind = typeof raw?.kind === "string" && DIAGNOSTIC_KINDS.has(raw.kind) ? raw.kind : "ExecutionFailure";
+  const message = formatError(raw?.message ?? raw);
+  const location =
+    raw?.location && typeof raw.location.line === "number" && Number.isFinite(raw.location.line) && typeof raw.location.column === "number" && Number.isFinite(raw.location.column)
+      ? { line: Math.trunc(raw.location.line), column: Math.trunc(raw.location.column) }
+      : undefined;
+  const suggestions = [];
+  if (Array.isArray(raw?.suggestions)) {
+    const seen = new Set();
+    for (const suggestion of raw.suggestions) {
+      if (typeof suggestion !== "string" || suggestion.length === 0) continue;
+      const scrubbed = formatError(suggestion);
+      if (!scrubbed || seen.has(scrubbed)) continue;
+      seen.add(scrubbed);
+      suggestions.push(scrubbed);
+      if (suggestions.length >= 6) break;
+    }
+  }
+  return { kind, message, ...(location ? { location } : {}), ...(suggestions.length > 0 ? { suggestions } : {}) };
+}
+
+function editDistance(a, b) {
+  const left = String(a ?? "");
+  const right = String(b ?? "");
+  if (left === right) return 0;
+  if (left.length === 0) return right.length;
+  if (right.length === 0) return left.length;
+  let previous = Array.from({ length: right.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= left.length; i += 1) {
+    const current = [i];
+    for (let j = 1; j <= right.length; j += 1) {
+      const cost = left[i - 1] === right[j - 1] ? 0 : 1;
+      current.push(Math.min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + cost));
+    }
+    previous = current;
+  }
+  return previous[right.length];
+}
+
+function suggestNames(target, candidates, max = 5) {
+  const text = typeof target === "string" ? target : String(target ?? "");
+  const lowered = text.toLowerCase();
+  const scored = [...new Set((candidates ?? []).filter((candidate) => typeof candidate === "string" && candidate.length > 0))].map((candidate) => {
+    const loweredCandidate = candidate.toLowerCase();
+    const rank = lowered && loweredCandidate.startsWith(lowered) ? 0 : lowered && loweredCandidate.includes(lowered) ? 1 : 2;
+    return { candidate, rank, distance: editDistance(text, candidate) };
+  });
+  scored.sort((x, y) => x.rank - y.rank || x.distance - y.distance || x.candidate.localeCompare(y.candidate));
+  return scored.slice(0, typeof max === "number" && Number.isFinite(max) ? Math.max(0, Math.trunc(max)) : 5).map((entry) => entry.candidate);
+}
+
+class DiagnosticError extends Error {
+  constructor(diagnostic, logs, logsTruncated) {
+    super(diagnostic?.message ?? "Code Mode execution failed");
+    this.name = "DiagnosticError";
+    this.diagnostic = diagnostic;
+    if (logs !== undefined) this.logs = logs;
+    if (logsTruncated !== undefined) this.logsTruncated = logsTruncated;
+  }
+}
+
 function assertObject(value, label) {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new TypeError(`${label} must be an object`);
   return value;
@@ -431,12 +495,12 @@ function serializeResult(value, maxOutputBytes) {
   try {
     json = JSON.stringify(value);
   } catch (error) {
-    throw new TypeError(`Code Mode return value is not JSON-serializable: ${formatError(error)}`);
+    throw new DiagnosticError(normalizeDiagnostic({ kind: "InvalidDataValue", message: `Code Mode return value is not JSON-serializable: ${formatError(error)}` }));
   }
   if (json === undefined) return { result: null };
   const bytes = Buffer.byteLength(json, "utf8");
   if (bytes > maxOutputBytes) {
-    throw new Error(`Code Mode result (${bytes} bytes) exceeds the ${maxOutputBytes}-byte output limit (filter or summarize in JS)`);
+    throw new DiagnosticError(normalizeDiagnostic({ kind: "Truncated", message: `Code Mode result (${bytes} bytes) exceeds the ${maxOutputBytes}-byte output limit (filter or summarize in JS)` }));
   }
   return JSON.parse(json);
 }
@@ -474,35 +538,35 @@ async function runCodeMode(options, hostBridge) {
     }
     if (name === "__mcp_search") {
       if (++searchCalls > MAX_MCP_SEARCH_CALLS) {
-        return JSON.stringify({ ok: false, error: `MCP search limit exceeded (${MAX_MCP_SEARCH_CALLS})` });
+        return JSON.stringify({ ok: false, kind: "ToolCallLimitExceeded", error: `MCP search limit exceeded (${MAX_MCP_SEARCH_CALLS})` });
       }
       try {
         const input = inputJson === null ? {} : assertObject(JSON.parse(inputJson), "search input");
         return JSON.stringify({ ok: true, value: await hostBridge.search(input) });
       } catch (error) {
-        return JSON.stringify({ ok: false, error: formatError(error) });
+        return JSON.stringify({ ok: false, kind: error instanceof TypeError ? "InvalidToolInput" : "ToolFailure", error: formatError(error) });
       }
     }
     if (++toolCalls > limits.maxToolCalls) {
-      return JSON.stringify({ ok: false, error: `Tool call limit exceeded (${limits.maxToolCalls})` });
+      return JSON.stringify({ ok: false, kind: "ToolCallLimitExceeded", error: `Tool call limit exceeded (${limits.maxToolCalls})` });
     }
     try {
       const input = inputJson === null ? {} : JSON.parse(inputJson);
       const value = name === "__mcp_call" ? await hostBridge.call(input) : await executeWorkspaceTool(name, input, root, limits);
       const payload = JSON.stringify({ ok: true, value });
       if (Buffer.byteLength(payload, "utf8") > limits.maxOutputBytes) {
-        return JSON.stringify({ ok: false, error: `Tool result exceeds the ${limits.maxOutputBytes}-byte output limit` });
+        return JSON.stringify({ ok: false, kind: "Truncated", error: `Tool result exceeds the ${limits.maxOutputBytes}-byte output limit` });
       }
       return payload;
     } catch (error) {
-      return JSON.stringify({ ok: false, error: formatError(error) });
+      return JSON.stringify({ ok: false, kind: error instanceof TypeError ? "InvalidToolInput" : "ToolFailure", error: formatError(error) });
     }
   };
 
   const invokeTool = async (name, input) => {
     const inputJson = input === undefined ? null : JSON.stringify(input);
     const payload = JSON.parse(await invoke(name, inputJson ?? null));
-    if (!payload.ok) throw new Error(payload.error);
+    if (!payload.ok) throw Host.fail(payload.kind ?? "ToolFailure", payload.error);
     return payload.value;
   };
   const makeTool = (name) => Host.fn(async ([input]) => invokeTool(name, input), { type: "async" });
@@ -511,44 +575,70 @@ async function runCodeMode(options, hostBridge) {
     recordConsole(args);
     return undefined;
   });
-  const toolsObj = {
+  const builtinTools = {
     read: makeTool("read"),
     glob: makeTool("glob"),
     grep: makeTool("grep"),
     webfetch: makeTool("webfetch"),
     search: searchTool,
   };
-  for (const serverName of options.mcpServerNames ?? []) {
-    if (typeof serverName !== "string" || !serverName || serverName in toolsObj) continue;
-    toolsObj[serverName] = Host.namespace({
-      keys: () => [],
-      resolve: (callPath) =>
-        callPath.length === 1
-          ? Host.fn(async ([args]) => invokeTool("__mcp_call", { server: serverName, tool: callPath[0], args: args ?? {} }), {
-              type: "async",
-            })
-          : Host.missing(`tools.${serverName}.${callPath.join(".")} is not a function`),
-    });
-  }
+  const mcpServerSet = new Set((options.mcpServerNames ?? []).filter((s) => typeof s === "string" && s.length > 0 && !(s in builtinTools)));
+  const topLevelCandidates = [...Object.keys(builtinTools).map((k) => `tools.${k}`), ...[...mcpServerSet].map((s) => `tools.${s}`)];
+  const toolsNs = Host.namespace({
+    keys: (callPath) => (callPath.length === 0 ? [...Object.keys(builtinTools), ...mcpServerSet] : []),
+    resolve: (callPath) => {
+      if (callPath.length === 1 && callPath[0] in builtinTools) return builtinTools[callPath[0]];
+      if (callPath.length === 1 && mcpServerSet.has(callPath[0])) {
+        return Host.fail(
+          "UnknownTool",
+          `tools.${callPath[0]} is an MCP namespace; call tools.${callPath[0]}.<tool>(args) or await search({ server: "${callPath[0]}" })`,
+          [`search({ server: "${callPath[0]}" })`],
+        );
+      }
+      if (callPath.length === 2 && mcpServerSet.has(callPath[0])) {
+        return Host.fn(async ([args]) => invokeTool("__mcp_call", { server: callPath[0], tool: callPath[1], args: args ?? {} }), { type: "async" });
+      }
+      const full = `tools.${callPath.join(".")}`;
+      const suggestions = [];
+      const seenSuggestions = new Set();
+      const addSuggestion = (suggestion) => {
+        if (typeof suggestion !== "string" || !suggestion || seenSuggestions.has(suggestion)) return;
+        seenSuggestions.add(suggestion);
+        suggestions.push(suggestion);
+      };
+      for (const key of suggestNames(callPath[0] ?? "", Object.keys(builtinTools))) addSuggestion(`tools.${key}`);
+      for (const candidate of suggestNames(full, topLevelCandidates)) addSuggestion(candidate);
+      if (mcpServerSet.has(callPath[0])) addSuggestion(`search({ server: "${callPath[0]}" })`);
+      return Host.fail("UnknownTool", `Unknown tool: ${full}`, suggestions);
+    },
+  });
   const consoleObj = { log: logTool, info: logTool, warn: logTool, error: logTool };
 
   const runtime = Runtime.make({
     limits: { timeoutMs: limits.timeoutMs },
     translate: { functions: "drop", promises: "await" },
     globals: () => ({
-      tools: toolsObj,
-      search: toolsObj.search,
+      tools: toolsNs,
+      search: searchTool,
       console: consoleObj,
     }),
   });
   const outcome = await runtime.execute(options.code);
-  if (!outcome.ok) throw new Error(outcome.error.message);
+  if (!outcome.ok) throw new DiagnosticError(normalizeDiagnostic(outcome.error), logs, logsTruncated);
   const payload = {
     result: outcome.value === undefined ? null : outcome.value,
     ...(logs.length > 0 ? { logs } : {}),
     ...(logsTruncated ? { logsTruncated: true } : {}),
   };
-  return serializeResult(payload, limits.maxOutputBytes);
+  try {
+    return serializeResult(payload, limits.maxOutputBytes);
+  } catch (error) {
+    if (error instanceof DiagnosticError) {
+      if (logs.length > 0) error.logs = logs;
+      if (logsTruncated) error.logsTruncated = true;
+    }
+    throw error;
+  }
 }
 
 const writeNdjson = (msg, cb) => (cb ? process.stdout.write(`${JSON.stringify(msg)}\n`, "utf8", cb) : process.stdout.write(`${JSON.stringify(msg)}\n`, "utf8"));
@@ -640,7 +730,20 @@ export function startCodeModeWorker() {
         : [];
       void runCodeMode({ ...limits, code: msg.code, mcpServerNames }, hostBridge).then(
         (output) => writeNdjson({ type: "done", ok: true, output }, () => process.exit(0)),
-        (error) => writeNdjson({ type: "done", ok: false, error: formatError(error) }, () => process.exit(0)),
+        (error) => {
+          const diagnostic = error instanceof DiagnosticError ? error.diagnostic : normalizeDiagnostic({ kind: "ExecutionFailure", message: error });
+          writeNdjson(
+            {
+              type: "done",
+              ok: false,
+              error: diagnostic.message,
+              diagnostic,
+              ...(error instanceof DiagnosticError && error.logs?.length ? { logs: error.logs } : {}),
+              ...(error instanceof DiagnosticError && error.logsTruncated ? { logsTruncated: true } : {}),
+            },
+            () => process.exit(0),
+          );
+        },
       );
     }
   });

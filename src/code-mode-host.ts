@@ -30,7 +30,7 @@ import {
 import { buildSanitizedEnv, isPathInsideRoot, scrubSecrets } from "./security.mjs";
 
 const WORKER_PATH = fileURLToPath(new URL("./code-mode-mcp.mjs", import.meta.url));
-const HOST_VERSION = "0.3.0";
+const HOST_VERSION = "0.4.0";
 const MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_CONCURRENT_EXECUTIONS = 4;
 const MAX_SEARCH_RESULTS = 50;

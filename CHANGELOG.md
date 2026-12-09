@@ -2,31 +2,44 @@
 
 ## Unreleased
 
+## 0.4.0 - 2026-12-09
+
+### Highlights
+
+- **Psychoscript Code Mode Engine**: Replaced `node:vm` with `psychoscript` (`^0.16.0`) inside the isolated single-use worker while keeping Code Mode enabled by default. ([`fd3f7a4`](https://github.com/bukanpeneliti/opencode-agy-client/commit/fd3f7a4))
+- **Hardened Code Mode Paths, SSRF, and MCP Filters**: Blocked Windows ADS paths, `.git` reads, and extra credential files, expanded `webfetch` IPv6 checks, and enforced read-only MCP tool filtering. ([`fd3f7a4`](https://github.com/bukanpeneliti/opencode-agy-client/commit/fd3f7a4), [`696c0f5`](https://github.com/bukanpeneliti/opencode-agy-client/commit/696c0f5), [`e0246c6`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e0246c6), [`fe37e00`](https://github.com/bukanpeneliti/opencode-agy-client/commit/fe37e00))
+- **Expanded Secret Redaction and Loopback Hardening**: Added secret patterns across tool outputs, ACP errors, permission metadata, and history rewrites, enforced explicit loopback `Host` headers, and cleared generated quota tokens on shutdown. ([`fd3f7a4`](https://github.com/bukanpeneliti/opencode-agy-client/commit/fd3f7a4))
+
+### Upgrade notes
+
+- **Node.js 24+ or Bun 1.4+ is now required for Code Mode workers.** `package.json` updates `engines.node` to `>=24` for the new `psychoscript` runtime dependency. Upgrade Node.js to 24+ (or use Bun 1.4+) before updating, or set `"codeMode": false` in your plugin options to disable Code Mode. ([`fd3f7a4`](https://github.com/bukanpeneliti/opencode-agy-client/commit/fd3f7a4))
+- **Code Mode scripts now run in `psychoscript`.** Scripts run inside `psychoscript`'s confined JavaScript interpreter in the isolated worker. Set `"codeMode": false` in your plugin options if you want to disable Code Mode. ([`fd3f7a4`](https://github.com/bukanpeneliti/opencode-agy-client/commit/fd3f7a4))
+
 ### Code Mode
 
 #### Improvements
 
-- Replaced the `node:vm` script runner with `psychoscript` (`^0.16.0`) inside the isolated single-use worker, keeping Code Mode enabled by default, updating `engines.node` to `>=24`, and aligning `README.md` with default-on Code Mode.
+- Replaced the `node:vm` script runner with `psychoscript` (`^0.16.0`) inside the isolated single-use worker, keeping Code Mode enabled by default, updating `engines.node` to `>=24`, and aligning `README.md` with default-on Code Mode. ([`fd3f7a4`](https://github.com/bukanpeneliti/opencode-agy-client/commit/fd3f7a4))
 
 #### Bug fixes
 
-- Blocked Windows NTFS alternate data stream (`::$DATA`) paths, trailing dots and spaces, `.git` reads in Code Mode, and additional credential files (`auth.json`, `.htpasswd`, `.pgpass`, `.my.cnf`, `*.tfvars`, `terraform.tfstate*`, `*.ppk`, `*.p8`, `/proc/*/environ`), and scrubbed full file contents before line slicing in `tools.read`.
-- Hardened `webfetch` SSRF validation by blocking additional reserved IPv6 prefixes and stripping trailing hostname dots across redirect hops.
-- Updated `isReadOnlyMcpTool` to honor `annotations.readOnlyHint` with camelCase word-boundary mutating checks for unannotated tools, enforced workspace containment and token rotation on `cwd` changes in `CodeModeHost`, bounded worker NDJSON stdout parsing, validated `http:`/`https:` URLs for forwarded remote MCP servers, and scrubbed secret-named upstream stdio MCP `env` values from errors and results.
+- Blocked Windows NTFS alternate data stream (`::$DATA`) paths, trailing dots and spaces, `.git` reads in Code Mode, and additional credential files (`auth.json`, `.htpasswd`, `.pgpass`, `.my.cnf`, `*.tfvars`, `terraform.tfstate*`, `*.ppk`, `*.p8`, `/proc/*/environ`), kept non-path colon tokens working in subagent shell checks, and scrubbed full file contents before line slicing in `tools.read`. ([`fd3f7a4`](https://github.com/bukanpeneliti/opencode-agy-client/commit/fd3f7a4), [`fe37e00`](https://github.com/bukanpeneliti/opencode-agy-client/commit/fe37e00))
+- Hardened `webfetch` SSRF validation by blocking additional reserved IPv6 prefixes and stripping trailing hostname dots across redirect hops. ([`fd3f7a4`](https://github.com/bukanpeneliti/opencode-agy-client/commit/fd3f7a4), [`e0246c6`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e0246c6))
+- Updated `isReadOnlyMcpTool` to honor `annotations.readOnlyHint` with camelCase word-boundary mutating checks for unannotated tools, blocked `firecrawl_scrape` `profile` arguments, enforced workspace containment and token rotation on `cwd` changes in `CodeModeHost`, bounded worker NDJSON stdout parsing, validated `http:`/`https:` URLs for forwarded remote MCP servers, and scrubbed secret-named upstream stdio MCP `env` values from errors and results. ([`fd3f7a4`](https://github.com/bukanpeneliti/opencode-agy-client/commit/fd3f7a4), [`696c0f5`](https://github.com/bukanpeneliti/opencode-agy-client/commit/696c0f5), [`e0246c6`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e0246c6))
 
 ### Provider
 
 #### Bug fixes
 
-- Wrapped loopback HTTP request handlers in top-level error handling, required explicit loopback `Host` headers, and capped `AcpProcess` partial `stderr` buffering at 64 KiB.
-- Expanded `scrubSecrets` patterns (bounded PEM matching, URL userinfo credentials, `Cookie`/`Set-Cookie`/`Proxy-Authorization`, Stripe, npm, Hugging Face, and GitLab tokens) and applied scrubbing across small object tool results, ACP JSON-RPC errors, permission metadata, startup warnings, and non-ACP history rewrites.
-- Anchored `isCodeModeToolName`, resolved `%SystemRoot%\System32\taskkill.exe` explicitly on Windows, pinned GitHub Actions SHAs and `npm@12.2.3` in `.github/workflows/release.yml`, and updated `scripts/sync-live.mjs` to install `package.json` dependencies automatically in the live worktree.
+- Wrapped loopback HTTP request handlers in top-level error handling, required explicit loopback `Host` headers, and capped `AcpProcess` partial `stderr` buffering at 64 KiB. ([`fd3f7a4`](https://github.com/bukanpeneliti/opencode-agy-client/commit/fd3f7a4))
+- Expanded `scrubSecrets` patterns (bounded PEM matching, URL userinfo credentials, `Cookie`/`Set-Cookie`/`Proxy-Authorization`, Stripe, npm, Hugging Face, and GitLab tokens) and applied scrubbing across small object tool results, ACP JSON-RPC errors, permission metadata, startup warnings, and non-ACP history rewrites. ([`fd3f7a4`](https://github.com/bukanpeneliti/opencode-agy-client/commit/fd3f7a4))
+- Anchored `isCodeModeToolName`, resolved `%SystemRoot%\System32\taskkill.exe` explicitly on Windows, pinned GitHub Actions SHAs and `npm@12.2.3` in `.github/workflows/release.yml`, and updated `scripts/sync-live.mjs` to install `package.json` dependencies automatically in the live worktree. ([`fd3f7a4`](https://github.com/bukanpeneliti/opencode-agy-client/commit/fd3f7a4))
 
 ### Commands
 
 #### Bug fixes
 
-- Cleared plugin-generated `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN` values from `process.env` on quota bridge shutdown and startup failure, and added top-level HTTP error handling on the quota bridge server.
+- Cleared plugin-generated `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN` values from `process.env` on quota bridge shutdown and startup failure, and added top-level HTTP error handling on the quota bridge server. ([`fd3f7a4`](https://github.com/bukanpeneliti/opencode-agy-client/commit/fd3f7a4))
 
 ## 0.3.0 - 2026-12-09
 

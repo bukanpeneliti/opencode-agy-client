@@ -34,13 +34,13 @@ Follow these steps to install and verify the plugin:
 GitHub route:
 
 ```sh
-opencode plugin add github:bukanpeneliti/opencode-agy-client#0.3.0
+opencode plugin add github:bukanpeneliti/opencode-agy-client#0.4.0
 ```
 
 npm route:
 
 ```sh
-opencode plugin add opencode-agy-client@0.3.0
+opencode plugin add opencode-agy-client@0.4.0
 ```
 
 4. Start OpenCode, run `/connect` (or `opencode auth login agy-client`), and connect **Antigravity Client (ACP)**. Select `Google login (personal, via agy)` or another method (see Authentication below).
@@ -162,7 +162,7 @@ This full example shows maintainer values. Replace every server name, the subage
 {
   "plugins": [
     {
-      "package": "opencode-agy-client@0.3.0",
+      "package": "opencode-agy-client@0.4.0",
       "options": {
         "authMethod": "oauth-personal",
         "codeMode": {
@@ -388,7 +388,7 @@ To update the plugin:
 
 To hold a specific version:
 
-1. Pin an exact version in the package spec (for example, `opencode-agy-client@0.3.0`).
+1. Pin an exact version in the package spec (for example, `opencode-agy-client@0.4.0`).
 
 To disable the plugin:
 

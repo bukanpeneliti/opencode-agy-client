@@ -607,7 +607,7 @@ export class AcpProcess {
       {
         protocolVersion: 2,
         clientCapabilities: this.options.onElicitationRequest ? { elicitation: { form: {} } } : {},
-        clientInfo: { name: "opencode-agy-client", version: "0.3.0" },
+        clientInfo: { name: "opencode-agy-client", version: "0.4.0" },
       },
       15_000,
     );

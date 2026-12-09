@@ -25,11 +25,14 @@
 - Render Antigravity `update_steps` calls and ACP plan updates as deduplicated inline `steps` tool cards without triggering tool heartbeats or unfinished-tool errors. ([`d606a87`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d606a87))
 - Emit an elapsed-time reasoning heartbeat every 60 seconds when a native tool runs with no update from Antigravity, and note permission waits longer than 30 seconds in the transcript. ([`8388cba`](https://github.com/bukanpeneliti/opencode-agy-client/commit/8388cba))
 - Map `ask_question` to OpenCode's built-in `question` tool, capture answered labels for the tool result, render answered Q&A as a stacked Markdown blockquote directly below the question row, report dismissed forms with OpenCode's dismissal error, and pause 60-second tool heartbeats while waiting on user answers. ([`389db0a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/389db0a))
+- Sync each model's effective context window limit from ACP `usage_update.size` (persisted across catalog reloads) and advertise `capabilities.temperature: false`.
 
 #### Bug fixes
 
 - Lock pre-existing non-default session titles on turn 1, track manual renames made before the first ACP turn, and apply Antigravity `session_info_update` titles at most once per session so explicit titles and resumed sessions are preserved. ([`389db0a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/389db0a))
 - Trim leading newlines when opening a new text block after a tool or `steps` part, preserve `rawInput.toolSummary` as `description` without overwriting an existing description, and prefer `toolSummary` over generic raw tool titles. ([`d7804d4`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d7804d4))
+- Detect `agy` 1.5.25+ rolling 5-hour usage limits, standalone `⚠` rate-limit stream warnings (including mid-turn), and Terms of Service account-disabled notices so the 60-second cooldown circuit breaker triggers with clear guidance.
+- Dispose active `agy` processes and local bridges on OpenCode's `location.shutdown` event, and update leftover `"Antigravity thin plugin"` unload and disposal messages to `"opencode-agy-client plugin"`.
 
 ### Code Mode
 

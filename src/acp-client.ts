@@ -26,6 +26,7 @@ export interface AcpDiscoveredModel {
   readonly family?: string;
   readonly variants: readonly AcpModelVariant[];
   readonly defaultAcpModelId: string;
+  readonly contextLimit?: number;
 }
 
 export interface AcpPermissionOption {
@@ -136,6 +137,7 @@ const cleanDisplayName = (raw: string | undefined, fallback: string): string =>
 export function buildModelCatalog(
   sessionResult: any,
   thoughtLevelsByModel?: ReadonlyMap<string, readonly string[]>,
+  contextLimitsByModel?: ReadonlyMap<string, number>,
 ): readonly AcpDiscoveredModel[] {
   const availableModels: Array<{ modelId: string; name?: string }> = sessionResult?.models?.availableModels ?? [];
   const configOptions: Array<any> = sessionResult?.configOptions ?? [];
@@ -148,16 +150,29 @@ export function buildModelCatalog(
   const baseList: Array<{ value: string; name: string }> = Array.isArray(modelOpt?.options)
     ? modelOpt.options.map((o: any) => ({ value: String(o.value), name: String(o.name ?? o.value) }))
     : [];
+  const contextLimitFor = (id: string, defaultAcpModelId: string): number | undefined => {
+    const lookup = (key: string): number | undefined => {
+      const raw = contextLimitsByModel?.get(key);
+      if (typeof raw !== "number" || !Number.isFinite(raw)) return undefined;
+      const limit = Math.trunc(raw);
+      return limit > 0 ? limit : undefined;
+    };
+    return lookup(id) ?? lookup(defaultAcpModelId);
+  };
 
   if (baseList.length === 0 && availableModels.length === 0) return FALLBACK_MODELS;
   if (baseList.length === 0) {
-    return availableModels.map((m) => ({
-      id: m.modelId,
-      name: cleanDisplayName(m.name, m.modelId),
-      family: m.modelId,
-      defaultAcpModelId: m.modelId,
-      variants: [],
-    }));
+    return availableModels.map((m) => {
+      const contextLimit = contextLimitFor(m.modelId, m.modelId);
+      return {
+        id: m.modelId,
+        name: cleanDisplayName(m.name, m.modelId),
+        family: m.modelId,
+        defaultAcpModelId: m.modelId,
+        variants: [],
+        ...(contextLimit ? { contextLimit } : {}),
+      };
+    });
   }
 
   const availIds = new Set(availableModels.map((m) => m.modelId));
@@ -197,12 +212,28 @@ export function buildModelCatalog(
         variants.find((v) => v.id === "high")?.acpModelId ??
         variants[0]?.acpModelId ??
         base.value;
-    return { id: base.value, name: cleanDisplayName(base.name, base.value), family: base.value, variants, defaultAcpModelId };
+    const contextLimit = contextLimitFor(base.value, defaultAcpModelId);
+    return {
+      id: base.value,
+      name: cleanDisplayName(base.name, base.value),
+      family: base.value,
+      variants,
+      defaultAcpModelId,
+      ...(contextLimit ? { contextLimit } : {}),
+    };
   });
 
   for (const m of availableModels) {
     if (matched.has(m.modelId) || baseIds.has(m.modelId)) continue;
-    catalog.push({ id: m.modelId, name: cleanDisplayName(m.name, m.modelId), family: m.modelId, defaultAcpModelId: m.modelId, variants: [] });
+    const contextLimit = contextLimitFor(m.modelId, m.modelId);
+    catalog.push({
+      id: m.modelId,
+      name: cleanDisplayName(m.name, m.modelId),
+      family: m.modelId,
+      defaultAcpModelId: m.modelId,
+      variants: [],
+      ...(contextLimit ? { contextLimit } : {}),
+    });
   }
   return catalog;
 }

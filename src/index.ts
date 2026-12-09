@@ -1,3 +1,4 @@
+import path from "node:path";
 import type { AcpDiscoveredModel } from "./acp-client.js";
 import type { McpForwardOptions } from "./code-mode-config.js";
 import { DelegationBroker } from "./delegate-broker.js";
@@ -5,6 +6,7 @@ import { fetchAgyQuota, scrubSecrets } from "./binary.js";
 import { startAgyQuotaBridge, type AgyQuotaBridgeHandle } from "./quota-bridge.js";
 import {
   ACP_PROVIDER_ID,
+  defaultContextLimitForModel,
   PLUGIN_ID,
   sanitizeForAcpModel,
   sanitizeForNonAcpModel,
@@ -26,8 +28,11 @@ const ACP_WORKFLOW_COMMANDS = [
 
 function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGeneration: string): any[] {
   return models.map((m) => {
-    const context = m.id.toLowerCase().includes("claude") ? 1_000_000 : 1_048_576;
-    const output = 65_536;
+    const context =
+      typeof m.contextLimit === "number" && Number.isFinite(m.contextLimit) && m.contextLimit > 0
+        ? Math.trunc(m.contextLimit)
+        : defaultContextLimitForModel(m.id);
+    const output = Math.min(65_536, Math.max(1, Math.floor(context / 2)));
     return {
       id: m.id,
       modelID: m.id,
@@ -37,13 +42,13 @@ function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGenerati
       name: m.name,
       package: "aisdk:agy-client",
       settings: { opencodeAgyClientBridgeGeneration: bridgeGeneration },
-      capabilities: { tools: true, input: ["text", "image", "pdf"], output: ["text"] },
+      capabilities: { tools: true, temperature: false, input: ["text", "image", "pdf"], output: ["text"] },
       variants: m.variants.map((v) => ({ id: v.id })),
       time: { released: 0 },
       cost: [],
       status: "active",
       enabled: true,
-      limit: { context, input: context - output, output },
+      limit: { context, input: Math.max(0, context - output), output },
     };
   });
 }
@@ -312,7 +317,38 @@ export default {
 
     const lifecycleAbort = new AbortController();
     let stopped = false;
+    let resumeTimer: ReturnType<typeof setTimeout> | undefined;
+    let disposePromise: Promise<void> | undefined;
     const reconnectDelays = [250, 1_000, 3_000, 5_000] as const;
+    const disposePlugin = (): Promise<void> => {
+      if (disposePromise) return disposePromise;
+      stopped = true;
+      if (resumeTimer) clearTimeout(resumeTimer);
+      lifecycleAbort.abort();
+      disposePromise = (async () => {
+        await bridge.disposeAll();
+        await quotaBridgeHandle?.close().catch(() => {});
+        await delegateBroker?.dispose().catch(() => {});
+      })();
+      return disposePromise;
+    };
+    const normalizeLocationDir = (dir: unknown): string | undefined => {
+      if (typeof dir !== "string" || !dir.trim()) return undefined;
+      const resolved = path.resolve(dir.trim());
+      return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    };
+    const normalizeWorkspaceId = (loc: any): string | undefined => {
+      const raw = loc?.workspaceID ?? loc?.workspace;
+      return typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
+    };
+    const currentLocationDir = normalizeLocationDir(ctx.location?.directory);
+    const currentWorkspaceId = normalizeWorkspaceId(ctx.location);
+    const matchesCurrentLocation = (eventLocation: any): boolean => {
+      if (!eventLocation || typeof eventLocation !== "object") return false;
+      const evtDir = normalizeLocationDir(eventLocation.directory);
+      if (!evtDir || !currentLocationDir || evtDir !== currentLocationDir) return false;
+      return normalizeWorkspaceId(eventLocation) === currentWorkspaceId;
+    };
     if (typeof ctx.event?.subscribe === "function") {
       void (async () => {
         let attempt = 0;
@@ -324,12 +360,20 @@ export default {
                 "session.execution.interrupted", "session.execution.failed", "session.deleted", "session.archived",
                 "session.model.selected", "session.renamed", "session.revert.staged", "session.revert.cleared",
                 "session.revert.committed", "session.forked", "session.moved",
-                "form.replied", "form.cancelled", "mcp.status.changed",
+                "form.replied", "form.cancelled", "mcp.status.changed", "location.shutdown",
               ],
               signal: lifecycleAbort.signal,
             });
             for await (const evt of events) {
               if (stopped || lifecycleAbort.signal.aborted) break;
+              if (evt.type === "location.shutdown") {
+                received = true;
+                if (matchesCurrentLocation(evt?.location)) {
+                  void disposePlugin();
+                  break;
+                }
+                continue;
+              }
               if (evt.type === "mcp.status.changed") {
                 received = true;
                 await refreshOpenCodeMcpServers();
@@ -378,7 +422,7 @@ export default {
       })();
     }
 
-    const resumeTimer = setTimeout(() => {
+    resumeTimer = setTimeout(() => {
       if (stopped) return;
       void (async () => {
         await delegateBroker?.restoreInterruptedRuns().catch(() => {});
@@ -387,13 +431,6 @@ export default {
     }, 300);
     resumeTimer.unref?.();
 
-    return async () => {
-      stopped = true;
-      clearTimeout(resumeTimer);
-      lifecycleAbort.abort();
-      await bridge.disposeAll();
-      await quotaBridgeHandle?.close().catch(() => {});
-      await delegateBroker?.dispose().catch(() => {});
-    };
+    return disposePlugin;
   },
 };

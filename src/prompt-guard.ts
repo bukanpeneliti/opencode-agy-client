@@ -9,14 +9,26 @@ export const DEFAULT_HANDOFF_MAX_CHARS = 64_000;
 export const DEFAULT_BACKGROUND_RESULT_MAX_BYTES = 32_768;
 
 export const API_ERROR_ABORT_PATTERN =
-  /API error \(attempt \d+\)|RESOURCE_EXHAUSTED|Individual quota reached|\(code 429\)|\(code 403\)|PERMISSION_DENIED/i;
+  /API error \(attempt \d+\)|RESOURCE_EXHAUSTED|Individual quota reached|(?:5-hour\s+(?:third-party\s+)?)?usage limit reached|disabled in this account for violation of Terms of Service|\(code 429\)|\(code 403\)|PERMISSION_DENIED/i;
 
 export const ACP_STREAM_API_ERROR_NOTICE_PATTERN =
-  /^\s*(?:API error \(attempt \d+\)|Error:\s*(?:API error|.*(?:RESOURCE_EXHAUSTED|PERMISSION_DENIED|\(code (?:403|429)\)|Individual quota reached)))/i;
+  /^\s*(?:⚠\uFE0F?\s*)?(?:API error \(attempt \d+\)|RESOURCE_EXHAUSTED\b|Individual quota reached|(?:5-hour\s+(?:third-party\s+)?)?usage limit reached|[^\n]*disabled in this account for violation of Terms of Service|Error:\s*(?:API error|.*(?:RESOURCE_EXHAUSTED|PERMISSION_DENIED|\(code (?:403|429)\)|Individual quota reached|(?:5-hour\s+(?:third-party\s+)?)?usage limit reached|disabled in this account for violation of Terms of Service)))/i;
+
+export const ACP_STREAM_WARNING_RATE_LIMIT_PATTERN =
+  /^\s*⚠\uFE0F?\s*(?:API error \(attempt \d+\):[^\n]*|RESOURCE_EXHAUSTED\s*\(code 429\)[^\n]*|(?:5-hour\s+(?:third-party\s+)?)?usage limit reached[^\n]*|[^\n]*disabled in this account for violation of Terms of Service[^\n]*)\s*$/i;
 
 export type QuotaBucket = "claude-gpt" | "gemini" | "other";
 
-export const isGlobalBreakerError = (message: string): boolean => /\(code 403\)|PERMISSION_DENIED/i.test(message);
+export function defaultContextLimitForModel(modelID: string): number {
+  return (modelID ?? "").toLowerCase().includes("claude") ? 1_000_000 : 1_048_576;
+}
+
+export const TOS_DISABLED_PATTERN = /disabled in this account for violation of Terms of Service/i;
+
+export const isTosDisabledError = (message: string): boolean => TOS_DISABLED_PATTERN.test(message);
+
+export const isGlobalBreakerError = (message: string): boolean =>
+  /\(code 403\)|PERMISSION_DENIED/i.test(message) || isTosDisabledError(message);
 
 /** Returns true when the given Antigravity model ID represents an Orchestrator model. */
 export const isOrchestratorModel = (modelID?: string): boolean => typeof modelID === "string" && /orchestrator/i.test(modelID);

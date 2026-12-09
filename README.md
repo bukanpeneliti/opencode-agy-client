@@ -1,6 +1,6 @@
 # opencode-agy-client
 
-[![npm version](https://img.shields.io/npm/v/opencode-agy-client?style=flat-square)](https://www.npmjs.com/package/opencode-agy-client) [![npm downloads](https://img.shields.io/npm/dm/opencode-agy-client?style=flat-square&label=downloads%2Fmonth)](https://www.npmjs.com/package/opencode-agy-client) ![Windows tested](https://img.shields.io/badge/Windows-tested-2ea44f?style=flat-square) ![OpenCode tested](https://img.shields.io/badge/OpenCode-v2.4.5%20tested-2563eb?style=flat-square)
+[![npm version](https://img.shields.io/npm/v/opencode-agy-client?style=flat-square)](https://www.npmjs.com/package/opencode-agy-client) [![npm downloads](https://img.shields.io/npm/dm/opencode-agy-client?style=flat-square&label=downloads%2Fmonth)](https://www.npmjs.com/package/opencode-agy-client) ![Windows tested](https://img.shields.io/badge/Windows-tested-2ea44f?style=flat-square) ![OpenCode tested](https://img.shields.io/badge/OpenCode-v2.4.6%20tested-2563eb?style=flat-square)
 
 This plugin runs Antigravity models inside OpenCode. It registers the `agy-client` provider and runs sessions through the unmodified Antigravity harness (`agy acp`). Native Antigravity tools, permissions, and compaction stream into OpenCode as usual. The provider was previously named `opencode-agy-client`, so select an `agy-client/*` model after upgrading.
 
@@ -18,7 +18,7 @@ Verify these requirements before you install the plugin:
 - Install Antigravity CLI (`agy`), sign in, and place `agy` on `PATH`. You can set `AGY_BIN` to override the binary path. The plugin trims outer spaces, removes one pair of surrounding quotes, and requires the result to point to an executable file.
 - Use `agy` version `1.5.1` or later for ACP.
 - Use `agy` version `1.5.22` or later for JSON quota output.
-- OpenCode `v2.4.5` is tested.
+- OpenCode `v2.4.6` is tested.
 - Place Node.js 24+ or Bun 1.4+ on `PATH` for Code Mode workers. You can also disable Code Mode in the plugin options.
 
 Platform support varies by operating system. Windows is tested. Code paths for macOS and Linux exist in the source code and remain untested.
@@ -190,7 +190,7 @@ This full example shows maintainer values. Replace every server name, the subage
 }
 ```
 
-A minimal install needs only the package entry shown under Quick start. Each bridge opens when you add its options.
+A minimal install needs only the package entry shown under Quick start. Code Mode is enabled by default with no external MCP servers proxied; add `codeMode.mcpAllow`, `mcpForward.allow`, or `subagents.model` to enable those bridges.
 
 </details>
 
@@ -223,7 +223,7 @@ The table below lists all plugin configuration options.
 | Option | Description |
 | --- | --- |
 | `authMethod` | ACP auth method: `oauth-personal`, `oauth-business`, `gemini-api-key`, or `agent-platform`. Omit this option to reuse the cached `agy` login. |
-| `codeMode` | Set to `false` to disable Code Mode. Use an object to enable it with optional `enabled`, `mcpAllow`, and `mcpDeny` fields. |
+| `codeMode` | Enabled by default. Set to `false` to disable Code Mode, or use an object with optional `enabled`, `mcpAllow`, and `mcpDeny` fields. |
 | `codeMode.mcpAllow` | OpenCode MCP server names eligible for host-side read-only proxying. Default: none. |
 | `codeMode.mcpDeny` | OpenCode MCP server names removed from the Code Mode allowlist. Default: empty. |
 | `mcpForward` | Object that configures MCP servers forwarded to Antigravity as ACP MCP servers. Default allowlist: none. |
@@ -247,7 +247,7 @@ The table below lists all supported environment variables.
 | --- | --- |
 | `AGY_BIN` | Path to the `agy` binary. Takes precedence over `PATH` lookup. The value is trimmed, one pair of surrounding quotes is stripped, and it must point to an executable file. |
 | `ANTIGRAVITY_ACP_AUTH_METHOD` | ACP auth method override. The `authMethod` plugin option takes precedence when both are set. |
-| `OPENCODE_AGY_CLIENT_NODE_BIN` | Path to a Node.js or Bun executable for Code Mode workers. |
+| `OPENCODE_AGY_CLIENT_NODE_BIN` | Path to a Node.js 24+ or Bun 1.4+ executable for Code Mode workers. |
 | `OPENCODE_AGY_QUOTA_BRIDGE_PORT` | Loopback quota bridge port. Valid range is `1` to `65535`. Default is ephemeral (`0`), unless `quotaBridge.port` is configured. |
 | `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN` | Token for the loopback quota bridge. The plugin generates a token when both this variable and `quotaBridge.token` are unset. |
 | `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `http_proxy`, `https_proxy`, `no_proxy`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` | Copied from the parent environment to Code Mode workers when present. |
@@ -360,7 +360,7 @@ Use the errors and steps below to resolve common setup issues.
 
 **Code Mode worker missing**
 
-- Fix: Add Node.js or Bun to `PATH`, set `OPENCODE_AGY_CLIENT_NODE_BIN` to the executable, or disable Code Mode with `"codeMode": false`.
+- Fix: Add Node.js 24+ or Bun 1.4+ to `PATH`, set `OPENCODE_AGY_CLIENT_NODE_BIN` to the executable, or disable Code Mode with `"codeMode": false`.
 
 **Quota port collision**
 

@@ -3,8 +3,8 @@ import { Plugin } from "@opencode/plugin";
 import type { AcpDiscoveredModel } from "./acp-client.js";
 import type { McpForwardOptions } from "./code-mode-config.js";
 import { SubagentBroker } from "./subagent-broker.js";
-import { fetchAgyQuota, scrubSecrets } from "./binary.js";
-import { startAgyQuotaBridge, type AgyQuotaBridgeHandle } from "./quota-bridge.js";
+import { fetchAgyQuota, fetchAgyQuotaStructured, scrubSecrets } from "./binary.js";
+import { startAgyQuotaBridge, toQuotaV1Payload, type AgyQuotaBridgeHandle } from "./quota-bridge.js";
 import {
   ACP_PROVIDER_ID,
   defaultContextLimitForModel,
@@ -14,6 +14,7 @@ import {
   summarizeTitleFromMessages,
 } from "./prompt-guard.js";
 import { AgySessionBridge } from "./session-bridge.js";
+import { AgyRpc } from "./rpc.js";
 
 const ACP_WORKFLOW_COMMANDS = [
   { name: "agy-goal", acpCommand: "goal", description: "Run until the specified goal is completely finished (Antigravity native /goal)." },
@@ -504,6 +505,74 @@ export default Plugin.define({
       });
     }
 
+    type AgyRpcRegistration = {
+      readonly events: { readonly emit: (...args: any[]) => Promise<void> };
+      readonly dispose: () => Promise<void>;
+    };
+    let rpcRegistration: AgyRpcRegistration | undefined;
+    if (typeof ctx.rpc?.register === "function") {
+      try {
+        rpcRegistration = await ctx.rpc.register(AgyRpc, {
+          status: async (input: any) => {
+            const sessionID = typeof input?.sessionID === "string" && input.sessionID ? input.sessionID : undefined;
+            await bridge.resolveAuth().catch(() => {});
+            const agyVersion = bridge.getAgyVersion();
+            return {
+              summary: bridge.getStatusSummary(sessionID),
+              ...(agyVersion ? { agyVersion } : {}),
+              modelCount: bridge.getModels().length,
+              activeSessionCount: bridge.getActiveSessionCount(),
+              apiKeyAuth: bridge.isApiKeyAuth(),
+            };
+          },
+          quota: async (_input: any, rpcContext: any) => {
+            const auth = await bridge.resolveAuth().catch(() => undefined);
+            const authMethod = auth?.method ?? (typeof rawOpts.authMethod === "string" ? rawOpts.authMethod : undefined);
+            try {
+              const [text, snapshot] = await Promise.all([
+                fetchAgyQuota({
+                  authMethod,
+                  apiKey: auth?.apiKey,
+                  cwd: ctx.location.directory,
+                  agyVersion: bridge.getAgyVersion(),
+                }),
+                fetchAgyQuotaStructured({
+                  authMethod,
+                  apiKey: auth?.apiKey,
+                  cwd: ctx.location.directory,
+                  agyVersion: bridge.getAgyVersion(),
+                  timeoutMs: 10_000,
+                }),
+              ]);
+              const entries = toQuotaV1Payload(snapshot.buckets).entries.map((entry) => ({
+                name: entry.name,
+                percentRemaining: entry.percentRemaining,
+                label: entry.label,
+                ...(entry.resetTimeIso !== undefined ? { resetTimeIso: entry.resetTimeIso } : {}),
+              }));
+              await rpcRegistration?.events.emit("quota_updated", { count: entries.length }).catch(() => {});
+              return { text, entries };
+            } catch (err) {
+              const message = scrubSecrets(
+                err instanceof Error ? err.message : String(err),
+                auth?.apiKey ? [auth.apiKey] : undefined,
+              );
+              return rpcContext.error("quota_failed", message, { message });
+            }
+          },
+          reset: async (input: any) => {
+            const sessionID = typeof input?.sessionID === "string" ? input.sessionID.trim() : "";
+            if (!sessionID) return { reset: false, sessionID };
+            await bridge.resetSession(sessionID, { reason: "RPC reset" });
+            await rpcRegistration?.events.emit("session_reset", { sessionID }).catch(() => {});
+            return { reset: true, sessionID };
+          },
+        });
+      } catch (err) {
+        bridge.addStartupWarning("rpc", scrubSecrets(err instanceof Error ? err.message : String(err)));
+      }
+    }
+
     const lifecycleAbort = new AbortController();
     let stopped = false;
     let resumeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -515,6 +584,7 @@ export default Plugin.define({
       if (resumeTimer) clearTimeout(resumeTimer);
       lifecycleAbort.abort();
       disposePromise = (async () => {
+        await rpcRegistration?.dispose().catch(() => {});
         await subagentBroker?.dispose().catch(() => {});
         await bridge.disposeAll({ allowHandover: opts?.allowHandover === true });
         await quotaBridgeHandle?.close().catch(() => {});

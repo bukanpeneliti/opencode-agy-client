@@ -1910,6 +1910,11 @@ export class AgySessionBridge {
     return this.sessions.has(sessionID);
   }
 
+  /** Counts sessions that currently hold a live ACP process. */
+  getActiveSessionCount(): number {
+    return this.activeProcs.size;
+  }
+
   setSessionAgent(sessionID: string, agent: string): void {
     const s = this.getOrCreateSession(sessionID);
     if (agent) {

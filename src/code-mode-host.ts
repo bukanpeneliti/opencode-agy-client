@@ -63,9 +63,13 @@ interface McpToolRecord {
   readonly inputSchema: Record<string, unknown>;
 }
 
+const SECRET_ENV_KEY_PATTERN = /(?:key|token|secret|pass|pwd|auth|credential|cookie|private|bearer|session)/i;
+
 function collectEnvSecrets(env: Readonly<Record<string, string>> | undefined): string[] {
   if (!env) return [];
-  return Object.values(env).filter((v): v is string => typeof v === "string" && v.length >= 6);
+  return Object.entries(env)
+    .filter(([k, v]) => typeof v === "string" && v.length >= 6 && SECRET_ENV_KEY_PATTERN.test(k))
+    .map(([, v]) => v);
 }
 
 function formatError(error: unknown, secrets?: Iterable<string>): string {
@@ -106,8 +110,6 @@ export function isReadOnlyMcpTool(
 ): boolean {
   const name = typeof tool?.name === "string" ? tool.name.trim() : "";
   if (!name || tool.annotations?.destructiveHint === true || tool.annotations?.readOnlyHint === false) return false;
-  if (tool.annotations?.readOnlyHint === true) return true;
-  if (options?.allowUnannotated !== true) return false;
   const words = name
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
     .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
@@ -115,6 +117,8 @@ export function isReadOnlyMcpTool(
     .split(/[^a-z0-9]+/)
     .filter(Boolean);
   if (words.some((w) => MUTATING_TOOL_WORDS.has(w))) return false;
+  if (tool.annotations?.readOnlyHint === true) return true;
+  if (options?.allowUnannotated !== true) return false;
   return words.some((w) => READONLY_TOOL_WORDS.has(w));
 }
 
@@ -628,9 +632,10 @@ export class CodeModeHost {
       input.args &&
       typeof input.args === "object" &&
       !Array.isArray(input.args) &&
-      (input.args as Record<string, unknown>).actions !== undefined
+      ((input.args as Record<string, unknown>).actions !== undefined ||
+        (input.args as Record<string, unknown>).profile !== undefined)
     ) {
-      throw new Error("firecrawl_scrape actions are disabled in read-only Code Mode");
+      throw new Error("firecrawl_scrape actions and profile options are disabled in read-only Code Mode");
     }
     return client.callTool(toolName, input.args ?? {}, Math.max(1_000, deadlineMs - Date.now()));
   }

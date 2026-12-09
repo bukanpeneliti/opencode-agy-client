@@ -316,6 +316,8 @@ const MAX_STDOUT_BUFFER_BYTES = 16 * 1024 * 1024;
 const MAX_STDERR_LINES = 200;
 const MAX_STDERR_BUFFER_CHARS = 64 * 1024;
 
+const SECRET_ENV_KEY_PATTERN = /(?:key|token|secret|pass|pwd|auth|credential|cookie|private|bearer|session)/i;
+
 export function collectMcpEnvSecrets(servers?: readonly AcpMcpServer[]): readonly string[] {
   const values = new Set<string>();
   for (const server of servers ?? []) {
@@ -326,7 +328,7 @@ export function collectMcpEnvSecrets(servers?: readonly AcpMcpServer[]): readonl
         if (h.value.startsWith("Bearer ") && h.value.length > 7) values.add(h.value.slice(7));
       }
     } else {
-      for (const e of server.env ?? []) if (e.value) values.add(e.value);
+      for (const e of server.env ?? []) if (e.value && e.value.length >= 6 && SECRET_ENV_KEY_PATTERN.test(e.name)) values.add(e.value);
     }
   }
   return [...values];

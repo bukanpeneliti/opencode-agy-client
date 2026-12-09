@@ -124,6 +124,8 @@ Two separate allowlists decide which OpenCode MCP servers an `agy` session can c
 
 Server names in these lists must match your OpenCode MCP server names exactly.
 
+MCP servers already configured in `agy` (via `agy mcp` or an `agy` plugin) load automatically in `agy-client` sessions and stay scoped to `agy`. Leave servers already provided by `agy` out of `codeMode.mcpAllow` and `mcpForward.allow` to avoid duplicate server instances and extra prompt tokens.
+
 ### Set up with your agent
 
 You can let your agent write this configuration for you. Follow these steps:
@@ -133,9 +135,12 @@ You can let your agent write this configuration for you. Follow these steps:
 ```text
 Set up the optional bridges for opencode-agy-client in my opencode config.
 
-1. Read my existing opencode config. List my MCP server names.
-2. Ask me which servers to put in codeMode.mcpAllow and in
-   mcpForward.allow. Wait for my answers.
+1. Read my existing opencode config and list my OpenCode MCP server
+   names. Also run `agy mcp list` and `agy plugin list` so you can
+   flag any servers already loaded by agy.
+2. Ask me which OpenCode servers to put in codeMode.mcpAllow and in
+   mcpForward.allow, skipping servers already provided by agy. Wait
+   for my answers.
 3. Ask me for a subagents model: a provider outside
    opencode-agy-client, and a model my account is entitled to use.
 4. Edit only the opencode-agy-client plugin options block. Use my

@@ -46,7 +46,7 @@ function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGenerati
       variants: m.variants.map((v) => ({ id: v.id })),
       time: { released: 0 },
       cost: [],
-      status: "active",
+      status: m.deprecated ? "deprecated" : "active",
       enabled: true,
       limit: { context, input: Math.max(0, context - output), output },
     };

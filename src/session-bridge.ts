@@ -1257,6 +1257,121 @@ export function isInteractionPermissionRequest(params: AcpPermissionRequestParam
   return opts.some((o) => /^interaction_/i.test(o.optionId));
 }
 
+/** Merges live discovered models with previously saved models, retaining vanished models as deprecated. */
+export function mergeDiscoveredCatalog(
+  live: readonly AcpDiscoveredModel[],
+  saved: readonly AcpDiscoveredModel[],
+  contextLimits?: ReadonlyMap<string, number>,
+): readonly AcpDiscoveredModel[] {
+  const savedById = new Map<string, AcpDiscoveredModel>();
+  for (const m of saved) {
+    if (!savedById.has(m.id)) savedById.set(m.id, m);
+  }
+  const liveIds = new Set(live.map((m) => m.id));
+  const merged: AcpDiscoveredModel[] = [];
+  for (const m of live) {
+    const limit = m.contextLimit ?? contextLimits?.get(m.id) ?? savedById.get(m.id)?.contextLimit;
+    merged.push({
+      id: m.id,
+      name: m.name,
+      ...(m.family ? { family: m.family } : {}),
+      variants: m.variants,
+      defaultAcpModelId: m.defaultAcpModelId,
+      ...(limit ? { contextLimit: limit } : {}),
+    });
+  }
+  for (const [id, prev] of savedById) {
+    if (liveIds.has(id)) continue;
+    const limit = contextLimits?.get(id) ?? prev.contextLimit;
+    merged.push({
+      id: prev.id,
+      name: prev.name,
+      ...(prev.family ? { family: prev.family } : {}),
+      variants: prev.variants,
+      defaultAcpModelId: prev.defaultAcpModelId,
+      ...(limit ? { contextLimit: limit } : {}),
+      deprecated: true,
+    });
+  }
+  return merged;
+}
+
+/** Safely parses a stored catalog payload into validated models, probed thought levels, and context limits. */
+export function parseStoredCatalog(raw: unknown): {
+  models: AcpDiscoveredModel[];
+  probed: Map<string, readonly string[]>;
+  contextLimits: Map<string, number>;
+} {
+  const models: AcpDiscoveredModel[] = [];
+  const probed = new Map<string, readonly string[]>();
+  const contextLimits = new Map<string, number>();
+  if (!raw || typeof raw !== "object") return { models, probed, contextLimits };
+  const isArray = Array.isArray(raw);
+  const record = raw as Record<string, unknown>;
+  if (!isArray && record.contextLimits && typeof record.contextLimits === "object") {
+    for (const [modelId, value] of Object.entries(record.contextLimits as Record<string, unknown>)) {
+      if (typeof value !== "number" || !Number.isFinite(value)) continue;
+      const limit = Math.trunc(value);
+      if (limit > 0) contextLimits.set(modelId, limit);
+    }
+  }
+  const list = isArray ? (raw as readonly unknown[]) : Array.isArray(record.models) ? (record.models as readonly unknown[]) : [];
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const m = item as Record<string, unknown>;
+    if (typeof m.id !== "string" || !m.id.trim() || typeof m.name !== "string" || typeof m.defaultAcpModelId !== "string") continue;
+    const rawVars = Array.isArray(m.variants) ? m.variants : [];
+    const variants = rawVars
+      .filter(
+        (v): v is { id: string; acpModelId: string; thoughtLevel?: string } =>
+          Boolean(v && typeof v === "object" && typeof (v as any).id === "string" && typeof (v as any).acpModelId === "string"),
+      )
+      .map((v) => ({
+        id: v.id,
+        acpModelId: v.acpModelId,
+        ...(typeof v.thoughtLevel === "string" ? { thoughtLevel: v.thoughtLevel } : {}),
+      }));
+    if (typeof m.contextLimit === "number" && Number.isFinite(m.contextLimit)) {
+      const stored = Math.trunc(m.contextLimit);
+      if (stored > 0 && !contextLimits.has(m.id)) contextLimits.set(m.id, stored);
+    }
+    const itemLimit =
+      typeof m.contextLimit === "number" && Number.isFinite(m.contextLimit) && Math.trunc(m.contextLimit) > 0
+        ? Math.trunc(m.contextLimit)
+        : contextLimits.get(m.id);
+    models.push({
+      id: m.id,
+      name: m.name,
+      ...(typeof m.family === "string" ? { family: m.family } : {}),
+      variants,
+      defaultAcpModelId: m.defaultAcpModelId,
+      ...(itemLimit ? { contextLimit: itemLimit } : {}),
+      ...(m.deprecated === true ? { deprecated: true } : {}),
+    });
+  }
+  if (!isArray && record.probed && typeof record.probed === "object") {
+    for (const [modelId, levels] of Object.entries(record.probed as Record<string, unknown>)) {
+      if (Array.isArray(levels)) {
+        probed.set(
+          modelId,
+          levels.filter((l): l is string => typeof l === "string" && l.trim().length > 0),
+        );
+      }
+    }
+  }
+  return { models, probed, contextLimits };
+}
+
+/** Returns true only when session data carries a real live model list. */
+export function hasLiveModelSource(source: { readonly models?: unknown; readonly configOptions?: unknown } | undefined): boolean {
+  const models = source?.models as { availableModels?: unknown } | undefined;
+  if (Array.isArray(models?.availableModels) && models.availableModels.length > 0) return true;
+  return (
+    Array.isArray(source?.configOptions) &&
+    (source.configOptions as readonly any[]).some((c: any) => c?.id === "model" && Array.isArray(c?.options) && c.options.length > 0)
+  );
+}
+
 export class AgySessionBridge {
   private sessions = new Map<string, BridgeSession>();
   private catalog: readonly AcpDiscoveredModel[] = FALLBACK_MODELS;
@@ -1289,6 +1404,8 @@ export class AgySessionBridge {
   private lastKnownAgyVersion?: string;
   private probedThoughtLevels = new Map<string, readonly string[]>();
   private contextLimitsByModel = new Map<string, number>();
+  private catalogHydratedFromSource = false;
+  private catalogWriteChain: Promise<void> = Promise.resolve();
   private lastSessionCatalogSource?: { readonly models?: unknown; readonly configOptions?: unknown };
   private pendingPermissions = new Map<symbol, { readonly sessionID: string; readonly cancel: () => void }>();
   private activeTurnSlots = 0;
@@ -1440,75 +1557,29 @@ export class AgySessionBridge {
     return this.catalog;
   }
 
+  private queueCatalogSync(task: () => Promise<void>): void {
+    this.catalogWriteChain = this.catalogWriteChain
+      .then(async () => {
+        if (this.disposed) return;
+        try {
+          await task();
+        } catch {}
+      })
+      .catch(() => {});
+  }
+
   /** Loads the persisted model catalog from storage so startup avoids hardcoded fallback lists. */
   async hydrateCatalog(): Promise<void> {
     try {
-      const raw = (await this.ctx.storage.get(CATALOG_STORAGE_KEY)) as
-        | { readonly models?: unknown; readonly probed?: Record<string, unknown>; readonly contextLimits?: Record<string, unknown> }
-        | readonly unknown[]
-        | undefined;
-      if (!raw || typeof raw !== "object") return;
-      if (!Array.isArray(raw) && raw.contextLimits && typeof raw.contextLimits === "object") {
-        for (const [modelId, value] of Object.entries(raw.contextLimits)) {
-          if (typeof value !== "number" || !Number.isFinite(value)) continue;
-          const limit = Math.trunc(value);
-          if (limit > 0) this.contextLimitsByModel.set(modelId, limit);
-        }
+      const raw = await this.ctx.storage.get(CATALOG_STORAGE_KEY);
+      const parsed = parseStoredCatalog(raw);
+      for (const [modelId, limit] of parsed.contextLimits) this.contextLimitsByModel.set(modelId, limit);
+      for (const [modelId, levels] of parsed.probed) this.probedThoughtLevels.set(modelId, levels);
+      if (parsed.models.length > 0) {
+        this.catalog = parsed.models;
+        this.catalogHydratedFromSource = true;
       }
-      const list = Array.isArray(raw) ? raw : Array.isArray(raw.models) ? raw.models : [];
-      const valid: AcpDiscoveredModel[] = [];
-      for (const item of list) {
-        if (!item || typeof item !== "object") continue;
-        const m = item as Record<string, unknown>;
-        if (typeof m.id !== "string" || !m.id.trim() || typeof m.name !== "string" || typeof m.defaultAcpModelId !== "string") continue;
-        const rawVars = Array.isArray(m.variants) ? m.variants : [];
-        const variants = rawVars
-          .filter(
-            (v): v is { id: string; acpModelId: string; thoughtLevel?: string } =>
-              Boolean(v && typeof v === "object" && typeof (v as any).id === "string" && typeof (v as any).acpModelId === "string"),
-          )
-          .map((v) => ({
-            id: v.id,
-            acpModelId: v.acpModelId,
-            ...(typeof v.thoughtLevel === "string" ? { thoughtLevel: v.thoughtLevel } : {}),
-          }));
-        if (typeof m.contextLimit === "number" && Number.isFinite(m.contextLimit)) {
-          const stored = Math.trunc(m.contextLimit);
-          if (stored > 0 && !this.contextLimitsByModel.has(m.id)) this.contextLimitsByModel.set(m.id, stored);
-        }
-        const itemLimit =
-          typeof m.contextLimit === "number" && Number.isFinite(m.contextLimit) && Math.trunc(m.contextLimit) > 0
-            ? Math.trunc(m.contextLimit)
-            : this.contextLimitsByModel.get(m.id);
-        valid.push({
-          id: m.id,
-          name: m.name,
-          ...(typeof m.family === "string" ? { family: m.family } : {}),
-          variants,
-          defaultAcpModelId: m.defaultAcpModelId,
-          ...(itemLimit ? { contextLimit: itemLimit } : {}),
-        });
-      }
-      if (!Array.isArray(raw) && raw.probed && typeof raw.probed === "object") {
-        for (const [modelId, levels] of Object.entries(raw.probed)) {
-          if (Array.isArray(levels)) {
-            this.probedThoughtLevels.set(
-              modelId,
-              levels.filter((l): l is string => typeof l === "string" && l.trim().length > 0),
-            );
-          }
-        }
-      }
-      if (valid.length > 0) this.catalog = valid;
     } catch {}
-  }
-
-  private persistCatalog(): void {
-    const probed: Record<string, readonly string[]> = {};
-    for (const [k, v] of this.probedThoughtLevels) probed[k] = v;
-    const contextLimits: Record<string, number> = {};
-    for (const [k, v] of this.contextLimitsByModel) contextLimits[k] = v;
-    void this.ctx.storage.set(CATALOG_STORAGE_KEY, { version: 1, models: this.catalog, probed, contextLimits }).catch(() => {});
   }
 
   private updateCatalogFromSessionData(sessionResult?: { readonly models?: unknown; readonly configOptions?: unknown }, explicitModelId?: string): void {
@@ -1535,16 +1606,43 @@ export class AgySessionBridge {
     }
     const source = this.lastSessionCatalogSource;
     if (!source) return;
-    const live = buildModelCatalog(
-      source,
-      this.probedThoughtLevels.size > 0 ? this.probedThoughtLevels : undefined,
-      this.contextLimitsByModel.size > 0 ? this.contextLimitsByModel : undefined,
-    );
-    if (live.length > 0 && (probedUpdated || JSON.stringify(live) !== JSON.stringify(this.catalog))) {
-      this.catalog = live;
-      this.persistCatalog();
-      void this.ctx.provider.reload().catch(() => {});
-    }
+    if (!hasLiveModelSource(source)) return;
+    this.queueCatalogSync(async () => {
+      const stored = parseStoredCatalog(await this.ctx.storage.get(CATALOG_STORAGE_KEY).catch(() => undefined));
+      for (const [modelId, limit] of stored.contextLimits) {
+        if (!this.contextLimitsByModel.has(modelId)) this.contextLimitsByModel.set(modelId, limit);
+      }
+      for (const [modelId, levels] of stored.probed) {
+        if (!this.probedThoughtLevels.has(modelId)) this.probedThoughtLevels.set(modelId, levels);
+      }
+      const live = buildModelCatalog(
+        source,
+        this.probedThoughtLevels.size > 0 ? this.probedThoughtLevels : undefined,
+        this.contextLimitsByModel.size > 0 ? this.contextLimitsByModel : undefined,
+      );
+      if (live.length === 0) return;
+      const priorSaved = this.catalogHydratedFromSource ? [...this.catalog, ...stored.models] : stored.models;
+      const merged = mergeDiscoveredCatalog(live, priorSaved, this.contextLimitsByModel);
+      this.catalogHydratedFromSource = true;
+      const catalogChanged = JSON.stringify(merged) !== JSON.stringify(this.catalog);
+      this.catalog = merged;
+      const probed: Record<string, readonly string[]> = {};
+      for (const [k, v] of this.probedThoughtLevels) probed[k] = v;
+      const contextLimits: Record<string, number> = {};
+      for (const [k, v] of this.contextLimitsByModel) contextLimits[k] = v;
+      if (
+        probedUpdated ||
+        catalogChanged ||
+        JSON.stringify(merged) !== JSON.stringify(stored.models) ||
+        Object.keys(probed).length !== stored.probed.size ||
+        Object.keys(contextLimits).length !== stored.contextLimits.size
+      ) {
+        await this.ctx.storage.set(CATALOG_STORAGE_KEY, { version: 1, models: merged, probed, contextLimits });
+      }
+      if (catalogChanged) {
+        await this.ctx.provider.reload().catch(() => {});
+      }
+    });
   }
 
   private recordModelContextLimit(rawModelId: string | undefined, size: number): void {
@@ -1564,7 +1662,30 @@ export class AgySessionBridge {
     if (match) {
       this.catalog = this.catalog.map((m) => (m.id === baseId ? { ...m, contextLimit: limit } : m));
     }
-    this.persistCatalog();
+    this.queueCatalogSync(async () => {
+      const stored = parseStoredCatalog(await this.ctx.storage.get(CATALOG_STORAGE_KEY).catch(() => undefined));
+      for (const [modelId, storedLimit] of stored.contextLimits) {
+        if (!this.contextLimitsByModel.has(modelId)) this.contextLimitsByModel.set(modelId, storedLimit);
+      }
+      this.contextLimitsByModel.set(baseId, limit);
+      for (const [modelId, levels] of stored.probed) {
+        if (!this.probedThoughtLevels.has(modelId)) this.probedThoughtLevels.set(modelId, levels);
+      }
+      const nextModels: AcpDiscoveredModel[] = this.catalogHydratedFromSource ? [...this.catalog] : [...stored.models];
+      const seenIds = new Set(nextModels.map((m) => m.id));
+      for (const m of stored.models) {
+        if (!seenIds.has(m.id)) {
+          nextModels.push(m);
+          seenIds.add(m.id);
+        }
+      }
+      const withLimit = nextModels.map((m) => (m.id === baseId ? { ...m, contextLimit: limit } : m));
+      const probed: Record<string, readonly string[]> = {};
+      for (const [k, v] of this.probedThoughtLevels) probed[k] = v;
+      const contextLimits: Record<string, number> = {};
+      for (const [k, v] of this.contextLimitsByModel) contextLimits[k] = v;
+      await this.ctx.storage.set(CATALOG_STORAGE_KEY, { version: 1, models: withLimit, probed, contextLimits });
+    });
     if (match && limit !== prevEffective) {
       void this.ctx.provider.reload().catch(() => {});
     }
@@ -1792,8 +1913,11 @@ export class AgySessionBridge {
               : ""
           }.`
         : "quota bridge: inactive.";
+    const deprecatedCount = this.catalog.filter((m) => m.deprecated).length;
+    const modelCountLabel =
+      deprecatedCount > 0 ? `${this.catalog.length} model(s) (${deprecatedCount} deprecated)` : `${this.catalog.length} model(s)`;
     const lines = [
-      `opencode-agy-client status: ${this.sessions.size} tracked session(s), ${this.activeProcs.size} live ACP process(es), ${this.catalog.length} model(s).`,
+      `opencode-agy-client status: ${this.sessions.size} tracked session(s), ${this.activeProcs.size} live ACP process(es), ${modelCountLabel}.`,
       `Code Mode: ${codeModeStatus}.`,
       `Subagents: ${this.subagentWarning ? `unavailable (${this.subagentWarning})` : this.bridgeOptions.subagentBroker ? (this.bridgeOptions.subagentBroker.hasConfiguredModel ? this.bridgeOptions.subagentBroker.getStatusSummary() : "disabled (no subagents.model configured)") : "disabled"}.`,
       `Forwarded MCP: ${forwardedNames.length > 0 ? forwardedNames.join(", ") : "disabled"}.`,

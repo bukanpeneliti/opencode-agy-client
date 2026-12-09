@@ -27,6 +27,7 @@ export interface AcpDiscoveredModel {
   readonly variants: readonly AcpModelVariant[];
   readonly defaultAcpModelId: string;
   readonly contextLimit?: number;
+  readonly deprecated?: boolean;
 }
 
 export interface AcpPermissionOption {

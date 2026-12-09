@@ -503,21 +503,10 @@ function filterSettledBackgroundPrompt(
   if (ids.length === 0) return { suppressTurn: false, prompt };
 
   const uniqueIds = [...new Set(ids)];
-  let settled: Set<string>;
-  if (typeof broker.consumeSettledChildIds === "function") {
-    settled = broker.consumeSettledChildIds(uniqueIds);
-  } else {
-    const allMatch =
-      typeof broker.consumeSettledChildNotices === "function"
-        ? broker.consumeSettledChildNotices(uniqueIds)
-        : uniqueIds.length === 1 && broker.consumeSettledChildNotice(uniqueIds[0]);
-    settled = allMatch ? new Set(uniqueIds) : new Set();
-  }
+  const settled = broker.consumeSettledChildIds(uniqueIds);
   const suppressedCancelled = new Set<string>();
-  if (typeof broker.shouldSuppressCancelledNotice === "function") {
-    for (const id of cancelledIds) {
-      if (!settled.has(id) && broker.shouldSuppressCancelledNotice(id)) suppressedCancelled.add(id);
-    }
+  for (const id of cancelledIds) {
+    if (!settled.has(id) && broker.shouldSuppressCancelledNotice(id)) suppressedCancelled.add(id);
   }
   if (settled.size === 0 && suppressedCancelled.size === 0) return { suppressTurn: false, prompt };
 
@@ -2740,10 +2729,6 @@ export class AgySessionBridge {
     const normalized = commandName.trim().replace(/^\/+/, "");
     if (!normalized) return;
     this.pendingCommandReplies.set(sessionID, { commandText: `/${normalized}`, reply });
-  }
-
-  hasPendingCommandReply(sessionID: string): boolean {
-    return typeof sessionID === "string" && sessionID.length > 0 && this.pendingCommandReplies.has(sessionID);
   }
 
   createLocalCommandStream(text: string, sessionID?: string): ReadableStream<any> {

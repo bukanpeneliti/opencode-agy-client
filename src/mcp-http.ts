@@ -105,14 +105,6 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
     this.maxBodyBytes = options.maxBodyBytes ?? 4 * 1024 * 1024;
   }
 
-  get port(): number {
-    return this.boundPort;
-  }
-
-  get isRunning(): boolean {
-    return Boolean(this.server && this.boundPort > 0 && !this.isDisposed);
-  }
-
   get disposed(): boolean {
     return this.isDisposed;
   }

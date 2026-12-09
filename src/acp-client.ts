@@ -239,50 +239,6 @@ export function buildModelCatalog(
   return catalog;
 }
 
-/** Probes each advertised ACP model's supported `thought_level` options and restores the initial model selection. */
-export async function probeModelThoughtLevels(
-  proc: Pick<AcpProcess, "setConfigOption">,
-  sessionId: string,
-  sessionResult: any,
-): Promise<Map<string, readonly string[]>> {
-  const result = new Map<string, readonly string[]>();
-  const configOptions: Array<any> = Array.isArray(sessionResult?.configOptions) ? sessionResult.configOptions : [];
-  const modelOpt = configOptions.find((c) => c?.id === "model");
-  if (!Array.isArray(modelOpt?.options) || modelOpt.options.length === 0) return result;
-  const thoughtOpt = configOptions.find((c) => c?.id === "thought_level");
-  const originalModel = typeof modelOpt.currentValue === "string" ? modelOpt.currentValue : undefined;
-  const originalThought = typeof thoughtOpt?.currentValue === "string" ? thoughtOpt.currentValue : undefined;
-  const extractLevels = (opts: ReadonlyArray<any>): string[] => {
-    const tl = opts.find((c) => c?.id === "thought_level");
-    return Array.isArray(tl?.options) ? tl.options.map((o: any) => String(o.value)).filter(Boolean) : [];
-  };
-
-  let lastProbedModel = originalModel;
-  for (const opt of modelOpt.options) {
-    const modelVal = String(opt?.value ?? "").trim();
-    if (!modelVal) continue;
-    if (originalModel && modelVal === originalModel) {
-      result.set(modelVal, extractLevels(configOptions));
-      continue;
-    }
-    try {
-      const setRes = await proc.setConfigOption(sessionId, "model", modelVal);
-      lastProbedModel = modelVal;
-      result.set(modelVal, extractLevels(Array.isArray(setRes?.configOptions) ? setRes.configOptions : []));
-    } catch {}
-  }
-
-  try {
-    if (originalModel && lastProbedModel !== originalModel) {
-      await proc.setConfigOption(sessionId, "model", originalModel);
-    }
-    if (originalThought) {
-      await proc.setConfigOption(sessionId, "thought_level", originalThought);
-    }
-  } catch {}
-  return result;
-}
-
 /** Resolves a base model ID and optional effort variant into an ACP target model ID. */
 export function resolveAcpModelTarget(
   models: readonly AcpDiscoveredModel[],
@@ -348,7 +304,6 @@ export class AcpProcess {
   private binary: string;
   private readonly stderrSecrets: readonly string[];
   private _agentVersion?: string;
-  private _protocolVersion?: number;
   private _agentCapabilities?: Record<string, any>;
 
   constructor(private readonly options: AcpProcessOptions) {
@@ -420,14 +375,6 @@ export class AcpProcess {
 
   get agentVersion(): string | undefined {
     return this._agentVersion;
-  }
-
-  get protocolVersion(): number | undefined {
-    return this._protocolVersion;
-  }
-
-  get agentCapabilities(): Record<string, any> | undefined {
-    return this._agentCapabilities;
   }
 
   supportsResumeSession(): boolean {
@@ -611,9 +558,6 @@ export class AcpProcess {
       },
       15_000,
     );
-    if (typeof res?.protocolVersion === "number" && Number.isFinite(res.protocolVersion)) {
-      this._protocolVersion = res.protocolVersion;
-    }
     if (res?.agentCapabilities && typeof res.agentCapabilities === "object") {
       this._agentCapabilities = res.agentCapabilities as Record<string, any>;
     }

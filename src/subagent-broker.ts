@@ -535,14 +535,6 @@ export class SubagentBroker {
     });
   }
 
-  get endpointPath(): string | undefined {
-    return this.mcpServer.isRunning ? `http://127.0.0.1:${this.mcpServer.port}/mcp` : undefined;
-  }
-
-  get isStarted(): boolean {
-    return this.started;
-  }
-
   get isEnabled(): boolean {
     return this.options.enabled && this.options.model !== undefined && !this.disposed;
   }
@@ -638,18 +630,6 @@ export class SubagentBroker {
     };
   }
 
-  consumeSettledChildNotice(childSessionID: string): boolean {
-    this.pruneMapByAge(this.settledChildren, (t, now) => now - t > SETTLED_NOTICE_TTL_MS);
-    return this.settledChildren.delete(childSessionID);
-  }
-
-  consumeSettledChildNotices(childSessionIDs: readonly string[]): boolean {
-    this.pruneMapByAge(this.settledChildren, (t, now) => now - t > SETTLED_NOTICE_TTL_MS);
-    if (childSessionIDs.length === 0 || !childSessionIDs.every((id) => this.settledChildren.has(id))) return false;
-    for (const id of childSessionIDs) this.settledChildren.delete(id);
-    return true;
-  }
-
   consumeSettledChildIds(childSessionIDs: readonly string[]): Set<string> {
     this.pruneMapByAge(this.settledChildren, (t, now) => now - t > SETTLED_NOTICE_TTL_MS);
     const consumed = new Set<string>();
@@ -663,11 +643,6 @@ export class SubagentBroker {
     if (!childSessionID) return;
     this.pruneMapByAge(this.settledChildren, (t, now) => now - t > SETTLED_NOTICE_TTL_MS);
     this.settledChildren.set(childSessionID, Date.now());
-  }
-
-  isSettledForegroundChild(childSessionID: string): boolean {
-    this.pruneMapByAge(this.settledChildren, (t, now) => now - t > SETTLED_NOTICE_TTL_MS);
-    return this.settledChildren.has(childSessionID);
   }
 
   shouldSuppressCancelledNotice(childSessionID: string): boolean {

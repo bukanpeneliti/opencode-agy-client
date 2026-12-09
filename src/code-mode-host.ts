@@ -354,10 +354,6 @@ export class CodeModeHost {
     this.reaperTimer.unref?.();
   }
 
-  get isEnabled(): boolean {
-    return this.limits.enabled;
-  }
-
   get workerPath(): string {
     return WORKER_PATH;
   }

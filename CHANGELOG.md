@@ -7,13 +7,12 @@
 #### Improvements
 
 - Replaced the `node:vm` script runner with `psychoscript` (`^0.16.0`) inside the isolated single-use worker, keeping Code Mode enabled by default, updating `engines.node` to `>=24`, and aligning `README.md` with default-on Code Mode.
-- Added `codeMode.mcpAllowUnannotated` for opting legacy unannotated stdio MCP servers into word-boundary read-only filtering while requiring `annotations.readOnlyHint: true` by default.
 
 #### Bug fixes
 
 - Blocked Windows NTFS alternate data stream (`::$DATA`) paths, trailing dots and spaces, `.git` reads in Code Mode, and additional credential files (`auth.json`, `.htpasswd`, `.pgpass`, `.my.cnf`, `*.tfvars`, `terraform.tfstate*`, `*.ppk`, `*.p8`, `/proc/*/environ`), and scrubbed full file contents before line slicing in `tools.read`.
-- Hardened `webfetch` against SSRF and DNS rebinding by blocking additional reserved IPv6 prefixes, stripping trailing hostname dots, pinning the validated IP over `node:http`/`node:https` with original `Host` and TLS SNI, and ignoring proxy environment variables.
-- Enforced workspace containment and token rotation on `cwd` changes in `CodeModeHost`, bounded worker NDJSON stdout parsing, required `https:` or loopback `http:` for forwarded remote MCP servers, and scrubbed upstream stdio MCP `env` values from errors and results.
+- Hardened `webfetch` SSRF validation by blocking additional reserved IPv6 prefixes and stripping trailing hostname dots across redirect hops.
+- Updated `isReadOnlyMcpTool` to honor `annotations.readOnlyHint` with camelCase word-boundary mutating checks for unannotated tools, enforced workspace containment and token rotation on `cwd` changes in `CodeModeHost`, bounded worker NDJSON stdout parsing, validated `http:`/`https:` URLs for forwarded remote MCP servers, and scrubbed secret-named upstream stdio MCP `env` values from errors and results.
 
 ### Provider
 
@@ -21,7 +20,7 @@
 
 - Wrapped loopback HTTP request handlers in top-level error handling, required explicit loopback `Host` headers, and capped `AcpProcess` partial `stderr` buffering at 64 KiB.
 - Expanded `scrubSecrets` patterns (bounded PEM matching, URL userinfo credentials, `Cookie`/`Set-Cookie`/`Proxy-Authorization`, Stripe, npm, Hugging Face, and GitLab tokens) and applied scrubbing across small object tool results, ACP JSON-RPC errors, permission metadata, startup warnings, and non-ACP history rewrites.
-- Anchored `isCodeModeToolName`, stripped unrelated third-party provider and cloud API keys in `buildAgySpawnEnv`, resolved `%SystemRoot%\System32\taskkill.exe` explicitly on Windows, pinned GitHub Actions SHAs and `npm@12.2.3` in `.github/workflows/release.yml`, and updated `scripts/sync-live.mjs` to install `package.json` dependencies automatically in the live worktree.
+- Anchored `isCodeModeToolName`, resolved `%SystemRoot%\System32\taskkill.exe` explicitly on Windows, pinned GitHub Actions SHAs and `npm@12.2.3` in `.github/workflows/release.yml`, and updated `scripts/sync-live.mjs` to install `package.json` dependencies automatically in the live worktree.
 
 ### Commands
 

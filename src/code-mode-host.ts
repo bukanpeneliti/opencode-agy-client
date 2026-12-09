@@ -46,13 +46,6 @@ const MUTATING_TOOL_WORDS = new Set([
   "reject", "revoke", "grant", "shell", "sql", "chown", "chmod",
 ]);
 
-const READONLY_TOOL_WORDS = new Set([
-  "get", "list", "ls", "read", "cat", "head", "tail", "find", "search", "query", "lookup", "inspect", "describe",
-  "show", "view", "fetch", "scrape", "resolve", "check", "status", "info", "count", "stat", "stats", "geocode",
-  "reverse", "explore", "analyze", "suggest", "nearby", "route", "directions", "map", "usage", "credit", "credits",
-  "docs", "doc", "paper", "papers", "library", "ping", "health", "version", "schema", "schemas", "browse",
-]);
-
 interface SessionCapability extends McpSessionCapability {
   cwd: string;
 }
@@ -101,25 +94,20 @@ function summarizeInputSchema(schema: Record<string, unknown>): Record<string, s
 }
 
 /** Determines whether an upstream MCP tool descriptor is safe for read-only Code Mode exposure. */
-export function isReadOnlyMcpTool(
-  tool: {
-    readonly name?: unknown;
-    readonly annotations?: { readonly readOnlyHint?: unknown; readonly destructiveHint?: unknown };
-  },
-  options?: { readonly allowUnannotated?: boolean },
-): boolean {
+export function isReadOnlyMcpTool(tool: {
+  readonly name?: unknown;
+  readonly annotations?: { readonly readOnlyHint?: unknown; readonly destructiveHint?: unknown };
+}): boolean {
   const name = typeof tool?.name === "string" ? tool.name.trim() : "";
   if (!name || tool.annotations?.destructiveHint === true || tool.annotations?.readOnlyHint === false) return false;
+  if (tool.annotations?.readOnlyHint === true) return true;
   const words = name
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
     .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
     .toLowerCase()
     .split(/[^a-z0-9]+/)
     .filter(Boolean);
-  if (words.some((w) => MUTATING_TOOL_WORDS.has(w))) return false;
-  if (tool.annotations?.readOnlyHint === true) return true;
-  if (options?.allowUnannotated !== true) return false;
-  return words.some((w) => READONLY_TOOL_WORDS.has(w));
+  return !words.some((w) => MUTATING_TOOL_WORDS.has(w));
 }
 
 function extractMcpCallResultValue(rawResult: any, secrets?: Iterable<string>): unknown {
@@ -143,12 +131,12 @@ function extractMcpCallResultValue(rawResult: any, secrets?: Iterable<string>): 
 
 function normalizeToolsList(
   rawTools: unknown,
-  options?: { readonly allowUnannotated?: boolean; readonly secrets?: Iterable<string> },
+  options?: { readonly secrets?: Iterable<string> },
 ): { readonly tools: McpToolRecord[]; readonly allowedNames: Set<string> } {
   const tools: McpToolRecord[] = [];
   const allowedNames = new Set<string>();
   for (const item of Array.isArray(rawTools) ? rawTools : []) {
-    if (!item || typeof item !== "object" || !isReadOnlyMcpTool(item as any, options)) continue;
+    if (!item || typeof item !== "object" || !isReadOnlyMcpTool(item as any)) continue;
     const name = String((item as any).name).trim();
     if (allowedNames.has(name)) continue;
     allowedNames.add(name);
@@ -284,7 +272,6 @@ class StdioMcpProxyClient {
     defaultCwd: string,
     maxTransportBytes: number,
     onExit: (client: StdioMcpProxyClient) => void,
-    options?: { readonly allowUnannotated?: boolean },
   ): Promise<StdioMcpProxyClient> {
     const resolved = resolveStdioSpawn(target.command, target.args);
     const proc = spawn(resolved.command, [...resolved.args], {
@@ -306,7 +293,7 @@ class StdioMcpProxyClient {
         proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
       }
       const listed = (await client.request("tools/list", {}, startupTimeout)) as { readonly tools?: unknown };
-      const normalized = normalizeToolsList(listed?.tools, { ...options, secrets: client.envSecrets });
+      const normalized = normalizeToolsList(listed?.tools, { secrets: client.envSecrets });
       client.tools = normalized.tools;
       client.allowedNames = normalized.allowedNames;
       client.lastUsedAt = Date.now();
@@ -547,7 +534,6 @@ export class CodeModeHost {
         (exited) => {
           if (this.proxiedClients.get(target.name) === exited) this.proxiedClients.delete(target.name);
         },
-        { allowUnannotated: this.limits.mcpAllowUnannotated.includes(target.name) },
       );
       if (this.server.disposed) {
         await client.close();

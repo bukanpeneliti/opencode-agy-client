@@ -211,7 +211,6 @@ Environment variables passed to the spawned `agy` child process depend on the se
 - For `gemini-api-key`, the `agy` child keeps `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and `GOOGLE_APPLICATION_CREDENTIALS`.
 - For `agent-platform`, the `agy` child keeps only `GOOGLE_APPLICATION_CREDENTIALS`.
 - Keys outside the selected method are removed.
-- Unrelated third-party provider and cloud API keys (such as `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GITHUB_TOKEN`, and `AWS_*` variables) are also stripped from the spawned `agy` environment.
 - The quota bridge token is always removed from the child environment.
 
 An unknown `authMethod` value is ignored. When this happens, `/agy-status` displays `auth warning: Unknown authMethod "<value>" ignored; using cached agy login.`. Resolution continues to the next source and ends with the cached `agy` login.
@@ -227,7 +226,6 @@ The table below lists all plugin configuration options.
 | `codeMode` | Set to `false` to disable Code Mode. Use an object to enable it with optional `enabled`, `mcpAllow`, and `mcpDeny` fields. |
 | `codeMode.mcpAllow` | OpenCode MCP server names eligible for host-side read-only proxying. Default: none. |
 | `codeMode.mcpDeny` | OpenCode MCP server names removed from the Code Mode allowlist. Default: empty. |
-| `codeMode.mcpAllowUnannotated` | Optional list of MCP server names allowed to fall back to name-based read-only filtering when upstream tools omit `annotations.readOnlyHint`. By default Code Mode requires `readOnlyHint: true`. Default: empty. |
 | `mcpForward` | Object that configures MCP servers forwarded to Antigravity as ACP MCP servers. Default allowlist: none. |
 | `mcpForward.allow` / `mcpForward.deny` | Allow and deny lists for forwarded servers. Setting `mcpForward.enabled` to `true` with no `allow` list forwards nothing. |
 | `subagents` | Set to `false` to disable subagents. Use an object to enable subagents when `subagents.model` is configured. Renamed from `delegate` in `0.3.0` with no `delegate` alias. |

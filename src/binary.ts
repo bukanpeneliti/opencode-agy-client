@@ -239,29 +239,7 @@ export function resolveExplicitAcpAuthMethod(
   return resolveAuthMethodDetailed(configuredMethod, env, platform).method;
 }
 
-const CHILD_SCRUBBED_ENV_KEYS = [
-  "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN",
-  "OPENAI_API_KEY",
-  "ANTHROPIC_API_KEY",
-  "OPENROUTER_API_KEY",
-  "MISTRAL_API_KEY",
-  "GROQ_API_KEY",
-  "DEEPSEEK_API_KEY",
-  "XAI_API_KEY",
-  "PERPLEXITY_API_KEY",
-  "COHERE_API_KEY",
-  "TOGETHER_API_KEY",
-  "FIRECRAWL_API_KEY",
-  "CONTEXT7_API_KEY",
-  "GITHUB_TOKEN",
-  "GH_TOKEN",
-  "NPM_TOKEN",
-  "NODE_AUTH_TOKEN",
-  "AWS_ACCESS_KEY_ID",
-  "AWS_SECRET_ACCESS_KEY",
-  "AWS_SESSION_TOKEN",
-  "AZURE_OPENAI_API_KEY",
-];
+const CHILD_SCRUBBED_ENV_KEYS = ["OPENCODE_AGY_QUOTA_BRIDGE_TOKEN"];
 
 /** Builds child env for spawning `agy`, scrubbing colliding API-key vars unless `gemini-api-key` auth is selected. */
 export function buildAgySpawnEnv(

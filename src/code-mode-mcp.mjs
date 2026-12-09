@@ -1,7 +1,5 @@
 import dns from "node:dns/promises";
 import fs from "node:fs/promises";
-import http from "node:http";
-import https from "node:https";
 import net from "node:net";
 import path from "node:path";
 import readline from "node:readline";
@@ -340,76 +338,7 @@ async function assertPublicUrl(rawUrl) {
   }
   if (!resolved || resolved.length === 0) throw new Error(`webfetch could not resolve host: ${hostname}`);
   if (resolved.some((e) => isPrivateAddress(e.address))) throw new Error(`webfetch blocked a private address for host: ${hostname}`);
-  return { url, address: resolved[0].address, family: resolved[0].family };
-}
-
-function pinnedFetch(validated, signal) {
-  const { url, address, family } = validated;
-  const hostname = url.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "");
-  const isHttps = url.protocol === "https:";
-  const transport = isHttps ? https : http;
-  const customLookup = (lookupHostname, options, callback) => {
-    let cb = callback;
-    let opts = options;
-    if (typeof opts === "function") {
-      cb = opts;
-      opts = {};
-    }
-    if (opts && opts.all) {
-      cb(null, [{ address, family }]);
-    } else {
-      cb(null, address, family);
-    }
-  };
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    let res;
-    let req;
-    const onAbort = () => {
-      const err = signal.reason instanceof Error ? signal.reason : new Error("webfetch aborted");
-      req?.destroy(err);
-      res?.destroy(err);
-    };
-    const cleanup = () => {
-      signal?.removeEventListener("abort", onAbort);
-    };
-    const fail = (err) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(err);
-    };
-    if (signal?.aborted) {
-      onAbort();
-      return fail(signal.reason instanceof Error ? signal.reason : new Error("webfetch aborted"));
-    }
-    const requestOptions = {
-      protocol: url.protocol,
-      hostname,
-      port: url.port ? Number(url.port) : isHttps ? 443 : 80,
-      path: `${url.pathname}${url.search}`,
-      method: "GET",
-      headers: {
-        Accept: "text/html,application/xhtml+xml,application/json,text/plain,*/*",
-        "User-Agent": "code/0.3.0",
-        Host: url.host,
-      },
-      lookup: customLookup,
-    };
-    if (isHttps && !net.isIP(hostname)) {
-      requestOptions.servername = hostname.replace(/^\[|\]$/g, "");
-    }
-    req = transport.request(requestOptions, (response) => {
-      res = response;
-      if (settled) return;
-      settled = true;
-      signal?.removeEventListener("abort", onAbort);
-      resolve({ status: response.statusCode ?? 0, headers: response.headers, stream: response, cleanup, onAbort });
-    });
-    signal?.addEventListener("abort", onAbort, { once: true });
-    req.on("error", fail);
-    req.end();
-  });
+  return url;
 }
 
 async function webfetchTool(input, limits) {
@@ -421,48 +350,50 @@ async function webfetchTool(input, limits) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    let validated = await assertPublicUrl(rawUrl);
+    let url = await assertPublicUrl(rawUrl);
     let response;
     for (let redirects = 0; redirects <= 5; redirects += 1) {
-      response = await pinnedFetch(validated, controller.signal);
-      const location = response.headers.location;
-      const locationValue = Array.isArray(location) ? location[0] : location;
-      if (![301, 302, 303, 307, 308].includes(response.status) || !locationValue) break;
-      response.stream.on("error", () => {});
-      response.stream.destroy();
+      response = await fetch(url, {
+        signal: controller.signal,
+        redirect: "manual",
+        headers: { Accept: "text/html,application/xhtml+xml,application/json,text/plain,*/*", "User-Agent": "code/0.3.0" },
+      });
+      const location = response.headers.get("location");
+      if (![301, 302, 303, 307, 308].includes(response.status) || !location) break;
+      await response.body?.cancel().catch(() => {});
       if (redirects === 5) throw new Error("webfetch redirect limit exceeded");
-      validated = await assertPublicUrl(new URL(locationValue, validated.url));
+      url = await assertPublicUrl(new URL(location, url));
     }
-    const headerValue = response.headers["content-type"];
-    const contentType = Array.isArray(headerValue) ? headerValue[0] ?? "" : headerValue ?? "";
+    const contentType = response.headers.get("content-type") ?? "";
     const chunks = [];
     let received = 0;
     let truncated = false;
     const decoder = new TextDecoder();
-    const onAbortDuringBody = () => {
-      response.stream.destroy(controller.signal.reason instanceof Error ? controller.signal.reason : new Error("webfetch aborted"));
-    };
-    controller.signal.addEventListener("abort", onAbortDuringBody, { once: true });
-    try {
-      for await (const chunk of response.stream) {
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        received += buf.byteLength;
-        if (received > limits.maxFileBytes) {
-          truncated = true;
-          response.stream.destroy();
-          break;
+    const reader = response.body?.getReader();
+    if (reader) {
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            received += value.byteLength;
+            if (received > limits.maxFileBytes) {
+              truncated = true;
+              await reader.cancel().catch(() => {});
+              break;
+            }
+            chunks.push(decoder.decode(value, { stream: true }));
+          }
         }
-        chunks.push(decoder.decode(buf, { stream: true }));
+        if (!truncated) chunks.push(decoder.decode());
+      } finally {
+        reader.releaseLock?.();
       }
-      if (!truncated) chunks.push(decoder.decode());
-    } finally {
-      controller.signal.removeEventListener("abort", onAbortDuringBody);
-      response.cleanup?.();
     }
     let content = scrubSecrets(chunks.join(""));
     if (format === "json") {
       if (truncated) throw new Error(`webfetch JSON response exceeded ${limits.maxFileBytes}-byte read limit`);
-      return { url: validated.url.href, status: response.status, contentType, json: JSON.parse(content), truncated: false };
+      return { url: url.href, status: response.status, contentType, json: JSON.parse(content), truncated: false };
     }
     if (format === "text") {
       if (/html/i.test(contentType)) content = htmlToText(content);
@@ -480,7 +411,7 @@ async function webfetchTool(input, limits) {
       content = Buffer.from(content, "utf8").subarray(0, limits.maxOutputBytes).toString("utf8");
       truncated = true;
     }
-    return { url: validated.url.href, status: response.status, contentType, content, truncated };
+    return { url: url.href, status: response.status, contentType, content, truncated };
   } finally {
     clearTimeout(timer);
   }

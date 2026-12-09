@@ -3,7 +3,7 @@
 // Usage: node scripts/sync-live.mjs [--target <path>] [--working-tree] [--no-restart] [--dry-run]
 
 import { spawnSync } from "node:child_process";
-import { existsSync, cpSync, readFileSync, rmSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -94,6 +94,36 @@ function checkResult(result, label) {
   }
 }
 
+export function syncDirectoryInPlace(sourceDir, targetDir) {
+  mkdirSync(targetDir, { recursive: true });
+  const sourceEntries = new Map(readdirSync(sourceDir, { withFileTypes: true }).map((entry) => [entry.name, entry]));
+  for (const existing of readdirSync(targetDir, { withFileTypes: true })) {
+    const next = sourceEntries.get(existing.name);
+    const targetPath = path.join(targetDir, existing.name);
+    if (!next || existing.isDirectory() !== next.isDirectory()) {
+      rmSync(targetPath, { recursive: true, force: true });
+    }
+  }
+  for (const entry of sourceEntries.values()) {
+    const sourcePath = path.join(sourceDir, entry.name);
+    const targetPath = path.join(targetDir, entry.name);
+    if (entry.isDirectory()) {
+      syncDirectoryInPlace(sourcePath, targetPath);
+    } else if (entry.isFile()) {
+      const content = readFileSync(sourcePath);
+      if (existsSync(targetPath) && readFileSync(targetPath).equals(content)) continue;
+      writeFileSync(targetPath, content);
+    }
+  }
+}
+
+function syncFileInPlace(sourceFile, targetFile) {
+  const content = readFileSync(sourceFile);
+  if (existsSync(targetFile) && readFileSync(targetFile).equals(content)) return;
+  writeFileSync(targetFile, content);
+}
+
+function main() {
 // --- Parse flags ---------------------------------------------------------------
 let targetArg;
 let workingTree = false;
@@ -165,7 +195,7 @@ const targetPackageJson = path.join(target, "package.json");
 
 if (dryRun) {
   if (workingTree) {
-    console.log(`dry-run: remove stale files in ${targetSrc} and copy ${repoSrc} into it`);
+    console.log(`dry-run: sync ${repoSrc} into ${targetSrc} in place and remove stale files`);
     console.log(`dry-run: copy ${repoPackageJson} to ${targetPackageJson}`);
   } else {
     console.log(`dry-run: git -C ${target} checkout --detach --force ${headSha}`);
@@ -192,9 +222,8 @@ if (dryRun) {
 
 if (workingTree) {
   console.log(`Copying working-tree src/ and package.json into ${target}`);
-  rmSync(targetSrc, { recursive: true, force: true });
-  cpSync(repoSrc, targetSrc, { recursive: true });
-  cpSync(repoPackageJson, targetPackageJson);
+  syncDirectoryInPlace(repoSrc, targetSrc);
+  syncFileInPlace(repoPackageJson, targetPackageJson);
 } else {
   console.log(`Checking out ${headSha} in ${target}`);
   checkResult(
@@ -248,3 +277,8 @@ if (restartResult.status !== 0) {
   fail(`opencode service restart exited with code ${restartResult.status}`);
 }
 console.log("OpenCode service restart complete.");
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main();
+}

@@ -1,7 +1,7 @@
 import path from "node:path";
 import type { AcpDiscoveredModel } from "./acp-client.js";
 import type { McpForwardOptions } from "./code-mode-config.js";
-import { DelegationBroker } from "./delegate-broker.js";
+import { SubagentBroker } from "./subagent-broker.js";
 import { fetchAgyQuota, scrubSecrets } from "./binary.js";
 import { startAgyQuotaBridge, type AgyQuotaBridgeHandle } from "./quota-bridge.js";
 import {
@@ -76,17 +76,17 @@ export default {
     await refreshOpenCodeMcpServers();
     const mcpForward: McpForwardOptions | undefined =
       rawOpts.mcpForward && typeof rawOpts.mcpForward === "object" ? (rawOpts.mcpForward as McpForwardOptions) : undefined;
-    let delegateBroker: DelegationBroker | undefined;
-    let delegateWarning: string | undefined;
+    let subagentBroker: SubagentBroker | undefined;
+    let subagentWarning: string | undefined;
     try {
-      delegateBroker = new DelegationBroker(
+      subagentBroker = new SubagentBroker(
         ctx,
         ctx.location.directory,
-        rawOpts.delegate === false ? { enabled: false } : rawOpts.delegate ?? {},
+        rawOpts.subagents === false ? { enabled: false } : rawOpts.subagents ?? {},
       );
-      await delegateBroker.hydrateReloadCancelledChildren().catch(() => {});
+      await subagentBroker.hydrateReloadCancelledChildren().catch(() => {});
     } catch (error) {
-      delegateWarning = error instanceof Error ? error.message : String(error);
+      subagentWarning = error instanceof Error ? error.message : String(error);
     }
 
     const bridge = new AgySessionBridge(ctx, ctx.location.directory, {
@@ -94,8 +94,8 @@ export default {
       codeMode,
       mcpForward,
       getOpenCodeMcpServers: () => openCodeMcpServers,
-      delegateBroker,
-      delegateWarning,
+      subagentBroker,
+      subagentWarning,
     });
     await bridge.hydrateCatalog().catch((err) => {
       bridge.addStartupWarning("model catalog", scrubSecrets(err instanceof Error ? err.message : String(err)));
@@ -133,6 +133,7 @@ export default {
         quotaBridgeHandle = await startAgyQuotaBridge({
           getAgyVersion: () => bridge.getAgyVersion(),
           authMethod: typeof rawOpts.authMethod === "string" ? rawOpts.authMethod : undefined,
+          resolveAuth: async () => { const auth = await bridge.resolveAuth(); return { authMethod: auth.method, apiKey: auth.apiKey }; },
           cwd: ctx.location.directory,
           port: quotaBridgePort,
           token: quotaBridgeToken,
@@ -153,13 +154,49 @@ export default {
       bridge.setQuotaBridgeInfo({ enabled: false, active: false });
     }
 
+    let providerFallbackEnabled = false;
+
+    if (typeof ctx.integration?.transform === "function") {
+      await ctx.integration.transform((editor: any) => {
+        editor.update(ACP_PROVIDER_ID, (integration: any) => {
+          integration.name = "Antigravity Client (ACP)";
+        });
+        editor.method.update({
+          integrationID: ACP_PROVIDER_ID,
+          method: { id: "oauth-personal", type: "external", label: "Google login (personal, via agy)" },
+        });
+        editor.method.update({
+          integrationID: ACP_PROVIDER_ID,
+          method: { id: "oauth-business", type: "external", label: "Google login (Enterprise / Workspace, via agy)" },
+        });
+        editor.method.update({
+          integrationID: ACP_PROVIDER_ID,
+          method: { type: "key", label: "Gemini API key" },
+        });
+        editor.method.update({
+          integrationID: ACP_PROVIDER_ID,
+          method: { id: "agent-platform", type: "external", label: "Vertex AI / Agent Platform (ADC)" },
+        });
+      });
+      const migration = await bridge.migrateLegacyIntegrationConnection().catch(() => ({ fallbackEnabled: false }));
+      providerFallbackEnabled = migration.fallbackEnabled;
+    }
+
     await ctx.provider.transform((editor: any) => {
       if (editor.get(ACP_PROVIDER_ID)) editor.remove(ACP_PROVIDER_ID);
       editor.add({
-        info: { id: ACP_PROVIDER_ID, name: "Antigravity Client (ACP)", activation: "enabled", package: "aisdk:agy-client" },
+        info: {
+          id: ACP_PROVIDER_ID,
+          name: "Antigravity Client (ACP)",
+          activation: typeof ctx.integration?.transform === "function" && !providerFallbackEnabled ? "auto" : "enabled",
+          integrationID: ACP_PROVIDER_ID,
+          package: "aisdk:agy-client",
+        },
         models: buildModelEntries(bridge.getModels(), bridgeGeneration),
       });
     });
+
+    await bridge.syncConnectionHealth().catch(() => {});
 
     await ctx.aisdk.hook("sdk", (input: any) => {
       input.sdk = { languageModel: (id: string) => bridge.createLanguageModel(id) };
@@ -282,17 +319,22 @@ export default {
         editor.add({
           name: "agy-status",
           description: "Show opencode-agy-client ACP session, process, model catalog, and cooldown status.",
-          execute: (input: any) => emitCommandOutput(input?.sessionID, "agy-status", bridge.getStatusSummary(input?.sessionID)),
+          execute: async (input: any) => {
+            await bridge.resolveAuth().catch(() => {});
+            await emitCommandOutput(input?.sessionID, "agy-status", bridge.getStatusSummary(input?.sessionID));
+          },
         });
         editor.add({
           name: "agy-quota",
           description: "Show formatted Antigravity model quota from agy usage.",
           execute: async (input: any) => {
+            const auth = await bridge.resolveAuth().catch(() => undefined);
             const output = await fetchAgyQuota({
-              authMethod: typeof rawOpts.authMethod === "string" ? rawOpts.authMethod : undefined,
+              authMethod: auth?.method ?? (typeof rawOpts.authMethod === "string" ? rawOpts.authMethod : undefined),
+              apiKey: auth?.apiKey,
               cwd: ctx.location.directory,
               agyVersion: bridge.getAgyVersion(),
-            }).catch((err) => `Failed to fetch Antigravity quota: ${scrubSecrets(err instanceof Error ? err.message : String(err))}`);
+            }).catch((err) => `Failed to fetch Antigravity quota: ${scrubSecrets(err instanceof Error ? err.message : String(err), auth?.apiKey ? [auth.apiKey] : undefined)}`);
             await emitCommandOutput(input?.sessionID, "agy-quota", output);
           },
         });
@@ -328,7 +370,7 @@ export default {
       disposePromise = (async () => {
         await bridge.disposeAll();
         await quotaBridgeHandle?.close().catch(() => {});
-        await delegateBroker?.dispose().catch(() => {});
+        await subagentBroker?.dispose().catch(() => {});
       })();
       return disposePromise;
     };
@@ -357,6 +399,7 @@ export default {
           try {
             const events = ctx.event.subscribe({
               types: [
+                "credential.switched", "credential.updated",
                 "session.execution.interrupted", "session.execution.failed", "session.deleted", "session.archived",
                 "session.model.selected", "session.renamed", "session.revert.staged", "session.revert.cleared",
                 "session.revert.committed", "session.forked", "session.moved",
@@ -386,11 +429,24 @@ export default {
                 } catch {}
                 continue;
               }
+              if (evt.type === "credential.switched" || evt.type === "credential.updated") {
+                received = true;
+                const integrationID = typeof evt?.data?.integrationID === "string" ? evt.data.integrationID : undefined;
+                await bridge.handleCredentialChanged(integrationID).catch(() => {});
+                if (providerFallbackEnabled) {
+                  const activeConn = await ctx.integration?.connection?.active?.(ACP_PROVIDER_ID).catch(() => undefined);
+                  if (activeConn) {
+                    providerFallbackEnabled = false;
+                    await ctx.provider.reload().catch(() => {});
+                  }
+                }
+                continue;
+              }
               const sid = evt?.data?.sessionID;
               if (typeof sid !== "string" || !sid) continue;
               received = true;
               try {
-                await delegateBroker?.handleEvent(evt);
+                await subagentBroker?.handleEvent(evt);
                 if (evt.type === "session.deleted") await bridge.deleteSession(sid);
                 else if (evt.type === "session.archived") await bridge.disposeSessionProcess(sid);
                 else if (evt.type === "session.model.selected" && evt?.data?.model?.providerID !== ACP_PROVIDER_ID) {
@@ -425,7 +481,7 @@ export default {
     resumeTimer = setTimeout(() => {
       if (stopped) return;
       void (async () => {
-        await delegateBroker?.restoreInterruptedRuns().catch(() => {});
+        await subagentBroker?.restoreInterruptedRuns().catch(() => {});
         await bridge.resumeInterruptedTurns().catch(() => {});
       })();
     }, 300);

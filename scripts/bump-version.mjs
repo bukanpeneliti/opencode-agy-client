@@ -164,7 +164,7 @@ if (inserted) {
 }
 console.log("");
 console.log("Next steps:");
-console.log("  1. Write the CHANGELOG.md release notes in the split-area format (### Highlights, optional ### Upgrade notes, then ### Provider / ### Code Mode / ### Delegation / ### Commands with #### Improvements / #### Bug fixes), then rename \"## Unreleased\" to \"## " + newVersion + " - YYYY-MM-DD\".");
+console.log("  1. Write the CHANGELOG.md release notes in the split-area format (### Highlights, optional ### Upgrade notes, then ### Provider / ### Code Mode / ### Subagents / ### Commands with #### Improvements / #### Bug fixes), then rename \"## Unreleased\" to \"## " + newVersion + " - YYYY-MM-DD\".");
 console.log("  2. Run: node scripts/release-check.mjs");
 console.log("  3. Live smoke test in a prompted session: /agy-status and /agy-quota.");
 console.log("  4. Commit the release changes.");

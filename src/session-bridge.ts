@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import {
   AcpProcess,
@@ -14,10 +15,10 @@ import {
   type AcpPromptResult,
   type AcpSessionUpdate,
 } from "./acp-client.js";
-import { AgyNotFoundError, resolveAgyBinaryDiagnostic, resolveAuthMethodDetailed, scrubSecrets } from "./binary.js";
+import { AgyNotFoundError, isKnownAcpAuthMethod, resolveAgyBinaryDiagnostic, resolveAuthMethodDetailed, scrubSecrets } from "./binary.js";
 import { buildForwardedMcpServers, type AcpMcpServer, type CodeModeOptions, type McpForwardOptions } from "./code-mode-config.js";
 import { CodeModeHost } from "./code-mode-host.js";
-import type { DelegationBroker } from "./delegate-broker.js";
+import type { SubagentBroker } from "./subagent-broker.js";
 import {
   ACP_PROVIDER_ID,
   ACP_STREAM_API_ERROR_NOTICE_PATTERN,
@@ -80,9 +81,38 @@ export interface BridgeContext {
     reply?(input: { readonly sessionID: string; readonly requestID: string; readonly decision: "once" | "always" | "reject"; readonly message?: string }): Promise<void>;
   };
   readonly provider: { reload(): Promise<void> };
+  readonly integration?: {
+    readonly connect?: {
+      external?(input: {
+        readonly integrationID: string;
+        readonly methodID: string;
+        readonly label?: string;
+      }): Promise<void>;
+    };
+    readonly connection?: {
+      active?(integrationID: string): Promise<any>;
+      resolve?(connection: any): Promise<any>;
+      status?(input: {
+        readonly integrationID: string;
+        readonly connection: any;
+        readonly status?: { readonly status: "needs_auth"; readonly message?: string; readonly url?: string };
+      }): Promise<void>;
+    };
+  };
   readonly agent?: {
     list(input: { readonly location: { readonly directory: string } }): Promise<{ readonly data: ReadonlyArray<any> }>;
   };
+}
+
+/** Resolved auth for the ACP bridge, from an OpenCode connection or fallback sources. */
+export interface ResolvedBridgeAuth {
+  readonly method?: string;
+  readonly source: "connection" | "option" | "environment" | "cached-login";
+  readonly apiKey?: string;
+  readonly identity: string;
+  readonly connection?: any;
+  readonly connectionLabel?: string;
+  readonly warning?: string;
 }
 
 export interface AgyBridgeOptions {
@@ -90,8 +120,8 @@ export interface AgyBridgeOptions {
   readonly codeMode?: CodeModeOptions;
   readonly mcpForward?: McpForwardOptions;
   readonly getOpenCodeMcpServers?: () => ReadonlyArray<readonly [string, any]>;
-  readonly delegateBroker?: DelegationBroker;
-  readonly delegateWarning?: string;
+  readonly subagentBroker?: SubagentBroker;
+  readonly subagentWarning?: string;
 }
 
 /** Status snapshot of the loopback quota bridge, without credentials. */
@@ -166,11 +196,12 @@ interface BridgeSession {
   lastActivityAt: number;
   acpSessionId?: string;
   proc?: AcpProcess;
+  authIdentity?: string;
   lastModelId?: string;
   pendingModelId?: string;
   hasConfigModelOption?: boolean;
-  delegateAttached?: boolean;
-  delegateAgent?: string;
+  subagentAttached?: boolean;
+  subagentAgent?: string;
   injectedAgentInstructions?: string;
   bufferedBackgroundResults?: string[];
   batchFlushTimer?: ReturnType<typeof setTimeout>;
@@ -185,7 +216,7 @@ interface BridgeSession {
   lastAutoTitle?: string;
   userRenamedTitle?: string;
   resumeFallbackWarning?: string;
-  delegateWarning?: string;
+  subagentWarning?: string;
   revertStaged?: boolean;
   compactCapture?: string[];
   activeTurn?: ActiveTurn;
@@ -204,6 +235,7 @@ const STORAGE_KEY_PREFIX = "opencode-agy-client:session:";
 const TITLE_STORAGE_KEY_PREFIX = "opencode-agy-client:title:";
 const AGENT_STORAGE_KEY_PREFIX = "opencode-agy-client:agent:";
 const CATALOG_STORAGE_KEY = "opencode-agy-client:catalog:v1";
+const INTEGRATION_MIGRATED_STORAGE_KEY = "opencode-agy-client:integration-migrated:v1";
 const COOLDOWN_STORAGE_KEY = "opencode-agy-client:cooldowns:v1";
 const INTERRUPTED_TURNS_STORAGE_KEY = "opencode-agy-client:interrupted-turns";
 const RELOAD_RESUME_TTL_MS = 60_000;
@@ -407,7 +439,7 @@ function inspectBackgroundOnlyPrompt(prompt: readonly any[]): {
 
 function filterSettledBackgroundPrompt(
   prompt: readonly any[],
-  broker?: DelegationBroker,
+  broker?: SubagentBroker,
 ): { readonly suppressTurn: boolean; readonly prompt: readonly any[] } {
   if (!broker || !Array.isArray(prompt) || prompt.length === 0) {
     return { suppressTurn: false, prompt };
@@ -534,8 +566,8 @@ export function normalizeToolDisplayName(rawName: string, kind?: string): string
   }
   const lower = trimmed.toLowerCase();
   if (lower === "update_steps") return "steps";
-  if (lower === "mcp_opencode-delegate_run") return "subagent";
-  if (lower === "mcp_opencode-delegate_cancel") return "subagent cancel";
+  if (lower === "mcp_opencode-subagent_run" || lower === "mcp_opencode-delegate_run") return "subagent";
+  if (lower === "mcp_opencode-subagent_cancel" || lower === "mcp_opencode-delegate_cancel") return "subagent cancel";
   if (lower === "exit_plan_mode") return "plan handoff";
   if (isCodeModeToolName(trimmed)) return "execute";
   const mappedBuiltin = ACP_TOOL_DISPLAY_NAME_MAP[lower];
@@ -1220,11 +1252,12 @@ export class AgySessionBridge {
     }
   >();
   private codeModeWarning?: string;
-  private delegateWarning?: string;
+  private subagentWarning?: string;
   private quotaBridgeInfo: QuotaBridgeStatusInfo = { enabled: true, active: false };
   private startupWarnings: Array<{ readonly category: string; readonly message: string }> = [];
   private forwardedMcpNames: string[] = [];
   private lastKnownCommandCount?: number;
+  private lastAuthSummary?: { readonly method?: string; readonly source: ResolvedBridgeAuth["source"]; readonly connectionLabel?: string; readonly warning?: string };
   private lastKnownAgyVersion?: string;
   private probedThoughtLevels = new Map<string, readonly string[]>();
   private contextLimitsByModel = new Map<string, number>();
@@ -1250,10 +1283,130 @@ export class AgySessionBridge {
     if (options?.codeMode?.enabled !== false) {
       this.codeModeHost = new CodeModeHost(defaultCwd, options?.codeMode, () => this.bridgeOptions.getOpenCodeMcpServers?.() ?? []);
     }
-    this.delegateWarning = options?.delegateWarning;
+    this.subagentWarning = options?.subagentWarning;
     this.createProcFn = options?.createProc ?? ((opts) => new AcpProcess(opts));
     this.reaperTimer = setInterval(() => void this.reapIdleSessions(), Math.min(SESSION_IDLE_TIMEOUT_MS, 60_000));
     this.reaperTimer.unref?.();
+  }
+
+  async migrateLegacyIntegrationConnection(): Promise<{ readonly fallbackEnabled: boolean }> {
+    const hasEnvGeminiKey = (): boolean =>
+      Object.entries(process.env).some(([k, v]) => (process.platform === "win32" ? k.toLowerCase() === "gemini_api_key" : k === "GEMINI_API_KEY") && !!v?.trim());
+    const existingConn = await this.ctx.integration?.connection?.active?.(ACP_PROVIDER_ID).catch(() => undefined);
+    const migrated = Boolean(await this.ctx.storage.get(INTEGRATION_MIGRATED_STORAGE_KEY).catch(() => undefined));
+    if (existingConn) {
+      if (!migrated) await this.ctx.storage.set(INTEGRATION_MIGRATED_STORAGE_KEY, true).catch(() => {});
+      return { fallbackEnabled: false };
+    }
+    const explicitAuth = resolveAuthMethodDetailed(this.bridgeOptions.authMethod);
+    if (explicitAuth.method === "gemini-api-key" && hasEnvGeminiKey()) {
+      this.addStartupWarning("auth", 'Using legacy authMethod "gemini-api-key" with GEMINI_API_KEY env var. Run /connect -> Antigravity Client (ACP) -> Gemini API key to migrate to OpenCode credentials.');
+      return { fallbackEnabled: true };
+    }
+    if (migrated) {
+      return { fallbackEnabled: false };
+    }
+    const rawCatalog = await this.ctx.storage.get(CATALOG_STORAGE_KEY).catch(() => undefined);
+    const hasPriorCatalog = Boolean(rawCatalog && typeof rawCatalog === "object");
+    const hasExplicitExternal = (explicitAuth.source === "option" || explicitAuth.source === "environment") && explicitAuth.method !== "gemini-api-key";
+    if (!hasPriorCatalog && !hasExplicitExternal) {
+      await this.ctx.storage.set(INTEGRATION_MIGRATED_STORAGE_KEY, true).catch(() => {});
+      return { fallbackEnabled: false };
+    }
+    const methodID = explicitAuth.method && explicitAuth.method !== "gemini-api-key" ? explicitAuth.method : "oauth-personal";
+    if (typeof this.ctx.integration?.connect?.external === "function") {
+      try {
+        await this.ctx.integration.connect.external({ integrationID: ACP_PROVIDER_ID, methodID, label: "Antigravity CLI" });
+      } catch (err) {
+        this.addStartupWarning("auth", `Could not auto-migrate existing Antigravity login to /connect (${scrubSecrets(err instanceof Error ? err.message : String(err))}). Run /connect to manage credentials.`);
+        return { fallbackEnabled: true };
+      }
+      await this.ctx.storage.set(INTEGRATION_MIGRATED_STORAGE_KEY, true).catch(() => {});
+      return { fallbackEnabled: false };
+    }
+    return { fallbackEnabled: true };
+  }
+
+  async resolveAuth(): Promise<ResolvedBridgeAuth> {
+    let connection: any;
+    try {
+      connection = await this.ctx.integration?.connection?.active?.(ACP_PROVIDER_ID);
+    } catch {
+      connection = undefined;
+    }
+    if (connection) {
+      let credential: any;
+      try {
+        const resolvedCredential = await this.ctx.integration?.connection?.resolve?.(connection);
+        credential = resolvedCredential?.credential ?? resolvedCredential;
+      } catch {
+        credential = undefined;
+      }
+      const connectionLabel = typeof connection?.label === "string" && connection.label.trim() ? connection.label.trim() : undefined;
+      if (credential?.type === "key" && typeof credential.key === "string" && credential.key.trim().length > 0) {
+        const trimmedKey = credential.key.trim();
+        const keyFp = createHash("sha256").update(trimmedKey).digest("hex").slice(0, 16);
+        this.lastAuthSummary = { method: "gemini-api-key", source: "connection", ...(connectionLabel ? { connectionLabel } : {}) };
+        return { method: "gemini-api-key", source: "connection", apiKey: trimmedKey, identity: `conn:${String(connection.id ?? connection.name ?? "key")}#key:${keyFp}`, connection, ...(connectionLabel ? { connectionLabel } : {}) };
+      }
+      if (credential?.type === "external" && typeof credential.methodID === "string" && isKnownAcpAuthMethod(credential.methodID)) {
+        this.lastAuthSummary = { method: credential.methodID, source: "connection", ...(connectionLabel ? { connectionLabel } : {}) };
+        return { method: credential.methodID, source: "connection", identity: `conn:${String(connection.id ?? connection.name ?? credential.methodID)}:${credential.methodID}`, connection, ...(connectionLabel ? { connectionLabel } : {}) };
+      }
+    }
+    const detail = resolveAuthMethodDetailed(this.bridgeOptions.authMethod);
+    this.lastAuthSummary = { ...(detail.method ? { method: detail.method } : {}), source: detail.source, ...(detail.warning ? { warning: detail.warning } : {}) };
+    return { ...(detail.method ? { method: detail.method } : {}), source: detail.source, identity: `${detail.source}:${detail.method ?? "cached"}`, ...(detail.warning ? { warning: detail.warning } : {}) };
+  }
+
+  async publishConnectionStatus(problem?: { readonly message: string; readonly url?: string }, secrets?: readonly string[]): Promise<void> {
+    if (!this.ctx.integration?.connection?.status || !this.ctx.integration?.connection?.active) return;
+    let connection: any;
+    try {
+      connection = await this.ctx.integration?.connection?.active?.(ACP_PROVIDER_ID);
+    } catch {
+      return;
+    }
+    if (!connection) return;
+    try {
+      await this.ctx.integration?.connection?.status?.({
+        integrationID: ACP_PROVIDER_ID,
+        connection,
+        status: problem ? { status: "needs_auth", message: scrubSecrets(problem.message, secrets), ...(problem.url ? { url: problem.url } : {}) } : undefined,
+      });
+    } catch {}
+  }
+
+  async syncConnectionHealth(): Promise<void> {
+    const diagnostic = resolveAgyBinaryDiagnostic();
+    if (diagnostic.error) {
+      await this.publishConnectionStatus({ message: diagnostic.error });
+      return;
+    }
+    if (!diagnostic.path) {
+      await this.publishConnectionStatus({ message: 'Antigravity CLI ("agy") was not found. Install Antigravity CLI, sign in with "agy", and ensure "agy" is on PATH (or set AGY_BIN).' });
+      return;
+    }
+    const auth = await this.resolveAuth();
+    if (auth.method === "gemini-api-key" && !auth.apiKey) {
+      const hasEnvKey = Object.entries(process.env).some(([k, v]) => (process.platform === "win32" ? k.toLowerCase() === "gemini_api_key" : k === "GEMINI_API_KEY") && !!v?.trim());
+      if (!hasEnvKey) {
+        await this.publishConnectionStatus({ message: "Gemini API key is missing. Connect a Gemini API key via /connect or set GEMINI_API_KEY." });
+        return;
+      }
+    }
+    await this.publishConnectionStatus(undefined);
+  }
+
+  async handleCredentialChanged(integrationID?: string): Promise<void> {
+    if (integrationID && integrationID !== ACP_PROVIDER_ID) return;
+    const auth = await this.resolveAuth();
+    await this.syncConnectionHealth().catch(() => {});
+    for (const [sid, s] of [...this.sessions.entries()]) {
+      if (s.proc && !s.activeTurn && s.authIdentity !== auth.identity) {
+        await this.disposeSessionProcess(sid).catch(() => {});
+      }
+    }
   }
 
   getModels(): readonly AcpDiscoveredModel[] {
@@ -1497,13 +1650,13 @@ export class AgySessionBridge {
     }
   }
 
-  private isDelegateBrokerEnabled(): boolean {
-    return Boolean(this.bridgeOptions.delegateBroker?.isEnabled);
+  private isSubagentBrokerEnabled(): boolean {
+    return Boolean(this.bridgeOptions.subagentBroker?.isEnabled);
   }
 
   private async revokeSessionCapabilities(sessionID: string): Promise<void> {
     await this.codeModeHost?.revokeSession(sessionID).catch(() => {});
-    await this.bridgeOptions.delegateBroker?.revokeSession(sessionID).catch(() => {});
+    await this.bridgeOptions.subagentBroker?.revokeSession(sessionID).catch(() => {});
   }
 
   private async clearSessionProc(
@@ -1517,8 +1670,8 @@ export class AgySessionBridge {
       s.lastModelId = undefined;
       s.pendingModelId = undefined;
       s.hasConfigModelOption = undefined;
-      s.delegateAttached = undefined;
-      s.delegateAgent = undefined;
+      s.subagentAttached = undefined;
+      s.subagentAgent = undefined;
     }
     if (!proc) return;
     this.intentionallyDisposed.add(proc);
@@ -1530,11 +1683,11 @@ export class AgySessionBridge {
   private async buildMcpServers(
     sessionID: string,
     cwd: string,
-    includeDelegate = true,
+    includeSubagents = true,
     parentAgent?: string,
-  ): Promise<{ readonly servers: AcpMcpServer[]; readonly delegateWarning?: string }> {
+  ): Promise<{ readonly servers: AcpMcpServer[]; readonly subagentWarning?: string }> {
     const servers: AcpMcpServer[] = [];
-    let delegateWarning = this.bridgeOptions.delegateWarning;
+    let subagentWarning = this.bridgeOptions.subagentWarning;
     if (this.codeModeHost) {
       try {
         const server = await this.codeModeHost.buildMcpServer(sessionID, cwd);
@@ -1545,19 +1698,19 @@ export class AgySessionBridge {
         await this.codeModeHost.revokeSession(sessionID).catch(() => {});
       }
     }
-    if (this.bridgeOptions.delegateBroker) {
-      if (includeDelegate) {
+    if (this.bridgeOptions.subagentBroker) {
+      if (includeSubagents) {
         try {
-          const server = await this.bridgeOptions.delegateBroker.buildMcpServer(sessionID, cwd, parentAgent);
-          delegateWarning = undefined;
+          const server = await this.bridgeOptions.subagentBroker.buildMcpServer(sessionID, cwd, parentAgent);
+          subagentWarning = undefined;
           if (server) servers.push(server);
         } catch (error) {
-          delegateWarning = error instanceof Error ? error.message : String(error);
-          await this.bridgeOptions.delegateBroker.revokeSession(sessionID).catch(() => {});
+          subagentWarning = error instanceof Error ? error.message : String(error);
+          await this.bridgeOptions.subagentBroker.revokeSession(sessionID).catch(() => {});
         }
       } else {
-        delegateWarning = undefined;
-        await this.bridgeOptions.delegateBroker.revokeSession(sessionID).catch(() => {});
+        subagentWarning = undefined;
+        await this.bridgeOptions.subagentBroker.revokeSession(sessionID).catch(() => {});
       }
     }
     if (this.bridgeOptions.getOpenCodeMcpServers) {
@@ -1567,7 +1720,7 @@ export class AgySessionBridge {
     } else {
       this.forwardedMcpNames = [];
     }
-    return { servers, delegateWarning };
+    return { servers, subagentWarning };
   }
 
   getStatusSummary(sessionID?: string): string {
@@ -1590,11 +1743,16 @@ export class AgySessionBridge {
     } catch (err) {
       agyLine = `agy: ${scrubSecrets(err instanceof Error ? err.message : String(err))}`;
     }
-    let authDetail: ReturnType<typeof resolveAuthMethodDetailed>;
-    try {
-      authDetail = resolveAuthMethodDetailed(this.bridgeOptions.authMethod);
-    } catch {
-      authDetail = { source: "cached-login" };
+    let authSummary: { method?: string; source: ResolvedBridgeAuth["source"]; connectionLabel?: string; warning?: string };
+    if (this.lastAuthSummary) {
+      authSummary = this.lastAuthSummary;
+    } else {
+      try {
+        const detail = resolveAuthMethodDetailed(this.bridgeOptions.authMethod);
+        authSummary = { ...(detail.method ? { method: detail.method } : {}), source: detail.source, ...(detail.warning ? { warning: detail.warning } : {}) };
+      } catch {
+        authSummary = { source: "cached-login" };
+      }
     }
     const workerNode = this.codeModeHost?.nodeBinary;
     const workerPath = this.codeModeHost?.workerPath;
@@ -1614,13 +1772,13 @@ export class AgySessionBridge {
     const lines = [
       `opencode-agy-client status: ${this.sessions.size} tracked session(s), ${this.activeProcs.size} live ACP process(es), ${this.catalog.length} model(s).`,
       `Code Mode: ${codeModeStatus}.`,
-      `Delegation: ${this.delegateWarning ? `unavailable (${this.delegateWarning})` : this.bridgeOptions.delegateBroker ? (this.bridgeOptions.delegateBroker.hasConfiguredModel ? this.bridgeOptions.delegateBroker.getStatusSummary() : "disabled (no delegate.model configured)") : "disabled"}.`,
+      `Subagents: ${this.subagentWarning ? `unavailable (${this.subagentWarning})` : this.bridgeOptions.subagentBroker ? (this.bridgeOptions.subagentBroker.hasConfiguredModel ? this.bridgeOptions.subagentBroker.getStatusSummary() : "disabled (no subagents.model configured)") : "disabled"}.`,
       `Forwarded MCP: ${forwardedNames.length > 0 ? forwardedNames.join(", ") : "disabled"}.`,
       ...(this.lastKnownAgyVersion ? [`agy CLI: v${this.lastKnownAgyVersion}.`] : []),
       ...(typeof this.lastKnownCommandCount === "number" ? [`ACP native commands: ${this.lastKnownCommandCount} discovered.`] : []),
       agyLine,
-      `auth: ${authDetail.method ?? "cached agy login"} (source: ${authDetail.source}).`,
-      ...(authDetail.warning ? [`auth warning: ${scrubSecrets(authDetail.warning)}`] : []),
+      `auth: ${authSummary.method ?? "cached agy login"} (source: ${authSummary.source}${authSummary.connectionLabel ? `: ${authSummary.connectionLabel}` : ""}).`,
+      ...(authSummary.warning ? [`auth warning: ${scrubSecrets(authSummary.warning)}`] : []),
       codeModeWorkerLine,
       quotaBridgeLine,
       ...this.startupWarnings.map((w) => `warning: ${w.category}: ${w.message}`),
@@ -1628,7 +1786,7 @@ export class AgySessionBridge {
     const target = sessionID ? this.sessions.get(sessionID) : this.sessions.size === 1 ? [...this.sessions.values()][0] : undefined;
     if (target) {
       const parts = [`Session ${target.sessionID}`, `agent: ${target.agent}`, `model: ${target.lastModelId ?? "unknown"}`];
-      if (target.delegateAttached === false && this.isDelegateBrokerEnabled()) parts.push("delegation: omitted (orchestrator)");
+      if (target.subagentAttached === false && this.isSubagentBrokerEnabled()) parts.push("subagents: omitted (orchestrator)");
       if (typeof target.lastContextUsed === "number") {
         parts.push(
           typeof target.lastContextSize === "number" && target.lastContextSize > 0
@@ -1702,14 +1860,16 @@ export class AgySessionBridge {
       if (this.disposed) throw new Error("opencode-agy-client plugin was disposed");
       while (s.startLock) await s.startLock;
       if (this.disposed) throw new Error("opencode-agy-client plugin was disposed");
+      const auth = await this.resolveAuth();
 
       const knownModelId = targetModelId ?? s.lastModelId;
-      const wantDelegateKnown = knownModelId !== undefined ? this.isDelegateBrokerEnabled() && !isOrchestratorModel(knownModelId) : undefined;
+      const wantSubagentsKnown = knownModelId !== undefined ? this.isSubagentBrokerEnabled() && !isOrchestratorModel(knownModelId) : undefined;
       if (
         s.proc &&
         !s.proc.isClosed &&
         s.acpSessionId &&
-        (wantDelegateKnown === undefined || (s.delegateAttached === wantDelegateKnown && (!wantDelegateKnown || s.delegateAgent === s.agent)))
+        s.authIdentity === auth.identity &&
+        (wantSubagentsKnown === undefined || (s.subagentAttached === wantSubagentsKnown && (!wantSubagentsKnown || s.subagentAgent === s.agent)))
       ) {
         return { proc: s.proc, acpSessionId: s.acpSessionId, sessionState: "live" };
       }
@@ -1741,7 +1901,7 @@ export class AgySessionBridge {
           await this.hydratePermissionWaits(s).catch(() => {});
         }
 
-        const includeDelegate = this.isDelegateBrokerEnabled() && !isOrchestratorModel(knownModelId ?? sessionInfoModelId);
+        const includeSubagents = this.isSubagentBrokerEnabled() && !isOrchestratorModel(knownModelId ?? sessionInfoModelId);
         if (s.proc) {
           await this.disposeSessionProcess(s.sessionID).catch(() => {});
         }
@@ -1749,11 +1909,12 @@ export class AgySessionBridge {
         let disposedByBridge = false;
         let proc: AcpProcess;
         try {
-          const mcp = await this.buildMcpServers(s.sessionID, s.cwd, includeDelegate, s.agent);
-          s.delegateWarning = mcp.delegateWarning;
+          const mcp = await this.buildMcpServers(s.sessionID, s.cwd, includeSubagents, s.agent);
+          s.subagentWarning = mcp.subagentWarning;
           proc = this.createProcFn({
             cwd: s.cwd,
-            authMethod: this.bridgeOptions.authMethod,
+            authMethod: auth.method,
+            apiKey: auth.apiKey,
             env: { ...process.env, OPENCODE_SESSION_ID: s.sessionID },
             mcpServers: mcp.servers,
             onUpdate: (_sid, update) => this.handleAcpUpdate(s, update),
@@ -1774,7 +1935,7 @@ export class AgySessionBridge {
           if (agyVer) this.lastKnownAgyVersion = agyVer;
           s.supportsEmbeddedContext = proc.supportsEmbeddedContext();
           s.supportsImage = proc.supportsImage();
-          const authed = await proc.authenticateIfConfigured(this.bridgeOptions.authMethod);
+          const authed = await proc.authenticateIfConfigured(auth.method);
           const storedId = await this.ctx.storage.get(`${STORAGE_KEY_PREFIX}${s.sessionID}`).catch(() => undefined);
           let res: any;
           let resumeFailed = false;
@@ -1808,14 +1969,16 @@ export class AgySessionBridge {
           }
           if (this.disposed) throw new Error("opencode-agy-client plugin was disposed");
           s.proc = proc;
+          s.authIdentity = auth.identity;
+          void this.publishConnectionStatus(undefined);
           s.acpSessionId = String(res.sessionId);
           s.hasConfigModelOption = Array.isArray(res?.configOptions) && res.configOptions.some((c: any) => c?.id === "model");
           if (sessionState === "resumed" && s.injectedAgentInstructions === undefined) {
             const storedAgent = await this.ctx.storage.get(`${AGENT_STORAGE_KEY_PREFIX}${s.sessionID}`).catch(() => undefined);
             if (typeof storedAgent === "string" && storedAgent.trim()) s.injectedAgentInstructions = storedAgent.trim();
           }
-          s.delegateAttached = includeDelegate;
-          s.delegateAgent = includeDelegate ? s.agent : undefined;
+          s.subagentAttached = includeSubagents;
+          s.subagentAgent = includeSubagents ? s.agent : undefined;
           s.lastActivityAt = Date.now();
           if (resumeFailed) s.resumeFallbackWarning = "Previous Antigravity ACP session could not be resumed; started a fresh session.";
           const currentModelId = res?.models?.currentModelId;
@@ -1828,6 +1991,9 @@ export class AgySessionBridge {
           }
         } catch (err) {
           disposedByBridge = true;
+          if (err instanceof AgyNotFoundError || (err as any)?.acpCode === -32000 || /not found|unauthenticated|sign in|log in|login|gemini_api_key|api key|permission_denied|terms of service/i.test(err instanceof Error ? err.message : String(err))) {
+            void this.publishConnectionStatus({ message: err instanceof Error ? err.message : String(err) }, auth.apiKey ? [auth.apiKey] : undefined);
+          }
           await this.revokeSessionCapabilities(s.sessionID);
           await this.clearSessionProc(s, proc);
           throw err;
@@ -1838,8 +2004,9 @@ export class AgySessionBridge {
         s.startLock = undefined;
       });
       await s.startLock;
+      if (s.authIdentity !== auth.identity) continue;
       if (!s.proc || !s.acpSessionId) throw new Error("Failed to establish Antigravity ACP session");
-      if (wantDelegateKnown !== undefined && (s.delegateAttached !== wantDelegateKnown || (wantDelegateKnown && s.delegateAgent !== s.agent))) continue;
+      if (wantSubagentsKnown !== undefined && (s.subagentAttached !== wantSubagentsKnown || (wantSubagentsKnown && s.subagentAgent !== s.agent))) continue;
       return { proc: s.proc, acpSessionId: s.acpSessionId, sessionState };
     }
   }
@@ -2124,8 +2291,8 @@ export class AgySessionBridge {
       s.acpSessionId = undefined;
       s.lastModelId = undefined;
       s.hasConfigModelOption = undefined;
-      s.delegateAttached = undefined;
-      s.delegateAgent = undefined;
+      s.subagentAttached = undefined;
+      s.subagentAgent = undefined;
     }
   }
 
@@ -2259,8 +2426,8 @@ export class AgySessionBridge {
         lastAutoTitle: undefined,
         userRenamedTitle: undefined,
         resumeFallbackWarning: undefined,
-        delegateWarning: undefined,
-        delegateAgent: undefined,
+        subagentWarning: undefined,
+        subagentAgent: undefined,
         injectedAgentInstructions: undefined,
         compactCapture: undefined,
         revertStaged: false,
@@ -2293,7 +2460,7 @@ export class AgySessionBridge {
         !s.activeTurn &&
         !s.startLock &&
         s.proc &&
-        !this.bridgeOptions.delegateBroker?.hasActiveRuns(s.sessionID) &&
+        !this.bridgeOptions.subagentBroker?.hasActiveRuns(s.sessionID) &&
         now - s.lastActivityAt >= SESSION_IDLE_TIMEOUT_MS
       ) {
         await this.disposeSessionProcess(s.sessionID).catch(() => {});
@@ -3273,7 +3440,7 @@ export class AgySessionBridge {
         const pendingReply = bridge.consumePendingCommandReply(sessionID, options?.prompt);
         if (pendingReply !== undefined) return { stream: bridge.immediateStream("local_command", pendingReply, prevCtx) };
 
-        const broker = bridge.bridgeOptions.delegateBroker;
+        const broker = bridge.bridgeOptions.subagentBroker;
         const bgFilter = filterSettledBackgroundPrompt(options?.prompt ?? [], broker);
         const s = bridge.getOrCreateSession(sessionID);
         let flushBufferedOnly = false;
@@ -3281,7 +3448,7 @@ export class AgySessionBridge {
           if (s.bufferedBackgroundResults?.length && !broker?.hasOtherActiveRuns(sessionID, [])) {
             flushBufferedOnly = true;
           } else {
-            return { stream: bridge.immediateStream("delegate_background_suppressed", undefined, prevCtx) };
+            return { stream: bridge.immediateStream("subagent_background_suppressed", undefined, prevCtx) };
           }
         }
         const effectivePrompt = bgFilter.prompt;
@@ -3290,7 +3457,7 @@ export class AgySessionBridge {
             flushBufferedOnly = true;
           } else {
             s.pendingBatchFlush = false;
-            return { stream: bridge.immediateStream("delegate_batch_flushed", undefined, prevCtx) };
+            return { stream: bridge.immediateStream("subagent_batch_flushed", undefined, prevCtx) };
           }
         }
         if (!flushBufferedOnly && broker) {
@@ -3303,7 +3470,7 @@ export class AgySessionBridge {
           ) {
             (s.bufferedBackgroundResults ??= []).push(...bgInfo.rawBlocks.map((b) => capSubagentBackgroundResults(b)));
             bridge.scheduleBatchFlush(s);
-            return { stream: bridge.immediateStream("delegate_batch_waiting", undefined, prevCtx) };
+            return { stream: bridge.immediateStream("subagent_batch_waiting", undefined, prevCtx) };
           }
         }
 
@@ -3319,7 +3486,7 @@ export class AgySessionBridge {
           return {
             stream: bridge.immediateStream(
               "orchestrator_model_disallowed",
-              `The "orchestrator" agent cannot run on Antigravity Orchestrator models (${modelID}) because OpenCode subagent delegation is disabled on those models. Switch to a standard Antigravity model such as gemini-4-neon, gemini-4-carbon, or gemini-4-hydrogen.`,
+              `The "orchestrator" agent cannot run on Antigravity Orchestrator models (${modelID}) because OpenCode subagents are disabled on those models. Switch to a standard Antigravity model such as gemini-4-neon, gemini-4-carbon, or gemini-4-hydrogen.`,
               prevCtx,
             ),
           };
@@ -3487,7 +3654,7 @@ export class AgySessionBridge {
               promptBlocks = [
                 {
                   type: "text",
-                  text: `[Active OpenCode agent: ${s.agent}]\nFollow these agent-specific workflow and delegation instructions in this session. When delegating to OpenCode subagents, call the opencode-delegate MCP "run" tool.\n${customSystem}\n[End active OpenCode agent instructions]`,
+                  text: `[Active OpenCode agent: ${s.agent}]\nFollow these agent-specific workflow instructions in this session. When launching OpenCode subagents, call the opencode-subagent MCP "run" tool.\n${customSystem}\n[End active OpenCode agent instructions]`,
                 },
                 ...promptBlocks,
               ];

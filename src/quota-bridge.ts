@@ -25,6 +25,7 @@ export interface QuotaV1Response {
 export interface AgyQuotaBridgeOptions {
   readonly getAgyVersion: () => string | undefined;
   readonly authMethod?: string;
+  readonly resolveAuth?: () => Promise<{ readonly authMethod?: string; readonly apiKey?: string }>;
   readonly cwd?: string;
   readonly port?: number;
   readonly token?: string;
@@ -164,9 +165,19 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
     if (pathname !== "/quota") return writeJson(res, 404, { error: "Not found" });
     if (req.method !== "GET") return writeJson(res, 405, { error: "Method not allowed" });
 
+    let authMethod = options.authMethod;
+    let apiKey: string | undefined;
+    if (typeof options.resolveAuth === "function") {
+      const resolved = await options.resolveAuth().catch(() => undefined);
+      if (resolved) {
+        authMethod = resolved.authMethod ?? authMethod;
+        apiKey = resolved.apiKey;
+      }
+    }
     try {
       const snapshot = await fetchAgyQuotaStructured({
-        authMethod: options.authMethod,
+        authMethod,
+        apiKey,
         cwd: options.cwd,
         agyVersion: options.getAgyVersion(),
         timeoutMs: options.timeoutMs ?? 10_000,
@@ -178,7 +189,7 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
       return writeJson(res, 200, toQuotaV1Payload(snapshot.buckets));
     } catch (err) {
       return writeJson(res, 502, {
-        error: scrubSecrets(err instanceof Error ? err.message : String(err)),
+        error: scrubSecrets(err instanceof Error ? err.message : String(err), apiKey ? [apiKey] : undefined),
       });
     }
   };

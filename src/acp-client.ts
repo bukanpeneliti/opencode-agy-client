@@ -101,6 +101,7 @@ export interface AcpProcessOptions {
   readonly cwd: string;
   readonly binaryPath?: string;
   readonly authMethod?: string;
+  readonly apiKey?: string;
   readonly command?: string;
   readonly args?: readonly string[];
   readonly env?: NodeJS.ProcessEnv;
@@ -350,7 +351,8 @@ export class AcpProcess {
   constructor(private readonly options: AcpProcessOptions) {
     const baseEnv = options.env ?? process.env;
     this.binary = options.command ?? options.binaryPath ?? resolveAgyBinary(baseEnv);
-    this.stderrSecrets = collectMcpEnvSecrets(options.mcpServers);
+    const apiSecret = typeof options.apiKey === "string" && options.apiKey.trim() ? [options.apiKey.trim()] : [];
+    this.stderrSecrets = [...collectMcpEnvSecrets(options.mcpServers), ...apiSecret];
     this.stdoutParser = createNdjsonLineParser((line) => this.handleLine(line), {
       maxBytes: MAX_STDOUT_BUFFER_BYTES,
       onOverflow: () => {
@@ -361,7 +363,7 @@ export class AcpProcess {
     this.proc = spawn(this.binary, options.args ? [...options.args] : [...DEFAULT_ACP_ARGS], {
       cwd: options.cwd,
       stdio: ["pipe", "pipe", "pipe"],
-      env: buildAgySpawnEnv(baseEnv, process.platform, options.authMethod),
+      env: buildAgySpawnEnv(baseEnv, process.platform, options.authMethod, options.apiKey),
       shell: false,
       windowsHide: true,
       detached: process.platform !== "win32",
@@ -648,9 +650,9 @@ export class AcpProcess {
   async authenticate(explicitMethodId?: string): Promise<any | undefined> {
     const env = this.options.env ?? process.env;
     const methodId = explicitMethodId ?? resolveExplicitAcpAuthMethod(env, this.options.authMethod) ?? "oauth-personal";
-    const hasKey = Object.entries(env).some(([k, v]) => (process.platform === "win32" ? k.toLowerCase() === "gemini_api_key" : k === "GEMINI_API_KEY") && !!v?.trim());
+    const hasKey = Boolean(typeof this.options.apiKey === "string" && this.options.apiKey.trim()) || Object.entries(env).some(([k, v]) => (process.platform === "win32" ? k.toLowerCase() === "gemini_api_key" : k === "GEMINI_API_KEY") && !!v?.trim());
     if (methodId === "gemini-api-key" && !hasKey) {
-      throw new Error('ACP auth method "gemini-api-key" requires GEMINI_API_KEY to be set.');
+      throw new Error('ACP auth method "gemini-api-key" requires a Gemini API key (via /connect or GEMINI_API_KEY).');
     }
     try {
       return await this.request("authenticate", { methodId }, 10_000);

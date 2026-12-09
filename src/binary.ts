@@ -1,4 +1,5 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -173,10 +174,15 @@ export function scrubSecrets(text: string, secrets?: Iterable<string>): string {
 
 const KNOWN_AUTH_METHODS = new Set(["oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"]);
 
+/** Returns true when `value` is a known ACP auth method ID. */
+export function isKnownAcpAuthMethod(value: string): boolean {
+  return KNOWN_AUTH_METHODS.has(value);
+}
+
 /** Detailed result of ACP auth method resolution, including source and unknown-value warnings. */
 export interface ResolvedAuthMethodDetailed {
   readonly method?: string;
-  readonly source: "option" | "environment" | "cached-login";
+  readonly source: "connection" | "option" | "environment" | "cached-login";
   readonly warning?: string;
 }
 
@@ -240,6 +246,7 @@ export function buildAgySpawnEnv(
   source: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
   configuredMethod?: string,
+  apiKey?: string,
 ): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...source };
   const doomed = new Set(CHILD_SCRUBBED_ENV_KEYS.map((k) => (platform === "win32" ? k.toLowerCase() : k)));
@@ -254,6 +261,12 @@ export function buildAgySpawnEnv(
   }
   for (const key of Object.keys(env)) {
     if (doomed.has(platform === "win32" ? key.toLowerCase() : key)) delete env[key];
+  }
+  if (method === "gemini-api-key" && typeof apiKey === "string" && apiKey.trim().length > 0) {
+    for (const key of Object.keys(env)) {
+      if (platform === "win32" ? key.toLowerCase() === "gemini_api_key" : key === "GEMINI_API_KEY") delete env[key];
+    }
+    env.GEMINI_API_KEY = apiKey.trim();
   }
   return env;
 }
@@ -505,6 +518,7 @@ function runAgyUsage(
   cwd: string | undefined,
   env: Record<string, string | undefined>,
   timeoutMs: number,
+  apiKey?: string,
 ): Promise<string> {
   return new Promise<string>((resolve, reject) => {
     const maxBuffer = 1024 * 1024;
@@ -522,7 +536,8 @@ function runAgyUsage(
     let stderrBytes = 0;
     let settled = false;
 
-    const stderrTail = () => scrubSecrets(Buffer.concat(stderrChunks).toString("utf8").trim().slice(-600));
+    const stderrTail = () =>
+      scrubSecrets(Buffer.concat(stderrChunks).toString("utf8").trim().slice(-600), apiKey ? [apiKey] : undefined);
     const finishError = (err: Error) => {
       if (settled) return;
       settled = true;
@@ -567,7 +582,7 @@ function runAgyUsage(
         finishError(new AgyNotFoundError(binary));
         return;
       }
-      finishError(new Error(scrubSecrets(err.message)));
+      finishError(new Error(scrubSecrets(err.message, apiKey ? [apiKey] : undefined)));
     });
     child.once("close", (code, signal) => {
       if (code === 0) {
@@ -576,7 +591,7 @@ function runAgyUsage(
       }
       const tail = stderrTail();
       const detail = signal ? `agy ${args.join(" ")} terminated by signal ${signal}` : `agy ${args.join(" ")} exited with code ${code ?? "unknown"}`;
-      finishError(new Error(tail ? `${detail}\n${tail}` : detail));
+      finishError(new Error(scrubSecrets(tail ? `${detail}\n${tail}` : detail, apiKey ? [apiKey] : undefined)));
     });
   });
 }
@@ -584,23 +599,24 @@ function runAgyUsage(
 /** Runs `agy usage --json` (on >= 1.5.22 or when version is unknown) with TSV fallback and returns a formatted Markdown quota summary. */
 export async function fetchAgyQuota(options?: {
   readonly authMethod?: string;
+  readonly apiKey?: string;
   readonly cwd?: string;
   readonly timeoutMs?: number;
   readonly agyVersion?: string;
 }): Promise<string> {
   const binary = resolveAgyBinary(process.env);
-  const env = buildAgySpawnEnv(process.env, process.platform, options?.authMethod);
+  const env = buildAgySpawnEnv(process.env, process.platform, options?.authMethod, options?.apiKey);
   const timeoutMs = options?.timeoutMs ?? 60_000;
   const tryJson = !options?.agyVersion || isVersionAtLeast(options.agyVersion, MIN_AGY_JSON_QUOTA_VERSION);
   if (tryJson) {
     try {
-      const stdout = await runAgyUsage(binary, ["usage", "--json"], options?.cwd, env, timeoutMs);
+      const stdout = await runAgyUsage(binary, ["usage", "--json"], options?.cwd, env, timeoutMs, options?.apiKey);
       return formatAgyQuotaJson(stdout) ?? formatAgyQuota(stdout);
     } catch (err) {
       if (err instanceof AgyNotFoundError) throw err;
     }
   }
-  const stdout = await runAgyUsage(binary, ["usage"], options?.cwd, env, timeoutMs);
+  const stdout = await runAgyUsage(binary, ["usage"], options?.cwd, env, timeoutMs, options?.apiKey);
   return formatAgyQuota(stdout);
 }
 
@@ -611,6 +627,7 @@ const agyQuotaInFlight = new Map<string, Promise<AgyQuotaSnapshot>>();
 /** Fetches `agy usage` as a structured snapshot, with a short-lived in-process cache and request coalescing. */
 export async function fetchAgyQuotaStructured(options?: {
   readonly authMethod?: string;
+  readonly apiKey?: string;
   readonly cwd?: string;
   readonly timeoutMs?: number;
   readonly agyVersion?: string;
@@ -618,11 +635,12 @@ export async function fetchAgyQuotaStructured(options?: {
 }): Promise<AgyQuotaSnapshot> {
   const binary = resolveAgyBinary(process.env);
   const authMethod = options?.authMethod;
-  const env = buildAgySpawnEnv(process.env, process.platform, authMethod);
+  const env = buildAgySpawnEnv(process.env, process.platform, authMethod, options?.apiKey);
   const timeoutMs = options?.timeoutMs ?? 60_000;
   const tryJson = !options?.agyVersion || isVersionAtLeast(options.agyVersion, MIN_AGY_JSON_QUOTA_VERSION);
   const cacheTtlMs = options?.cacheTtlMs ?? DEFAULT_AGY_QUOTA_CACHE_TTL_MS;
-  const cacheKey = `${binary}\0${authMethod ?? ""}\0${tryJson ? "json" : "tsv"}`;
+  const keyFp = typeof options?.apiKey === "string" && options.apiKey.trim() ? createHash("sha256").update(options.apiKey.trim()).digest("hex").slice(0, 16) : "";
+  const cacheKey = `${binary}\0${authMethod ?? ""}\0${tryJson ? "json" : "tsv"}\0${keyFp}`;
 
   if (cacheTtlMs > 0) {
     const cached = agyQuotaCache.get(cacheKey);
@@ -639,15 +657,15 @@ export async function fetchAgyQuotaStructured(options?: {
     let buckets: AgyQuotaBucket[];
     if (tryJson) {
       try {
-        const stdout = await runAgyUsage(binary, ["usage", "--json"], options?.cwd, env, timeoutMs);
+        const stdout = await runAgyUsage(binary, ["usage", "--json"], options?.cwd, env, timeoutMs, options?.apiKey);
         buckets = parseAgyUsageJson(stdout) ?? parseAgyUsageTsv(stdout);
       } catch (err) {
         if (err instanceof AgyNotFoundError) throw err;
-        const stdout = await runAgyUsage(binary, ["usage"], options?.cwd, env, timeoutMs);
+        const stdout = await runAgyUsage(binary, ["usage"], options?.cwd, env, timeoutMs, options?.apiKey);
         buckets = parseAgyUsageTsv(stdout);
       }
     } else {
-      const stdout = await runAgyUsage(binary, ["usage"], options?.cwd, env, timeoutMs);
+      const stdout = await runAgyUsage(binary, ["usage"], options?.cwd, env, timeoutMs, options?.apiKey);
       buckets = parseAgyUsageTsv(stdout);
     }
     const snapshot: AgyQuotaSnapshot = { fetchedAtIso: new Date().toISOString(), buckets };

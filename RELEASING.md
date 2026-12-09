@@ -45,7 +45,7 @@ Also confirm the maintainer npm account has 2FA with auth-and-writes enabled. Ex
 Each `## X.Y.Z` release body uses the OpenCode split-area format.
 
 - Heading hierarchy: `###` for top-level sections inside a release, `####` for `Improvements` and `Bug fixes`. Never use `#` or `##` inside a release body.
-- Section order: optional `### Highlights`, optional `### Upgrade notes`, then split area sections (`### Provider`, `### Code Mode`, `### Delegation`, `### Commands`). Omit empty sections and subsections.
+- Section order: optional `### Highlights`, optional `### Upgrade notes`, then split area sections (`### Provider`, `### Code Mode`, `### Subagents`, `### Commands`). Omit empty sections and subsections.
 - `### Highlights`: 2 to 5 user-visible changes (or 1 on a single-fix patch), each written as `- **Short Title**: One or two plain sentences...`. Target a title of 60 characters or fewer and a body of 300 characters or fewer. Repeat every highlight in the detailed sections below. Leave out internal chores and contributor thanks.
 - `### Upgrade notes`: `- **Bold summary sentence.** Actionable migration or opt-out instruction naming the exact config key, command, or slug.`
 - Detailed sections: name exact commands, options, or slugs; group related commits or PRs with trailing links; keep external contributor thanks (`Thanks @handle.`) in the detailed sections.

@@ -6,6 +6,7 @@
 
 ### Highlights
 
+- **OpenCode Connect Provider Integration**: Connect `Antigravity Client (ACP)` through `/connect` or `opencode auth login agy-client` to choose between personal Google login, Enterprise/Workspace login, a Gemini API key stored by OpenCode, or Vertex AI ADC, with live `needs_auth` status reporting.
 - **Provider Renamed to `agy-client`**: The provider slug is now `agy-client`, while the plugin ID stays `opencode-agy-client`. Select an `agy-client/*` model after upgrading and update config references to the old slug. ([`42e2e04`](https://github.com/bukanpeneliti/opencode-agy-client/commit/42e2e04), [`cef3ef2`](https://github.com/bukanpeneliti/opencode-agy-client/commit/cef3ef2))
 - **Antigravity Models as OpenCode Subagents**: You can now configure `agy-client/*` models as OpenCode subagents so a non-Antigravity primary agent can delegate turns to them with their subagent instructions intact. ([`42e2e04`](https://github.com/bukanpeneliti/opencode-agy-client/commit/42e2e04))
 - **Inline Step Checklists and Tool Heartbeats**: Antigravity `update_steps` calls and ACP plan updates now render as inline `steps` cards, and native tools running past 60 seconds emit periodic elapsed-time heartbeats. ([`d606a87`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d606a87), [`8388cba`](https://github.com/bukanpeneliti/opencode-agy-client/commit/8388cba))
@@ -13,13 +14,16 @@
 
 ### Upgrade notes
 
-- **Provider ID renamed to `agy-client`.** Select an `agy-client/*` model after upgrading and update any `opencode.jsonc` entries that reference `opencode-agy-client` as a provider (such as `delegate.model` or subagent `model` values). The plugin ID remains `opencode-agy-client`. ([`42e2e04`](https://github.com/bukanpeneliti/opencode-agy-client/commit/42e2e04), [`cef3ef2`](https://github.com/bukanpeneliti/opencode-agy-client/commit/cef3ef2))
+- **`agy-client` now uses OpenCode v2's standard `activation: "auto"` flow.** Existing pre-0.3.0 installations with cached catalog state or an explicit external `authMethod` migrate automatically on first startup to an OpenCode external connection; brand-new installs run `/connect` (or `opencode auth login agy-client`) once to connect **Antigravity Client (ACP)** before selecting an `agy-client/*` model.
+- **Provider ID renamed to `agy-client`.** Select an `agy-client/*` model after upgrading and update any `opencode.jsonc` entries that reference `opencode-agy-client` as a provider (such as `subagents.model` or subagent `model` values). The plugin ID remains `opencode-agy-client`. ([`42e2e04`](https://github.com/bukanpeneliti/opencode-agy-client/commit/42e2e04), [`cef3ef2`](https://github.com/bukanpeneliti/opencode-agy-client/commit/cef3ef2))
+- **`delegate` renamed to `subagents`.** Rename `options.delegate` to `options.subagents` in `opencode.jsonc` and update any `opencode_agy_client.delegate` permission rules to `opencode_agy_client.subagent`. The MCP server is now `opencode-subagent` with no `delegate` alias.
 - **Quota bridge tokens require at least 32 characters.** Shorter tokens configured via `quotaBridge.token`, `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN`, or direct bridge calls now fall back to a generated token and emit a startup warning. ([`a2917ed`](https://github.com/bukanpeneliti/opencode-agy-client/commit/a2917ed))
 
 ### Provider
 
 #### Improvements
 
+- Registered `Antigravity Client (ACP)` through `ctx.integration` with `activation: "auto"` and `external` plus `key` auth methods, a one-time automatic upgrade migration to an external connection for pre-0.3.0 installations with cached catalog state or an explicit external `authMethod`, live credential switching on `credential.switched` / `credential.updated`, and `needs_auth` connection status reporting when the `agy` binary or credentials are missing.
 - Renamed the provider slug from `opencode-agy-client` to `agy-client` while keeping the plugin export ID `opencode-agy-client` via a dedicated `PLUGIN_ID` constant. ([`42e2e04`](https://github.com/bukanpeneliti/opencode-agy-client/commit/42e2e04), [`cef3ef2`](https://github.com/bukanpeneliti/opencode-agy-client/commit/cef3ef2))
 - Enabled Antigravity models as OpenCode subagents by forwarding subagent-mode agent instructions to fresh ACP sessions. ([`42e2e04`](https://github.com/bukanpeneliti/opencode-agy-client/commit/42e2e04))
 - Render Antigravity `update_steps` calls and ACP plan updates as deduplicated inline `steps` tool cards without triggering tool heartbeats or unfinished-tool errors. ([`d606a87`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d606a87))
@@ -39,6 +43,12 @@
 #### Bug fixes
 
 - Restrict proxied stdio MCP servers to the sanitized baseline environment plus their configured `env` entries, keeping unrelated host environment variables out of child servers. ([`a2917ed`](https://github.com/bukanpeneliti/opencode-agy-client/commit/a2917ed))
+
+### Subagents
+
+#### Improvements
+
+- Renamed the OpenCode subagent bridge from `delegate` (`opencode-delegate`, `opencode_agy_client.delegate`, `src/delegate-broker.ts`) to `subagents` (`opencode-subagent`, `opencode_agy_client.subagent`, `src/subagent-broker.ts`) to match OpenCode v2 and Antigravity terminology.
 
 ### Commands
 

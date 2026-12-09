@@ -384,6 +384,42 @@ function extractTrailingUserText(prompt: readonly any[]): string {
   return chunks.join("\n").trim();
 }
 
+function extractUserMessageText(msg: any): string {
+  if (typeof msg?.content === "string") return msg.content.trim();
+  if (!Array.isArray(msg?.content)) return "";
+  const chunks: string[] = [];
+  for (const part of msg.content) {
+    if (part?.type === "text" && typeof part.text === "string") chunks.push(part.text);
+  }
+  return chunks.join("\n").trim();
+}
+
+function matchesPendingCommandPrompt(prompt: readonly any[], commandText: string): boolean {
+  const trailing = extractTrailingUserMessages(prompt);
+  if (trailing.length === 0) return false;
+  if (extractTrailingUserText(prompt) === commandText) return true;
+  const lastMsg = trailing[trailing.length - 1];
+  if (extractUserMessageText(lastMsg) === commandText) return true;
+  if (Array.isArray(lastMsg?.content)) {
+    const parts = lastMsg.content.filter(
+      (part: any) => part != null && !(part?.type === "text" && typeof part.text === "string" && !part.text.trim()),
+    );
+    if (
+      parts.length >= 2 &&
+      parts.every((part: any) => part?.type === "text" && typeof part.text === "string")
+    ) {
+      const texts = parts.map((part: any) => part.text.trim());
+      if (
+        texts[texts.length - 1] === commandText &&
+        texts.slice(0, -1).every((text: string) => /^<system-update\b[\s\S]*<\/system-update>$/i.test(text))
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function inspectBackgroundOnlyPrompt(prompt: readonly any[]): {
   readonly isBackgroundOnly: boolean;
   readonly childIds: string[];
@@ -2702,10 +2738,22 @@ export class AgySessionBridge {
     this.pendingCommandReplies.set(sessionID, { commandText: `/${normalized}`, reply });
   }
 
+  hasPendingCommandReply(sessionID: string): boolean {
+    return typeof sessionID === "string" && sessionID.length > 0 && this.pendingCommandReplies.has(sessionID);
+  }
+
+  createLocalCommandStream(text: string, sessionID?: string): ReadableStream<any> {
+    return this.immediateStream(
+      "local_command",
+      text,
+      sessionID ? this.sessions.get(sessionID)?.lastContextUsed : undefined,
+    );
+  }
+
   consumePendingCommandReply(sessionID: string, prompt?: readonly any[]): string | undefined {
     const entry = this.pendingCommandReplies.get(sessionID);
     if (!entry) return undefined;
-    if (prompt !== undefined && extractTrailingUserText(prompt) !== entry.commandText) return undefined;
+    if (prompt !== undefined && !matchesPendingCommandPrompt(prompt, entry.commandText)) return undefined;
     this.pendingCommandReplies.delete(sessionID);
     return entry.reply;
   }
@@ -3460,7 +3508,7 @@ export class AgySessionBridge {
 
         const prevCtx = bridge.sessions.get(sessionID)?.lastContextUsed;
         const pendingReply = bridge.consumePendingCommandReply(sessionID, options?.prompt);
-        if (pendingReply !== undefined) return { stream: bridge.immediateStream("local_command", pendingReply, prevCtx) };
+        if (pendingReply !== undefined) return { stream: bridge.createLocalCommandStream(pendingReply, sessionID) };
 
         const broker = bridge.bridgeOptions.subagentBroker;
         const bgFilter = filterSettledBackgroundPrompt(options?.prompt ?? [], broker);

@@ -14,6 +14,8 @@ import {
 } from "./prompt-guard.js";
 import { AgySessionBridge } from "./session-bridge.js";
 
+const LOCAL_COMMAND_SESSION_HEADER = "x-opencode-agy-local-session-id";
+
 const ACP_WORKFLOW_COMMANDS = [
   { name: "agy-goal", acpCommand: "goal", description: "Run until the specified goal is completely finished (Antigravity native /goal)." },
   { name: "plan", acpCommand: "plan", description: "Plan carefully before executing a task (Antigravity ACP)." },
@@ -202,9 +204,114 @@ export default {
       input.sdk = { languageModel: (id: string) => bridge.createLanguageModel(id) };
     }, { providerID: ACP_PROVIDER_ID });
 
+    const extractProviderID = (model: unknown): string | undefined => {
+      if (typeof model === "string") {
+        const trimmed = model.trim();
+        const sep = trimmed.indexOf("/");
+        if (sep > 0) return trimmed.slice(0, sep).trim() || undefined;
+        return undefined;
+      }
+      if (model && typeof model === "object") {
+        const providerID = (model as { providerID?: unknown }).providerID;
+        if (typeof providerID === "string" && providerID.trim()) return providerID.trim();
+      }
+      return undefined;
+    };
+
+    const resolveSessionProviderID = async (sessionID: string): Promise<string | undefined> => {
+      let raw: any;
+      if (typeof ctx.session?.get === "function") {
+        raw = await Promise.resolve(ctx.session.get({ sessionID })).catch(() => undefined);
+      }
+      const session: any = raw?.data && typeof raw.data === "object" ? raw.data : raw;
+      const fromSession = extractProviderID(session?.model);
+      if (fromSession) return fromSession;
+      const agentID = typeof session?.agent === "string" ? session.agent.trim() : "";
+      if (agentID && typeof ctx.agent?.get === "function") {
+        const rawAgent: any = await Promise.resolve(ctx.agent.get({ agentID })).catch(() => undefined);
+        const agent: any = rawAgent?.data && typeof rawAgent.data === "object" ? rawAgent.data : rawAgent;
+        const fromAgent = extractProviderID(agent?.model);
+        if (fromAgent) return fromAgent;
+      }
+      let defaultProvider: string | undefined;
+      if (typeof ctx.model?.transform === "function") {
+        const reg: any = await Promise.resolve(ctx.model.transform((editor: any) => {
+          defaultProvider = extractProviderID(editor?.default?.get?.());
+        })).catch(() => undefined);
+        if (typeof reg?.dispose === "function") {
+          await reg.dispose().catch(() => {});
+        }
+      }
+      return defaultProvider;
+    };
+
+    const stripLocalCommandHeader = (options: any): { readonly options: any; readonly sessionID?: string } => {
+      if (!options || typeof options !== "object" || !options.headers || typeof options.headers !== "object") {
+        return { options };
+      }
+      let sessionID: string | undefined;
+      let found = false;
+      const headers: Record<string, any> = {};
+      for (const [key, value] of Object.entries(options.headers)) {
+        if (key.toLowerCase() === LOCAL_COMMAND_SESSION_HEADER.toLowerCase()) {
+          found = true;
+          if (typeof value === "string" && value.trim()) sessionID = value.trim();
+          continue;
+        }
+        headers[key] = value;
+      }
+      if (!found) return { options, sessionID };
+      return { options: { ...options, headers }, sessionID };
+    };
+
+    const languageProxies = new WeakMap<object, object>();
+    const proxyLanguages = new WeakSet<object>();
+    const wrapLanguageForLocalCommands = (language: any): any => {
+      if (!language || typeof language !== "object") return language;
+      if (proxyLanguages.has(language)) return language;
+      const existing = languageProxies.get(language);
+      if (existing) return existing;
+      const proxy = new Proxy(language, {
+        get(target: any, prop: string | symbol) {
+          const value = Reflect.get(target, prop, target);
+          if (prop === "doStream" && typeof value === "function") {
+            const origDoStream = value;
+            return async (options: any, ...rest: any[]) => {
+              const { options: nextOptions, sessionID } = stripLocalCommandHeader(options);
+              if (sessionID) {
+                const pendingReply = bridge.consumePendingCommandReply(sessionID, options?.prompt);
+                if (pendingReply !== undefined) {
+                  return { stream: bridge.createLocalCommandStream(pendingReply) };
+                }
+              }
+              return origDoStream.call(target, nextOptions, ...rest);
+            };
+          }
+          if (prop === "doGenerate" && typeof value === "function") {
+            const origDoGenerate = value;
+            return async (options: any, ...rest: any[]) => {
+              const { options: nextOptions } = stripLocalCommandHeader(options);
+              return origDoGenerate.call(target, nextOptions, ...rest);
+            };
+          }
+          if (typeof value === "function") return value.bind(target);
+          return value;
+        },
+      });
+      languageProxies.set(language, proxy);
+      proxyLanguages.add(proxy);
+      return proxy;
+    };
+
     await ctx.aisdk.hook("language", (input: any) => {
       input.language = bridge.createLanguageModel(String(input.model.modelID ?? input.model.id));
     }, { providerID: ACP_PROVIDER_ID });
+
+    await ctx.aisdk.hook("language", (input: any) => {
+      if (input?.model?.providerID === ACP_PROVIDER_ID) return;
+      if (!input?.language || typeof input.language !== "object") return;
+      input.language = wrapLanguageForLocalCommands(input.language);
+    });
 
     await ctx.session.hook("context", (input: any) => {
       if (input.model?.providerID === ACP_PROVIDER_ID) {
@@ -223,6 +330,14 @@ export default {
       input.headers["x-opencode-agent"] = input.agent;
       input.headers["x-opencode-variant"] = input.model?.variant ?? "";
     }, { providerID: ACP_PROVIDER_ID });
+
+    await ctx.session.hook("model.request", (input: any) => {
+      if (input?.kind !== "primary") return;
+      const sid = typeof input?.sessionID === "string" ? input.sessionID.trim() : "";
+      if (!sid || !bridge.hasPendingCommandReply(sid)) return;
+      if (!input.headers || typeof input.headers !== "object") input.headers = {};
+      input.headers[LOCAL_COMMAND_SESSION_HEADER] = sid;
+    });
 
     await ctx.session.hook("title", (input: any) => {
       if (input.result) return;
@@ -256,33 +371,29 @@ export default {
 
     if (typeof ctx.command?.transform === "function") {
       const emitCommandOutput = async (sessionID: any, commandName: string, text: string) => {
-        if (typeof sessionID !== "string" || !sessionID || typeof ctx.session?.get !== "function" || typeof ctx.session?.synthetic !== "function") {
+        if (typeof sessionID !== "string" || !sessionID || typeof ctx.session?.synthetic !== "function") {
           return;
         }
-        const info = await ctx.session.get({ sessionID }).catch(() => undefined);
-        const providerID = info?.model?.providerID ?? info?.data?.model?.providerID;
-        if (providerID === ACP_PROVIDER_ID) {
-          bridge.setPendingCommandReply(sessionID, commandName, text);
+        bridge.setPendingCommandReply(sessionID, commandName, text);
+        try {
+          await ctx.session.synthetic({ sessionID, text: `/${commandName}`, description: `opencode-agy-client /${commandName}`, resume: true });
+        } catch {
+          bridge.consumePendingCommandReply(sessionID);
           await ctx.session
-            .synthetic({ sessionID, text: `/${commandName}`, description: `opencode-agy-client /${commandName}`, resume: true })
-            .catch(() => bridge.consumePendingCommandReply(sessionID));
-          return;
+            .synthetic({
+              sessionID,
+              text: `/${commandName}\n\n${text}`,
+              description: `opencode-agy-client /${commandName}`,
+              metadata: { [ACP_PROVIDER_ID]: { localStatus: true, command: commandName } },
+              resume: false,
+            })
+            .catch(() => {});
         }
-        await ctx.session
-          .synthetic({
-            sessionID,
-            text: `/${commandName}\n\n${text}`,
-            description: `opencode-agy-client /${commandName}`,
-            metadata: { [ACP_PROVIDER_ID]: { localStatus: true, command: commandName } },
-            resume: false,
-          })
-          .catch(() => {});
       };
       const forwardAcpWorkflowCommand = async (input: any, cmd: { readonly name: string; readonly acpCommand: string }) => {
         const sessionID = input?.sessionID;
-        if (typeof sessionID !== "string" || !sessionID || typeof ctx.session?.get !== "function") return;
-        const info = await ctx.session.get({ sessionID }).catch(() => undefined);
-        const providerID = info?.model?.providerID ?? info?.data?.model?.providerID;
+        if (typeof sessionID !== "string" || !sessionID) return;
+        const providerID = await resolveSessionProviderID(sessionID);
         if (providerID !== ACP_PROVIDER_ID) {
           await emitCommandOutput(
             sessionID,

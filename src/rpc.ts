@@ -24,6 +24,16 @@ export const AgyRpc = Rpc.define({
           modelCount: { type: "number" },
           activeSessionCount: { type: "number" },
           apiKeyAuth: { type: "boolean" },
+          tui: {
+            type: "object",
+            properties: {
+              enabled: { type: "boolean" },
+              commands: { type: "boolean" },
+              quotaIndicator: { anyOf: [{ type: "boolean" }, { type: "string", enum: ["auto"] }] },
+            },
+            required: ["enabled", "commands", "quotaIndicator"],
+            additionalProperties: false,
+          },
         },
         required: ["summary", "modelCount", "activeSessionCount", "apiKeyAuth"],
         additionalProperties: false,

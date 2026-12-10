@@ -15,6 +15,7 @@ import {
 } from "./prompt-guard.js";
 import { AgySessionBridge, extractOpenCodeInstructions } from "./session-bridge.js";
 import { AgyRpc } from "./rpc.js";
+import { resolveTuiOptions } from "./tui-helpers.js";
 
 const ACP_WORKFLOW_COMMANDS = [
   { name: "agy-goal", acpCommand: "goal", description: "Run until the specified goal is completely finished (Antigravity native /goal)." },
@@ -95,6 +96,7 @@ export default Plugin.define({
   async setup(ctx: AgyPluginContext) {
     const bridgeGeneration = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
     const rawOpts: Record<string, any> = ctx.options && typeof ctx.options === "object" ? ctx.options : {};
+    const tuiOptions = resolveTuiOptions(rawOpts);
     const codeMode =
       rawOpts.codeMode === false
         ? { enabled: false }
@@ -524,6 +526,7 @@ export default Plugin.define({
               modelCount: bridge.getModels().length,
               activeSessionCount: bridge.getActiveSessionCount(),
               apiKeyAuth: bridge.isApiKeyAuth(),
+              tui: tuiOptions,
             };
           },
           quota: async (_input: any, rpcContext: any) => {

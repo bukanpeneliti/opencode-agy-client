@@ -97,6 +97,62 @@ export function formatQuotaBadge(
   return { text: `AGY ${pct}%`, level };
 }
 
+const EMPTY_QUOTA_MESSAGE = "No Antigravity quota data available.";
+
+function fallbackQuotaMessage(fallbackText: string): string {
+  return fallbackText.trim() || EMPTY_QUOTA_MESSAGE;
+}
+
+function formatResetCountdown(resetMs: number, nowMs: number): string {
+  const diffMin = Math.floor((resetMs - nowMs) / 60_000);
+  if (diffMin <= 0) return "resetting";
+  if (diffMin >= 1440) {
+    return `resets in ${Math.floor(diffMin / 1440)}d ${Math.floor((diffMin % 1440) / 60)}h`;
+  }
+  if (diffMin >= 60) return `resets in ${Math.floor(diffMin / 60)}h ${diffMin % 60}m`;
+  return `resets in ${diffMin}m`;
+}
+
+function formatResetCell(entry: QuotaEntryLike, roundedPct: number, nowMs: number): string {
+  const iso = entry.resetTimeIso;
+  if (typeof iso === "string" && iso.trim() !== "") {
+    const resetMs = Date.parse(iso);
+    if (Number.isFinite(resetMs)) return formatResetCountdown(resetMs, nowMs);
+    return iso.trim();
+  }
+  return roundedPct >= 100 ? "full" : "";
+}
+
+/**
+ * Formats quota entries as an aligned plain-text dialog message with a label,
+ * percentage, and compact reset countdown column.
+ */
+export function formatQuotaDialogMessage(
+  entries: readonly QuotaEntryLike[],
+  fallbackText: string,
+  nowMs = Date.now(),
+): string {
+  if (!Array.isArray(entries) || entries.length === 0) return fallbackQuotaMessage(fallbackText);
+  const rows: Array<{ label: string; pct: string; reset: string }> = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry.percentRemaining !== "number") continue;
+    if (!Number.isFinite(entry.percentRemaining)) continue;
+    const clamped = Math.min(100, Math.max(0, entry.percentRemaining));
+    const roundedPct = Math.round(clamped);
+    const label = (entry.label || entry.name || "Quota").trim() || "Quota";
+    rows.push({
+      label,
+      pct: `${roundedPct}%`,
+      reset: formatResetCell(entry, roundedPct, nowMs),
+    });
+  }
+  if (rows.length === 0) return fallbackQuotaMessage(fallbackText);
+  const labelWidth = Math.max(...rows.map((row) => row.label.length));
+  return rows
+    .map((row) => `${row.label.padEnd(labelWidth)}  ${row.pct.padStart(4)}${row.reset ? `  ${row.reset}` : ""}`)
+    .join("\n");
+}
+
 /** Extracts a single-line message from an RPC failure of any shape. */
 export function formatRpcError(err: unknown): string {
   let message = "";

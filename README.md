@@ -212,8 +212,8 @@ The optional `./tui` entrypoint (`opencode-agy-client.tui`) adds a TUI surface f
 
 When enabled, it adds:
 
-- Command-palette and slash commands `/agy-status`, `/agy-quota`, and `/agy-reset` that call `AgyRpc` and show the output in TUI dialogs and toasts.
-- A `prompt.footer.status` quota badge (`AGY <pct>%`) while an `agy-client/*` model is active. The badge uses the lowest remaining quota bucket: `ok` above 35%, `warn` at 35% or lower, and `low` at 15% or lower. It refreshes on startup, on `quota_updated` events with a 5-second cooldown, and every 5 minutes.
+- Command-palette commands that call `AgyRpc` and show the output in TUI dialogs and toasts: `Antigravity: Show status`, `Antigravity: Show quota`, and `Antigravity: Reset ACP session`.
+- A `prompt.footer` quota badge (`AGY <pct>%`) while an `agy-client/*` model is active. The badge uses the lowest remaining quota bucket: `ok` above 35%, `warn` at 35% or lower, and `low` at 15% or lower. It refreshes on startup, when you switch to an `agy-client/*` model, on `quota_updated` events with a 5-second cooldown, and every 5 minutes.
 
 Configure the entry with the `tui` option:
 
@@ -268,7 +268,7 @@ The table below lists all plugin configuration options.
 | `quotaBridge.token` | String token of at least 32 characters for the quota bridge. Precedence order: this option, then `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN`, then a generated token. Invalid values are ignored with a startup warning in `/agy-status`. |
 | `tui` | Options for the optional `./tui` entrypoint. Set to `false` to disable the TUI entry, or use an object with optional `enabled`, `commands`, and `quotaIndicator` fields. |
 | `tui.enabled` | Set to `false` to skip the TUI setup. Default: `true`. |
-| `tui.commands` | Set to `false` to omit the palette and slash commands. Default: `true`. |
+| `tui.commands` | Set to `false` to omit the command-palette commands. Default: `true`. |
 | `tui.quotaIndicator` | Footer quota badge mode: `"auto"`, `true`, or `false`. `"auto"` hides the badge when an `opencode-quota` plugin is active. Default: `"auto"`. |
 
 </details>
@@ -347,7 +347,7 @@ Workflow commands forward to Antigravity ACP and require an `agy-client/*` model
 - `/boost`
 - `/swarm`
 
-When the optional `./tui` plugin is enabled, `/agy-status`, `/agy-quota`, and `/agy-reset` also appear in the TUI command palette and render in TUI dialogs and toasts.
+When the optional `./tui` plugin is enabled, the status, quota, and reset commands also appear in the TUI command palette and render in TUI dialogs and toasts. The `/agy-status`, `/agy-quota`, and `/agy-reset` slash commands come from the server plugin and work with or without the TUI entry.
 
 <details>
 <summary>Permissions</summary>

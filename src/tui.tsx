@@ -1,11 +1,15 @@
+import { createComponent, createElement, effect, insert, setProp } from "@opentui/solid";
 import { Plugin } from "@opencode/plugin/tui";
+import { Show, createEffect, createRoot } from "solid-js";
 import { AgyRpc } from "./rpc.js";
 import {
   formatQuotaBadge,
+  formatQuotaDialogMessage,
   formatRpcError,
   hasOpencodeQuotaPlugin,
   resolveTuiOptions,
   shouldShowQuotaIndicator,
+  type AgyTuiOptions,
   type QuotaBadgeLevel,
   type QuotaEntryLike,
 } from "./tui-helpers.js";
@@ -16,14 +20,25 @@ const QUOTA_REFRESH_MS = 5 * 60 * 1000;
 export default Plugin.define({
   id: "opencode-agy-client.tui",
   async setup(context) {
-    const opts = resolveTuiOptions(context.options);
+    const rpc = context.client.rpc(AgyRpc);
+    const hasLocalTui =
+      typeof context.options === "object" &&
+      context.options !== null &&
+      "tui" in context.options &&
+      context.options.tui !== undefined;
+    let opts: AgyTuiOptions;
+    if (hasLocalTui) {
+      opts = resolveTuiOptions(context.options);
+    } else {
+      const serverStatus: any = await rpc.status({}).catch(() => undefined);
+      opts = serverStatus?.tui ? resolveTuiOptions({ tui: serverStatus.tui }) : resolveTuiOptions(undefined);
+    }
     if (!opts.enabled) return;
 
     let refreshing = false;
     let lastRefreshedAt = 0;
     const QUOTA_EVENT_COOLDOWN_MS = 5_000;
 
-    const rpc = context.client.rpc(AgyRpc);
     const [quotaState, updateQuotaState] = context.storage.memory("agy-quota-indicator", {
       initial: { text: "", level: "ok" as QuotaBadgeLevel },
     });
@@ -80,7 +95,10 @@ export default Plugin.define({
         const res = await rpc.quota({});
         lastRefreshedAt = Date.now();
         applyQuota(res.entries);
-        await context.ui.dialog.alert({ title: "Antigravity Quota", message: res.text });
+        await context.ui.dialog.alert({
+          title: "Antigravity Quota",
+          message: formatQuotaDialogMessage(res.entries, res.text),
+        });
       } catch (err) {
         context.ui.toast.show({
           title: "Antigravity Quota",
@@ -119,7 +137,6 @@ export default Plugin.define({
             title: "Antigravity: Show status",
             group: "Antigravity",
             palette: true,
-            slash: { name: "agy-status" },
             run: runStatus,
           },
           {
@@ -127,7 +144,6 @@ export default Plugin.define({
             title: "Antigravity: Show quota",
             group: "Antigravity",
             palette: true,
-            slash: { name: "agy-quota" },
             run: runQuota,
           },
           {
@@ -135,7 +151,6 @@ export default Plugin.define({
             title: "Antigravity: Reset ACP session",
             group: "Antigravity",
             palette: true,
-            slash: { name: "agy-reset" },
             run: runReset,
           },
         ],
@@ -154,13 +169,22 @@ export default Plugin.define({
 
     if (showIndicator) {
       const disposeSlot = context.ui.slot({
-        append: "prompt.footer.status",
-        render: () => {
-          if (context.ui.model.current()?.providerID !== PROVIDER_ID) return null;
-          const text = quotaState.text;
-          if (!text) return null;
-          return <text fg={quotaColor()}>{text}</text>;
-        },
+        append: "prompt.footer",
+        render: () =>
+          createComponent(Show, {
+            get when() {
+              return context.ui.model.current()?.providerID === PROVIDER_ID ? quotaState.text : "";
+            },
+            children: (text: () => string) => {
+              const box = createElement("box");
+              setProp(box, "flexShrink", 0);
+              const el = createElement("text");
+              effect(() => setProp(el, "fg", quotaColor()));
+              insert(el, text);
+              insert(box, el);
+              return box;
+            },
+          }),
       });
       if (typeof disposeSlot === "function") cleanups.push(disposeSlot);
 
@@ -172,7 +196,18 @@ export default Plugin.define({
         }),
       );
 
-      if (context.ui.model.current()?.providerID === PROVIDER_ID) void refreshQuota();
+      const disposeModelWatch = createRoot((dispose) => {
+        createEffect(() => {
+          if (
+            context.ui.model.current()?.providerID === PROVIDER_ID &&
+            (lastRefreshedAt === 0 || Date.now() - lastRefreshedAt >= QUOTA_REFRESH_MS)
+          ) {
+            void refreshQuota();
+          }
+        });
+        return dispose;
+      });
+      cleanups.push(disposeModelWatch);
 
       const timer = setInterval(() => {
         if (context.ui.model.current()?.providerID === PROVIDER_ID) void refreshQuota();

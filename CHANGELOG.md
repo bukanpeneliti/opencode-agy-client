@@ -4,7 +4,7 @@
 
 ### Highlights
 
-- **Optional TUI Commands and Quota Badge**: Adds the optional `./tui` entrypoint with palette and slash commands for status, quota, and reset, plus an auto-hiding `AGY <pct>%` footer badge on `agy-client/*` models. ([`7f8bb09`](https://github.com/bukanpeneliti/opencode-agy-client/commit/7f8bb09))
+- **Optional TUI Commands and Quota Badge**: Adds the optional `./tui` entrypoint with command-palette commands for status, quota, and reset, plus an auto-hiding `AGY <pct>%` footer badge on `agy-client/*` models. ([`7f8bb09`](https://github.com/bukanpeneliti/opencode-agy-client/commit/7f8bb09))
 - **Plugin RPC for Status, Quota, and Reset**: Exports `AgyRpc` from `./rpc` with `status`, `quota`, and `reset` methods plus `quota_updated` and `session_reset` events, so hosts and other plugins read bridge state through a typed contract. ([`2f3c893`](https://github.com/bukanpeneliti/opencode-agy-client/commit/2f3c893), [`75eea56`](https://github.com/bukanpeneliti/opencode-agy-client/commit/75eea56))
 - **OpenCode Session Instructions Reach ACP**: Forwards non-core OpenCode session instructions into ACP sessions, tracks the injected text by SHA-256 hash across resume and fork, and caps the payload at 32,000 characters. ([`2e3ac8b`](https://github.com/bukanpeneliti/opencode-agy-client/commit/2e3ac8b))
 - **Persisted History Checkpoints and Reload Handover**: Stores hashed history checkpoints per session to detect edits, reverts, and cross-model turns, adds lazy fork lineage headers, and keeps idle ACP processes across a 10-second plugin reload window. ([`30b52bf`](https://github.com/bukanpeneliti/opencode-agy-client/commit/30b52bf), [`de2e5f7`](https://github.com/bukanpeneliti/opencode-agy-client/commit/de2e5f7), [`793d42f`](https://github.com/bukanpeneliti/opencode-agy-client/commit/793d42f), [`60ed2bd`](https://github.com/bukanpeneliti/opencode-agy-client/commit/60ed2bd), [`75eea56`](https://github.com/bukanpeneliti/opencode-agy-client/commit/75eea56))
@@ -45,10 +45,11 @@
 #### Improvements
 
 - Added the `AgyRpc` `./rpc` contract with `status`, `quota`, and `reset` methods plus `quota_updated` and `session_reset` events, and deduplicated quota collection to one `agy usage --json` call through `formatAgyQuotaBuckets`. ([`2f3c893`](https://github.com/bukanpeneliti/opencode-agy-client/commit/2f3c893), [`75eea56`](https://github.com/bukanpeneliti/opencode-agy-client/commit/75eea56))
-- Added the optional `./tui` plugin with palette and slash commands (`/agy-status`, `/agy-quota`, `/agy-reset`) that render `AgyRpc` output in dialogs and toasts, plus a `prompt.footer.status` quota badge that hides when an `opencode-quota` plugin is active. ([`7f8bb09`](https://github.com/bukanpeneliti/opencode-agy-client/commit/7f8bb09))
+- Added the optional `./tui` plugin with command-palette commands (`Antigravity: Show status`, `Antigravity: Show quota`, and `Antigravity: Reset ACP session`) that render `AgyRpc` output in dialogs and toasts, plus a `prompt.footer` quota badge that hides when an `opencode-quota` plugin is active. ([`7f8bb09`](https://github.com/bukanpeneliti/opencode-agy-client/commit/7f8bb09))
 
 #### Bug fixes
 
+- Rendered the `prompt.footer` badge reactively through `@opentui/solid` runtime primitives (`createComponent`/`Show` with a lazy `when` getter) so it works without a Babel Solid build step, refreshed quota when the active model switches to `agy-client/*` through a `createRoot` effect, dropped duplicate `slash` command entries now that the server plugin owns `/agy-status`, `/agy-quota`, and `/agy-reset`, formatted the quota dialog as aligned plain text with label, percentage, and compact reset countdown columns, and read server-configured `tui` options (`false`, `commands`, `quotaIndicator`) from `AgyRpc.status` in `src/tui.tsx` when OpenCode does not forward `opencode.jsonc` options into `context.options`.
 - Spread the full `input.prompt` payload into forwarded workflow commands and forwarded `delivery` (`queue` or `steer`) on the prompt and synthetic fallback paths, so forwarded commands keep attachments and delivery mode. ([`9d1b054`](https://github.com/bukanpeneliti/opencode-agy-client/commit/9d1b054))
 
 ## 0.4.0 - 2026-12-09

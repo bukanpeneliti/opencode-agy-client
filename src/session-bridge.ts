@@ -265,6 +265,9 @@ const PERMISSION_WAIT_PERSIST_MIN_MS = 1_000;
 const PERMISSION_WAIT_PART_MIN_MS = 30_000;
 const PERMISSION_WAIT_STORAGE_KEY_PREFIX = "opencode-agy-client:permission-waits:";
 const AGENT_SYSTEM_MODES = new Set(["primary", "subagent", "all"]);
+const ANTIGRAVITY_DOCS_URL = "https://antigravity.google/docs/faq";
+const ANTIGRAVITY_TERMS_URL = "https://antigravity.google/terms";
+const GEMINI_API_KEY_URL = "https://aistudio.google.com/apikey";
 
 export const RELOAD_HANDOVER_MS = 10_000;
 
@@ -1661,18 +1664,21 @@ export class AgySessionBridge {
   async syncConnectionHealth(): Promise<void> {
     const diagnostic = resolveAgyBinaryDiagnostic();
     if (diagnostic.error) {
-      await this.publishConnectionStatus({ message: diagnostic.error });
+      await this.publishConnectionStatus({ message: diagnostic.error, url: ANTIGRAVITY_DOCS_URL });
       return;
     }
     if (!diagnostic.path) {
-      await this.publishConnectionStatus({ message: 'Antigravity CLI ("agy") was not found. Install Antigravity CLI, sign in with "agy", and ensure "agy" is on PATH (or set AGY_BIN).' });
+      await this.publishConnectionStatus({
+        message: 'Antigravity CLI ("agy") was not found. Install Antigravity CLI, sign in with "agy", and ensure "agy" is on PATH (or set AGY_BIN).',
+        url: ANTIGRAVITY_DOCS_URL,
+      });
       return;
     }
     const auth = await this.resolveAuth();
     if (auth.method === "gemini-api-key" && !auth.apiKey) {
       const hasEnvKey = Object.entries(process.env).some(([k, v]) => (process.platform === "win32" ? k.toLowerCase() === "gemini_api_key" : k === "GEMINI_API_KEY") && !!v?.trim());
       if (!hasEnvKey) {
-        await this.publishConnectionStatus({ message: "Gemini API key is missing. Connect a Gemini API key via /connect or set GEMINI_API_KEY." });
+        await this.publishConnectionStatus({ message: "Gemini API key is missing. Connect a Gemini API key via /connect or set GEMINI_API_KEY.", url: GEMINI_API_KEY_URL });
         return;
       }
     }
@@ -2324,7 +2330,9 @@ export class AgySessionBridge {
         } catch (err) {
           disposedByBridge = true;
           if (err instanceof AgyNotFoundError || (err as any)?.acpCode === -32000 || /not found|unauthenticated|sign in|log in|login|gemini_api_key|api key|permission_denied|terms of service/i.test(err instanceof Error ? err.message : String(err))) {
-            void this.publishConnectionStatus({ message: err instanceof Error ? err.message : String(err) }, auth.apiKey ? [auth.apiKey] : undefined);
+            const errorMessage = err instanceof Error ? err.message : String(err);
+            const statusUrl = /terms of service/i.test(errorMessage) ? ANTIGRAVITY_TERMS_URL : /gemini_api_key|api key/i.test(errorMessage) ? GEMINI_API_KEY_URL : ANTIGRAVITY_DOCS_URL;
+            void this.publishConnectionStatus({ message: errorMessage, url: statusUrl }, auth.apiKey ? [auth.apiKey] : undefined);
           }
           await this.revokeSessionCapabilities(s.sessionID);
           await this.clearSessionProc(s, proc);

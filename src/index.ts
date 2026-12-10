@@ -13,7 +13,7 @@ import {
   sanitizeForNonAcpModel,
   summarizeTitleFromMessages,
 } from "./prompt-guard.js";
-import { AgySessionBridge } from "./session-bridge.js";
+import { AgySessionBridge, extractOpenCodeInstructions } from "./session-bridge.js";
 import { AgyRpc } from "./rpc.js";
 
 const ACP_WORKFLOW_COMMANDS = [
@@ -310,6 +310,7 @@ export default Plugin.define({
       if (input.model?.providerID === ACP_PROVIDER_ID) {
         sanitizeForAcpModel(input.messages);
         bridge.setSessionAgent(input.sessionID, String(input.agent ?? "build"));
+        bridge.setSessionInstructions(input.sessionID, extractOpenCodeInstructions(input.system));
         input.system = [];
         input.tools = {};
       } else {

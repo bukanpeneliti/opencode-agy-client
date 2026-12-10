@@ -214,6 +214,8 @@ interface BridgeSession {
   subagentAttached?: boolean;
   subagentAgent?: string;
   injectedAgentInstructions?: string;
+  openCodeInstructions?: string;
+  injectedOpenCodeInstructionsHash?: string;
   bufferedBackgroundResults?: string[];
   batchFlushTimer?: ReturnType<typeof setTimeout>;
   pendingBatchFlush?: boolean;
@@ -247,6 +249,7 @@ type CooldownBucket = QuotaBucket | "global";
 const STORAGE_KEY_PREFIX = "opencode-agy-client:session:";
 const TITLE_STORAGE_KEY_PREFIX = "opencode-agy-client:title:";
 const AGENT_STORAGE_KEY_PREFIX = "opencode-agy-client:agent:";
+const INSTRUCTIONS_STORAGE_KEY_PREFIX = "opencode-agy-client:instructions:";
 const HISTORY_STORAGE_KEY_PREFIX = "opencode-agy-client:history:";
 const CATALOG_STORAGE_KEY = "opencode-agy-client:catalog:v1";
 const INTEGRATION_MIGRATED_STORAGE_KEY = "opencode-agy-client:integration-migrated:v1";
@@ -338,6 +341,40 @@ function parseHistoryCheckpoints(raw: unknown): HistoryCheckpoint[] {
 }
 
 export type UnifiedFinishReason = "stop" | "length" | "content-filter" | "error" | "other";
+
+const OPEN_CODE_INSTRUCTIONS_MAX_CHARS = 32_000;
+const SKIPPED_CORE_INSTRUCTIONS = new Set(["core/date", "core/environment", "core/codemode", "core/mcp-guidance", "core/skill-guidance"]);
+
+/**
+ * Extracts the non-core OpenCode system instructions that Antigravity must receive as prompt text.
+ *
+ * @param system - OpenCode `input.system` value, an array of `SystemPart` objects.
+ * @returns Joined instruction text with dynamic entries before core entries, capped at 32,000 characters, or `undefined` when nothing remains.
+ */
+export function extractOpenCodeInstructions(system: unknown): string | undefined {
+  if (!Array.isArray(system) || system.length <= 1) return undefined;
+  const priorityTexts: string[] = [];
+  const coreTexts: string[] = [];
+  for (const part of system.slice(1) as readonly any[]) {
+    const entries = part?.metadata?.experimental?.instructions;
+    if (Array.isArray(entries)) {
+      for (const entry of entries) {
+        const text = typeof entry?.text === "string" ? entry.text.trim() : "";
+        if (!text) continue;
+        const key = typeof entry?.key === "string" ? entry.key : "";
+        if (!key.startsWith("core/")) {
+          priorityTexts.push(text);
+        } else if (!SKIPPED_CORE_INSTRUCTIONS.has(key)) {
+          coreTexts.push(text);
+        }
+      }
+    } else if (typeof part?.text === "string" && part.text.trim()) {
+      priorityTexts.push(part.text.trim());
+    }
+  }
+  const joined = [...priorityTexts, ...coreTexts].join("\n\n").trim();
+  return joined ? joined.slice(0, OPEN_CODE_INSTRUCTIONS_MAX_CHARS) : undefined;
+}
 
 /** Maps an ACP stopReason into an AI SDK v3 unified finish reason while preserving the raw string. */
 export function mapAcpStopReason(raw?: string): { readonly unified: UnifiedFinishReason; readonly raw: string } {
@@ -1929,6 +1966,11 @@ export class AgySessionBridge {
     }
   }
 
+  setSessionInstructions(sessionID: string, instructions: string | undefined): void {
+    const s = this.getOrCreateSession(sessionID);
+    s.openCodeInstructions = instructions?.trim() || undefined;
+  }
+
   private getOrCreateSession(sessionID: string): BridgeSession {
     let s = this.sessions.get(sessionID);
     if (!s) {
@@ -2302,6 +2344,21 @@ export class AgySessionBridge {
                 const inherited = inheritedRaw.trim();
                 s.injectedAgentInstructions = inherited;
                 void this.ctx.storage.set(`${AGENT_STORAGE_KEY_PREFIX}${s.sessionID}`, inherited).catch(() => {});
+              }
+            }
+          }
+          if (sessionState === "resumed" && s.injectedOpenCodeInstructionsHash === undefined) {
+            const storedHash = await this.ctx.storage.get(`${INSTRUCTIONS_STORAGE_KEY_PREFIX}${s.sessionID}`).catch(() => undefined);
+            if (typeof storedHash === "string" && storedHash.trim()) {
+              s.injectedOpenCodeInstructionsHash = storedHash.trim();
+            } else if (forkedFromParentId) {
+              const inheritedRaw =
+                this.sessions.get(forkedFromParentId)?.injectedOpenCodeInstructionsHash ??
+                (await this.ctx.storage.get(`${INSTRUCTIONS_STORAGE_KEY_PREFIX}${forkedFromParentId}`).catch(() => undefined));
+              if (typeof inheritedRaw === "string" && inheritedRaw.trim()) {
+                const inherited = inheritedRaw.trim();
+                s.injectedOpenCodeInstructionsHash = inherited;
+                void this.ctx.storage.set(`${INSTRUCTIONS_STORAGE_KEY_PREFIX}${s.sessionID}`, inherited).catch(() => {});
               }
             }
           }
@@ -2806,6 +2863,7 @@ export class AgySessionBridge {
         subagentWarning: undefined,
         subagentAgent: undefined,
         injectedAgentInstructions: undefined,
+        injectedOpenCodeInstructionsHash: undefined,
         compactCapture: undefined,
         revertStaged: false,
         historyCheckpoints: undefined,
@@ -2821,6 +2879,7 @@ export class AgySessionBridge {
       this.ctx.storage.remove(`${STORAGE_KEY_PREFIX}${sessionID}`),
       ...(options?.clearTitle ? [this.ctx.storage.remove(`${TITLE_STORAGE_KEY_PREFIX}${sessionID}`)] : []),
       this.ctx.storage.remove(`${AGENT_STORAGE_KEY_PREFIX}${sessionID}`),
+      this.ctx.storage.remove(`${INSTRUCTIONS_STORAGE_KEY_PREFIX}${sessionID}`),
       this.ctx.storage.remove(`${HISTORY_STORAGE_KEY_PREFIX}${sessionID}`),
     ]);
   }
@@ -3083,6 +3142,12 @@ export class AgySessionBridge {
               (await this.ctx.storage.get(`${AGENT_STORAGE_KEY_PREFIX}${parentID}`).catch(() => undefined));
             if (typeof inheritedAgent === "string" && inheritedAgent.trim()) {
               await this.ctx.storage.set(`${AGENT_STORAGE_KEY_PREFIX}${sessionID}`, inheritedAgent.trim()).catch(() => {});
+            }
+            const inheritedInstructionsHash =
+              parent.injectedOpenCodeInstructionsHash ??
+              (await this.ctx.storage.get(`${INSTRUCTIONS_STORAGE_KEY_PREFIX}${parentID}`).catch(() => undefined));
+            if (typeof inheritedInstructionsHash === "string" && inheritedInstructionsHash.trim()) {
+              await this.ctx.storage.set(`${INSTRUCTIONS_STORAGE_KEY_PREFIX}${sessionID}`, inheritedInstructionsHash.trim()).catch(() => {});
             }
             const inheritedHistoryRaw =
               parent.historyCheckpoints ??
@@ -4164,6 +4229,30 @@ export class AgySessionBridge {
             }
             s.injectedAgentInstructions = s.agent;
             void bridge.ctx.storage.set(`${AGENT_STORAGE_KEY_PREFIX}${sessionID}`, s.agent).catch(() => {});
+          }
+          if (sessionState === "fresh") s.injectedOpenCodeInstructionsHash = undefined;
+          const nextInstructions = s.openCodeInstructions?.trim() || undefined;
+          const nextHash = nextInstructions ? createHash("sha256").update(nextInstructions).digest("hex") : "";
+          if (nextInstructions && s.injectedOpenCodeInstructionsHash !== nextHash) {
+            promptBlocks = [
+              {
+                type: "text",
+                text: `[OpenCode session instructions]\nFollow these additional workspace and session instructions from OpenCode:\n${nextInstructions}\n[End OpenCode session instructions]`,
+              },
+              ...promptBlocks,
+            ];
+            s.injectedOpenCodeInstructionsHash = nextHash;
+            void bridge.ctx.storage.set(`${INSTRUCTIONS_STORAGE_KEY_PREFIX}${sessionID}`, nextHash).catch(() => {});
+          } else if (!nextInstructions && s.injectedOpenCodeInstructionsHash) {
+            promptBlocks = [
+              {
+                type: "text",
+                text: `[OpenCode session instructions cleared. Previous OpenCode session instructions no longer apply.]`,
+              },
+              ...promptBlocks,
+            ];
+            s.injectedOpenCodeInstructionsHash = "";
+            void bridge.ctx.storage.remove(`${INSTRUCTIONS_STORAGE_KEY_PREFIX}${sessionID}`).catch(() => {});
           }
           if (abortSignal?.aborted) throw new Error("Aborted");
         } catch (err) {

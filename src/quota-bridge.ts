@@ -1,8 +1,8 @@
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 
 import { fetchAgyQuotaStructured, scrubSecrets, type AgyQuotaBucket } from "./binary.js";
-import { isAllowedLoopbackOrigin, isLoopbackHostHeader } from "./mcp-http.js";
+import { isAllowedLoopbackOrigin, isLoopbackHostHeader, sha256 } from "./mcp-http.js";
 
 export const DEFAULT_QUOTA_BRIDGE_PORT = 0;
 export const QUOTA_BRIDGE_PORT_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_PORT";
@@ -124,10 +124,6 @@ function resolveToken(optionsToken: string | undefined): { readonly token: strin
   const token = randomBytes(32).toString("hex");
   process.env[QUOTA_BRIDGE_TOKEN_ENV] = token;
   return { token, wroteEnvToken: true };
-}
-
-function sha256(value: string): Buffer {
-  return createHash("sha256").update(value, "utf8").digest();
 }
 
 function writeJson(res: ServerResponse, status: number, payload: unknown): void {

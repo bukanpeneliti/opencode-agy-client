@@ -388,7 +388,6 @@ export interface AgyQuotaBucket {
 }
 
 export interface AgyQuotaSnapshot {
-  readonly fetchedAtIso: string;
   readonly buckets: readonly AgyQuotaBucket[];
 }
 
@@ -687,7 +686,7 @@ export async function fetchAgyQuotaStructured(options?: {
       const stdout = await runAgyUsage(binary, ["usage"], options?.cwd, env, timeoutMs, options?.apiKey);
       buckets = parseAgyUsageTsv(stdout);
     }
-    const snapshot: AgyQuotaSnapshot = { fetchedAtIso: new Date().toISOString(), buckets };
+    const snapshot: AgyQuotaSnapshot = { buckets };
     if (cacheTtlMs > 0) {
       agyQuotaCache.set(cacheKey, { expiresAtMs: Date.now() + cacheTtlMs, snapshot });
     }

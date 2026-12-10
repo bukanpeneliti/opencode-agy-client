@@ -531,11 +531,6 @@ async function runCodeMode(options, hostBridge) {
   };
 
   const invoke = async (name, inputJson) => {
-    if (name === "__console") {
-      const args = inputJson === null ? [] : JSON.parse(inputJson);
-      recordConsole(args);
-      return JSON.stringify({ ok: true, value: null });
-    }
     if (name === "__mcp_search") {
       if (++searchCalls > MAX_MCP_SEARCH_CALLS) {
         return JSON.stringify({ ok: false, kind: "ToolCallLimitExceeded", error: `MCP search limit exceeded (${MAX_MCP_SEARCH_CALLS})` });

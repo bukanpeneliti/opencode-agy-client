@@ -48,7 +48,6 @@ export interface LoopbackMcpHttpServerOptions<TCap extends McpSessionCapability>
   readonly maxBodyBytes?: number;
   readonly formatError: (error: unknown) => string;
   readonly onRpc: (cap: TCap, message: any, signal: AbortSignal) => Promise<unknown>;
-  readonly onNotification?: (cap: TCap, message: any) => Promise<void> | void;
 }
 
 const ALLOWED_LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
@@ -257,9 +256,6 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
         });
       }
       if (message.id === undefined || message.id === null) {
-        try {
-          await this.options.onNotification?.(cap, message);
-        } catch {}
         if (!res.writableEnded && !res.destroyed) {
           res.writeHead(202);
           res.end();
@@ -294,7 +290,7 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
 export function createNdjsonLineParser(
   onLine: (line: string) => void,
   options?: { readonly maxBytes?: number; readonly onOverflow?: () => void },
-): { push(chunk: Buffer): void; flush(): string } {
+): { push(chunk: Buffer): void } {
   const decoder = new StringDecoder("utf8");
   let buffer = "";
   const maxBytes = options?.maxBytes;
@@ -312,11 +308,6 @@ export function createNdjsonLineParser(
         buffer = buffer.slice(newline + 1);
         if (line.length > 0) onLine(line);
       }
-    },
-    flush() {
-      const tail = `${buffer}${decoder.end()}`.trim();
-      buffer = "";
-      return tail;
     },
   };
 }

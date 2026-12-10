@@ -681,7 +681,7 @@ export class CodeModeHost {
 
     const mcpServerNames = this.resolveMcpTargets().map((t) => t.name);
     const deadlineMs = Date.now() + CODE_MODE_TIMEOUT_MS;
-    const child = spawn(resolveNodeBinary(), [WORKER_PATH, "--worker"], {
+    const child = spawn(resolveNodeBinary(), [WORKER_PATH], {
       cwd: cap.cwd,
       windowsHide: true,
       shell: false,

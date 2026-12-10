@@ -37,13 +37,9 @@ export interface SubagentCapability extends McpSessionCapability {
   readonly parentSessionID: string;
   readonly parentAgent: string;
   readonly cwd: string;
-  readonly issuedAt: number;
-  readonly lastUsedAt: number;
 }
 
-interface Capability extends SubagentCapability {
-  lastUsedAt: number;
-}
+type Capability = SubagentCapability;
 
 interface SessionModelRef {
   readonly providerID: string;
@@ -108,7 +104,6 @@ export interface AgentPermissionRule {
 }
 
 interface PrimaryAgentPolicy {
-  readonly id: string;
   readonly permissions: ReadonlyArray<AgentPermissionRule>;
   readonly hasExplicitSubagentPolicy: boolean;
 }
@@ -137,7 +132,6 @@ interface SubagentRun {
   readonly autoAllowedByParentAgent: boolean;
   readonly continueSessionID?: string;
   readonly controller: AbortController;
-  readonly startedAt: number;
   childSessionID?: string;
   toolCalls: number;
   detached: boolean;
@@ -150,17 +144,9 @@ interface SubagentRun {
 }
 
 interface CompletedRunRecord {
-  readonly childSessionID: string;
-  readonly runID: string;
   readonly parentSessionID: string;
-  readonly agent: string;
-  readonly description: string;
   readonly status: "completed" | "failed" | "cancelled" | "timed_out";
-  readonly startedAt: number;
   readonly finishedAt: number;
-  readonly toolCalls: number;
-  readonly errorCode?: string;
-  readonly errorMessage?: string;
 }
 
 interface PersistedInterruptedSubagentRun {
@@ -599,7 +585,6 @@ export class SubagentBroker {
     const existing = this.mcpServer.capabilities.get(parentSessionID);
     const sameCwd = existing && (process.platform === "win32" ? existing.cwd.toLowerCase() === boundCwd.toLowerCase() : existing.cwd === boundCwd);
     if (existing && sameCwd && existing.parentAgent === resolvedAgent) {
-      existing.lastUsedAt = Date.now();
       return { ...existing };
     }
     if (existing) await this.revokeSession(parentSessionID).catch(() => {});
@@ -611,8 +596,6 @@ export class SubagentBroker {
       cwd: boundCwd,
       token,
       tokenHash: sha256(token),
-      issuedAt: Date.now(),
-      lastUsedAt: Date.now(),
     };
     this.mcpServer.capabilities.set(parentSessionID, cap);
     return { ...cap };
@@ -720,7 +703,7 @@ export class SubagentBroker {
           const permissions: ReadonlyArray<AgentPermissionRule> = Array.isArray(entry.permissions) ? entry.permissions : [];
           if (entry.mode === "primary") {
             const hasExplicitSubagentPolicy = permissions.some((p) => typeof p?.action === "string" && p.action.trim().toLowerCase() === "subagent");
-            primaryAgents.set(id, { id, permissions, hasExplicitSubagentPolicy });
+            primaryAgents.set(id, { permissions, hasExplicitSubagentPolicy });
           }
           if (entry.hidden === true) continue;
           if (entry.mode !== "subagent" && id !== "explore" && id !== "general") continue;
@@ -965,7 +948,6 @@ export class SubagentBroker {
         autoAllowedByParentAgent: false,
         continueSessionID: childSessionID,
         controller: new AbortController(),
-        startedAt: Date.now(),
         childSessionID,
         toolCalls: 0,
         detached: true,
@@ -1005,7 +987,7 @@ export class SubagentBroker {
           run.succeeded = true;
         } catch (error) {
           if (run.childSessionID && !run.childSettled) await this.settleChild(run).catch(() => {});
-          this.handleRunFailure(run, error, "");
+          this.handleRunFailure(run, error);
         } finally {
           this.finishRun(run);
         }
@@ -1057,7 +1039,6 @@ export class SubagentBroker {
       try {
         const validated = this.validateInput(isRecord(params.arguments) ? { ...params.arguments, action: toolName } : { action: toolName });
         if (validated.action === "cancel") {
-          capability.lastUsedAt = Date.now();
           return this.formatMcpSuccessResult(toolName, await this.cancelSubagentRunsByRequest(capability, validated.sessionID));
         }
 
@@ -1078,7 +1059,6 @@ export class SubagentBroker {
           const started = await this.startChildPrompt(run, validated.prompt);
           run.detached = true;
           launched = true;
-          capability.lastUsedAt = Date.now();
           run.completionPromise = this.completeBackgroundRun(run, started.childSessionID, started.priorAssistantCount, capability);
           return this.formatMcpSuccessResult(toolName, {
             content: [
@@ -1159,7 +1139,6 @@ export class SubagentBroker {
     if (options?.continueSessionID && this.childRuns.has(options.continueSessionID)) {
       throw new SubagentFailure("BUSY", `OpenCode subagent child session "${options.continueSessionID}" already has an active run`);
     }
-    const startedAt = Date.now();
     const run: SubagentRun = {
       runID: crypto.randomUUID(),
       parentSessionID: cap.parentSessionID,
@@ -1172,7 +1151,6 @@ export class SubagentBroker {
       autoAllowedByParentAgent: options?.autoAllowedByParentAgent ?? false,
       continueSessionID: options?.continueSessionID,
       controller: new AbortController(),
-      startedAt,
       toolCalls: 0,
       detached: false,
       succeeded: false,
@@ -1257,21 +1235,10 @@ export class SubagentBroker {
     }
   }
 
-  private recordCompletedRun(run: SubagentRun, status: CompletedRunRecord["status"], detail?: { errorCode?: string; errorMessage?: string }): void {
+  private recordCompletedRun(run: SubagentRun, status: CompletedRunRecord["status"]): void {
     if (!run.childSessionID) return;
     this.pruneMapByAge(this.completedRuns, (rec, now) => now - rec.finishedAt > COMPLETED_RUN_TTL_MS);
-    this.completedRuns.set(run.childSessionID, {
-      childSessionID: run.childSessionID,
-      runID: run.runID,
-      parentSessionID: run.parentSessionID,
-      agent: run.agent,
-      description: run.description,
-      status,
-      startedAt: run.startedAt,
-      finishedAt: Date.now(),
-      toolCalls: run.toolCalls,
-      ...detail,
-    });
+    this.completedRuns.set(run.childSessionID, { parentSessionID: run.parentSessionID, status, finishedAt: Date.now() });
   }
 
   private lookupAllowedTarget(agentName: string, subagents: ReadonlyMap<string, SubagentTarget>): SubagentTarget {
@@ -1322,7 +1289,7 @@ export class SubagentBroker {
     return { ...target, model: expectedModel };
   }
 
-  private handleRunFailure(run: SubagentRun, error: unknown, token: string): void {
+  private handleRunFailure(run: SubagentRun, error: unknown): void {
     const code = error instanceof SubagentFailure ? error.code : run.abortCode ?? "SUBAGENT_FAILED";
     const status: CompletedRunRecord["status"] =
       code === "TIMEOUT"
@@ -1330,7 +1297,7 @@ export class SubagentBroker {
         : ["CANCELLED", "PARENT_INTERRUPTED", "CHILD_INTERRUPTED", "REVOKED", "DISPOSED"].includes(code)
           ? "cancelled"
           : "failed";
-    this.recordCompletedRun(run, status, { errorCode: code, errorMessage: sanitizeText(errorText(error), [token], 500) || "SubagentRun failed" });
+    this.recordCompletedRun(run, status);
   }
 
   private async finalizeChildOutput(run: SubagentRun, childSessionID: string, priorAssistantCount: number, token: string) {
@@ -1347,10 +1314,9 @@ export class SubagentBroker {
     try {
       await this.finalizeChildOutput(run, childSessionID, priorAssistantCount, capability.token);
       run.succeeded = true;
-      capability.lastUsedAt = Date.now();
     } catch (error) {
       if (run.childSessionID && !run.childSettled) await this.settleChild(run).catch(() => {});
-      this.handleRunFailure(run, error, capability.token);
+      this.handleRunFailure(run, error);
     } finally {
       this.finishRun(run);
     }

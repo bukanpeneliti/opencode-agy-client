@@ -1,6 +1,6 @@
 # opencode-agy-client
 
-[![npm version](https://img.shields.io/npm/v/opencode-agy-client?style=flat-square)](https://www.npmjs.com/package/opencode-agy-client) [![npm downloads](https://img.shields.io/npm/dm/opencode-agy-client?style=flat-square&label=downloads%2Fmonth)](https://www.npmjs.com/package/opencode-agy-client) ![Windows tested](https://img.shields.io/badge/Windows-tested-2ea44f?style=flat-square) ![OpenCode tested](https://img.shields.io/badge/OpenCode-v2.4.6%20tested-2563eb?style=flat-square)
+[![npm version](https://img.shields.io/npm/v/opencode-agy-client?style=flat-square)](https://www.npmjs.com/package/opencode-agy-client) [![npm downloads](https://img.shields.io/npm/dm/opencode-agy-client?style=flat-square&label=downloads%2Fmonth)](https://www.npmjs.com/package/opencode-agy-client) ![Windows tested](https://img.shields.io/badge/Windows-tested-2ea44f?style=flat-square) ![OpenCode tested](https://img.shields.io/badge/OpenCode-v2.5.1%20tested-2563eb?style=flat-square)
 
 This plugin runs Antigravity models inside OpenCode. It registers the `agy-client` provider and runs sessions through the unmodified Antigravity harness (`agy acp`). Native Antigravity tools, permissions, and compaction stream into OpenCode as usual. The provider was previously named `opencode-agy-client`, so select an `agy-client/*` model after upgrading.
 
@@ -18,7 +18,7 @@ Verify these requirements before you install the plugin:
 - Install Antigravity CLI (`agy`), sign in, and place `agy` on `PATH`. You can set `AGY_BIN` to override the binary path. The plugin trims outer spaces, removes one pair of surrounding quotes, and requires the result to point to an executable file.
 - Use `agy` version `1.5.1` or later for ACP.
 - Use `agy` version `1.5.22` or later for JSON quota output.
-- OpenCode `v2.4.6` is tested. The optional Plugin RPC (`./rpc`), the optional TUI (`./tui`), and the newer v2.5 hooks target OpenCode `v2.5.1` or later (`@opencode/plugin` `^2.5.1`).
+- OpenCode `v2.5.1` is tested. The optional Plugin RPC (`./rpc`), the optional TUI (`./tui`), and the newer v2.5 hooks target OpenCode `v2.5.1` or later (`@opencode/plugin` `^2.5.1`).
 - Place Node.js 24+ or Bun 1.4+ on `PATH` for Code Mode workers. You can also disable Code Mode in the plugin options.
 
 Platform support varies by operating system. Windows is tested. Code paths for macOS and Linux exist in the source code and remain untested.
@@ -34,13 +34,13 @@ Follow these steps to install and verify the plugin:
 GitHub route:
 
 ```sh
-opencode plugin add github:bukanpeneliti/opencode-agy-client#0.4.0
+opencode plugin add github:bukanpeneliti/opencode-agy-client#0.5.0
 ```
 
 npm route:
 
 ```sh
-opencode plugin add opencode-agy-client@0.4.0
+opencode plugin add opencode-agy-client@0.5.0
 ```
 
 4. Start OpenCode, run `/connect` (or `opencode auth login agy-client`), and connect **Antigravity Client (ACP)**. Select `Google login (personal, via agy)` or another method (see Authentication below).
@@ -164,7 +164,7 @@ This full example shows maintainer values. Replace every server name, the subage
 {
   "plugins": [
     {
-      "package": "opencode-agy-client@0.4.0",
+      "package": "opencode-agy-client@0.5.0",
       "options": {
         "authMethod": "oauth-personal",
         "codeMode": {
@@ -431,7 +431,7 @@ To update the plugin:
 
 To hold a specific version:
 
-1. Pin an exact version in the package spec (for example, `opencode-agy-client@0.4.0`).
+1. Pin an exact version in the package spec (for example, `opencode-agy-client@0.5.0`).
 
 To disable the plugin:
 

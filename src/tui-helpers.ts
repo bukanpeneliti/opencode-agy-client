@@ -116,6 +116,15 @@ function selectModelEntries(entries: readonly QuotaEntryLike[], modelID?: string
 }
 
 const BAR_CELLS = 5;
+const DIALOG_BAR_CELLS = 10;
+
+function buildBarCells(pct: number, cells: number): { filled: string; empty: string } {
+  const filledCount = Math.max(0, Math.min(cells, Math.round((pct / 100) * cells)));
+  return {
+    filled: "█".repeat(filledCount),
+    empty: "░".repeat(cells - filledCount),
+  };
+}
 
 /**
  * Builds the compact footer badge from the lowest remaining quota bucket in the
@@ -142,9 +151,7 @@ export function formatQuotaBadge(
   if (lowestPct === undefined || lowestEntry === undefined) return undefined;
   const pct = Math.round(lowestPct);
   const level: QuotaBadgeLevel = pct <= 15 ? "low" : pct <= 35 ? "warn" : "ok";
-  const filledCount = Math.max(0, Math.min(BAR_CELLS, Math.round((pct / 100) * BAR_CELLS)));
-  const filled = "█".repeat(filledCount);
-  const empty = "░".repeat(BAR_CELLS - filledCount);
+  const { filled, empty } = buildBarCells(pct, BAR_CELLS);
   const prefix = "AGY ";
   const pctText = ` ${pct}%`;
   const resetText = formatBadgeReset(lowestEntry, pct, nowMs);
@@ -180,7 +187,7 @@ function formatResetCell(entry: QuotaEntryLike, roundedPct: number, nowMs: numbe
 
 /**
  * Formats quota entries as an aligned plain-text dialog message with a label,
- * percentage, and compact reset countdown column.
+ * 10-cell progress bar, percentage, and compact reset countdown column.
  */
 export function formatQuotaDialogMessage(
   entries: readonly QuotaEntryLike[],
@@ -188,15 +195,18 @@ export function formatQuotaDialogMessage(
   nowMs = Date.now(),
 ): string {
   if (!Array.isArray(entries) || entries.length === 0) return fallbackQuotaMessage(fallbackText);
-  const rows: Array<{ label: string; pct: string; reset: string }> = [];
+  const rows: Array<{ label: string; bar: string; pct: string; reset: string }> = [];
   for (const entry of entries) {
     if (!entry || typeof entry.percentRemaining !== "number") continue;
     if (!Number.isFinite(entry.percentRemaining)) continue;
     const clamped = Math.min(100, Math.max(0, entry.percentRemaining));
     const roundedPct = Math.round(clamped);
     const label = (entry.label || entry.name || "Quota").trim() || "Quota";
+    const { filled, empty } = buildBarCells(roundedPct, DIALOG_BAR_CELLS);
+    const bar = `${filled}${empty}`;
     rows.push({
       label,
+      bar,
       pct: `${roundedPct}%`,
       reset: formatResetCell(entry, roundedPct, nowMs),
     });
@@ -204,7 +214,10 @@ export function formatQuotaDialogMessage(
   if (rows.length === 0) return fallbackQuotaMessage(fallbackText);
   const labelWidth = Math.max(...rows.map((row) => row.label.length));
   return rows
-    .map((row) => `${row.label.padEnd(labelWidth)}  ${row.pct.padStart(4)}${row.reset ? `  ${row.reset}` : ""}`)
+    .map(
+      (row) =>
+        `${row.label.padEnd(labelWidth)}  ${row.bar}  ${row.pct.padStart(4)}${row.reset ? `  ${row.reset}` : ""}`,
+    )
     .join("\n");
 }
 

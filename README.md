@@ -213,7 +213,7 @@ The optional `./tui` entrypoint (`opencode-agy-client.tui`) adds a TUI surface f
 When enabled, it adds:
 
 - Command-palette commands that call `AgyRpc` and show the output in TUI dialogs and toasts: `Antigravity: Show status`, `Antigravity: Show quota`, and `Antigravity: Reset ACP session`.
-- A `prompt.footer` quota badge (`AGY <pct>%`) while an `agy-client/*` model is active. The badge uses the lowest remaining quota bucket: `ok` above 35%, `warn` at 35% or lower, and `low` at 15% or lower. It refreshes on startup, when you switch to an `agy-client/*` model, on `quota_updated` events with a 5-second cooldown, and every 5 minutes.
+- A `prompt.footer` quota badge while an `agy-client/*` model is active. The badge reads `AGY`, a 5-cell progress bar, the rounded percentage, and a compact reset countdown (`· 45m`, `· 3h20m`, or `· 2d19h`). The bar and percentage use the Theme Semantic feedback color for the level (`ok` above 35%, `warn` at 35% or lower, `low` at 15% or lower), while the prefix and empty cells stay muted. Quota group matching follows the active model: `claude` and `gpt` models use the Claude/GPT buckets, `gemini` and orchestrator models use the Gemini buckets, and other models use every bucket; the lowest remaining bucket in that group sets the badge. The badge sits at the right edge of the footer, and it stays compact when an `opencode-quota` plugin is active. Click the badge to open the quota dialog. It refreshes on startup, when you switch to an `agy-client/*` model, on `quota_updated` events with a 5-second cooldown, and every 5 minutes.
 
 Configure the entry with the `tui` option:
 

@@ -45,7 +45,7 @@
 #### Improvements
 
 - Added the `AgyRpc` `./rpc` contract with `status`, `quota`, and `reset` methods plus `quota_updated` and `session_reset` events, and deduplicated quota collection to one `agy usage --json` call through `formatAgyQuotaBuckets`. ([`2f3c893`](https://github.com/bukanpeneliti/opencode-agy-client/commit/2f3c893), [`75eea56`](https://github.com/bukanpeneliti/opencode-agy-client/commit/75eea56))
-- Added the optional `./tui` plugin with command-palette commands (`Antigravity: Show status`, `Antigravity: Show quota`, and `Antigravity: Reset ACP session`) that render `AgyRpc` output in dialogs and toasts, plus a `prompt.footer` quota badge that hides when an `opencode-quota` plugin is active. ([`7f8bb09`](https://github.com/bukanpeneliti/opencode-agy-client/commit/7f8bb09))
+- Added the optional `./tui` plugin with command-palette commands (`Antigravity: Show status`, `Antigravity: Show quota`, and `Antigravity: Reset ACP session`) that render `AgyRpc` output in dialogs and toasts, plus a `prompt.footer` quota badge with a 5-cell Theme Semantic progress bar, rounded percentage, compact reset countdown, active-model quota group matching, right alignment, and click-to-open quota dialog; `quotaIndicator: "auto"` hides it when an `opencode-quota` plugin is active. ([`7f8bb09`](https://github.com/bukanpeneliti/opencode-agy-client/commit/7f8bb09))
 
 #### Bug fixes
 

@@ -11,6 +11,7 @@ import {
   shouldShowQuotaIndicator,
   type AgyTuiOptions,
   type QuotaBadgeLevel,
+  type QuotaBadgeView,
   type QuotaEntryLike,
 } from "./tui-helpers.js";
 
@@ -40,15 +41,19 @@ export default Plugin.define({
     const QUOTA_EVENT_COOLDOWN_MS = 5_000;
 
     const [quotaState, updateQuotaState] = context.storage.memory("agy-quota-indicator", {
-      initial: { text: "", level: "ok" as QuotaBadgeLevel },
+      initial: { entries: [] as QuotaEntryLike[] },
     });
 
     function applyQuota(entries: readonly QuotaEntryLike[]): void {
-      const badge = formatQuotaBadge(entries);
       updateQuotaState((draft) => {
-        draft.text = badge ? badge.text : "";
-        draft.level = badge ? badge.level : "ok";
+        draft.entries = entries.map((entry) => ({ ...entry }));
       });
+    }
+
+    function currentBadge(): QuotaBadgeView | undefined {
+      const model = context.ui.model.current();
+      if (model?.providerID !== PROVIDER_ID) return undefined;
+      return formatQuotaBadge(quotaState.entries, model.modelID);
     }
 
     async function refreshQuota(): Promise<void> {
@@ -69,11 +74,15 @@ export default Plugin.define({
       return route?.type === "session" ? route.sessionID : undefined;
     }
 
-    function quotaColor() {
+    function quotaColor(level: QuotaBadgeLevel) {
       const text = context.theme.text;
-      if (quotaState.level === "low") return text.feedback?.error?.base ?? text.muted ?? text.base;
-      if (quotaState.level === "warn") return text.feedback?.warning?.base ?? text.muted ?? text.base;
-      return text.muted ?? text.base;
+      if (level === "low") return text.feedback?.error?.base ?? text.muted ?? text.base;
+      if (level === "warn") return text.feedback?.warning?.base ?? text.muted ?? text.base;
+      return text.feedback?.info?.base ?? text.feedback?.success?.base ?? text.base;
+    }
+
+    function mutedColor() {
+      return context.theme.text.muted ?? context.theme.text.base;
     }
 
     async function runStatus(): Promise<void> {
@@ -158,7 +167,7 @@ export default Plugin.define({
     }
 
     let quotaPluginActive = false;
-    if (opts.quotaIndicator === "auto") {
+    if (opts.quotaIndicator !== false) {
       const location = context.location ?? context.data.location.default();
       const listed = await context.client.plugin.list({ location }).catch(() => undefined);
       quotaPluginActive = hasOpencodeQuotaPlugin(listed);
@@ -173,16 +182,52 @@ export default Plugin.define({
         render: () =>
           createComponent(Show, {
             get when() {
-              return context.ui.model.current()?.providerID === PROVIDER_ID ? quotaState.text : "";
+              return currentBadge();
             },
-            children: (text: () => string) => {
-              const box = createElement("box");
-              setProp(box, "flexShrink", 0);
-              const el = createElement("text");
-              effect(() => setProp(el, "fg", quotaColor()));
-              insert(el, text);
-              insert(box, el);
-              return box;
+            children: (badge: () => QuotaBadgeView) => {
+              const wrapper = createElement("box");
+              setProp(wrapper, "flexDirection", "row");
+              setProp(wrapper, "alignItems", "center");
+              setProp(wrapper, "flexGrow", quotaPluginActive ? 100000 : 1);
+              setProp(wrapper, "justifyContent", "flex-end");
+              if (quotaPluginActive) {
+                setProp(wrapper, "paddingLeft", 1);
+              }
+
+              const inner = createElement("box");
+              setProp(inner, "flexDirection", "row");
+              setProp(inner, "flexShrink", 0);
+              setProp(inner, "onMouseUp", () => {
+                void runQuota();
+              });
+
+              const prefixEl = createElement("text");
+              effect(() => setProp(prefixEl, "fg", mutedColor()));
+              insert(prefixEl, () => badge().prefix);
+
+              const filledEl = createElement("text");
+              effect(() => setProp(filledEl, "fg", quotaColor(badge().level)));
+              insert(filledEl, () => badge().filled);
+
+              const emptyEl = createElement("text");
+              effect(() => setProp(emptyEl, "fg", mutedColor()));
+              insert(emptyEl, () => badge().empty);
+
+              const pctEl = createElement("text");
+              effect(() => setProp(pctEl, "fg", quotaColor(badge().level)));
+              insert(pctEl, () => badge().pctText);
+
+              const resetEl = createElement("text");
+              effect(() => setProp(resetEl, "fg", mutedColor()));
+              insert(resetEl, () => badge().resetText);
+
+              insert(inner, prefixEl);
+              insert(inner, filledEl);
+              insert(inner, emptyEl);
+              insert(inner, pctEl);
+              insert(inner, resetEl);
+              insert(wrapper, inner);
+              return wrapper;
             },
           }),
       });

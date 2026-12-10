@@ -20,6 +20,16 @@ export interface QuotaEntryLike {
   readonly resetTimeIso?: string;
 }
 
+export interface QuotaBadgeView {
+  readonly text: string;
+  readonly prefix: string;
+  readonly filled: string;
+  readonly empty: string;
+  readonly pctText: string;
+  readonly resetText: string;
+  readonly level: QuotaBadgeLevel;
+}
+
 const QUOTA_PLUGIN_PATTERN = /opencode-quota/i;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -79,22 +89,67 @@ export function shouldShowQuotaIndicator(mode: "auto" | boolean, quotaPluginActi
   return mode;
 }
 
-/** Builds the compact footer badge from the lowest remaining quota bucket. */
+function formatBadgeReset(entry: QuotaEntryLike, roundedPct: number, nowMs: number): string {
+  if (roundedPct >= 100) return "";
+  const iso = entry.resetTimeIso;
+  if (typeof iso !== "string" || iso.trim() === "") return "";
+  const resetMs = Date.parse(iso);
+  if (!Number.isFinite(resetMs)) return "";
+  const diffMin = Math.floor((resetMs - nowMs) / 60_000);
+  if (diffMin <= 0) return " · now";
+  if (diffMin >= 1440) return ` · ${Math.floor(diffMin / 1440)}d${Math.floor((diffMin % 1440) / 60)}h`;
+  if (diffMin >= 60) return ` · ${Math.floor(diffMin / 60)}h${diffMin % 60}m`;
+  return ` · ${diffMin}m`;
+}
+
+function selectModelEntries(entries: readonly QuotaEntryLike[], modelID?: string): readonly QuotaEntryLike[] {
+  const id = (modelID ?? "").toLowerCase();
+  if (id.includes("claude") || id.includes("gpt")) {
+    const filtered = entries.filter((entry) => /claude|gpt/i.test(`${entry.label ?? ""} ${entry.name ?? ""}`));
+    return filtered.length > 0 ? filtered : entries;
+  }
+  if (id.includes("gemini") || id.includes("orchestrator")) {
+    const filtered = entries.filter((entry) => /gemini/i.test(`${entry.label ?? ""} ${entry.name ?? ""}`));
+    return filtered.length > 0 ? filtered : entries;
+  }
+  return entries;
+}
+
+const BAR_CELLS = 5;
+
+/**
+ * Builds the compact footer badge from the lowest remaining quota bucket in the
+ * active model's quota group: a 5-cell progress bar, percentage, and reset
+ * countdown.
+ */
 export function formatQuotaBadge(
   entries: readonly QuotaEntryLike[],
-): { readonly text: string; readonly level: QuotaBadgeLevel } | undefined {
+  modelID?: string,
+  nowMs = Date.now(),
+): QuotaBadgeView | undefined {
   if (!Array.isArray(entries)) return undefined;
-  let lowest: number | undefined;
-  for (const entry of entries) {
+  let lowestPct: number | undefined;
+  let lowestEntry: QuotaEntryLike | undefined;
+  for (const entry of selectModelEntries(entries, modelID)) {
     if (!entry || typeof entry.percentRemaining !== "number") continue;
     if (!Number.isFinite(entry.percentRemaining)) continue;
     const clamped = Math.min(100, Math.max(0, entry.percentRemaining));
-    if (lowest === undefined || clamped < lowest) lowest = clamped;
+    if (lowestPct === undefined || clamped < lowestPct) {
+      lowestPct = clamped;
+      lowestEntry = entry;
+    }
   }
-  if (lowest === undefined) return undefined;
-  const pct = Math.round(lowest);
+  if (lowestPct === undefined || lowestEntry === undefined) return undefined;
+  const pct = Math.round(lowestPct);
   const level: QuotaBadgeLevel = pct <= 15 ? "low" : pct <= 35 ? "warn" : "ok";
-  return { text: `AGY ${pct}%`, level };
+  const filledCount = Math.max(0, Math.min(BAR_CELLS, Math.round((pct / 100) * BAR_CELLS)));
+  const filled = "█".repeat(filledCount);
+  const empty = "░".repeat(BAR_CELLS - filledCount);
+  const prefix = "AGY ";
+  const pctText = ` ${pct}%`;
+  const resetText = formatBadgeReset(lowestEntry, pct, nowMs);
+  const text = `${prefix}${filled}${empty}${pctText}${resetText}`;
+  return { text, prefix, filled, empty, pctText, resetText, level };
 }
 
 const EMPTY_QUOTA_MESSAGE = "No Antigravity quota data available.";

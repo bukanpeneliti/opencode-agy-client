@@ -2,6 +2,55 @@
 
 ## Unreleased
 
+### Highlights
+
+- **Optional TUI Commands and Quota Badge**: Adds the optional `./tui` entrypoint with palette and slash commands for status, quota, and reset, plus an auto-hiding `AGY <pct>%` footer badge on `agy-client/*` models. ([`7f8bb09`](https://github.com/bukanpeneliti/opencode-agy-client/commit/7f8bb09))
+- **Plugin RPC for Status, Quota, and Reset**: Exports `AgyRpc` from `./rpc` with `status`, `quota`, and `reset` methods plus `quota_updated` and `session_reset` events, so hosts and other plugins read bridge state through a typed contract. ([`2f3c893`](https://github.com/bukanpeneliti/opencode-agy-client/commit/2f3c893), [`75eea56`](https://github.com/bukanpeneliti/opencode-agy-client/commit/75eea56))
+- **OpenCode Session Instructions Reach ACP**: Forwards non-core OpenCode session instructions into ACP sessions, tracks the injected text by SHA-256 hash across resume and fork, and caps the payload at 32,000 characters. ([`2e3ac8b`](https://github.com/bukanpeneliti/opencode-agy-client/commit/2e3ac8b))
+- **Persisted History Checkpoints and Reload Handover**: Stores hashed history checkpoints per session to detect edits, reverts, and cross-model turns, adds lazy fork lineage headers, and keeps idle ACP processes across a 10-second plugin reload window. ([`30b52bf`](https://github.com/bukanpeneliti/opencode-agy-client/commit/30b52bf), [`de2e5f7`](https://github.com/bukanpeneliti/opencode-agy-client/commit/de2e5f7), [`793d42f`](https://github.com/bukanpeneliti/opencode-agy-client/commit/793d42f), [`60ed2bd`](https://github.com/bukanpeneliti/opencode-agy-client/commit/60ed2bd), [`75eea56`](https://github.com/bukanpeneliti/opencode-agy-client/commit/75eea56))
+- **Structured Code Mode Diagnostics**: Code Mode failures now return a diagnostic `kind`, script `location`, `suggestions`, and pre-failure console logs, and unknown MCP tools list the available read-only names. ([`1e2d43c`](https://github.com/bukanpeneliti/opencode-agy-client/commit/1e2d43c))
+
+### Upgrade notes
+
+- **The TUI surface is a separate optional entrypoint.** `./tui` (`opencode-agy-client.tui`) needs the optional peer dependencies `@opentui/core` `>=0.8.0`, `@opentui/solid` `>=0.8.0`, and `solid-js` `>=1.9.0`. Set `tui: false` to disable it, or use `tui: { enabled, commands, quotaIndicator }` to configure it. `quotaIndicator: "auto"` hides the badge when `opencode-quota` or `@slkiser/opencode-quota` is active. ([`7f8bb09`](https://github.com/bukanpeneliti/opencode-agy-client/commit/7f8bb09))
+
+### Provider
+
+#### Improvements
+
+- Adopted `Plugin.define` from `@opencode/plugin` and AI SDK v3 `LanguageModelV3` types, with `@opencode/plugin` `^2.5.1` and `@ai-sdk/provider` `^3.0.19` as dev dependencies. ([`881c251`](https://github.com/bukanpeneliti/opencode-agy-client/commit/881c251))
+- Scoped the `agy-client` catalog with `sourceConnection`, resolved auth before the provider transform, and reloaded the catalog automatically when credentials switch. ([`7aab632`](https://github.com/bukanpeneliti/opencode-agy-client/commit/7aab632))
+- Looked up reference cost from OpenCode's `google` catalog for `gemini-api-key` connections, kept empty cost (`[]`) for OAuth, subscription, and ADC connections, and inferred model family metadata. ([`9980ea4`](https://github.com/bukanpeneliti/opencode-agy-client/commit/9980ea4))
+- Added help URLs to `needs_auth` connection status messages for missing `agy` and sign-in issues (`https://antigravity.google/docs/faq`), Terms of Service notices (`https://antigravity.google/terms`), and missing Gemini API keys (`https://aistudio.google.com/apikey`). ([`4e0d48a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/4e0d48a))
+- Forwarded non-core OpenCode session instructions into ACP sessions, excluded OpenCode-tool-only `core/*` entries, capped the text at 32,000 characters, tracked the SHA-256 hash across resume and fork, and sent a cleared notice when the instructions are removed. ([`2e3ac8b`](https://github.com/bukanpeneliti/opencode-agy-client/commit/2e3ac8b))
+- Persisted hashed history checkpoints per session in `ctx.storage` so `AgySessionBridge` detects reverts and history edits across reloads and restarts, slices exact unseen turns for delta catch-up, treats unmatched tool calls as changed history, and adds a lazy `x-opencode-fork-session-id` lineage header for cold fork parents. ([`30b52bf`](https://github.com/bukanpeneliti/opencode-agy-client/commit/30b52bf), [`de2e5f7`](https://github.com/bukanpeneliti/opencode-agy-client/commit/de2e5f7))
+- Added a 10-second module-level ACP reload handover that lets the next bridge adopt idle processes, guarded warm adoption with `authIdentity`, deduplicated the quota RPC to one `agy usage --json` call through `formatAgyQuotaBuckets`, and added a `tsc --noEmit` gate to `scripts/release-check.mjs`. ([`793d42f`](https://github.com/bukanpeneliti/opencode-agy-client/commit/793d42f), [`75eea56`](https://github.com/bukanpeneliti/opencode-agy-client/commit/75eea56))
+- Retired child ACP processes on OpenCode's `experimental.idle` event once no background work remains, keeping the stored ACP session ID so later turns resume. ([`1dd3fef`](https://github.com/bukanpeneliti/opencode-agy-client/commit/1dd3fef))
+- Resolved agent prompts through `ctx.agent.get` directly and removed the 30-second `primaryAgentSystemCache`, so agent prompt edits apply on the next turn. ([`720dea4`](https://github.com/bukanpeneliti/opencode-agy-client/commit/720dea4))
+
+#### Bug fixes
+
+- Kept retired discovered models in the catalog with `deprecated` status, merged catalog and context-limit writes with `ctx.storage` before saving, and reported deprecated counts in status output. ([`39cf6e5`](https://github.com/bukanpeneliti/opencode-agy-client/commit/39cf6e5))
+- Serialized session forks through `pendingForks`, guarded live forked sessions from overwrite, and copied parent agent state on lazy cold-parent forks. ([`60ed2bd`](https://github.com/bukanpeneliti/opencode-agy-client/commit/60ed2bd))
+- Synced `--working-tree` `src` files in place in `scripts/sync-live.mjs`, skipping unchanged files and removing stale entries so Windows file watchers stay attached. ([`8785d22`](https://github.com/bukanpeneliti/opencode-agy-client/commit/8785d22))
+
+### Code Mode
+
+#### Improvements
+
+- Added structured `psychoscript` diagnostics with `CodeModeDiagnostic`, `CodeModeDiagnosticError`, `Host.namespace`, and `Host.fail`, returning a normalized `kind`, source `location`, pre-failure `logs` with `logsTruncated`, and edit-distance read-only tool suggestions. ([`1e2d43c`](https://github.com/bukanpeneliti/opencode-agy-client/commit/1e2d43c))
+
+### Commands
+
+#### Improvements
+
+- Added the `AgyRpc` `./rpc` contract with `status`, `quota`, and `reset` methods plus `quota_updated` and `session_reset` events, and deduplicated quota collection to one `agy usage --json` call through `formatAgyQuotaBuckets`. ([`2f3c893`](https://github.com/bukanpeneliti/opencode-agy-client/commit/2f3c893), [`75eea56`](https://github.com/bukanpeneliti/opencode-agy-client/commit/75eea56))
+- Added the optional `./tui` plugin with palette and slash commands (`/agy-status`, `/agy-quota`, `/agy-reset`) that render `AgyRpc` output in dialogs and toasts, plus a `prompt.footer.status` quota badge that hides when an `opencode-quota` plugin is active. ([`7f8bb09`](https://github.com/bukanpeneliti/opencode-agy-client/commit/7f8bb09))
+
+#### Bug fixes
+
+- Spread the full `input.prompt` payload into forwarded workflow commands and forwarded `delivery` (`queue` or `steer`) on the prompt and synthetic fallback paths, so forwarded commands keep attachments and delivery mode. ([`9d1b054`](https://github.com/bukanpeneliti/opencode-agy-client/commit/9d1b054))
+
 ## 0.4.0 - 2026-12-09
 
 ### Highlights

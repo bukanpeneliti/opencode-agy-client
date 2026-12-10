@@ -18,7 +18,7 @@ Verify these requirements before you install the plugin:
 - Install Antigravity CLI (`agy`), sign in, and place `agy` on `PATH`. You can set `AGY_BIN` to override the binary path. The plugin trims outer spaces, removes one pair of surrounding quotes, and requires the result to point to an executable file.
 - Use `agy` version `1.5.1` or later for ACP.
 - Use `agy` version `1.5.22` or later for JSON quota output.
-- OpenCode `v2.4.6` is tested.
+- OpenCode `v2.4.6` is tested. The optional Plugin RPC (`./rpc`), the optional TUI (`./tui`), and the newer v2.5 hooks target OpenCode `v2.5.1` or later (`@opencode/plugin` `^2.5.1`).
 - Place Node.js 24+ or Bun 1.4+ on `PATH` for Code Mode workers. You can also disable Code Mode in the plugin options.
 
 Platform support varies by operating system. Windows is tested. Code paths for macOS and Linux exist in the source code and remain untested.
@@ -77,7 +77,7 @@ Install and verify opencode-agy-client for me.
 
 ## Optional OpenCode bridges
 
-This section explains OpenCode subagents, Code Mode, and MCP forwarding, and shows how to configure them.
+This section explains OpenCode subagents, Code Mode, MCP forwarding, and the optional Plugin RPC and TUI surfaces.
 
 ### OpenCode subagents
 
@@ -123,6 +123,8 @@ Two separate allowlists decide which OpenCode MCP servers an `agy` session can c
 - `mcpForward.allow` passes servers into the Antigravity session as native `agy` MCP tools for direct calls in the `agy` tool loop. Setting `mcpForward.enabled` to `true` with an empty allowlist forwards nothing.
 
 Server names in these lists must match your OpenCode MCP server names exactly.
+
+Code Mode execution errors return structured diagnostics alongside the error message: `kind`, `location` (script line and column), `suggestions`, and the console `logs` and `logsTruncated` captured before the failure. Unknown or blocked MCP tool calls suggest the available read-only tool names or `search({ server: "<name>" })`.
 
 MCP servers already configured in `agy` (via `agy mcp` or an `agy` plugin) load automatically in `agy-client` sessions and stay scoped to `agy`. Leave servers already provided by `agy` out of `codeMode.mcpAllow` and `mcpForward.allow` to avoid duplicate server instances and extra prompt tokens.
 
@@ -194,6 +196,31 @@ A minimal install needs only the package entry shown under Quick start. Code Mod
 
 </details>
 
+### Plugin RPC (`opencode-agy-client/rpc`)
+
+The `./rpc` export publishes the `AgyRpc` contract under RPC ID `agy-client` for OpenCode hosts and other plugins:
+
+- `status`: accepts an optional `sessionID` and returns a status summary with `agyVersion`, `modelCount`, `activeSessionCount`, and `apiKeyAuth`.
+- `quota`: accepts `{}` and returns the formatted quota text plus structured `entries`. Failures return the `quota_failed` error with a message.
+- `reset`: accepts `{ sessionID }` and resets that session's ACP process.
+
+The contract also emits `quota_updated` and `session_reset` events for subscribers.
+
+### Optional TUI plugin (`./tui`)
+
+The optional `./tui` entrypoint (`opencode-agy-client.tui`) adds a TUI surface for the same RPC contract. It uses the optional peer dependencies `@opentui/core` `>=0.8.0`, `@opentui/solid` `>=0.8.0`, and `solid-js` `>=1.9.0`.
+
+When enabled, it adds:
+
+- Command-palette and slash commands `/agy-status`, `/agy-quota`, and `/agy-reset` that call `AgyRpc` and show the output in TUI dialogs and toasts.
+- A `prompt.footer.status` quota badge (`AGY <pct>%`) while an `agy-client/*` model is active. The badge uses the lowest remaining quota bucket: `ok` above 35%, `warn` at 35% or lower, and `low` at 15% or lower. It refreshes on startup, on `quota_updated` events with a 5-second cooldown, and every 5 minutes.
+
+Configure the entry with the `tui` option:
+
+- `tui: false` disables the TUI entry.
+- `tui: { enabled, commands, quotaIndicator }` configures it. `enabled` and `commands` default to `true`.
+- `tui.quotaIndicator` defaults to `"auto"`. The `auto` mode checks `client.plugin.list()` and hides the footer badge when `opencode-quota` or `@slkiser/opencode-quota` is active, which avoids duplicate indicators. `true` or `false` forces the badge on or off.
+
 ## Authentication
 
 Connect **Antigravity Client (ACP)** through `/connect` (or `opencode auth login agy-client`) and select a model to use one of four methods:
@@ -215,6 +242,10 @@ Environment variables passed to the spawned `agy` child process depend on the se
 
 An unknown `authMethod` value is ignored. When this happens, `/agy-status` displays `auth warning: Unknown authMethod "<value>" ignored; using cached agy login.`. Resolution continues to the next source and ends with the cached `agy` login.
 
+`needs_auth` connection status messages include a help URL for the next step: `https://antigravity.google/docs/faq` for install and sign-in issues, `https://antigravity.google/terms` for Terms of Service notices, and `https://aistudio.google.com/apikey` for a missing Gemini API key.
+
+The `agy-client` model catalog is scoped to the active `sourceConnection` and reloads automatically when credentials switch. `gemini-api-key` connections look up reference pricing from OpenCode's `google` catalog, while OAuth, subscription, and ADC connections keep empty cost (`[]`). Retired discovered models remain selectable in the catalog with `deprecated` status.
+
 <details>
 <summary>Options reference</summary>
 
@@ -235,6 +266,10 @@ The table below lists all plugin configuration options.
 | `quotaBridge.enabled` | Set to `false` to disable the quota bridge. Any other value keeps it enabled. |
 | `quotaBridge.port` | Integer port from `0` to `65535`. `0` selects an ephemeral port. Precedence order: this option, then `OPENCODE_AGY_QUOTA_BRIDGE_PORT` (valid range `1` to `65535`), then the ephemeral default `0`. Invalid values are ignored with a startup warning in `/agy-status`. When a configured nonzero port is busy (`EADDRINUSE`), startup retries once on an ephemeral port and `/agy-status` marks the result `(fallback port)`. |
 | `quotaBridge.token` | String token of at least 32 characters for the quota bridge. Precedence order: this option, then `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN`, then a generated token. Invalid values are ignored with a startup warning in `/agy-status`. |
+| `tui` | Options for the optional `./tui` entrypoint. Set to `false` to disable the TUI entry, or use an object with optional `enabled`, `commands`, and `quotaIndicator` fields. |
+| `tui.enabled` | Set to `false` to skip the TUI setup. Default: `true`. |
+| `tui.commands` | Set to `false` to omit the palette and slash commands. Default: `true`. |
+| `tui.quotaIndicator` | Footer quota badge mode: `"auto"`, `true`, or `false`. `"auto"` hides the badge when an `opencode-quota` plugin is active. Default: `"auto"`. |
 
 </details>
 
@@ -253,6 +288,12 @@ The table below lists all supported environment variables.
 | `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `http_proxy`, `https_proxy`, `no_proxy`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` | Copied from the parent environment to Code Mode workers when present. |
 
 </details>
+
+## Session behavior
+
+The plugin forwards non-core OpenCode session instructions into ACP sessions. This covers workspace and session instruction entries, excludes OpenCode-tool-only `core/*` entries, and caps the result at 32,000 characters. The plugin tracks the injected text by SHA-256 hash across resume and fork, and sends an explicit cleared notice when the instructions are removed.
+
+Agent prompt edits apply immediately because the plugin resolves prompts through `ctx.agent.get`. Persisted history checkpoints detect history edits, reverts, and cross-model turns across resumes and forks.
 
 ## Quota bridge (`@slkiser/opencode-quota`)
 
@@ -290,11 +331,11 @@ The plugin provides local commands and forwarded Antigravity workflow commands.
 
 Local commands:
 
-- `/agy-status`: Displays ACP session, process, model catalog, and cooldown status. It also shows the resolved `agy` binary path (or its resolution error), auth method with source (`connection`, `option`, `environment`, or `cached-login`) and any auth warning, Code Mode worker Node and worker paths (or `not built yet`), quota bridge state and URL, startup warnings, and the subagents model when configured.
+- `/agy-status`: Displays ACP session, process, model catalog, and cooldown status. Model counts mark retired entries as `N model(s) (M deprecated)`. It also shows the resolved `agy` binary path (or its resolution error), auth method with source (`connection`, `option`, `environment`, or `cached-login`) and any auth warning, Code Mode worker Node and worker paths (or `not built yet`), quota bridge state and URL, startup warnings (including a failed RPC registration), and the subagents model when configured.
 - `/agy-quota`: Displays formatted Antigravity quota from `agy usage`.
 - `/agy-reset`: Resets the current session's ACP process and stored ACP session ID.
 
-Workflow commands forward to Antigravity ACP and require an `agy-client/*` model on the session:
+Workflow commands forward to Antigravity ACP and require an `agy-client/*` model on the session. Forwarded commands keep the full prompt payload, including attachments, and preserve the `delivery` mode (`queue` or `steer`):
 
 - `/agy-goal`
 - `/plan`
@@ -305,6 +346,8 @@ Workflow commands forward to Antigravity ACP and require an `agy-client/*` model
 - `/learn`
 - `/boost`
 - `/swarm`
+
+When the optional `./tui` plugin is enabled, `/agy-status`, `/agy-quota`, and `/agy-reset` also appear in the TUI command palette and render in TUI dialogs and toasts.
 
 <details>
 <summary>Permissions</summary>

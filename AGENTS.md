@@ -9,30 +9,35 @@
 
 ## Module Roles
 
-- `src/index.ts`: Registers the `agy-client` provider, session hooks, and local utility commands (`/agy-status`, `/agy-quota`, `/agy-reset`).
+- `src/index.ts`: Registers the `agy-client` provider, session hooks, and local utility commands (`/agy-status`, `/agy-quota`, `/agy-reset`), exposes the `AgyRpc` Plugin RPC surface, and forwards non-core session instructions and full workflow command payloads.
 - `src/rpc.ts`: Defines the official OpenCode Plugin RPC contract (`AgyRpc`) for `status`, `quota`, and `reset` methods plus `quota_updated` and `session_reset` events.
-- `src/acp-client.ts`: Spawns and communicates with `agy acp --stdio` over NDJSON JSON-RPC and passes MCP servers on session creation, resume, and fork.
+- `src/acp-client.ts`: Spawns and communicates with `agy acp --stdio` over NDJSON JSON-RPC, passes MCP servers on session creation, resume, and fork, and exposes the reload handover helpers.
+- `src/tui.tsx`: Provides the optional `./tui` entrypoint (`opencode-agy-client.tui`) that registers palette and slash commands (`/agy-status`, `/agy-quota`, `/agy-reset`) over `AgyRpc` and renders the `prompt.footer.status` quota badge.
+- `src/tui-helpers.ts`: Holds the pure TUI helpers for `tui` option normalization, `opencode-quota` detection, quota badge formatting, and RPC error text.
 - `src/code-mode-config.ts`: Validates Code Mode options and MCP allow/deny lists, resolves proxied read-only MCP targets, and converts opt-in OpenCode MCP servers to ACP entries.
-- `src/code-mode-host.ts`: Serves the lazy loopback HTTP MCP server (`code`), manages isolated single-use workers and in-memory read-only MCP tool connections, and proxies allowlisted OpenCode stdio MCP tools host-side.
-- `src/code-mode-mcp.mjs`: Implements the isolated read-only Code Mode worker (`read`, `glob`, `grep`, `webfetch`, plus host-proxied `search` and `tools.<server>.<tool>`).
+- `src/code-mode-host.ts`: Serves the lazy loopback HTTP MCP server (`code`), manages isolated single-use workers, proxies allowlisted OpenCode stdio MCP tools host-side, and returns structured `CodeModeDiagnosticError` payloads with locations, pre-failure logs, and tool suggestions.
+- `src/code-mode-mcp.mjs`: Implements the isolated read-only Code Mode worker (`read`, `glob`, `grep`, `webfetch`, plus host-proxied `search` and `tools.<server>.<tool>`) with `psychoscript` diagnostics, `Host.namespace` / `Host.fail`, and tool-name suggestions.
 - `src/subagent-broker.ts`: Validates subagent options, serves the separate `opencode-subagent` loopback HTTP MCP server (`run`, `cancel`), and owns capabilities, concurrent/background/continuable child sessions, permission gates, security hooks, and cleanup.
 - `src/mcp-http.ts`: Implements shared loopback HTTP MCP transport, Bearer SHA-256 authentication, base RPC dispatch, and NDJSON framing helpers.
 - `src/security.mjs`: Provides shared pure-ESM secret redaction, baseline environment filtering, workspace containment checks, and sensitive-path rules across Bun and Node workers.
-- `src/session-bridge.ts`: Implements AI SDK v3 `LanguageModelV3`, native tool event streaming, tool input/output normalization, permission forwarding, native compaction, context usage preservation, batch subagent notice suppression, interrupt recovery, and cooldown circuit breakers.
-- `src/prompt-guard.ts`: Enforces thin prompt extraction (including image, PDF, and file link attachments), local title derivation, cross-model history checks, and capped plain-text handoff formatting.
-- `src/binary.ts`: Resolves the `agy` binary path, prepares child environment variables, terminates process trees, and formats `agy usage` quota output.
+- `src/session-bridge.ts`: Implements AI SDK v3 `LanguageModelV3`, native tool event streaming, tool input/output normalization, permission forwarding, native compaction, context usage preservation, batch subagent notice suppression, interrupt recovery, cooldown circuit breakers, `sourceConnection` catalog scoping, non-core instruction forwarding, persisted history checkpoints, fork lineage, idle child retirement, and the 10-second ACP reload handover.
+- `src/prompt-guard.ts`: Enforces thin prompt extraction (including image, PDF, and file link attachments), local title derivation, cross-model history checks, capped plain-text handoff formatting, canonical JSON hashing, history checkpoint decisions, and unmatched tool-call detection.
+- `src/binary.ts`: Resolves the `agy` binary path, prepares child environment variables, terminates process trees, and formats `agy usage` quota output as text or structured buckets.
 - `src/quota-bridge.ts`: Serves the loopback quota HTTP bridge (`quota-v1` responses over a per-session token), exposing structured `agy` quota over HTTP for external quota consumers such as `@slkiser/opencode-quota`.
 - `scripts/bump-version.mjs`: Bumps the plain semver version in `package.json`, `src/**` literals, and `README.md` (never CHANGELOG history), ensures a `## Unreleased` heading exists, and supports `--dry-run`.
-- `scripts/release-check.mjs`: Release gate checking package metadata, version sync across `src/**`, the `CHANGELOG.md` heading and release notes format, git cleanliness/tag position, `npm pack` contents, and (with `--online`) registry state. Exits nonzero on any FAIL.
+- `scripts/release-check.mjs`: Release gate checking package metadata, version sync across `src/**`, the `CHANGELOG.md` heading and release notes format, `tsc --noEmit` when `typescript` is installed, git cleanliness/tag position, `npm pack` contents, and (with `--online`) registry state. Exits nonzero on any FAIL.
 - `scripts/extract-release-notes.mjs`: Extracts one `## X.Y.Z` section from `CHANGELOG.md` and validates the split-area release notes format (`### Highlights`, optional `### Upgrade notes`, area sections with `#### Improvements` / `#### Bug fixes`), with `--check` and `--out <path>` modes.
-- `scripts/sync-live.mjs`: Syncs the sibling live OpenCode plugin worktree (`../opencode-agy-client-live` by default) to `HEAD` (or `--working-tree` for uncommitted smoke tests) and runs `opencode service restart`.
+- `scripts/sync-live.mjs`: Syncs the sibling live OpenCode plugin worktree (`../opencode-agy-client-live` by default) to `HEAD` (or `--working-tree` for uncommitted smoke tests, written in place so Windows watchers stay attached) and runs `opencode service restart`.
+- `tsconfig.json`: Typecheck config for `npm run typecheck`; includes `src/**/*.ts` and excludes `.tsx` files.
 - `RELEASING.md`: Maintainer release checklist, one-time trusted-publishing setup, manual stage fallback, and rollback rules.
 - `.github/workflows/release.yml`: Tag-triggered trusted-publishing workflow that verifies tag equals package version, runs the release check, and stages the package on npm via OIDC for maintainer npmjs.com approval.
 
 ## Local Development
 
 - Keep OpenCode's plugin entry pointed at a dedicated live worktree (`../opencode-agy-client-live` by default) so editing `src/**` in this repository does not trigger mid-edit plugin hot-reloads.
+- Run `npm run typecheck` (`tsc --noEmit` over `src/**/*.ts`) as a verification command after editing TypeScript sources.
 - Run `node scripts/sync-live.mjs` (or `node scripts/sync-live.mjs --working-tree` for uncommitted smoke tests) only when ready to promote changes and restart the OpenCode service once.
+- When verifying `--working-tree` changes without a service restart, confirm `settings.opencodeAgyClientBridgeGeneration` advances (or run a full service restart).
 
 ## Release Process
 

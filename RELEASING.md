@@ -24,10 +24,12 @@ Also confirm the maintainer npm account has 2FA with auth-and-writes enabled. Ex
 1. Update `CHANGELOG.md`: rename `## Unreleased` to `## X.Y.Z - YYYY-MM-DD` and write the entries in the split-area format (see [Release notes format](#release-notes-format)).
 2. Bump the version: `node scripts/bump-version.mjs X.Y.Z` (plain number, no leading `v`).
 3. Run the full gate: `node scripts/release-check.mjs --online`. It must PASS all checks (a WARN for "tag not created yet" is expected at this point).
+   - The gate runs `tsc --noEmit` as check `3b` when `typescript` is installed in `node_modules`. When it is missing, the gate warns and skips the typecheck, so install devDependencies before running the gate.
 4. Live smoke test on the maintainer machine, in a session that prompts the model:
    - `/agy-status` shows the `agy`, auth, worker, and quota lines.
    - The prompted-session `/agy-quota` delivers the quota table.
    - One normal read prompt succeeds.
+   - `AgyRpc` `status` and `quota` calls return data. When testing TUI changes, also check the optional `./tui` commands and the footer quota badge.
 5. Commit the release changes.
 6. Trigger the release by either path:
    - (a) Create an annotated tag: `git tag -a X.Y.Z -m "opencode-agy-client X.Y.Z"`, then push the tag from the maintainer terminal: `git push origin X.Y.Z`. Note: direct `git push origin <tag>` from the agent shell was rejected by shell configuration policy in this environment on 2026-12-07, so push the tag from your own terminal.

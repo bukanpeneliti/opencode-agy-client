@@ -2217,6 +2217,8 @@ export class AgySessionBridge {
       while (s.startLock) await s.startLock;
       if (this.disposed) throw new Error("opencode-agy-client plugin was disposed");
       const auth = await this.resolveAuth();
+      if (this.disposed) throw new Error("opencode-agy-client plugin was disposed");
+      if (s.startLock) continue;
 
       const knownModelId = targetModelId ?? s.lastModelId;
       const wantSubagentsKnown = knownModelId !== undefined ? this.isSubagentBrokerEnabled() && !isOrchestratorModel(knownModelId) : undefined;
@@ -2403,10 +2405,11 @@ export class AgySessionBridge {
         }
       })();
 
-      s.startLock = startPromise.finally(() => {
-        s.startLock = undefined;
+      const lock = startPromise.finally(() => {
+        if (s.startLock === lock) s.startLock = undefined;
       });
-      await s.startLock;
+      s.startLock = lock;
+      await lock;
       if (s.authIdentity !== auth.identity) continue;
       if (!s.proc || !s.acpSessionId) throw new Error("Failed to establish Antigravity ACP session");
       if (wantSubagentsKnown !== undefined && (s.subagentAttached !== wantSubagentsKnown || (wantSubagentsKnown && s.subagentAgent !== s.agent))) continue;
@@ -4262,6 +4265,9 @@ export class AgySessionBridge {
           }
           if (abortSignal?.aborted) throw new Error("Aborted");
         } catch (err) {
+          if (bridge.disposed) {
+            return { stream: bridge.immediateStream("plugin_disposed", "opencode-agy-client plugin was unloaded. Send a new message to continue.", prevCtx) };
+          }
           if (abortSignal?.aborted) return { stream: errorStream(new Error("Aborted")) };
           throw err;
         }
@@ -4282,6 +4288,13 @@ export class AgySessionBridge {
           hasStreamedContent: false,
           queueAbortController,
         };
+        while (s.activeTurn) {
+          await bridge.handleInterrupt(sessionID, "Superseded by new prompt");
+        }
+        if (bridge.disposed) {
+          return { stream: bridge.immediateStream("plugin_disposed", "Antigravity plugin was disposed.", prevCtx) };
+        }
+        if (abortSignal?.aborted) return { stream: errorStream(new Error("Aborted")) };
         s.lastActivityAt = Date.now();
         s.activeTurn = turn;
 
@@ -4304,7 +4317,12 @@ export class AgySessionBridge {
                 const release = await bridge.acquireTurnSlot(queueAbortController.signal);
                 turn.releaseTurnSlot = release;
                 try {
-                  if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) return;
+                  if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) {
+                    if (turn.controller) {
+                      bridge.emitFinishTurn(s, turn, bridge.disposed ? "plugin_disposed" : "cancelled", "stop", false);
+                    }
+                    return;
+                  }
                   if (turn.cancelled) {
                     bridge.emitFinishTurn(s, turn, "cancelled", "stop", false);
                     return;
@@ -4314,7 +4332,12 @@ export class AgySessionBridge {
                   if (submittedCheckpoints && submittedCheckpoints.length > 0 && !turn.abortedOnApiError && !bridge.disposed) {
                     bridge.saveHistoryCheckpoints(s, submittedCheckpoints);
                   }
-                  if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) return;
+                  if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) {
+                    if (turn.controller) {
+                      bridge.emitFinishTurn(s, turn, bridge.disposed ? "plugin_disposed" : "cancelled", "stop", false);
+                    }
+                    return;
+                  }
                   turn.promptResult = res;
                   s.lastError = null;
                   const rawFinish = turn.cancelled ? (res?.stopReason ?? "cancelled") : (res?.stopReason ?? "end_turn");
@@ -4325,7 +4348,12 @@ export class AgySessionBridge {
                   turn.releaseTurnSlot = undefined;
                 }
               })().catch((err) => {
-                if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) return;
+                if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) {
+                  if (turn.controller) {
+                    bridge.emitFinishTurn(s, turn, bridge.disposed ? "plugin_disposed" : "cancelled", "stop", false);
+                  }
+                  return;
+                }
                 const error = err instanceof Error ? err : new Error(String(err));
                 if (API_ERROR_ABORT_PATTERN.test(error.message)) {
                   return bridge.handleUpstreamApiError(s, turn, error.message, proc, acpSessionId, modelID, false);

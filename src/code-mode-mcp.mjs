@@ -147,7 +147,7 @@ async function resolveExistingPath(root, candidate) {
   return real;
 }
 
-function normalizeGlobPattern(pattern) {
+export function normalizeGlobPattern(pattern) {
   if (typeof pattern !== "string" || !pattern.trim()) throw new TypeError("pattern must be a non-empty string");
   let normalized = pattern.trim().replaceAll("\\", "/");
   if (normalized.length > 4_096) throw new Error("Glob pattern exceeds 4096 characters");
@@ -337,7 +337,7 @@ function htmlToText(html) {
     .trim();
 }
 
-function isPrivateIpv4(address) {
+export function isPrivateIpv4(address) {
   const b = address.split(".").map(Number);
   if (b.length !== 4 || b.some((p) => !Number.isInteger(p) || p < 0 || p > 255)) return true;
   const [x, y, z] = b;
@@ -349,7 +349,7 @@ function isPrivateIpv4(address) {
   );
 }
 
-function isPrivateIpv6(address) {
+export function isPrivateIpv6(address) {
   const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(address);
   if (mapped) return isPrivateIpv4(mapped[1]);
   const halves = address.split("%")[0].split("::");
@@ -357,6 +357,7 @@ function isPrivateIpv6(address) {
   const head = halves[0] ? halves[0].split(":") : [];
   const tail = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
   if (halves.length === 1 && head.length !== 8) return true;
+  if (halves.length === 2 && head.length + tail.length >= 8) return true;
   const groups = halves.length === 2 ? [...head, ...Array(8 - head.length - tail.length).fill("0"), ...tail] : head;
   if (groups.length !== 8 || groups.some((g) => !/^[0-9a-f]{1,4}$/i.test(g))) return true;
   const bytes = groups.flatMap((g) => [Number.parseInt(g, 16) >> 8, Number.parseInt(g, 16) & 255]);
@@ -381,7 +382,7 @@ function isPrivateIpv6(address) {
   );
 }
 
-function isPrivateAddress(address) {
+export function isPrivateAddress(address) {
   const family = net.isIP(address);
   return family === 4 ? isPrivateIpv4(address) : family === 6 ? isPrivateIpv6(address) : true;
 }

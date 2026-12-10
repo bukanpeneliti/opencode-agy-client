@@ -1504,7 +1504,7 @@ export class AgySessionBridge {
   private sessions = new Map<string, BridgeSession>();
   private catalog: readonly AcpDiscoveredModel[] = FALLBACK_MODELS;
   private cooldownsByBucket = new Map<CooldownBucket, { until: number; reason: string }>();
-  private cooldownLoaded = false;
+  private cooldownLoadPromise?: Promise<void>;
   private disposed = false;
   private activeProcs = new Set<AcpProcess>();
   private intentionallyDisposed = new WeakSet<AcpProcess>();
@@ -2164,20 +2164,26 @@ export class AgySessionBridge {
     return lines.join("\n");
   }
 
-  private async loadPersistedCooldown(): Promise<void> {
-    if (this.cooldownLoaded) return;
-    this.cooldownLoaded = true;
-    try {
-      const raw = (await this.ctx.storage.get(COOLDOWN_STORAGE_KEY)) as Record<string, { until?: unknown; reason?: unknown }> | undefined;
-      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
-      const now = Date.now();
-      for (const bucket of COOLDOWN_BUCKETS) {
-        const val = raw[bucket];
-        if (val && typeof val.until === "number" && val.until > now) {
-          this.cooldownsByBucket.set(bucket, { until: val.until, reason: typeof val.reason === "string" ? val.reason : "upstream error" });
-        }
-      }
-    } catch {}
+  private loadPersistedCooldown(): Promise<void> {
+    if (!this.cooldownLoadPromise) {
+      this.cooldownLoadPromise = (async () => {
+        try {
+          const raw = (await this.ctx.storage.get(COOLDOWN_STORAGE_KEY)) as Record<string, { until?: unknown; reason?: unknown }> | undefined;
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+          const now = Date.now();
+          for (const bucket of COOLDOWN_BUCKETS) {
+            const val = raw[bucket];
+            if (val && typeof val.until === "number" && val.until > now) {
+              const existing = this.cooldownsByBucket.get(bucket);
+              if (!existing || val.until > existing.until) {
+                this.cooldownsByBucket.set(bucket, { until: val.until, reason: typeof val.reason === "string" ? val.reason : "upstream error" });
+              }
+            }
+          }
+        } catch {}
+      })();
+    }
+    return this.cooldownLoadPromise;
   }
 
   private tripCircuitBreaker(reason: string, bucket: CooldownBucket): { until: number; reason: string } {

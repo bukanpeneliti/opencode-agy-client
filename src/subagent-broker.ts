@@ -229,11 +229,11 @@ function isBlockedSubagentName(name: string, namespace?: string): boolean {
     lower.startsWith("antigravity.")
   );
 }
-function isAgyCommand(command: string): boolean {
+export function isAgyCommand(command: string): boolean {
   return AGY_COMMAND_PATTERN.test(command);
 }
 
-function hasSensitiveShellToken(command: string): boolean {
+export function hasSensitiveShellToken(command: string): boolean {
   const tokens: string[] = [];
   let current = "";
   let quote: '"' | "'" | undefined;

@@ -16,13 +16,16 @@
     "bump-version": "node scripts/bump-version.mjs",
     "check-release": "node scripts/release-check.mjs",
     "release-notes": "node scripts/extract-release-notes.mjs",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "test:tear": "tear test --runs 200"
   },
   "dependencies": {
     "psychoscript": "^0.16.0"
   },
   "devDependencies": {
     "@ai-sdk/provider": "^3.0.19",
+    "@anomaly/tear": "^0.3.0",
     "@opencode/plugin": "^2.5.1",
     "@types/node": "^22.0.0",
     "typescript": "^5.8.0"

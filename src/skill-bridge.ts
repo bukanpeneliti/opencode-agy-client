@@ -10,7 +10,7 @@ export const SKILL_MCP_SERVER_NAME = "opencode-skill";
 export const SKILL_TOOL_LOAD = "load";
 export const SKILL_TOOL_LIST = "list";
 
-const SERVER_VERSION = "0.5.0";
+const SERVER_VERSION = "0.6.0";
 const MAX_SKILL_CONTENT_BYTES = 256 * 1024;
 const MAX_COMPANION_FILES = 30;
 const MAX_COMPANION_DEPTH = 4;

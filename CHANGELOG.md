@@ -2,6 +2,68 @@
 
 ## Unreleased
 
+## 0.6.0 - 2026-12-11
+
+### Highlights
+
+- **OpenCode Skill MCP Bridge**: Attaches a read-only `opencode-skill` loopback MCP server (`load`, `list`) backed by `ctx.skill.list()`, prefers OpenCode skills over native copies, lists bounded `<skill_files>`, and maps permissions to `skill`. ([`f428ac8`](https://github.com/bukanpeneliti/opencode-agy-client/commit/f428ac8), [`7c73299`](https://github.com/bukanpeneliti/opencode-agy-client/commit/7c73299), [`b77400c`](https://github.com/bukanpeneliti/opencode-agy-client/commit/b77400c), [`37a4898`](https://github.com/bukanpeneliti/opencode-agy-client/commit/37a4898))
+- **OpenCode Worktree MCP Bridge**: Adds the `opencode-worktree` loopback MCP server (`worktree_list`, `worktree_create`, `worktree_remove`, `session_move`) with recorded-worktree and `edit` permission gates plus queued session moves. ([`bb9d73e`](https://github.com/bukanpeneliti/opencode-agy-client/commit/bb9d73e), [`5e4471c`](https://github.com/bukanpeneliti/opencode-agy-client/commit/5e4471c))
+- **Automatic OpenCode Subagents**: Enables `opencode-subagent` automatically whenever eligible non-`agy-client` subagents exist and mirrors OpenCode v2 model resolution (`override`, agent model, non-`agy` default), removing `options.subagents`. ([`7c73299`](https://github.com/bukanpeneliti/opencode-agy-client/commit/7c73299), [`36bf990`](https://github.com/bukanpeneliti/opencode-agy-client/commit/36bf990))
+- **Markdown Webfetch and OpenCode Code Mode Tools**: Defaults Code Mode `webfetch` to Markdown output and adds read-only `tools.opencode.models`, `tools.opencode.worktree_list`, and gated `tools.opencode.websearch` with `websearch` permission checks. ([`7c73299`](https://github.com/bukanpeneliti/opencode-agy-client/commit/7c73299), [`6d157bc`](https://github.com/bukanpeneliti/opencode-agy-client/commit/6d157bc))
+- **Windows CWD Locks, Reloads, and Lifecycle Hardening**: Spawns ACP, Code Mode, and quota child processes in `os.tmpdir()` to prevent Windows workspace folder locks, stops MCP `_<8-hex>` suffix collisions across reloads, and closes concurrent prompt and disposal races. ([`0eeef1d`](https://github.com/bukanpeneliti/opencode-agy-client/commit/0eeef1d), [`535a1d7`](https://github.com/bukanpeneliti/opencode-agy-client/commit/535a1d7), [`a6fc12d`](https://github.com/bukanpeneliti/opencode-agy-client/commit/a6fc12d))
+
+### Upgrade notes
+
+- **Legacy `options.subagents` config block removed.** OpenCode subagents now enable automatically whenever eligible non-`agy-client` subagents exist, resolving models in OpenCode v2 order (`override` > `agent.model` > OpenCode non-`agy-client` default). Remove any legacy `subagents` block from your `opencode-agy-client` plugin options. ([`7c73299`](https://github.com/bukanpeneliti/opencode-agy-client/commit/7c73299))
+- **Code Mode `webfetch` now defaults to Markdown.** HTML pages convert to Markdown by default (with `text/markdown` content negotiation). Pass `format: "text"`, `"raw"`, or `"json"` in `tools.webfetch` when you need the previous plain-text or raw response shape. ([`6d157bc`](https://github.com/bukanpeneliti/opencode-agy-client/commit/6d157bc))
+- **Disable the new skill or worktree bridges if needed.** Both `opencode-skill` and `opencode-worktree` attach automatically when OpenCode exposes the required APIs; set `"skills": false` or `"worktrees": false` in your plugin options to opt out. ([`7c73299`](https://github.com/bukanpeneliti/opencode-agy-client/commit/7c73299), [`bb9d73e`](https://github.com/bukanpeneliti/opencode-agy-client/commit/bb9d73e))
+
+### Provider
+
+#### Improvements
+
+- Added the read-only `opencode-skill` loopback HTTP MCP server (`load`, `list`) backed by `ctx.skill.list()`, compact OpenCode-preferred skill instructions, workspace native skill root prioritization, mid-session system skill delta parsing, bounded `<skill_files>` companion-file listings (capped at 30 entries), per-session `skills` status in `/agy-status`, and the `"skills": false` opt-out. ([`f428ac8`](https://github.com/bukanpeneliti/opencode-agy-client/commit/f428ac8), [`7c73299`](https://github.com/bukanpeneliti/opencode-agy-client/commit/7c73299), [`b77400c`](https://github.com/bukanpeneliti/opencode-agy-client/commit/b77400c), [`37a4898`](https://github.com/bukanpeneliti/opencode-agy-client/commit/37a4898))
+- Added the `opencode-worktree` loopback HTTP MCP server (`worktree_list`, `worktree_create`, `worktree_remove`, `session_move`) with recorded-worktree and `edit` permission gates on removal, queued session-scoped `session_move`, permission mappings, `session.moved` cleanup, and the `"worktrees": false` opt-out. ([`bb9d73e`](https://github.com/bukanpeneliti/opencode-agy-client/commit/bb9d73e))
+- Injected a one-line `core/date` rollover notice across multi-day ACP sessions. ([`d4653d4`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d4653d4))
+- Unwrapped ACP lazy `call_mcp_tool` invocations for tool cards, native display titles (`skill`, `skill list`, `subagent`, and `opencode-worktree` tools), and permission checks. ([`b77400c`](https://github.com/bukanpeneliti/opencode-agy-client/commit/b77400c), [`bb9d73e`](https://github.com/bukanpeneliti/opencode-agy-client/commit/bb9d73e))
+
+#### Bug fixes
+
+- Spawned `agy acp --stdio`, `agy usage`, CLI form helpers, Code Mode workers, and proxied stdio MCP servers in `os.tmpdir()` while passing workspace `cwd` over ACP and env vars to prevent Windows workspace directory locks, and added transient Windows lock retries to `scripts/sync-live.mjs`. ([`0eeef1d`](https://github.com/bukanpeneliti/opencode-agy-client/commit/0eeef1d), [`535a1d7`](https://github.com/bukanpeneliti/opencode-agy-client/commit/535a1d7))
+- Stopped reusing warm `agy acp` processes across plugin reloads when plugin-hosted loopback MCP servers rotate or forwarded MCP configs change, and stripped `_<8-hex>` disambiguation suffixes from plugin MCP tool and permission matchers. ([`a6fc12d`](https://github.com/bukanpeneliti/opencode-agy-client/commit/a6fc12d))
+- Scoped interrupted-turn reload recovery per location with legacy-key fallback, waited for session settle before queued synthetic resume with retries and startup warnings, preserved undelivered entries across rapid reloads, and resolved agent-inherited providers. ([`5e4471c`](https://github.com/bukanpeneliti/opencode-agy-client/commit/5e4471c))
+- Validated `worktree_create` `from` as an existing non-sensitive directory and clarified `directory` as an optional parent override, `name` as the leaf folder, and `branch` as an existing starting ref. ([`5e4471c`](https://github.com/bukanpeneliti/opencode-agy-client/commit/5e4471c))
+- Closed concurrent prompt, persisted cooldown loading, `startLock`, idle-retirement, disposal, and handover races across `AgySessionBridge`, `AcpProcess`, `LoopbackMcpHttpServer`, `SkillBridgeHost`, and `startAgyQuotaBridge`. ([`1af6e97`](https://github.com/bukanpeneliti/opencode-agy-client/commit/1af6e97), [`bf2832c`](https://github.com/bukanpeneliti/opencode-agy-client/commit/bf2832c), [`535a1d7`](https://github.com/bukanpeneliti/opencode-agy-client/commit/535a1d7))
+- Ignored malformed non-object JSON lines and null request IDs in `AcpProcess.handleLine`, validated permission and update payloads, and wrapped reverse-request callbacks to prevent uncaught stream errors. ([`ec12774`](https://github.com/bukanpeneliti/opencode-agy-client/commit/ec12774))
+- Returned a `null` path from `resolveAgyBinaryDiagnostic` when `agy` is absent so missing-CLI status and health checks report accurately. ([`36bf990`](https://github.com/bukanpeneliti/opencode-agy-client/commit/36bf990))
+- Removed unused parameters, write-only session and TUI fields, and stale `session-bridge.ts` re-exports, and synced `README.md`, `AGENTS.md`, and `RELEASING.md` with current bridges, permissions, and release steps. ([`56bfcb1`](https://github.com/bukanpeneliti/opencode-agy-client/commit/56bfcb1), [`4d10ef0`](https://github.com/bukanpeneliti/opencode-agy-client/commit/4d10ef0))
+
+### Code Mode
+
+#### Improvements
+
+- Served read-only `tools.opencode.models` and `tools.opencode.worktree_list` host-side, added `namespace` and `limit` filters to `search`, and reserved `opencode`, `opencode-skill`, and `opencode-worktree` in `RESERVED_MCP_NAMES`. ([`7c73299`](https://github.com/bukanpeneliti/opencode-agy-client/commit/7c73299), [`b77400c`](https://github.com/bukanpeneliti/opencode-agy-client/commit/b77400c), [`bb9d73e`](https://github.com/bukanpeneliti/opencode-agy-client/commit/bb9d73e))
+- Added HTML-to-Markdown conversion (`htmlToMarkdown`) as the default `tools.webfetch` format alongside `text`, `raw`, and `json`, and exposed gated `tools.opencode.websearch` when OpenCode websearch is enabled with a provider, enforcing `websearch` permissions plus secret scrubbing and snippet capping. ([`6d157bc`](https://github.com/bukanpeneliti/opencode-agy-client/commit/6d157bc))
+- Injected the Code Mode prompt rule into ACP sessions, cached the resolved Node or Bun worker binary path, and marked truncated tool outputs. ([`d5f1f54`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d5f1f54))
+
+#### Bug fixes
+
+- Rejected over-long IPv6 `::` addresses in `isPrivateIpv6` before zero-padding allocation to prevent `RangeError`. ([`1af6e97`](https://github.com/bukanpeneliti/opencode-agy-client/commit/1af6e97))
+- Wrapped `scrubSecrets` in an arrow callback when mapping `tools.grep` context lines so array indices are no longer passed as the `secrets` iterable. ([`308443b`](https://github.com/bukanpeneliti/opencode-agy-client/commit/308443b))
+- Hardened `CodeModeHost` worker slot draining, revoked-session waiters, disposal tracking, and proxied stdio MCP cleanup. ([`535a1d7`](https://github.com/bukanpeneliti/opencode-agy-client/commit/535a1d7))
+
+### Subagents
+
+#### Improvements
+
+- Enabled `opencode-subagent` automatically whenever eligible non-`agy-client` subagents exist, mirrored OpenCode v2 model resolution (`override` > `agent.model` > OpenCode non-`agy-client` default), kept model-less built-in subagents callable with an explicit `model` override, and removed the legacy `options.subagents` plugin option. ([`7c73299`](https://github.com/bukanpeneliti/opencode-agy-client/commit/7c73299))
+- Blocked `opencode-worktree` tools and namespaces (including `_<8-hex>` suffixed forms) from OpenCode subagent child sessions. ([`bb9d73e`](https://github.com/bukanpeneliti/opencode-agy-client/commit/bb9d73e), [`a6fc12d`](https://github.com/bukanpeneliti/opencode-agy-client/commit/a6fc12d))
+
+#### Bug fixes
+
+- Failed closed in `SubagentBroker.discoverAgentCatalog` when `ctx.agent.list()` is unavailable or throws, removing the synthetic `explore`/`general` fallback so primary-agent deny policies stay enforced. ([`36bf990`](https://github.com/bukanpeneliti/opencode-agy-client/commit/36bf990))
+- Guarded concurrent child continuations and disposal races, attached rejection handlers on early-aborted `waitWithAbort` calls, checked abort state before approval and child prompt dispatch, scoped interrupted-run recovery per workspace with queued synthetic delivery, and fixed the duplicated word in the Orchestrator error message. ([`417eb31`](https://github.com/bukanpeneliti/opencode-agy-client/commit/417eb31), [`535a1d7`](https://github.com/bukanpeneliti/opencode-agy-client/commit/535a1d7), [`5e4471c`](https://github.com/bukanpeneliti/opencode-agy-client/commit/5e4471c), [`880650a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/880650a), [`56bfcb1`](https://github.com/bukanpeneliti/opencode-agy-client/commit/56bfcb1))
+
 ## 0.5.0 - 2026-12-10
 
 ### Highlights

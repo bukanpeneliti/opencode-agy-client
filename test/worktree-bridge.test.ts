@@ -11,6 +11,8 @@ import {
   type OpenCodeWorktreeHostContext,
 } from "../src/worktree-bridge.js";
 
+const PACKAGE_VERSION: string = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+
 function withTempDir<T>(prefix: string, fn: (dir: string) => T | Promise<T>): Promise<T> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   return Promise.resolve()
@@ -102,7 +104,7 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
 
         const init = await callMcpRpc(server!.url, tokenOf(server!), "initialize", { protocolVersion: "2025-06-18" });
         expect(init.status).toBe(200);
-        expect(init.body.result.serverInfo).toEqual({ name: "opencode-worktree", version: "0.5.0" });
+        expect(init.body.result.serverInfo).toEqual({ name: "opencode-worktree", version: PACKAGE_VERSION });
         expect(init.body.result.instructions).toContain("opencode-worktree");
         expect(init.body.result.instructions).toContain("worktree_list");
         expect(init.body.result.instructions).not.toContain("worktree_create");

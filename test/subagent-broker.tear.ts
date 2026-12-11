@@ -36,6 +36,8 @@ interface BrokerApp {
   deniedChildCreated: boolean;
   recursiveCapIssued: boolean;
   driftedChildPrompted: boolean;
+  agentListFailing: boolean;
+  restrictedGotServer: boolean;
 }
 
 interface BrokerSnapshot {
@@ -47,6 +49,7 @@ interface BrokerSnapshot {
   readonly deniedChildCreated: boolean;
   readonly recursiveCapIssued: boolean;
   readonly driftedChildPrompted: boolean;
+  readonly restrictedGotServer: boolean;
   readonly runsSize: number;
   readonly childRunsSize: number;
   readonly parentRunsSize: number;
@@ -64,6 +67,8 @@ type Action =
   | { readonly op: "driftChildModel"; readonly childSlot: 0 | 1 }
   | { readonly op: "reissueCap"; readonly parentAgent: "build" | "plan" }
   | { readonly op: "parentInterrupt" }
+  | { readonly op: "toggleAgentListFault" }
+  | { readonly op: "probeRestrictedServer" }
   | { readonly op: "dispose" };
 
 type Reply =
@@ -81,6 +86,8 @@ type Reply =
   | { readonly op: "driftChildModel"; readonly childSlot: 0 | 1 }
   | { readonly op: "reissueCap"; readonly parentAgent: "build" | "plan"; readonly ok: boolean; readonly errorCode: string | null }
   | { readonly op: "parentInterrupt" }
+  | { readonly op: "toggleAgentListFault" }
+  | { readonly op: "probeRestrictedServer" }
   | { readonly op: "dispose" };
 
 function yieldTick(): Promise<void> {
@@ -133,6 +140,13 @@ function makeBrokerContext(app: BrokerApp): BrokerContext {
   app.sessions.set("p1", {
     id: "p1",
     agent: "build",
+    model: { providerID: "agy-client", id: "gemini-4-neon" },
+    location: { directory: process.cwd() },
+    permissions: [],
+  });
+  app.sessions.set("p2", {
+    id: "p2",
+    agent: "restricted",
     model: { providerID: "agy-client", id: "gemini-4-neon" },
     location: { directory: process.cwd() },
     permissions: [],
@@ -267,6 +281,9 @@ function makeBrokerContext(app: BrokerApp): BrokerContext {
     agent: {
       async list(): Promise<{ data: any[] }> {
         await yieldTick();
+        if (app.agentListFailing) {
+          throw new Error("agent registry unavailable");
+        }
         return {
           data: [
             {
@@ -278,6 +295,11 @@ function makeBrokerContext(app: BrokerApp): BrokerContext {
             { id: "general", mode: "subagent", permissions: [] },
             { id: "build", mode: "primary", permissions: [] },
             { id: "plan", mode: "primary", permissions: [] },
+            {
+              id: "restricted",
+              mode: "primary",
+              permissions: [{ action: "subagent", resource: "*", effect: "deny" }],
+            },
           ],
         };
       },
@@ -314,6 +336,8 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       deniedChildCreated: false,
       recursiveCapIssued: false,
       driftedChildPrompted: false,
+      agentListFailing: false,
+      restrictedGotServer: false,
     };
     app.broker = new SubagentBroker(makeBrokerContext(app), process.cwd());
     await app.broker.start();
@@ -322,8 +346,14 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
   },
   async act(app, action): Promise<Reply> {
     if (action.op === "runNew") {
+      const faultBefore = app.agentListFailing;
       const outcome = await callTool(app, "run", { description: "task", prompt: "do work", agent: "explore" });
-      if (!outcome.ok && (outcome.errorCode === "MODEL_REQUIRED" || outcome.errorCode === "AGENT_NOT_FOUND")) {
+      if (
+        !faultBefore &&
+        !app.agentListFailing &&
+        !outcome.ok &&
+        (outcome.errorCode === "MODEL_REQUIRED" || outcome.errorCode === "AGENT_NOT_FOUND")
+      ) {
         app.unexpectedRunError ??= outcome.errorCode;
       }
       return { op: "runNew", ok: outcome.ok, childSessionID: outcome.childSessionID, errorCode: outcome.errorCode };
@@ -413,6 +443,20 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       return { op: "parentInterrupt" };
     }
 
+    if (action.op === "toggleAgentListFault") {
+      app.agentListFailing = !app.agentListFailing;
+      await app.broker.handleEvent({ type: "agent.updated" });
+      return { op: "toggleAgentListFault" };
+    }
+
+    if (action.op === "probeRestrictedServer") {
+      const server = await app.broker.buildMcpServer("p2", process.cwd(), "restricted");
+      if (server !== undefined) {
+        app.restrictedGotServer = true;
+      }
+      return { op: "probeRestrictedServer" };
+    }
+
     app.disposed = true;
     await app.broker.dispose();
     return { op: "dispose" };
@@ -440,6 +484,7 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       deniedChildCreated: app.deniedChildCreated,
       recursiveCapIssued: app.recursiveCapIssued,
       driftedChildPrompted: app.driftedChildPrompted,
+      restrictedGotServer: app.restrictedGotServer,
       runsSize: runs.size,
       childRunsSize: childRuns.size,
       parentRunsSize: parentRuns.size,
@@ -475,6 +520,8 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
     options.push(choice({ op: "reissueCap", parentAgent: "build" }, 2));
     options.push(choice({ op: "reissueCap", parentAgent: "plan" }, 2));
     options.push(choice({ op: "parentInterrupt" }, 2));
+    options.push(choice({ op: "toggleAgentListFault" }, 2));
+    options.push(choice({ op: "probeRestrictedServer" }, 2));
     if (!snap.disposed) options.push(choice({ op: "dispose" }, 1));
     return options;
   },
@@ -546,6 +593,11 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
       !snap.orphanChildRun && snap.childRunsSize <= snap.runsSize,
       "consistent-run-maps",
       `orphan child run: ${snap.orphanChildRun}; childRuns=${snap.childRunsSize}, runs=${snap.runsSize}, parentRuns=${snap.parentRunsSize}`,
+    );
+    assert(
+      !snap.restrictedGotServer,
+      "restricted-agent-never-gets-subagent-server",
+      "buildMcpServer returned an MCP server for restricted primary agent (or during ctx.agent.list() failure)",
     );
   },
 });

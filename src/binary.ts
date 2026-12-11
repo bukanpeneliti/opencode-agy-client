@@ -151,7 +151,7 @@ export function resolveAgyBinaryDiagnostic(
         error: `Found agy shim at ${shimPath}, but a native agy executable is required. Install the native executable (agy.exe) on PATH or set AGY_BIN to it.`,
       };
     }
-    return { path: "agy", error: null };
+    return { path: null, error: null };
   } catch (err) {
     return { path: null, error: err instanceof Error ? err.message : String(err) };
   }

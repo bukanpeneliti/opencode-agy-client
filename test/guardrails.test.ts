@@ -17,6 +17,7 @@ import {
 import { isOpenCodeSkillToolName } from "../src/skill-bridge.js";
 import { hasSensitiveShellToken, isAgyCommand, isBlockedSubagentName } from "../src/subagent-broker.js";
 import { isOpenCodeWorktreeToolName } from "../src/worktree-bridge.js";
+import { resolveAgyBinary, resolveAgyBinaryDiagnostic } from "../src/binary.js";
 
 const octet = gen.int({ min: 0, max: 255 });
 const ipv4 = gen.tuple(octet, octet, octet, octet);
@@ -145,6 +146,36 @@ propTest(
   "hasSensitiveShellToken blocks sensitive paths across quotes and assignments",
   property(shellCase, ({ command, expected }) => {
     expect(hasSensitiveShellToken(command)).toBe(expected);
+  }),
+);
+
+const binaryPlatformAndSegments = gen.tuple(
+  gen.constantFrom("win32", "linux", "darwin"),
+  gen.array(gen.constantFrom("missing-a", "missing-b", "missing-c"), { minLength: 0, maxLength: 3 }),
+);
+
+propTest(
+  "resolveAgyBinaryDiagnostic returns null path when agy is missing everywhere",
+  property(binaryPlatformAndSegments, ([platform, segments]) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-bin-missing-"));
+    try {
+      const missingDirs = segments.map((segment) => path.join(dir, segment));
+      const env: NodeJS.ProcessEnv = {
+        PATH: missingDirs.join(path.delimiter),
+        HOME: dir,
+        USERPROFILE: dir,
+        LOCALAPPDATA: dir,
+      };
+      expect(resolveAgyBinaryDiagnostic(env, platform)).toEqual({ path: null, error: null });
+      expect(resolveAgyBinary(env, platform)).toBe("agy");
+      const missingBin = path.join(dir, "missing-bin", "agy");
+      const diagnostic = resolveAgyBinaryDiagnostic({ ...env, AGY_BIN: missingBin }, platform);
+      expect(diagnostic.path).toBeNull();
+      expect(diagnostic.error).not.toBeNull();
+      expect(diagnostic.error).toContain("AGY_BIN");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   }),
 );
 

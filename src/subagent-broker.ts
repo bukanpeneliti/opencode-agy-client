@@ -803,23 +803,7 @@ export class SubagentBroker {
       } catch {}
     }
 
-    if (defaultModel || hasNonAgyChatModels) {
-      subagents.set("explore", {
-        id: "explore",
-        ...(defaultModel ? { model: defaultModel } : {}),
-        readOnly: true,
-        description: "Fast read-only codebase exploration subagent.",
-      });
-      subagents.set("general", {
-        id: "general",
-        ...(defaultModel ? { model: defaultModel } : {}),
-        readOnly: false,
-        description: "General-purpose coding and editing subagent.",
-      });
-    }
-    const fallbackCatalog: AgentCatalog = { subagents, primaryAgents };
-    this.agentCatalogCache.set(key, { expiresAt: Date.now() + CATALOG_CACHE_TTL_MS, data: fallbackCatalog });
-    return fallbackCatalog;
+    return { subagents: new Map(), primaryAgents: new Map() };
   }
 
   private async discoverSubagentsForParent(

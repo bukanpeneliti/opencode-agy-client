@@ -145,6 +145,7 @@ export default Plugin.define({
       subagentBroker,
       subagentWarning,
       ...(rawOpts.skills === false ? { skills: false } : {}),
+      ...(rawOpts.worktrees === false ? { worktrees: false } : {}),
     });
     await bridge.hydrateCatalog().catch((err) => {
       bridge.addStartupWarning("model catalog", scrubSecrets(err instanceof Error ? err.message : String(err)));

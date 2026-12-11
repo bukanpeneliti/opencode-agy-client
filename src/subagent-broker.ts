@@ -204,16 +204,18 @@ const BLOCKED_SUBAGENT_NAMES = new Set([
   "mcp_opencode-subagent_cancel",
   "opencode-delegate",
   "opencode_delegate",
+  "opencode-worktree",
+  "opencode_worktree",
   "opencode_agy_client.delegate",
   "mcp_opencode-delegate_run",
   "mcp_opencode-delegate_status",
   "mcp_opencode-delegate_cancel",
 ]);
-const BLOCKED_SUBAGENT_NAMESPACES = new Set(["opencode-subagent", "opencode_subagent", "opencode-delegate", "opencode_delegate", "opencode-agy-client", "agy-client", "subagent"]);
+const BLOCKED_SUBAGENT_NAMESPACES = new Set(["opencode-subagent", "opencode_subagent", "opencode-delegate", "opencode_delegate", "opencode-agy-client", "agy-client", "subagent", "opencode-worktree", "opencode_worktree"]);
 const AGY_COMMAND_PATTERN =
   /(?:^|[;&|(\n`]|(?:\$\()|\b(?:start-process|cmd(?:\.exe)?\s+\/c|pwsh(?:\.exe)?\s+-[a-z]*c\w*|powershell(?:\.exe)?\s+-[a-z]*c\w*)\s+)(?:\s*&\s*)?\s*["']?(?:[^\s"'`;&|()]*[\\/])?agy(?:\.(?:exe|cmd|bat|ps1))?(?:["']|\b)(?=\s|$|[;&|)])/i;
 
-function isBlockedSubagentName(name: string, namespace?: string): boolean {
+export function isBlockedSubagentName(name: string, namespace?: string): boolean {
   const ns = (namespace ?? "").trim().toLowerCase();
   if (ns && BLOCKED_SUBAGENT_NAMESPACES.has(ns)) return true;
   const lower = name.trim().toLowerCase();
@@ -221,11 +223,14 @@ function isBlockedSubagentName(name: string, namespace?: string): boolean {
     BLOCKED_SUBAGENT_NAMES.has(lower) ||
     lower.startsWith("mcp_opencode-subagent_") ||
     lower.startsWith("mcp_opencode-delegate_") ||
+    lower.startsWith("mcp_opencode-worktree_") ||
     lower.startsWith("opencode_agy_client.") ||
     lower.startsWith("opencode-subagent:") ||
     lower.startsWith("opencode-subagent/") ||
     lower.startsWith("opencode-delegate:") ||
     lower.startsWith("opencode-delegate/") ||
+    lower.startsWith("opencode-worktree:") ||
+    lower.startsWith("opencode-worktree/") ||
     lower.startsWith("antigravity.")
   );
 }

@@ -4,10 +4,11 @@
 
 This plugin runs Antigravity models inside OpenCode. It registers the `agy-client` provider and runs sessions through the unmodified Antigravity harness (`agy acp`). Native Antigravity tools, permissions, and compaction stream into OpenCode as usual. The provider was previously named `opencode-agy-client`, so select an `agy-client/*` model after upgrading.
 
-Two optional bridges connect an `agy` session to your OpenCode setup:
+Optional bridges connect an `agy` session to your OpenCode setup:
 
 - **Code Mode** gives `agy` a sandboxed `execute` tool with read-only file, web, and OpenCode catalog/worktree tools (`tools.opencode.models`, `tools.opencode.worktree_list`), plus proxied calls to allowed MCP servers.
 - **OpenCode subagents** lets `agy` start OpenCode subagent sessions automatically whenever eligible non-`agy-client` subagents exist.
+- **OpenCode worktrees** gives `agy` an `opencode-worktree` MCP server (`worktree_list`, `worktree_create`, `worktree_remove`, `session_move`) to manage project worktrees and move the current session.
 
 Code Mode is enabled by default. It runs scripts in a confined `psychoscript` interpreter inside an isolated worker, exposes read-only `tools.opencode.models` and `tools.opencode.worktree_list` host-side, and proxies no external MCP servers until you add their names to `codeMode.mcpAllow`. Set `"codeMode": false` or `"codeMode": { "enabled": false }` to disable it explicitly. Set `"codeMode": true` or `"codeMode": { "enabled": true }` to enable it explicitly. OpenCode subagents are enabled automatically whenever eligible non-`agy-client` subagents exist, with no plugin option required.
 
@@ -258,6 +259,7 @@ The table below lists all plugin configuration options.
 | `quotaBridge.port` | Integer port from `0` to `65535`. `0` selects an ephemeral port. Precedence order: this option, then `OPENCODE_AGY_QUOTA_BRIDGE_PORT` (valid range `1` to `65535`), then the ephemeral default `0`. Invalid values are ignored with a startup warning in `/agy-status`. When a configured nonzero port is busy (`EADDRINUSE`), startup retries once on an ephemeral port and `/agy-status` marks the result `(fallback port)`. |
 | `quotaBridge.token` | String token of at least 32 characters for the quota bridge. Precedence order: this option, then `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN`, then a generated token. Invalid values are ignored with a startup warning in `/agy-status`. |
 | `skills` | Set to `false` to disable the `opencode-skill` MCP server and OpenCode skill forwarding. Enabled by default when the session has OpenCode skills. |
+| `worktrees` | Set to `false` to disable the `opencode-worktree` MCP server (`worktree_list`, `worktree_create`, `worktree_remove`, `session_move`). Enabled by default when the OpenCode host exposes the required worktree or session APIs. |
 | `tui` | Options for the optional `./tui` entrypoint. Set to `false` to disable the TUI entry, or use an object with optional `enabled`, `commands`, and `quotaIndicator` fields. |
 | `tui.enabled` | Set to `false` to skip the TUI setup. Default: `true`. |
 | `tui.commands` | Set to `false` to omit the command-palette commands. Default: `true`. |
@@ -286,6 +288,8 @@ The table below lists all supported environment variables.
 The plugin forwards non-core OpenCode session instructions into ACP sessions. This covers workspace and session instruction entries, excludes OpenCode-tool-only `core/*` entries, and caps the result at 32,000 characters. The plugin tracks the injected text by SHA-256 hash across resume and fork, and sends an explicit cleared notice when the instructions are removed.
 
 When a session has OpenCode skills, the plugin attaches a read-only `opencode-skill` loopback HTTP MCP server (`load`, `list`) backed by `ctx.skill.list()` and instructs Antigravity to prefer OpenCode skills over overlapping native Antigravity copies. OpenCode-only skills and customized overrides include descriptions; identical mirrored skills appear in one compact ID list to save prompt tokens. Permission requests for `opencode-skill` map to OpenCode's `skill` permission action.
+
+The plugin also attaches an `opencode-worktree` loopback HTTP MCP server with per-session Bearer tokens. `worktree_list` and `worktree_create` use the OpenCode worktree API for the current project. `worktree_remove` only removes recorded worktrees, refuses the current session directory (use `session_move` first), and requires an OpenCode `edit` permission approval. `session_move` is strictly scoped to the current session and queues the move with `delivery: "queue"`, so it takes effect after the current turn completes. Set `"worktrees": false` to disable the server. On Windows, removing a worktree that an OpenCode session previously visited can still return `Permission denied` when OpenCode's server keeps a `Location` watcher open on that directory (git deregisters and empties the worktree; evicting the location or restarting the service releases the folder handle).
 
 Agent prompt edits apply immediately because the plugin resolves prompts through `ctx.agent.get`. Persisted history checkpoints detect history edits, reverts, and cross-model turns across resumes and forks.
 

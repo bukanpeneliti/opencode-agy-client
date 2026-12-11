@@ -27,6 +27,16 @@ import {
 import { AgyNotFoundError, isKnownAcpAuthMethod, resolveAgyBinaryDiagnostic, resolveAuthMethodDetailed, scrubSecrets } from "./binary.js";
 import { buildForwardedMcpServers, normalizeCodeModeOptions, type AcpMcpServer, type CodeModeOptions, type McpForwardOptions } from "./code-mode-config.js";
 import { CodeModeHost } from "./code-mode-host.js";
+import { isPathInsideRoot } from "./security.mjs";
+import {
+  WorktreeBridgeHost,
+  WORKTREE_TOOL_CREATE,
+  WORKTREE_TOOL_LIST,
+  WORKTREE_TOOL_REMOVE,
+  WORKTREE_TOOL_SESSION_MOVE,
+  buildOpenCodeWorktreeInstructionBlock,
+  isOpenCodeWorktreeToolName,
+} from "./worktree-bridge.js";
 import {
   SkillBridgeHost,
   buildOpenCodeSkillsInstructionBlock,
@@ -41,8 +51,10 @@ import {
 import type { SubagentBroker } from "./subagent-broker.js";
 export {
   buildOpenCodeSkillsInstructionBlock,
+  buildOpenCodeWorktreeInstructionBlock,
   extractOpenCodeSkillEntries,
   isOpenCodeSkillToolName,
+  isOpenCodeWorktreeToolName,
   resolveOpenCodeSkills,
   type OpenCodeSkillApi,
   type OpenCodeSkillEntry,
@@ -84,6 +96,7 @@ export interface BridgeContext {
     get(input: { readonly sessionID: string }): Promise<any>;
     update?(input: { readonly sessionID: string; readonly title?: string }): Promise<any>;
     context?(input: { readonly sessionID: string }): Promise<ReadonlyArray<any>>;
+    move?(input: { readonly sessionID: string; readonly directory: string; readonly delivery?: "steer" | "queue" }): Promise<void>;
     synthetic?(input: {
       readonly sessionID: string;
       readonly text: string;
@@ -122,6 +135,14 @@ export interface BridgeContext {
   };
   readonly worktree?: {
     list?(input: { readonly projectID: string }): Promise<any>;
+    create?(input: {
+      readonly projectID: string;
+      readonly name?: string;
+      readonly branch?: string;
+      readonly from?: string;
+      readonly directory?: string;
+    }): Promise<any>;
+    remove?(input: { readonly projectID: string; readonly directory: string; readonly force: boolean }): Promise<void>;
   };
   readonly integration?: {
     readonly connect?: {
@@ -166,6 +187,7 @@ export interface AgyBridgeOptions {
   readonly subagentBroker?: SubagentBroker;
   readonly subagentWarning?: string;
   readonly skills?: boolean;
+  readonly worktrees?: boolean;
   readonly disableHandover?: boolean;
 }
 
@@ -250,6 +272,7 @@ interface BridgeSession {
   subagentAgent?: string;
   skillBridgeDesired?: boolean;
   skillBridgeAttached?: boolean;
+  worktreeBridgeAttached?: boolean;
   injectedAgentInstructions?: string;
   openCodeInstructions?: string;
   openCodeSkills?: readonly OpenCodeSkillEntry[];
@@ -769,6 +792,25 @@ function filterSettledBackgroundPrompt(
 
 const isCodeModeToolName = (name: string): boolean => /^(?:(?:mcp_)?code_execute|(?:mcp_)?opencode[-_]code[-_]mode(?:[_-]execute)?|(?:antigravity\.)?opencode[_-]execute)$/i.test(name.trim());
 
+type WorktreeToolKind = "list" | "create" | "remove" | "session_move";
+
+/** Resolves the `opencode-worktree` tool behind an ACP or MCP tool name. */
+function resolveWorktreeToolKind(name: string): WorktreeToolKind | undefined {
+  const lower = name.trim().toLowerCase();
+  if (lower.endsWith(`_${WORKTREE_TOOL_SESSION_MOVE}`)) return "session_move";
+  if (lower.endsWith(`_${WORKTREE_TOOL_LIST}`)) return "list";
+  if (lower.endsWith(`_${WORKTREE_TOOL_CREATE}`)) return "create";
+  if (lower.endsWith(`_${WORKTREE_TOOL_REMOVE}`)) return "remove";
+  return undefined;
+}
+
+/** Resolves a permission resource path against a session directory, expanding `~`. */
+function resolvePermissionDirectory(raw: string, cwd: string): string {
+  if (raw === "~") return os.homedir();
+  if (raw.startsWith("~/") || raw.startsWith("~\\")) return path.join(os.homedir(), raw.slice(2));
+  return path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(cwd, raw);
+}
+
 const GENERIC_CALL_MCP_TITLE_RE = /^(?:run\s+)?call[_\s-]?mcp[_\s-]?tool$/i;
 
 /** Unwraps ACP's lazy `call_mcp_tool` wrapper (`{ ServerName, ToolName, Arguments }`) into `mcp_<server>_<tool>` and top-level arguments. */
@@ -846,6 +888,10 @@ export function normalizeToolDisplayName(rawName: string, kind?: string): string
   if (lower === "mcp_opencode-subagent_cancel" || lower === "mcp_opencode-delegate_cancel") return "subagent cancel";
   if (lower === "mcp_opencode-skill_load") return "skill";
   if (lower === "mcp_opencode-skill_list") return "skill list";
+  if (lower === "mcp_opencode-worktree_worktree_list") return "worktree list";
+  if (lower === "mcp_opencode-worktree_worktree_create") return "worktree create";
+  if (lower === "mcp_opencode-worktree_worktree_remove") return "worktree remove";
+  if (lower === "mcp_opencode-worktree_session_move") return "session move";
   if (lower === "exit_plan_mode") return "plan handoff";
   if (isCodeModeToolName(trimmed)) return "execute";
   const mappedBuiltin = ACP_TOOL_DISPLAY_NAME_MAP[lower];
@@ -975,6 +1021,22 @@ export function deriveToolTitle(update: AcpSessionUpdate, fallbackName: string, 
   }
   if (fallbackName === "skill list" && isGenericMcpTitle) {
     return "List OpenCode skills";
+  }
+  if (fallbackName === "worktree list" && isGenericMcpTitle) {
+    return "List OpenCode worktrees";
+  }
+  if (fallbackName === "worktree create" && isGenericMcpTitle) {
+    const label = [rawObj?.name, rawObj?.branch, rawObj?.directory]
+      .find((value): value is string => typeof value === "string" && value.trim().length > 0);
+    return label ? scrubSecrets(`Create worktree ${label.trim()}`).slice(0, 120) : "Create worktree";
+  }
+  if (fallbackName === "worktree remove" && isGenericMcpTitle) {
+    const directory = typeof rawObj?.directory === "string" ? rawObj.directory.trim() : "";
+    return directory ? scrubSecrets(`Remove worktree ${directory}`).slice(0, 120) : "Remove worktree";
+  }
+  if (fallbackName === "session move" && isGenericMcpTitle) {
+    const directory = typeof rawObj?.directory === "string" ? rawObj.directory.trim() : "";
+    return directory ? scrubSecrets(`Move session to ${directory}`).slice(0, 120) : "Move session";
   }
   if (fallbackName === "subagent" && isGenericMcpTitle) {
     const desc = typeof rawObj?.description === "string" ? rawObj.description.trim() : "";
@@ -1695,6 +1757,7 @@ export class AgySessionBridge {
   >();
   private codeModeWarning?: string;
   private skillBridgeWarning?: string;
+  private worktreeBridgeWarning?: string;
   private subagentWarning?: string;
   private quotaBridgeInfo: QuotaBridgeStatusInfo = { enabled: true, active: false };
   private startupWarnings: Array<{ readonly category: string; readonly message: string }> = [];
@@ -1719,6 +1782,7 @@ export class AgySessionBridge {
   private readonly bridgeOptions: AgyBridgeOptions;
   private readonly codeModeHost?: CodeModeHost;
   private readonly skillBridgeHost?: SkillBridgeHost;
+  private readonly worktreeBridgeHost?: WorktreeBridgeHost;
   private readonly locationKey: string;
   private disposePromise?: Promise<void>;
   private createProcFn: (options: AcpProcessOptions) => AcpProcess;
@@ -1746,6 +1810,12 @@ export class AgySessionBridge {
         session.resolvedOpenCodeSkills = resolved;
         return resolved;
       });
+    }
+    if (options?.worktrees !== false) {
+      this.worktreeBridgeHost = new WorktreeBridgeHost(
+        { projectID: ctx.location?.project?.id, worktree: ctx.worktree, session: ctx.session, permission: ctx.permission },
+        (sessionID) => this.sessions.get(sessionID)?.agent,
+      );
     }
     this.subagentWarning = options?.subagentWarning;
     this.createProcFn = options?.createProc ?? ((opts) => new AcpProcess(opts));
@@ -2207,6 +2277,7 @@ export class AgySessionBridge {
   private async revokeSessionCapabilities(sessionID: string): Promise<void> {
     await this.codeModeHost?.revokeSession(sessionID).catch(() => {});
     await this.skillBridgeHost?.revokeSession(sessionID).catch(() => {});
+    await this.worktreeBridgeHost?.revokeSession(sessionID).catch(() => {});
     await this.bridgeOptions.subagentBroker?.revokeSession(sessionID).catch(() => {});
   }
 
@@ -2226,6 +2297,7 @@ export class AgySessionBridge {
       s.subagentAgent = undefined;
       s.skillBridgeDesired = undefined;
       s.skillBridgeAttached = undefined;
+      s.worktreeBridgeAttached = undefined;
     }
     if (!proc) return;
     this.intentionallyDisposed.add(proc);
@@ -2245,11 +2317,13 @@ export class AgySessionBridge {
     readonly subagentWarning?: string;
     readonly subagentServerAttached: boolean;
     readonly skillServerAttached: boolean;
+    readonly worktreeServerAttached: boolean;
   }> {
     const servers: AcpMcpServer[] = [];
     let subagentWarning = this.bridgeOptions.subagentWarning;
     let subagentServerAttached = false;
     let skillServerAttached = false;
+    let worktreeServerAttached = false;
     if (this.codeModeHost) {
       try {
         const server = await this.codeModeHost.buildMcpServer(sessionID, cwd);
@@ -2278,6 +2352,19 @@ export class AgySessionBridge {
         await this.skillBridgeHost.revokeSession(sessionID).catch(() => {});
       }
     }
+    if (this.worktreeBridgeHost) {
+      try {
+        const server = await this.worktreeBridgeHost.buildMcpServer(sessionID, cwd);
+        this.worktreeBridgeWarning = undefined;
+        if (server) {
+          servers.push(server);
+          worktreeServerAttached = true;
+        }
+      } catch (error) {
+        this.worktreeBridgeWarning = scrubSecrets(error instanceof Error ? error.message : String(error));
+        await this.worktreeBridgeHost.revokeSession(sessionID).catch(() => {});
+      }
+    }
     if (this.bridgeOptions.subagentBroker) {
       if (includeSubagents) {
         try {
@@ -2303,7 +2390,7 @@ export class AgySessionBridge {
     } else {
       this.forwardedMcpNames = [];
     }
-    return { servers, subagentWarning, subagentServerAttached, skillServerAttached };
+    return { servers, subagentWarning, subagentServerAttached, skillServerAttached, worktreeServerAttached };
   }
 
   getStatusSummary(sessionID?: string): string {
@@ -2360,6 +2447,7 @@ export class AgySessionBridge {
       `opencode-agy-client status: ${this.sessions.size} tracked session(s), ${this.activeProcs.size} live ACP process(es), ${modelCountLabel}.`,
       `Code Mode: ${codeModeStatus}.`,
       `Skills: ${this.skillBridgeWarning ? `unavailable (${this.skillBridgeWarning})` : this.skillBridgeHost ? this.skillBridgeHost.getStatusSummary() : "disabled"}.`,
+      `Worktrees: ${this.worktreeBridgeWarning ? `unavailable (${this.worktreeBridgeWarning})` : this.worktreeBridgeHost ? this.worktreeBridgeHost.getStatusSummary() : "disabled"}.`,
       `Subagents: ${this.subagentWarning ? `unavailable (${this.subagentWarning})` : this.bridgeOptions.subagentBroker ? this.bridgeOptions.subagentBroker.getStatusSummary() : "disabled"}.`,
       `Forwarded MCP: ${forwardedNames.length > 0 ? forwardedNames.join(", ") : "disabled"}.`,
       ...(this.lastKnownAgyVersion ? [`agy CLI: v${this.lastKnownAgyVersion}.`] : []),
@@ -2524,6 +2612,7 @@ export class AgySessionBridge {
 
         let disposedByBridge = false;
         let skillServerAttached = false;
+        let worktreeServerAttached = false;
         let proc: AcpProcess;
         try {
           assertActiveSession();
@@ -2532,6 +2621,7 @@ export class AgySessionBridge {
           s.subagentWarning = mcp.subagentWarning;
           s.subagentOmittedForCatalog = includeSubagents && !mcp.subagentServerAttached && !mcp.subagentWarning;
           skillServerAttached = mcp.skillServerAttached;
+          worktreeServerAttached = mcp.worktreeServerAttached;
           proc = warmProc ?? this.createProcFn({
             cwd: s.cwd,
             authMethod: auth.method,
@@ -2660,6 +2750,7 @@ export class AgySessionBridge {
           s.subagentAgent = includeSubagents ? s.agent : undefined;
           s.skillBridgeDesired = includeSkills;
           s.skillBridgeAttached = skillServerAttached;
+          s.worktreeBridgeAttached = worktreeServerAttached;
           s.lastActivityAt = Date.now();
           if (resumeFailed) s.resumeFallbackWarning = "Previous Antigravity ACP session could not be resumed; started a fresh session.";
           const currentModelId = res?.models?.currentModelId;
@@ -2710,12 +2801,21 @@ export class AgySessionBridge {
         : undefined;
     const codeMode = isCodeModeToolName(effectiveName);
     const skillTool = isOpenCodeSkillToolName(effectiveName);
+    const worktreeTool = isOpenCodeWorktreeToolName(effectiveName) ? resolveWorktreeToolKind(effectiveName) : undefined;
     const kindMap: Record<string, string> = { read: "read", search: "read", edit: "edit", delete: "edit", move: "edit", execute: "shell", fetch: "webfetch" };
     const mappedAction = codeMode
       ? "antigravity.opencode_execute"
       : skillTool
         ? "skill"
-        : kindMap[rawKind] ?? `antigravity.${params.toolCall?.kind ?? effectiveName}`;
+        : worktreeTool === "remove"
+          ? "edit"
+          : worktreeTool === "list"
+            ? "read"
+            : worktreeTool === "create"
+              ? "antigravity.opencode_worktree"
+              : worktreeTool === "session_move"
+                ? "antigravity.opencode_session_move"
+                : kindMap[rawKind] ?? `antigravity.${params.toolCall?.kind ?? effectiveName}`;
 
     const securityWarnings: string[] = [];
     for (const opt of opts) {
@@ -2779,6 +2879,17 @@ export class AgySessionBridge {
         resources.push(matched ? matched.id : requestedId);
       } else if (/list$/i.test(effectiveName.trim())) {
         resources.push("list");
+      }
+    } else if (worktreeTool) {
+      if (worktreeTool === "list") {
+        resources.push(s.cwd);
+      } else if (worktreeTool === "create") {
+        const label = [effectiveInputObj?.name, effectiveInputObj?.branch, effectiveInputObj?.directory]
+          .find((value): value is string => typeof value === "string" && value.trim().length > 0);
+        resources.push(label ? label.trim() : s.cwd);
+      } else {
+        const directory = typeof effectiveInputObj?.directory === "string" ? effectiveInputObj.directory.trim() : "";
+        resources.push(directory ? resolvePermissionDirectory(directory, s.cwd) : s.cwd);
       }
     } else {
       for (const loc of Array.isArray(params.toolCall?.locations) ? params.toolCall.locations : []) {
@@ -3437,6 +3548,10 @@ export class AgySessionBridge {
     if (!newDirectory) return;
     const s = this.sessions.get(sessionID);
     if (!s || s.cwd !== newDirectory) await this.resetSession(sessionID, { cwd: newDirectory, reason: "Session moved" });
+    if (isPathInsideRoot(path.resolve(this.defaultCwd), path.resolve(newDirectory))) return;
+    const tracked = this.sessions.get(sessionID);
+    if (!tracked || tracked.activeTurn || tracked.startLock || tracked.proc) return;
+    this.sessions.delete(sessionID);
   }
 
   async handleSessionForked(
@@ -3663,6 +3778,7 @@ export class AgySessionBridge {
       await this.cancelPendingForms();
       await this.codeModeHost?.dispose().catch(() => {});
       await this.skillBridgeHost?.dispose().catch(() => {});
+      await this.worktreeBridgeHost?.dispose().catch(() => {});
       this.activeProcs.clear();
       this.sessions.clear();
     })();
@@ -4604,6 +4720,10 @@ export class AgySessionBridge {
                   bridge.codeModeHost.getOpenCodeToolNames(),
                 )
               : undefined;
+          const worktreesBlock =
+            s.worktreeBridgeAttached === true && !bridge.worktreeBridgeWarning && bridge.worktreeBridgeHost
+              ? buildOpenCodeWorktreeInstructionBlock(bridge.worktreeBridgeHost.getAvailableToolNames())
+              : undefined;
           const baseInstructions = s.openCodeInstructions?.trim() || undefined;
           const resolvedSkills =
             s.openCodeSkills?.length && bridge.isSkillBridgeEnabled()
@@ -4615,7 +4735,7 @@ export class AgySessionBridge {
                 useMcp: s.skillBridgeAttached === true && !bridge.skillBridgeWarning,
               })
             : undefined;
-          const nextInstructions = [codeModeBlock, skillsBlock, baseInstructions].filter(Boolean).join("\n\n") || undefined;
+          const nextInstructions = [codeModeBlock, worktreesBlock, skillsBlock, baseInstructions].filter(Boolean).join("\n\n") || undefined;
           const nextHash = nextInstructions ? createHash("sha256").update(nextInstructions).digest("hex") : "";
           if (nextInstructions && s.injectedOpenCodeInstructionsHash !== nextHash) {
             promptBlocks = [

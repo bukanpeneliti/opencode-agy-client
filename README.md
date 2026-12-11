@@ -70,6 +70,8 @@ Run `/connect` (or `opencode auth login agy-client`) and pick one of four method
 
 Without an OpenCode connection, the plugin falls back to the `authMethod` option, `ANTIGRAVITY_ACP_AUTH_METHOD`, or your cached `agy` login.
 
+For zero personal-account enforcement risk, choose `Gemini API key` or `Vertex AI / Agent Platform (ADC)`. See [Terms notice](#terms-notice) before using `Google login (personal, via agy)`.
+
 ## Commands
 
 Local commands (also available in the TUI command palette when `./tui` is enabled):
@@ -272,7 +274,9 @@ See [docs/advanced.md](https://github.com/bukanpeneliti/opencode-agy-client/blob
 
 ## Terms notice
 
-Each user signs in with an individual Antigravity account through `agy`. Credentials stay inside the `agy` runtime. Sharing or pooling Antigravity entitlements across users is prohibited. Read the [Antigravity Terms](https://antigravity.google/terms) for the full policy.
+`opencode-agy-client` is a thin ACP client: it spawns the unmodified `agy acp --stdio` binary, keeps Antigravity's default agent, native tools, permissions, and agent loop intact, and adds optional capabilities only through standard ACP `mcpServers`. Each user signs in with an individual Antigravity account through `agy`. Credentials stay inside the `agy` runtime, and sharing or pooling Antigravity entitlements across users is prohibited. Read the [Antigravity Terms](https://antigravity.google/terms) (Section 6) and [FAQ](https://antigravity.google/docs/faq) for the full policy.
+
+**Personal-login enforcement notice:** Google's automated enforcement can still suspend personal Antigravity accounts due to false positives or policy lag, and Google's appeal process grants only one reinstatement per account. If you use a personal login (`oauth-personal`), avoid running high-concurrency sessions, automated spawn/kill test loops, or other third-party Antigravity bridges or proxies on the same account. To avoid personal-account suspension risk, authenticate with a `Gemini API key` (`gemini-api-key`) or `Vertex AI / Agent Platform (ADC)` (`agent-platform`).
 
 ## Update and uninstall
 

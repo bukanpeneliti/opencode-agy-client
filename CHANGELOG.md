@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+## 0.6.1 - 2026-12-11
+
+### Highlights
+
+- **Renamed `/agy-reset` to `/agy-refresh`**: Replaces `/agy-reset` and the `Antigravity: Reset ACP session` palette entry with `/agy-refresh` and `Antigravity: Refresh ACP session` to clarify that OpenCode chat history stays intact with a 64 KB turn handoff. ([`a16a1a8`](https://github.com/bukanpeneliti/opencode-agy-client/commit/a16a1a8))
+- **Actionable Unknown Model Key Hint**: Appends a `/agy-refresh` recovery hint when `agy acp` streams a first-chunk `failed to construct executor: unknown model key` warning, without triggering the 60-second rate-limit cooldown. ([`a16a1a8`](https://github.com/bukanpeneliti/opencode-agy-client/commit/a16a1a8))
+- **Streamlined README and Web Demo Assets**: Trims `README.md` to setup, commands, and options for plugin users, moves developer RPC and session internals to `docs/advanced.md`, and embeds OpenCode Web visuals. ([`badc204`](https://github.com/bukanpeneliti/opencode-agy-client/commit/badc204))
+
+### Upgrade notes
+
+- **`/agy-reset` is now `/agy-refresh`.** Use `/agy-refresh` in chat or `Antigravity: Refresh ACP session` (`agy-client.refresh`) in the TUI command palette. The programmatic `AgyRpc` `reset` method and `session_reset` event are unchanged. ([`a16a1a8`](https://github.com/bukanpeneliti/opencode-agy-client/commit/a16a1a8))
+
+### Commands
+
+#### Improvements
+
+- Replaced `/agy-reset` with `/agy-refresh` and renamed the optional `./tui` palette command to `Antigravity: Refresh ACP session` (`agy-client.refresh`), updating confirmation and toast messages to state that OpenCode chat history stays intact with an automatic handoff of recent turns up to 64 KB. ([`a16a1a8`](https://github.com/bukanpeneliti/opencode-agy-client/commit/a16a1a8))
+
+### Provider
+
+#### Improvements
+
+- Appended an actionable `/agy-refresh` recovery hint when `agy acp` emits a first-chunk `⚠ failed to construct executor: unknown model key` warning, leaving the 60-second rate-limit cooldown circuit breaker unaffected. ([`a16a1a8`](https://github.com/bukanpeneliti/opencode-agy-client/commit/a16a1a8))
+- Streamlined `README.md` for plugin users, moved Plugin RPC, TUI internals, auth environment filtering, session mechanics, and quota bridge reference material into `docs/advanced.md`, and added OpenCode Web demo assets under `docs/assets/`. ([`badc204`](https://github.com/bukanpeneliti/opencode-agy-client/commit/badc204))
+
 ## 0.6.0 - 2026-12-11
 
 ### Highlights

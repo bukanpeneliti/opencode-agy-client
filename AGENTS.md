@@ -40,7 +40,10 @@
 - Run `node scripts/sync-live.mjs` (or `node scripts/sync-live.mjs --working-tree` for uncommitted smoke tests) only when ready to promote changes and restart the OpenCode service once.
 - When verifying `--working-tree` changes without a service restart, confirm `settings.opencodeAgyClientBridgeGeneration` advances (or run a full service restart).
 - Use one git worktree and branch per parallel feature session (`git worktree add ../opencode-agy-client-<task> -b feat/<task>`, or OpenCode worktree tools) so concurrent sessions do not collide on shared files (`src/index.ts`, `src/session-bridge.ts`, `AGENTS.md`, `README.md`).
+- Keep edits, regression tests, `npm run typecheck`, and `bun test` strictly inside the feature worktree first (no `sync-live.mjs` calls during edits) so other active sessions are unaffected by plugin reloads.
+- Batch live `opencode-api` verification into one window. Before running `sync-live.mjs`, check `opencode api get /api/session/active` (plus `/api/session/<id>` for other active sessions) and `git -C ../opencode-agy-client-live status --porcelain`: require no other active `agy-client` session for `--working-tree --no-restart`, require no other active session of any provider for a full service restart, and stop to ask if `../opencode-agy-client-live` holds uncommitted edits from another session. Run `[TEST]` sessions in an isolated temporary directory under `$env:TEMP\opencode\`.
 - Treat `../opencode-agy-client-live` as single-writer: integrate finished branches sequentially into `main`, verify with `npm run typecheck` and `bun test`, and run `node scripts/sync-live.mjs` from one integration point (use `--working-tree` only for an intentional single-worktree smoke test).
+- After final promotion from `main`, remove the temporary verification directory and finished feature worktree.
 - If multiple sessions share one working directory, run them concurrently only on strictly disjoint files, and keep `sync-live.mjs`, `git commit`, and shared hub edits sequential.
 
 ## Release Process

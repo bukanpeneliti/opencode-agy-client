@@ -28,6 +28,7 @@ interface BrokerApp {
   readonly knownChildren: string[];
   maxConcurrentPromptsPerChild: number;
   concurrentPromptChildID: string | null;
+  unexpectedRunError: string | null;
 }
 
 interface BrokerSnapshot {
@@ -35,6 +36,7 @@ interface BrokerSnapshot {
   readonly hooksRegistered: number;
   readonly maxConcurrentPromptsPerChild: number;
   readonly concurrentPromptChildID: string | null;
+  readonly unexpectedRunError: string | null;
   readonly runsSize: number;
   readonly childRunsSize: number;
   readonly parentRunsSize: number;
@@ -234,12 +236,27 @@ function makeBrokerContext(app: BrokerApp): BrokerContext {
         await yieldTick();
         return {
           data: [
-            { id: "explore", mode: "subagent", permissions: [{ action: "edit", resource: "*", effect: "deny" }] },
+            {
+              id: "explore",
+              mode: "subagent",
+              model: { providerID: "openai", id: "gpt-5.4" },
+              permissions: [{ action: "edit", resource: "*", effect: "deny" }],
+            },
             { id: "general", mode: "subagent", permissions: [] },
             { id: "build", mode: "primary", permissions: [] },
             { id: "plan", mode: "primary", permissions: [] },
           ],
         };
+      },
+    },
+    model: {
+      async list(): Promise<{ data: any[] }> {
+        await yieldTick();
+        return { data: [{ providerID: "openai", id: "gpt-5.4", type: "chat" }] };
+      },
+      async default(): Promise<{ data: any }> {
+        await yieldTick();
+        return { data: { providerID: "openai", id: "gpt-5.4" } };
       },
     },
   };
@@ -259,12 +276,9 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       knownChildren: [],
       maxConcurrentPromptsPerChild: 0,
       concurrentPromptChildID: null,
+      unexpectedRunError: null,
     };
-    app.broker = new SubagentBroker(makeBrokerContext(app), process.cwd(), {
-      enabled: true,
-      model: { providerID: "openai", id: "gpt-5.4" },
-      defaultAgent: "explore",
-    });
+    app.broker = new SubagentBroker(makeBrokerContext(app), process.cwd());
     await app.broker.start();
     app.cap = await app.broker.issueCapability("p1", process.cwd(), "build");
     return app;
@@ -272,6 +286,9 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
   async act(app, action): Promise<Reply> {
     if (action.op === "runNew") {
       const outcome = await callTool(app, "run", { description: "task", prompt: "do work", agent: "explore" });
+      if (!outcome.ok && (outcome.errorCode === "MODEL_REQUIRED" || outcome.errorCode === "AGENT_NOT_FOUND")) {
+        app.unexpectedRunError ??= outcome.errorCode;
+      }
       return { op: "runNew", ok: outcome.ok, childSessionID: outcome.childSessionID, errorCode: outcome.errorCode };
     }
 
@@ -330,6 +347,7 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       hooksRegistered: app.hooksRegistered,
       maxConcurrentPromptsPerChild: app.maxConcurrentPromptsPerChild,
       concurrentPromptChildID: app.concurrentPromptChildID,
+      unexpectedRunError: app.unexpectedRunError,
       runsSize: runs.size,
       childRunsSize: childRuns.size,
       parentRunsSize: parentRuns.size,
@@ -368,6 +386,11 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
   },
   check(w) {
     const snap = w.snapshots.broker;
+    assert(
+      snap.unexpectedRunError === null,
+      "run-new-resolves-configured-subagent",
+      `runNew failed with unexpected catalog/model error: ${snap.unexpectedRunError}`,
+    );
     assert(
       snap.maxConcurrentPromptsPerChild <= 1,
       "at-most-one-concurrent-prompt-per-child",

@@ -117,11 +117,11 @@ export default Plugin.define({
       }
     }
 
-    async function runReset(): Promise<void> {
+    async function runRefresh(): Promise<void> {
       const sessionID = currentSessionID();
       if (!sessionID) {
         context.ui.toast.show({
-          message: "Open a session first to reset its Antigravity ACP process.",
+          message: "Open a session first to refresh its Antigravity ACP session.",
           variant: "warning",
         });
         return;
@@ -129,7 +129,7 @@ export default Plugin.define({
       try {
         await rpc.reset({ sessionID });
         context.ui.toast.show({
-          message: "Antigravity ACP session reset. The next message will start a new ACP session.",
+          message: "Antigravity ACP session refreshed. Your OpenCode chat history is preserved; the next message will start a fresh ACP session with a handoff of recent turns (up to 64 KB).",
           variant: "success",
         });
       } catch (err) {
@@ -156,11 +156,11 @@ export default Plugin.define({
             run: runQuota,
           },
           {
-            id: "agy-client.reset",
-            title: "Antigravity: Reset ACP session",
+            id: "agy-client.refresh",
+            title: "Antigravity: Refresh ACP session",
             group: "Antigravity",
             palette: true,
-            run: runReset,
+            run: runRefresh,
           },
         ],
       }));

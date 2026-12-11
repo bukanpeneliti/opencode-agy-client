@@ -76,7 +76,7 @@ Local commands (also available in the TUI command palette when `./tui` is enable
 
 - `/agy-status`: Shows the resolved `agy` binary path, auth source, model catalog, bridge status, and current session state.
 - `/agy-quota`: Shows your current Antigravity quota from `agy usage`.
-- `/agy-reset`: Resets the current session's ACP process and stored ACP session ID.
+- `/agy-refresh`: Refreshes the current session's ACP process and stored ACP session ID while preserving OpenCode chat history (recent turns are handed off automatically, up to 64 KB).
 
 Forwarded Antigravity workflow commands (require an `agy-client/*` model): `/agy-goal`, `/plan`, `/grill-me`, `/browser`, `/schedule`, `/teamwork`, `/learn`, `/boost`, `/swarm`.
 

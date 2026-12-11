@@ -18,6 +18,10 @@ export const ACP_STREAM_API_ERROR_NOTICE_PATTERN =
 export const ACP_STREAM_WARNING_RATE_LIMIT_PATTERN =
   /^\s*⚠\uFE0F?\s*(?:API error \(attempt \d+\):[^\n]*|RESOURCE_EXHAUSTED\s*\(code 429\)[^\n]*|(?:5-hour\s+(?:third-party\s+)?)?usage limit reached[^\n]*|[^\n]*disabled in this account for violation of Terms of Service[^\n]*)\s*$/i;
 
+export const ACP_STREAM_UNKNOWN_MODEL_KEY_PATTERN = /^\s*⚠\uFE0F?\s*failed to construct executor:\s*unknown model key\b/i;
+
+export const ACP_UNKNOWN_MODEL_KEY_HINT = "Antigravity could not resolve the model key for this ACP session. Run `/agy-refresh` to start a fresh ACP session (your OpenCode chat stays intact and recent turns are handed off automatically, up to 64 KB), then resend your message. If the error persists, switch models or update `agy`.";
+
 export type QuotaBucket = "claude-gpt" | "gemini" | "other";
 
 export interface HistoryCheckpoint {

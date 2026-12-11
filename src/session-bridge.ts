@@ -51,7 +51,9 @@ import type { SubagentBroker } from "./subagent-broker.js";
 import {
   ACP_PROVIDER_ID,
   ACP_STREAM_API_ERROR_NOTICE_PATTERN,
+  ACP_STREAM_UNKNOWN_MODEL_KEY_PATTERN,
   ACP_STREAM_WARNING_RATE_LIMIT_PATTERN,
+  ACP_UNKNOWN_MODEL_KEY_HINT,
   API_ERROR_ABORT_PATTERN,
   buildPlainTextHandoffBlock,
   buildThinPromptBlocks,
@@ -4368,6 +4370,8 @@ export class AgySessionBridge {
       ) {
         return this.handleUpstreamApiError(s, turn, text, s.proc, s.acpSessionId, "", true);
       }
+      const appendUnknownModelKeyHint =
+        kind === "agent_message_chunk" && !turn.hasStreamedContent && ACP_STREAM_UNKNOWN_MODEL_KEY_PATTERN.test(text);
       turn.hasStreamedContent = true;
       if (kind === "agent_thought_chunk") {
         this.closeOpenBlocks(turn, "text");
@@ -4387,6 +4391,9 @@ export class AgySessionBridge {
         if (!turn.openTextId) {
           turn.openTextId = `t_${++turn.partSeq}`;
           this.emitPart(turn, { type: "text-start", id: turn.openTextId, providerMetadata: acpMeta });
+        }
+        if (appendUnknownModelKeyHint) {
+          deltaText = `${deltaText.trimEnd()}\n\n${ACP_UNKNOWN_MODEL_KEY_HINT}\n`;
         }
         this.emitPart(turn, { type: "text-delta", id: turn.openTextId, delta: deltaText });
       }

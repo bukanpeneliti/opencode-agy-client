@@ -503,11 +503,11 @@ export default Plugin.define({
           },
         });
         editor.add({
-          name: "agy-reset",
-          description: "Reset the current session's Antigravity ACP process and stored ACP session ID.",
+          name: "agy-refresh",
+          description: "Refresh the current session's Antigravity ACP session while preserving OpenCode chat history.",
           execute: async (input: any) => {
-            if (input?.sessionID) await bridge.resetSession(input.sessionID, { reason: "Reset by /agy-reset" });
-            await emitCommandOutput(input?.sessionID, "agy-reset", "Antigravity ACP session reset. The next message will start a new ACP session.");
+            if (input?.sessionID) await bridge.resetSession(input.sessionID, { reason: "Refreshed by /agy-refresh" });
+            await emitCommandOutput(input?.sessionID, "agy-refresh", "Antigravity ACP session refreshed. Your OpenCode chat history is preserved; the next message will start a fresh ACP session with a handoff of recent turns (up to 64 KB).");
           },
         });
         for (const cmd of ACP_WORKFLOW_COMMANDS) {

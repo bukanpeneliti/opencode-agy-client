@@ -1494,7 +1494,7 @@ export class SubagentBroker {
       throw new SubagentFailure("PROVIDER_MISMATCH", `Parent session must use the ${ACP_PROVIDER_ID} provider`);
     }
     if (isOrchestratorModel(info.model?.id ?? info.model?.modelID)) {
-      throw new SubagentFailure("MODEL_UNSUPPORTED", "OpenCode subagent subagent is disabled for Antigravity Orchestrator models");
+      throw new SubagentFailure("MODEL_UNSUPPORTED", "OpenCode subagent is disabled for Antigravity Orchestrator models");
     }
     const dir = info.location?.directory;
     if (typeof dir !== "string" || !isPathInsideRoot(this.workspaceRoot, canonicalPath(dir))) {

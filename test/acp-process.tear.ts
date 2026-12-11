@@ -152,7 +152,6 @@ const acpHost = host<AcpApp, Action, void, AcpSnapshot>({
       doubleSettledCount: 0,
     };
     app.proc = new AcpProcess({
-      cwd: process.cwd(),
       command: process.execPath,
       args: ["-e", FAKE_CHILD_SCRIPT],
       onUpdate: () => {},

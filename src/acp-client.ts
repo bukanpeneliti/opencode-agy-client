@@ -100,7 +100,6 @@ export interface AcpPromptResult {
 export const DEFAULT_ACP_ARGS = ["acp", "--stdio"] as const;
 
 export interface AcpProcessOptions {
-  readonly cwd: string;
   readonly spawnCwd?: string;
   readonly binaryPath?: string;
   readonly authMethod?: string;

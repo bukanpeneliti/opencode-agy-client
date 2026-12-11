@@ -21,7 +21,6 @@ export interface QuotaEntryLike {
 }
 
 export interface QuotaBadgeView {
-  readonly text: string;
   readonly prefix: string;
   readonly filled: string;
   readonly empty: string;
@@ -155,8 +154,7 @@ export function formatQuotaBadge(
   const prefix = "AGY ";
   const pctText = ` ${pct}%`;
   const resetText = formatBadgeReset(lowestEntry, pct, nowMs);
-  const text = `${prefix}${filled}${empty}${pctText}${resetText}`;
-  return { text, prefix, filled, empty, pctText, resetText, level };
+  return { prefix, filled, empty, pctText, resetText, level };
 }
 
 const EMPTY_QUOTA_MESSAGE = "No Antigravity quota data available.";

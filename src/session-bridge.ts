@@ -40,7 +40,6 @@ import {
 import {
   SkillBridgeHost,
   buildOpenCodeSkillsInstructionBlock,
-  extractOpenCodeSkillEntries,
   isOpenCodeSkillToolName,
   normalizeSkillId,
   resolveOpenCodeSkills,
@@ -49,17 +48,6 @@ import {
   type ResolvedOpenCodeSkill,
 } from "./skill-bridge.js";
 import type { SubagentBroker } from "./subagent-broker.js";
-export {
-  buildOpenCodeSkillsInstructionBlock,
-  buildOpenCodeWorktreeInstructionBlock,
-  extractOpenCodeSkillEntries,
-  isOpenCodeSkillToolName,
-  isOpenCodeWorktreeToolName,
-  resolveOpenCodeSkills,
-  type OpenCodeSkillApi,
-  type OpenCodeSkillEntry,
-  type ResolvedOpenCodeSkill,
-};
 import {
   ACP_PROVIDER_ID,
   ACP_STREAM_API_ERROR_NOTICE_PATTERN,
@@ -218,7 +206,6 @@ interface PermissionWaitLogEntry {
   readonly tool: string;
   readonly durationMs: number;
   readonly outcome: "allowed" | "denied" | "cancelled";
-  readonly startedAt: number;
 }
 
 export interface ResolvedQuestionItem {
@@ -308,7 +295,6 @@ interface BridgeSession {
   lastAutoTitle?: string;
   userRenamedTitle?: string;
   resumeFallbackWarning?: string;
-  subagentWarning?: string;
   revertStaged?: boolean;
   pendingRevertCommitAck?: boolean;
   historyCheckpoints?: readonly HistoryCheckpoint[];
@@ -2692,7 +2678,6 @@ export class AgySessionBridge {
           assertActiveSession();
           const mcp = await this.buildMcpServers(s.sessionID, s.cwd, includeSubagents, s.agent, includeSkills);
           assertActiveSession();
-          s.subagentWarning = mcp.subagentWarning;
           s.subagentOmittedForCatalog = includeSubagents && !mcp.subagentServerAttached && !mcp.subagentWarning;
           skillServerAttached = mcp.skillServerAttached;
           worktreeServerAttached = mcp.worktreeServerAttached;
@@ -2712,7 +2697,6 @@ export class AgySessionBridge {
             assertActiveSession();
           }
           proc = warmProc ?? this.createProcFn({
-            cwd: s.cwd,
             authMethod: auth.method,
             apiKey: auth.apiKey,
             env: { ...process.env, OPENCODE_SESSION_ID: s.sessionID },
@@ -3026,7 +3010,7 @@ export class AgySessionBridge {
             : denyOpt && outcome.optionId === denyOpt.optionId
               ? "denied"
               : "allowed";
-        this.recordPermissionWait(s, scrubSecrets(displayName).slice(0, 120), Date.now() - assertedAt, waitOutcome, assertedAt);
+        this.recordPermissionWait(s, scrubSecrets(displayName).slice(0, 120), Date.now() - assertedAt, waitOutcome);
         resolve(outcome);
       };
       this.pendingPermissions.set(token, {
@@ -3378,7 +3362,6 @@ export class AgySessionBridge {
             }
           : {}),
         resumeFallbackWarning: undefined,
-        subagentWarning: undefined,
         subagentOmittedForCatalog: undefined,
         subagentAgent: undefined,
         injectedAgentInstructions: undefined,
@@ -4127,9 +4110,8 @@ export class AgySessionBridge {
     tool: string,
     durationMs: number,
     outcome: PermissionWaitLogEntry["outcome"],
-    startedAt: number,
   ): void {
-    const entry: PermissionWaitLogEntry = { tool, durationMs: Math.round(durationMs), outcome, startedAt };
+    const entry: PermissionWaitLogEntry = { tool, durationMs: Math.round(durationMs), outcome };
     const waits = s.permissionWaits ?? [];
     waits.push(entry);
     while (waits.length > PERMISSION_WAIT_LOG_MAX) waits.shift();
@@ -4157,8 +4139,6 @@ export class AgySessionBridge {
         tool: e.tool.slice(0, 120),
         durationMs: Math.round(e.durationMs),
         outcome: e.outcome,
-        startedAt:
-          typeof e.startedAt === "number" && Number.isFinite(e.startedAt) ? e.startedAt : Date.now() - e.durationMs,
       });
     }
     if (valid.length > 0) s.permissionWaits = valid.slice(-PERMISSION_WAIT_LOG_MAX);

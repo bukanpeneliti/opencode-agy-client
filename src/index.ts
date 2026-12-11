@@ -18,9 +18,9 @@ import {
   clearReloadHandoverForLocation,
   extractOpenCodeDate,
   extractOpenCodeInstructions,
-  extractOpenCodeSkillEntries,
   isTempDirectory,
 } from "./session-bridge.js";
+import { extractOpenCodeSkillEntries } from "./skill-bridge.js";
 import { AgyRpc } from "./rpc.js";
 import { resolveTuiOptions } from "./tui-helpers.js";
 
@@ -56,7 +56,7 @@ function inferModelFamily(model: AcpDiscoveredModel, referenceFamily?: string): 
   return model.id;
 }
 
-export function buildModelEntries(
+function buildModelEntries(
   models: readonly AcpDiscoveredModel[],
   bridgeGeneration: string,
   options?: { readonly referenceModels?: unknown; readonly includeCost?: boolean },

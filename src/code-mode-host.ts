@@ -342,7 +342,6 @@ class StdioMcpProxyClient {
 
   static async connect(
     target: Extract<CodeModeProxiedMcpTarget, { type: "stdio" }>,
-    defaultCwd: string,
     maxTransportBytes: number,
     onExit: (client: StdioMcpProxyClient) => void,
   ): Promise<StdioMcpProxyClient> {
@@ -784,7 +783,6 @@ export class CodeModeHost {
       const maxTransportBytes = Math.max(CODE_MODE_MAX_OUTPUT_BYTES * 4, 4 * 1024 * 1024);
       const client = await StdioMcpProxyClient.connect(
         target,
-        this.defaultCwd,
         maxTransportBytes,
         (exited) => {
           if (this.proxiedClients.get(target.name) === exited) this.proxiedClients.delete(target.name);

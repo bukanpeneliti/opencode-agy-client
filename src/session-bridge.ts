@@ -32,6 +32,7 @@ import {
   buildOpenCodeSkillsInstructionBlock,
   extractOpenCodeSkillEntries,
   isOpenCodeSkillToolName,
+  normalizeSkillId,
   resolveOpenCodeSkills,
   type OpenCodeSkillApi,
   type OpenCodeSkillEntry,
@@ -742,6 +743,33 @@ function filterSettledBackgroundPrompt(
 
 const isCodeModeToolName = (name: string): boolean => /^(?:(?:mcp_)?code_execute|(?:mcp_)?opencode[-_]code[-_]mode(?:[_-]execute)?|(?:antigravity\.)?opencode[_-]execute)$/i.test(name.trim());
 
+const GENERIC_CALL_MCP_TITLE_RE = /^(?:run\s+)?call[_\s-]?mcp[_\s-]?tool$/i;
+
+/** Unwraps ACP's lazy `call_mcp_tool` wrapper (`{ ServerName, ToolName, Arguments }`) into `mcp_<server>_<tool>` and top-level arguments. */
+export function unwrapLazyMcpToolCall(
+  rawName: string,
+  rawInput: unknown,
+): { readonly effectiveName: string; readonly effectiveInput: unknown; readonly unwrapped: boolean } {
+  if (rawName.trim().toLowerCase() !== "call_mcp_tool") {
+    return { effectiveName: rawName, effectiveInput: rawInput, unwrapped: false };
+  }
+  if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) {
+    return { effectiveName: rawName, effectiveInput: rawInput, unwrapped: false };
+  }
+  const obj = rawInput as Record<string, unknown>;
+  const serverName = typeof obj.ServerName === "string" ? obj.ServerName.trim() : "";
+  const toolName = typeof obj.ToolName === "string" ? obj.ToolName.trim() : "";
+  if (!serverName || !toolName) {
+    return { effectiveName: rawName, effectiveInput: rawInput, unwrapped: false };
+  }
+  const effectiveInput = obj.Arguments !== undefined && obj.Arguments !== null ? obj.Arguments : {};
+  return {
+    effectiveName: `mcp_${serverName}_${toolName}`,
+    effectiveInput,
+    unwrapped: true,
+  };
+}
+
 const QUESTION_TOOL_DISPLAY_NAME = "ask question";
 
 const ACP_TOOL_DISPLAY_NAME_MAP: Readonly<Record<string, string>> = {
@@ -908,6 +936,23 @@ export function deriveToolTitle(update: AcpSessionUpdate, fallbackName: string, 
   const rawTitle = typeof update.title === "string" ? update.title.trim() : "";
   if (fallbackName === "plan handoff" && (!rawTitle || /^(?:run\s+)?exit_plan_mode$/i.test(rawTitle))) {
     return "Hand off plan to execution";
+  }
+  const isGenericMcpTitle =
+    !rawTitle ||
+    GENERIC_CALL_MCP_TITLE_RE.test(rawTitle) ||
+    rawTitle.toLowerCase() === fallbackName.toLowerCase();
+  if (fallbackName === "skill" && isGenericMcpTitle) {
+    const skillId = typeof rawObj?.id === "string" ? rawObj.id.trim() : "";
+    const skillFile = typeof rawObj?.file === "string" ? rawObj.file.trim() : "";
+    if (skillId && skillFile) return scrubSecrets(`${skillId} (${skillFile})`).slice(0, 120);
+    if (skillId) return scrubSecrets(skillId).slice(0, 120);
+  }
+  if (fallbackName === "skill list" && isGenericMcpTitle) {
+    return "List OpenCode skills";
+  }
+  if (fallbackName === "subagent" && isGenericMcpTitle) {
+    const desc = typeof rawObj?.description === "string" ? rawObj.description.trim() : "";
+    if (desc) return scrubSecrets(desc).slice(0, 120);
   }
   if (isCodeMode && (!rawTitle || /^(?:code|execute|code_mode|mcp_code_execute|Code Mode)$/i.test(rawTitle)) && typeof rawObj?.code === "string") {
     const firstComment = /^\s*\/\/\s*(.+)$/.exec(rawObj.code.trimStart().split(/\r?\n/, 1)[0] ?? "")?.[1]?.trim();
@@ -2613,16 +2658,21 @@ export class AgySessionBridge {
     const allowOpt = opts.find((o) => o.kind === "allow_once") ?? opts.find((o) => o.kind === "allow_always") ?? opts.find((o) => o.optionId.toLowerCase().includes("allow"));
     const denyOpt = opts.find((o) => o.kind === "reject_once") ?? opts.find((o) => o.kind === "reject_always") ?? opts.find((o) => /reject|deny/i.test(o.optionId));
 
-    const toolName = String(params.toolCall?.name ?? params.toolCall?.kind ?? "unknown");
+    const rawToolName = String(params.toolCall?.name ?? params.toolCall?.kind ?? "unknown");
     const rawKind = String(params.toolCall?.kind ?? "").toLowerCase();
-    const codeMode = isCodeModeToolName(toolName);
-    const skillTool = isOpenCodeSkillToolName(toolName);
+    const { effectiveName, effectiveInput, unwrapped } = unwrapLazyMcpToolCall(rawToolName, params.toolCall?.rawInput);
+    const effectiveInputObj =
+      effectiveInput && typeof effectiveInput === "object" && !Array.isArray(effectiveInput)
+        ? (effectiveInput as Record<string, unknown>)
+        : undefined;
+    const codeMode = isCodeModeToolName(effectiveName);
+    const skillTool = isOpenCodeSkillToolName(effectiveName);
     const kindMap: Record<string, string> = { read: "read", search: "read", edit: "edit", delete: "edit", move: "edit", execute: "shell", fetch: "webfetch" };
     const mappedAction = codeMode
       ? "antigravity.opencode_execute"
       : skillTool
         ? "skill"
-        : kindMap[rawKind] ?? `antigravity.${params.toolCall?.kind ?? toolName}`;
+        : kindMap[rawKind] ?? `antigravity.${params.toolCall?.kind ?? effectiveName}`;
 
     const securityWarnings: string[] = [];
     for (const opt of opts) {
@@ -2636,7 +2686,8 @@ export class AgySessionBridge {
     }
     const warningText = securityWarnings.join(" ");
 
-    const baseTitle = String(params.toolCall?.title ?? toolName);
+    const rawPermTitle = typeof params.toolCall?.title === "string" ? params.toolCall.title.trim() : "";
+    const baseTitle = rawPermTitle && !(unwrapped && GENERIC_CALL_MCP_TITLE_RE.test(rawPermTitle)) ? rawPermTitle : effectiveName;
     const title = warningText ? `${baseTitle} [Security warning: ${warningText}]` : baseTitle;
     if (isInteractionPermissionRequest(params) && typeof this.ctx.session?.form?.create === "function") {
       const outcome = await this.handleElicitationRequest(
@@ -2673,20 +2724,32 @@ export class AgySessionBridge {
     if (codeMode) {
       resources.push(s.cwd);
     } else if (skillTool) {
-      const rawObj = params.toolCall?.rawInput as Record<string, unknown> | undefined;
-      const skillId = rawObj && typeof rawObj === "object" && typeof rawObj.id === "string" ? rawObj.id.trim() : "";
-      if (skillId) resources.push(skillId);
+      const requestedId = typeof effectiveInputObj?.id === "string" ? effectiveInputObj.id.trim() : "";
+      if (requestedId) {
+        const targetNorm = normalizeSkillId(requestedId);
+        const matched =
+          s.resolvedOpenCodeSkills?.find(
+            (skill) =>
+              normalizeSkillId(skill.id) === targetNorm ||
+              (skill.name !== undefined && normalizeSkillId(skill.name) === targetNorm),
+          ) ?? s.openCodeSkills?.find((skill) => normalizeSkillId(skill.id) === targetNorm);
+        resources.push(matched ? matched.id : requestedId);
+      } else if (/list$/i.test(effectiveName.trim())) {
+        resources.push("list");
+      }
     } else {
       for (const loc of Array.isArray(params.toolCall?.locations) ? params.toolCall.locations : []) {
         if (loc?.path) resources.push(loc.path);
       }
-      const rawObj = params.toolCall?.rawInput as Record<string, unknown> | undefined;
-      const cmd = rawKind === "execute" && rawObj && typeof rawObj === "object" ? rawObj.CommandLine ?? rawObj.command : undefined;
+      const cmd = rawKind === "execute" ? effectiveInputObj?.CommandLine ?? effectiveInputObj?.command : undefined;
       if (typeof cmd === "string" && cmd.trim()) resources.push(cmd.trim());
     }
     if (resources.length === 0) resources.push(baseTitle);
 
-    const displayName = normalizeToolDisplayName(String(params.toolCall?.name ?? ""), typeof params.toolCall?.kind === "string" ? params.toolCall.kind : undefined);
+    const displayName = normalizeToolDisplayName(
+      unwrapped ? effectiveName : String(params.toolCall?.name ?? ""),
+      typeof params.toolCall?.kind === "string" ? params.toolCall.kind : undefined,
+    );
     if (this.disposed) return { outcome: "cancelled" };
     const token = Symbol("acp-permission");
     const assertedAt = Date.now();
@@ -2696,12 +2759,12 @@ export class AgySessionBridge {
       action: mappedAction,
       resources: resources.map((r) => scrubSecrets(r)),
       metadata: {
-        tool: toolName,
+        tool: effectiveName,
         title: scrubSecrets(title),
         ...(warningText ? { securityWarning: warningText } : {}),
         ...(codeMode
           ? { readOnly: true, network: true }
-          : { rawInput: scrubUnknownValue(normalizeToolInput(params.toolCall?.rawInput, displayName), true) }),
+          : { rawInput: scrubUnknownValue(normalizeToolInput(effectiveInput, displayName), true) }),
       },
     });
     return new Promise<AcpPermissionOutcome>((resolve) => {
@@ -3954,10 +4017,21 @@ export class AgySessionBridge {
         const rawKind = typeof update.kind === "string" ? update.kind : undefined;
         this.closeOpenBlocks(turn);
         turn.trimNextTextLeadingNewlines = true;
-        const isCodeMode = isCodeModeToolName(rawName);
-        const displayName = normalizeToolDisplayName(rawName, rawKind);
-        const title = deriveToolTitle(update, displayName, isCodeMode);
-        const rawQuestions = displayName === QUESTION_TOOL_DISPLAY_NAME ? extractRawQuestionTexts(update.rawInput ?? update.args) : undefined;
+        const rawInput = update.rawInput ?? update.args;
+        const { effectiveName, effectiveInput, unwrapped } = unwrapLazyMcpToolCall(rawName, rawInput);
+        const isCodeMode = isCodeModeToolName(effectiveName);
+        const displayName = normalizeToolDisplayName(effectiveName, rawKind);
+        const effectiveUpdate = unwrapped
+          ? {
+              ...update,
+              name: effectiveName,
+              rawInput: effectiveInput,
+              args: undefined,
+              ...(typeof update.title === "string" && GENERIC_CALL_MCP_TITLE_RE.test(update.title.trim()) ? { title: undefined } : {}),
+            }
+          : update;
+        const title = deriveToolTitle(effectiveUpdate, displayName, isCodeMode);
+        const rawQuestions = displayName === QUESTION_TOOL_DISPLAY_NAME ? extractRawQuestionTexts(effectiveInput) : undefined;
         toolState = {
           displayName,
           isCodeMode,
@@ -3969,7 +4043,7 @@ export class AgySessionBridge {
         };
         turn.activeNativeTools.set(callId, toolState);
         this.ensureToolHeartbeatTimer(s, turn);
-        const jsonInput = serializeCappedToolInput(normalizeToolInput(update.rawInput ?? update.args ?? {}, displayName), {
+        const jsonInput = serializeCappedToolInput(normalizeToolInput(effectiveInput ?? {}, displayName), {
           scrub: true,
           maxChars: DEFAULT_TOOL_INPUT_MAX_CHARS,
         });
@@ -3980,7 +4054,10 @@ export class AgySessionBridge {
       } else {
         if (typeof update.title === "string" && update.title.trim()) {
           const trimmedTitle = update.title.trim();
-          if (!(toolState.displayName === "plan handoff" && /^(?:run\s+)?exit_plan_mode$/i.test(trimmedTitle))) {
+          if (
+            !(toolState.displayName === "plan handoff" && /^(?:run\s+)?exit_plan_mode$/i.test(trimmedTitle)) &&
+            !GENERIC_CALL_MCP_TITLE_RE.test(trimmedTitle)
+          ) {
             toolState.title = scrubSecrets(trimmedTitle).slice(0, 120);
           }
         }

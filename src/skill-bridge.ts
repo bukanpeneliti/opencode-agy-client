@@ -67,35 +67,82 @@ function isValidSkillId(id: string): boolean {
   return true;
 }
 
+const NEW_SKILLS_DELTA_HEADER_RE = /^New skills are available in addition to those previously listed:\s*$/m;
+
+function parseSkillXmlBlocks(text: string, seen: Set<string>, out: OpenCodeSkillEntry[]): void {
+  for (const block of text.matchAll(/<skill>([\s\S]*?)<\/skill>/g)) {
+    const body = block[1] ?? "";
+    const idMatch = /<id>([\s\S]*?)<\/id>/.exec(body);
+    if (!idMatch) continue;
+    const id = decodeXmlEntities(idMatch[1] ?? "").trim();
+    if (!isValidSkillId(id)) continue;
+    const norm = normalizeSkillId(id);
+    if (seen.has(norm)) continue;
+    const descriptionMatch = /<description>([\s\S]*?)<\/description>/.exec(body);
+    const description = descriptionMatch
+      ? decodeXmlEntities(descriptionMatch[1] ?? "").replace(/\s+/g, " ").trim()
+      : "";
+    seen.add(norm);
+    out.push({ id, description });
+  }
+}
+
+function extractNewSkillsDeltaSection(text: string): string | undefined {
+  const match = NEW_SKILLS_DELTA_HEADER_RE.exec(text);
+  if (!match) return undefined;
+  const rest = text.slice(match.index + match[0].length);
+  const lines = rest.split(/\r?\n/);
+  const kept: string[] = [];
+  let inSkillBlock = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!inSkillBlock && trimmed === "") {
+      if (kept.length > 0) break;
+      continue;
+    }
+    if (!inSkillBlock && !trimmed.startsWith("<skill>")) break;
+    kept.push(line);
+    if (trimmed.includes("<skill>")) inSkillBlock = true;
+    if (trimmed.includes("</skill>")) inSkillBlock = false;
+  }
+  return kept.length > 0 ? kept.join("\n") : undefined;
+}
+
 /**
- * Extracts skill entries advertised by OpenCode `core/skill-guidance` system instructions.
+ * Extracts skill entries advertised by OpenCode `core/skill-guidance` system instructions
+ * and mid-session `New skills are available in addition to those previously listed:` system messages.
  *
  * @param system - OpenCode `input.system` value, an array of `SystemPart` objects.
+ * @param messages - Optional OpenCode `input.messages` array scanned for `role === "system"` skill deltas.
  * @returns Deduplicated skill entries in first-occurrence order, or `[]` when none are advertised.
  */
-export function extractOpenCodeSkillEntries(system: unknown): OpenCodeSkillEntry[] {
-  if (!Array.isArray(system) || system.length <= 1) return [];
+export function extractOpenCodeSkillEntries(system: unknown, messages?: unknown): OpenCodeSkillEntry[] {
   const seen = new Set<string>();
   const out: OpenCodeSkillEntry[] = [];
-  for (const part of system.slice(1) as readonly any[]) {
-    const instructions = part?.metadata?.experimental?.instructions;
-    if (!Array.isArray(instructions)) continue;
-    for (const entry of instructions) {
-      if (entry?.key !== "core/skill-guidance" || typeof entry?.text !== "string") continue;
-      for (const block of entry.text.matchAll(/<skill>([\s\S]*?)<\/skill>/g)) {
-        const body = block[1] ?? "";
-        const idMatch = /<id>([\s\S]*?)<\/id>/.exec(body);
-        if (!idMatch) continue;
-        const id = decodeXmlEntities(idMatch[1] ?? "").trim();
-        if (!isValidSkillId(id)) continue;
-        const norm = normalizeSkillId(id);
-        if (seen.has(norm)) continue;
-        const descriptionMatch = /<description>([\s\S]*?)<\/description>/.exec(body);
-        const description = descriptionMatch
-          ? decodeXmlEntities(descriptionMatch[1] ?? "").replace(/\s+/g, " ").trim()
-          : "";
-        seen.add(norm);
-        out.push({ id, description });
+  if (Array.isArray(system) && system.length > 1) {
+    for (const part of system.slice(1) as readonly any[]) {
+      const instructions = part?.metadata?.experimental?.instructions;
+      if (!Array.isArray(instructions)) continue;
+      for (const entry of instructions) {
+        if (entry?.key !== "core/skill-guidance" || typeof entry?.text !== "string") continue;
+        parseSkillXmlBlocks(entry.text, seen, out);
+      }
+    }
+  }
+  if (Array.isArray(messages)) {
+    for (const msg of messages as readonly any[]) {
+      if (msg?.role !== "system") continue;
+      const texts: string[] = [];
+      if (typeof msg.content === "string") {
+        texts.push(msg.content);
+      } else if (Array.isArray(msg.content)) {
+        for (const part of msg.content) {
+          if (part?.type === "text" && typeof part.text === "string") texts.push(part.text);
+        }
+      }
+      for (const text of texts) {
+        const delta = extractNewSkillsDeltaSection(text);
+        if (delta) parseSkillXmlBlocks(delta, seen, out);
       }
     }
   }
@@ -172,14 +219,14 @@ function normalizeComparableMarkdown(text: string): string {
 }
 
 function isIdenticalToNativeSkill(skill: ResolvedOpenCodeSkill, nativePath: string): boolean {
-  if (skill.path) {
+  if (skill.content === undefined && skill.path) {
     const openCodeReal = tryRealpathKey(skill.path);
     const nativeReal = tryRealpathKey(nativePath);
     if (openCodeReal && nativeReal && openCodeReal === nativeReal) return true;
   }
   const nativeText = readSmallUtf8(nativePath);
   if (nativeText === undefined) return false;
-  const openCodeText = (skill.path ? readSmallUtf8(skill.path) : undefined) ?? skill.content;
+  const openCodeText = skill.content ?? (skill.path ? readSmallUtf8(skill.path) : undefined);
   if (openCodeText === undefined) return false;
   return normalizeComparableMarkdown(openCodeText) === normalizeComparableMarkdown(nativeText);
 }
@@ -289,10 +336,10 @@ export function buildOpenCodeSkillsInstructionBlock(
 
   const nativePaths = new Map<string, string>();
   for (const nativeRoot of [
-    path.join(homeDir, ".gemini", "config", "skills"),
-    path.join(homeDir, ".gemini", "skills"),
     path.join(cwd, ".gemini", "skills"),
     path.join(cwd, ".agents", "skills"),
+    path.join(homeDir, ".gemini", "config", "skills"),
+    path.join(homeDir, ".gemini", "skills"),
   ]) {
     collectNativeSkillPaths(nativeRoot, nativePaths);
   }

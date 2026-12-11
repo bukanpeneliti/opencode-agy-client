@@ -315,7 +315,7 @@ export default Plugin.define({
         sanitizeForAcpModel(input.messages);
         bridge.setSessionAgent(input.sessionID, String(input.agent ?? "build"));
         bridge.setSessionInstructions(input.sessionID, extractOpenCodeInstructions(input.system));
-        bridge.setSessionSkills(input.sessionID, extractOpenCodeSkillEntries(input.system));
+        bridge.setSessionSkills(input.sessionID, extractOpenCodeSkillEntries(input.system, input.messages));
         bridge.setSessionDate(input.sessionID, extractOpenCodeDate(input.system));
         input.system = [];
         input.tools = {};

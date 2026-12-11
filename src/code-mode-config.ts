@@ -63,7 +63,7 @@ export const CODE_MODE_TIMEOUT_MS = 120_000;
 export const CODE_MODE_MAX_OUTPUT_BYTES = 512 * 1024;
 export const CODE_MODE_MAX_FILE_BYTES = 2 * 1024 * 1024;
 export const CODE_MODE_MAX_TOOL_CALLS = 64;
-const RESERVED_MCP_NAMES = new Set([CODE_MODE_SERVER_NAME, "opencode", "opencode-code-mode", "opencode-subagent", "opencode-delegate"]);
+const RESERVED_MCP_NAMES = new Set([CODE_MODE_SERVER_NAME, "opencode", "opencode-code-mode", "opencode-skill", "opencode-subagent", "opencode-delegate"]);
 
 /** Resolves a Node.js or Bun binary for isolated Code Mode workers. */
 export function resolveNodeBinary(
@@ -149,7 +149,7 @@ function collectEligibleMcpEntries(
 ): CodeModeProxiedMcpTarget[] {
   const targets: CodeModeProxiedMcpTarget[] = [];
   for (const [name, config] of entries) {
-    if (typeof name !== "string" || !name || RESERVED_MCP_NAMES.has(name) || denySet.has(name)) continue;
+    if (typeof name !== "string" || !name || RESERVED_MCP_NAMES.has(name.toLowerCase()) || denySet.has(name)) continue;
     if (allowSet && !allowSet.has(name)) continue;
     if (!config || typeof config !== "object" || config.disabled === true) continue;
 

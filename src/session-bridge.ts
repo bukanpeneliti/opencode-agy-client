@@ -219,6 +219,8 @@ interface BridgeSession {
   openCodeInstructions?: string;
   openCodeSkills?: readonly OpenCodeSkillEntry[];
   injectedOpenCodeInstructionsHash?: string;
+  openCodeDate?: string;
+  lastOpenCodeDate?: string;
   bufferedBackgroundResults?: string[];
   batchFlushTimer?: ReturnType<typeof setTimeout>;
   pendingBatchFlush?: boolean;
@@ -253,6 +255,7 @@ const STORAGE_KEY_PREFIX = "opencode-agy-client:session:";
 const TITLE_STORAGE_KEY_PREFIX = "opencode-agy-client:title:";
 const AGENT_STORAGE_KEY_PREFIX = "opencode-agy-client:agent:";
 const INSTRUCTIONS_STORAGE_KEY_PREFIX = "opencode-agy-client:instructions:";
+const DATE_STORAGE_KEY_PREFIX = "opencode-agy-client:date:";
 const HISTORY_STORAGE_KEY_PREFIX = "opencode-agy-client:history:";
 const CATALOG_STORAGE_KEY = "opencode-agy-client:catalog:v1";
 const INTEGRATION_MIGRATED_STORAGE_KEY = "opencode-agy-client:integration-migrated:v1";
@@ -383,6 +386,38 @@ export function extractOpenCodeInstructions(system: unknown): string | undefined
   }
   const joined = [...priorityTexts, ...coreTexts].join("\n\n").trim();
   return joined ? joined.slice(0, OPEN_CODE_INSTRUCTIONS_MAX_CHARS) : undefined;
+}
+
+const OPEN_CODE_DATE_MAX_CHARS = 120;
+
+/**
+ * Extracts the `core/date` OpenCode system entry as a one-line date string.
+ *
+ * @param system - OpenCode `input.system` value, an array of `SystemPart` objects.
+ * @returns Whitespace-collapsed date text capped at 120 characters, or `undefined` when absent.
+ */
+export function extractOpenCodeDate(system: unknown): string | undefined {
+  if (!Array.isArray(system) || system.length <= 1) return undefined;
+  for (const part of system.slice(1) as readonly any[]) {
+    const entries = part?.metadata?.experimental?.instructions;
+    if (!Array.isArray(entries)) continue;
+    for (const entry of entries) {
+      if (entry?.key !== "core/date") continue;
+      const text = typeof entry?.text === "string" ? entry.text.replace(/\s+/g, " ").trim().slice(0, OPEN_CODE_DATE_MAX_CHARS) : "";
+      if (text) return text;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Formats the one-line notice sent when the OpenCode date changes between turns.
+ *
+ * @param dateText - Extracted `core/date` text.
+ * @returns Rollover notice line.
+ */
+export function formatDateRolloverNotice(dateText: string): string {
+  return `[Current date updated: ${dateText}]`;
 }
 
 const OPEN_CODE_SKILLS_MAX_CHARS = 6_000;
@@ -2155,6 +2190,11 @@ export class AgySessionBridge {
     s.openCodeSkills = skills.length > 0 ? skills : undefined;
   }
 
+  setSessionDate(sessionID: string, dateText?: string): void {
+    const s = this.getOrCreateSession(sessionID);
+    s.openCodeDate = dateText?.trim() || undefined;
+  }
+
   private getOrCreateSession(sessionID: string): BridgeSession {
     let s = this.sessions.get(sessionID);
     if (!s) {
@@ -2551,6 +2591,21 @@ export class AgySessionBridge {
                 const inherited = inheritedRaw.trim();
                 s.injectedOpenCodeInstructionsHash = inherited;
                 void this.ctx.storage.set(`${INSTRUCTIONS_STORAGE_KEY_PREFIX}${s.sessionID}`, inherited).catch(() => {});
+              }
+            }
+          }
+          if (sessionState === "resumed" && s.lastOpenCodeDate === undefined) {
+            const storedDate = await this.ctx.storage.get(`${DATE_STORAGE_KEY_PREFIX}${s.sessionID}`).catch(() => undefined);
+            if (typeof storedDate === "string" && storedDate.trim()) {
+              s.lastOpenCodeDate = storedDate.trim();
+            } else if (forkedFromParentId) {
+              const inheritedRaw =
+                this.sessions.get(forkedFromParentId)?.lastOpenCodeDate ??
+                (await this.ctx.storage.get(`${DATE_STORAGE_KEY_PREFIX}${forkedFromParentId}`).catch(() => undefined));
+              if (typeof inheritedRaw === "string" && inheritedRaw.trim()) {
+                const inherited = inheritedRaw.trim();
+                s.lastOpenCodeDate = inherited;
+                void this.ctx.storage.set(`${DATE_STORAGE_KEY_PREFIX}${s.sessionID}`, inherited).catch(() => {});
               }
             }
           }
@@ -3057,6 +3112,7 @@ export class AgySessionBridge {
         subagentAgent: undefined,
         injectedAgentInstructions: undefined,
         injectedOpenCodeInstructionsHash: undefined,
+        lastOpenCodeDate: undefined,
         compactCapture: undefined,
         revertStaged: false,
         historyCheckpoints: undefined,
@@ -3073,6 +3129,7 @@ export class AgySessionBridge {
       ...(options?.clearTitle ? [this.ctx.storage.remove(`${TITLE_STORAGE_KEY_PREFIX}${sessionID}`)] : []),
       this.ctx.storage.remove(`${AGENT_STORAGE_KEY_PREFIX}${sessionID}`),
       this.ctx.storage.remove(`${INSTRUCTIONS_STORAGE_KEY_PREFIX}${sessionID}`),
+      this.ctx.storage.remove(`${DATE_STORAGE_KEY_PREFIX}${sessionID}`),
       this.ctx.storage.remove(`${HISTORY_STORAGE_KEY_PREFIX}${sessionID}`),
     ]);
   }
@@ -3341,6 +3398,12 @@ export class AgySessionBridge {
               (await this.ctx.storage.get(`${INSTRUCTIONS_STORAGE_KEY_PREFIX}${parentID}`).catch(() => undefined));
             if (typeof inheritedInstructionsHash === "string" && inheritedInstructionsHash.trim()) {
               await this.ctx.storage.set(`${INSTRUCTIONS_STORAGE_KEY_PREFIX}${sessionID}`, inheritedInstructionsHash.trim()).catch(() => {});
+            }
+            const inheritedDate =
+              parent.lastOpenCodeDate ??
+              (await this.ctx.storage.get(`${DATE_STORAGE_KEY_PREFIX}${parentID}`).catch(() => undefined));
+            if (typeof inheritedDate === "string" && inheritedDate.trim()) {
+              await this.ctx.storage.set(`${DATE_STORAGE_KEY_PREFIX}${sessionID}`, inheritedDate.trim()).catch(() => {});
             }
             const inheritedHistoryRaw =
               parent.historyCheckpoints ??
@@ -4452,6 +4515,17 @@ export class AgySessionBridge {
             ];
             s.injectedOpenCodeInstructionsHash = "";
             void bridge.ctx.storage.remove(`${INSTRUCTIONS_STORAGE_KEY_PREFIX}${sessionID}`).catch(() => {});
+          }
+          if (sessionState === "fresh") s.lastOpenCodeDate = undefined;
+          const nextDate = s.openCodeDate?.trim() || undefined;
+          if (nextDate) {
+            if (s.lastOpenCodeDate && s.lastOpenCodeDate !== nextDate) {
+              promptBlocks = [{ type: "text", text: formatDateRolloverNotice(nextDate) }, ...promptBlocks];
+            }
+            if (s.lastOpenCodeDate !== nextDate) {
+              s.lastOpenCodeDate = nextDate;
+              void bridge.ctx.storage.set(`${DATE_STORAGE_KEY_PREFIX}${sessionID}`, nextDate).catch(() => {});
+            }
           }
           if (abortSignal?.aborted) throw new Error("Aborted");
         } catch (err) {

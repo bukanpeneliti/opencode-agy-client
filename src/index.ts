@@ -13,7 +13,7 @@ import {
   sanitizeForNonAcpModel,
   summarizeTitleFromMessages,
 } from "./prompt-guard.js";
-import { AgySessionBridge, extractOpenCodeInstructions, extractOpenCodeSkillEntries } from "./session-bridge.js";
+import { AgySessionBridge, extractOpenCodeDate, extractOpenCodeInstructions, extractOpenCodeSkillEntries } from "./session-bridge.js";
 import { AgyRpc } from "./rpc.js";
 import { resolveTuiOptions } from "./tui-helpers.js";
 
@@ -316,6 +316,7 @@ export default Plugin.define({
         bridge.setSessionAgent(input.sessionID, String(input.agent ?? "build"));
         bridge.setSessionInstructions(input.sessionID, extractOpenCodeInstructions(input.system));
         bridge.setSessionSkills(input.sessionID, extractOpenCodeSkillEntries(input.system));
+        bridge.setSessionDate(input.sessionID, extractOpenCodeDate(input.system));
         input.system = [];
         input.tools = {};
       } else {

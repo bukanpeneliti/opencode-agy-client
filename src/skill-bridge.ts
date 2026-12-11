@@ -626,6 +626,13 @@ export class SkillBridgeHost {
 
   async buildMcpServer(sessionID: string, cwd: string): Promise<AcpHttpMcpServer | undefined> {
     if (!this.isEnabled || this.httpServer.disposed) return undefined;
+    try {
+      await this.httpServer.ensureStarted();
+    } catch (err) {
+      if (this.httpServer.disposed) return undefined;
+      throw err;
+    }
+    if (this.httpServer.disposed) return undefined;
     const existing = this.httpServer.capabilities.get(sessionID);
     const token = existing?.token ?? crypto.randomBytes(32).toString("hex");
     this.httpServer.capabilities.set(sessionID, {
@@ -634,7 +641,6 @@ export class SkillBridgeHost {
       token,
       tokenHash: existing?.tokenHash ?? sha256(token),
     });
-    await this.httpServer.ensureStarted();
     return {
       type: "http",
       name: SKILL_MCP_SERVER_NAME,

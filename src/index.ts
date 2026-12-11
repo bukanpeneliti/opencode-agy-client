@@ -183,7 +183,6 @@ export default Plugin.define({
           getAgyVersion: () => bridge.getAgyVersion(),
           authMethod: typeof rawOpts.authMethod === "string" ? rawOpts.authMethod : undefined,
           resolveAuth: async () => { const auth = await bridge.resolveAuth(); return { authMethod: auth.method, apiKey: auth.apiKey }; },
-          cwd: ctx.location.directory,
           port: quotaBridgePort,
           token: quotaBridgeToken,
         });
@@ -494,7 +493,6 @@ export default Plugin.define({
             const output = await fetchAgyQuota({
               authMethod: auth?.method ?? (typeof rawOpts.authMethod === "string" ? rawOpts.authMethod : undefined),
               apiKey: auth?.apiKey,
-              cwd: ctx.location.directory,
               agyVersion: bridge.getAgyVersion(),
             }).catch((err) => `Failed to fetch Antigravity quota: ${scrubSecrets(err instanceof Error ? err.message : String(err), auth?.apiKey ? [auth.apiKey] : undefined)}`);
             await emitCommandOutput(input?.sessionID, "agy-quota", output);
@@ -547,7 +545,6 @@ export default Plugin.define({
               const snapshot = await fetchAgyQuotaStructured({
                 authMethod,
                 apiKey: auth?.apiKey,
-                cwd: ctx.location.directory,
                 agyVersion: bridge.getAgyVersion(),
                 timeoutMs: 10_000,
               });

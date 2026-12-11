@@ -278,6 +278,7 @@ interface BridgeSession {
   activeTurn?: ActiveTurn;
   startLock?: Promise<void>;
   cancelWaitLock?: Promise<void>;
+  deleted?: boolean;
   lastContextUsed?: number;
   lastContextSize?: number;
   lastSteps?: readonly NormalizedStep[];
@@ -336,11 +337,6 @@ interface HandoverEntry {
 // builds a fresh bridge instance in the same process.
 const handoverRegistry = new Map<string, HandoverEntry>();
 
-const handoverLocationKey = (dir: string): string => {
-  const resolved = path.resolve(dir);
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
-};
-
 const canonicalPathForCompare = (dir: string): string => {
   const resolved = path.resolve(dir);
   let canonical = resolved;
@@ -349,6 +345,8 @@ const canonicalPathForCompare = (dir: string): string => {
   } catch {}
   return process.platform === "win32" ? canonical.toLowerCase() : canonical;
 };
+
+const handoverLocationKey = (dir: string): string => canonicalPathForCompare(dir);
 
 /** Returns true when `dir` equals or sits inside the OS temporary directory (`os.tmpdir()`). */
 export function isTempDirectory(dir: string | undefined): boolean {
@@ -1525,7 +1523,7 @@ function createSessionFormViaCli(
     execFile(
       process.execPath,
       ["api", "post", `/api/session/${encodeURIComponent(sessionID)}/form`, "--data", JSON.stringify(payload)],
-      { windowsHide: true, timeout: 10_000, maxBuffer: 1024 * 1024 },
+      { cwd: os.tmpdir(), windowsHide: true, timeout: 10_000, maxBuffer: 1024 * 1024 },
       (err, stdout) => {
         if (err) {
           resolve(undefined);
@@ -1722,6 +1720,7 @@ export class AgySessionBridge {
   private readonly codeModeHost?: CodeModeHost;
   private readonly skillBridgeHost?: SkillBridgeHost;
   private readonly locationKey: string;
+  private disposePromise?: Promise<void>;
   private createProcFn: (options: AcpProcessOptions) => AcpProcess;
 
   constructor(
@@ -2462,12 +2461,16 @@ export class AgySessionBridge {
     s: BridgeSession,
     targetModelId?: string,
   ): Promise<{ proc: AcpProcess; acpSessionId: string; sessionState: "live" | "resumed" | "fresh" }> {
+    const assertActiveSession = () => {
+      if (this.disposed) throw new Error("opencode-agy-client plugin was disposed");
+      if (s.deleted || this.sessions.get(s.sessionID) !== s) throw new Error("Session was deleted");
+    };
     for (;;) {
-      if (this.disposed) throw new Error("opencode-agy-client plugin was disposed");
+      assertActiveSession();
       while (s.startLock) await s.startLock;
-      if (this.disposed) throw new Error("opencode-agy-client plugin was disposed");
+      assertActiveSession();
       const auth = await this.resolveAuth();
-      if (this.disposed) throw new Error("opencode-agy-client plugin was disposed");
+      assertActiveSession();
       if (s.startLock) continue;
 
       const knownModelId = targetModelId ?? s.lastModelId;
@@ -2523,7 +2526,9 @@ export class AgySessionBridge {
         let skillServerAttached = false;
         let proc: AcpProcess;
         try {
+          assertActiveSession();
           const mcp = await this.buildMcpServers(s.sessionID, s.cwd, includeSubagents, s.agent, includeSkills);
+          assertActiveSession();
           s.subagentWarning = mcp.subagentWarning;
           s.subagentOmittedForCatalog = includeSubagents && !mcp.subagentServerAttached && !mcp.subagentWarning;
           skillServerAttached = mcp.skillServerAttached;
@@ -2590,7 +2595,7 @@ export class AgySessionBridge {
             res = await proc.withAuthRetry(() => proc.newSession(s.cwd), authed);
             sessionState = "fresh";
           }
-          if (this.disposed) throw new Error("opencode-agy-client plugin was disposed");
+          assertActiveSession();
           s.proc = proc;
           s.authIdentity = auth.identity;
           void this.publishConnectionStatus(undefined);
@@ -3209,7 +3214,7 @@ export class AgySessionBridge {
   async retireIdleChildSession(sessionID: string, backgroundCount = 0): Promise<boolean> {
     if (!sessionID || this.disposed || backgroundCount > 0) return false;
     const s = this.sessions.get(sessionID);
-    if (!s?.proc || s.activeTurn || s.startLock || s.bufferedBackgroundResults?.length) return false;
+    if (!s?.proc || s.deleted || s.activeTurn || s.startLock || s.bufferedBackgroundResults?.length) return false;
     if (this.bridgeOptions.subagentBroker?.hasActiveRuns(sessionID)) return false;
     if (!isTempDirectory(s.cwd)) {
       const raw = await Promise.resolve(this.ctx.session?.get?.({ sessionID })).catch(() => undefined);
@@ -3218,6 +3223,8 @@ export class AgySessionBridge {
     }
     if (
       this.disposed ||
+      s.deleted ||
+      this.sessions.get(sessionID) !== s ||
       !s.proc ||
       s.activeTurn ||
       s.startLock ||
@@ -3226,7 +3233,16 @@ export class AgySessionBridge {
     ) {
       return false;
     }
-    await this.disposeSessionProcess(sessionID);
+    const targetProc = s.proc;
+    const retirePromise = (async () => {
+      await this.clearSessionProc(s, targetProc);
+      await this.revokeSessionCapabilities(sessionID);
+    })();
+    const lock = retirePromise.finally(() => {
+      if (s.startLock === lock) s.startLock = undefined;
+    });
+    s.startLock = lock;
+    await lock;
     return true;
   }
 
@@ -3557,11 +3573,22 @@ export class AgySessionBridge {
 
   async deleteSession(sessionID: string): Promise<void> {
     this.pendingCommandReplies.delete(sessionID);
+    const s = this.sessions.get(sessionID);
+    if (s) s.deleted = true;
     await this.resetSession(sessionID, { reason: "Session deleted", clearTitle: true });
-    this.sessions.delete(sessionID);
+    if (s?.startLock) await s.startLock.catch(() => {});
+    if (s?.proc) await this.clearSessionProc(s, s.proc);
+    if (this.sessions.get(sessionID) === s) this.sessions.delete(sessionID);
   }
 
-  async disposeAll(options?: { readonly allowHandover?: boolean }): Promise<void> {
+  disposeAll(options?: { readonly allowHandover?: boolean }): Promise<void> {
+    const allowHandover = options?.allowHandover === true;
+    if (this.disposePromise) {
+      if (!allowHandover) {
+        return this.disposePromise.then(() => clearReloadHandoverForLocation(this.defaultCwd).catch(() => {}));
+      }
+      return this.disposePromise;
+    }
     this.disposed = true;
     this.pendingForks.clear();
     this.pendingCommandReplies.clear();
@@ -3576,68 +3603,70 @@ export class AgySessionBridge {
       clearInterval(this.reaperTimer);
       this.reaperTimer = undefined;
     }
-    const interruptedSessionIds: string[] = [];
-    for (const s of this.sessions.values()) {
-      if (s.activeTurn && !s.activeTurn.abortedOnApiError) interruptedSessionIds.push(s.sessionID);
-    }
-    if (interruptedSessionIds.length > 0) {
-      await this.ctx.storage.set(INTERRUPTED_TURNS_STORAGE_KEY, { savedAt: Date.now(), sessions: interruptedSessionIds }).catch(() => {});
-    }
-    const jobs: Promise<void>[] = [];
-    const allowHandover = options?.allowHandover === true;
-    const parked: ParkedProcessEntry[] = [];
-    for (const s of this.sessions.values()) {
-      this.clearBatchBuffer(s);
-      if (s.activeTurn) this.clearToolHeartbeatTimer(s.activeTurn);
-      const hadActiveTurn = Boolean(s.activeTurn);
-      if (s.activeTurn) {
-        this.emitFinishTurn(
-          s,
-          s.activeTurn,
-          "plugin_unloaded",
-          "stop",
-          true,
-          s.activeTurn.abortedOnApiError
-            ? "Plugin unloaded; Antigravity session stopped."
-            : "Plugin reloading; Antigravity session will resume automatically.",
-        );
+    this.disposePromise = (async () => {
+      const interruptedSessionIds: string[] = [];
+      for (const s of this.sessions.values()) {
+        if (s.activeTurn && !s.activeTurn.abortedOnApiError) interruptedSessionIds.push(s.sessionID);
       }
-      if (s.proc) {
-        const { proc, acpSessionId: sid } = s;
-        if (hadActiveTurn && !proc.isClosed && sid) proc.notifyCancel(sid);
-        if (allowHandover && !hadActiveTurn && !proc.isClosed && !isTempDirectory(s.cwd)) {
-          parked.push({
-            sessionID: s.sessionID,
-            proc,
-            cwd: s.cwd,
-            authIdentity: s.authIdentity,
-            lastContextUsed: s.lastContextUsed,
-            lastActiveAt: s.lastActivityAt,
-          });
-          this.activeProcs.delete(proc);
-          s.proc = undefined;
-          proc.rebindHandlers({
-            onUpdate: () => {},
-            onPermissionRequest: async () => ({ outcome: "cancelled" }),
-            onElicitationRequest: undefined,
-            onExit: () => {},
-          });
-          continue;
+      if (interruptedSessionIds.length > 0) {
+        await this.ctx.storage.set(INTERRUPTED_TURNS_STORAGE_KEY, { savedAt: Date.now(), sessions: interruptedSessionIds }).catch(() => {});
+      }
+      const jobs: Promise<void>[] = [];
+      const parked: ParkedProcessEntry[] = [];
+      for (const s of this.sessions.values()) {
+        this.clearBatchBuffer(s);
+        if (s.activeTurn) this.clearToolHeartbeatTimer(s.activeTurn);
+        const hadActiveTurn = Boolean(s.activeTurn);
+        if (s.activeTurn) {
+          this.emitFinishTurn(
+            s,
+            s.activeTurn,
+            "plugin_unloaded",
+            "stop",
+            true,
+            s.activeTurn.abortedOnApiError
+              ? "Plugin unloaded; Antigravity session stopped."
+              : "Plugin reloading; Antigravity session will resume automatically.",
+          );
         }
-        jobs.push(this.clearSessionProc(s, proc));
+        if (s.proc) {
+          const { proc, acpSessionId: sid } = s;
+          if (hadActiveTurn && !proc.isClosed && sid) proc.notifyCancel(sid);
+          if (allowHandover && !hadActiveTurn && !s.startLock && !proc.isClosed && !isTempDirectory(s.cwd)) {
+            parked.push({
+              sessionID: s.sessionID,
+              proc,
+              cwd: s.cwd,
+              authIdentity: s.authIdentity,
+              lastContextUsed: s.lastContextUsed,
+              lastActiveAt: s.lastActivityAt,
+            });
+            this.activeProcs.delete(proc);
+            s.proc = undefined;
+            proc.rebindHandlers({
+              onUpdate: () => {},
+              onPermissionRequest: async () => ({ outcome: "cancelled" }),
+              onElicitationRequest: undefined,
+              onExit: () => {},
+            });
+            continue;
+          }
+          jobs.push(this.clearSessionProc(s, proc));
+        }
       }
-    }
-    for (const proc of this.activeProcs) {
-      this.intentionallyDisposed.add(proc);
-      jobs.push(proc.dispose().catch(() => {}));
-    }
-    await Promise.allSettled(jobs);
-    await this.cancelPendingForms();
-    await this.codeModeHost?.dispose().catch(() => {});
-    await this.skillBridgeHost?.dispose().catch(() => {});
-    if (parked.length > 0) registerHandover(this.locationKey, parked);
-    this.activeProcs.clear();
-    this.sessions.clear();
+      if (parked.length > 0) registerHandover(this.locationKey, parked);
+      for (const proc of this.activeProcs) {
+        this.intentionallyDisposed.add(proc);
+        jobs.push(proc.dispose().catch(() => {}));
+      }
+      await Promise.allSettled(jobs);
+      await this.cancelPendingForms();
+      await this.codeModeHost?.dispose().catch(() => {});
+      await this.skillBridgeHost?.dispose().catch(() => {});
+      this.activeProcs.clear();
+      this.sessions.clear();
+    })();
+    return this.disposePromise;
   }
 
   /** Resumes Antigravity turns interrupted by a recent plugin unload within the recovery TTL. */

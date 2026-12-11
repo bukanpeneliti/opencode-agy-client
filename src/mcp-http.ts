@@ -97,6 +97,7 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
   private server?: http.Server;
   private boundPort = 0;
   private startPromise?: Promise<void>;
+  private disposePromise?: Promise<void>;
   private isDisposed = false;
   private readonly maxBodyBytes: number;
 
@@ -109,6 +110,7 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
   }
 
   urlForSession(sessionID: string): string {
+    if (this.isDisposed) throw new Error(`${this.options.label} has been disposed`);
     if (this.boundPort <= 0) throw new Error(`${this.options.label} HTTP server is not started`);
     return `http://127.0.0.1:${this.boundPort}/mcp/${encodeURIComponent(sessionID)}`;
   }
@@ -145,35 +147,42 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
       });
     }
     await this.startPromise;
+    if (this.isDisposed || !this.server || this.boundPort <= 0) {
+      throw new Error(`${this.options.label} has been disposed`);
+    }
     return this.boundPort;
   }
 
-  async dispose(): Promise<void> {
+  dispose(): Promise<void> {
     this.isDisposed = true;
     this.capabilities.clear();
-    if (this.startPromise) await this.startPromise.catch(() => {});
-    const server = this.server;
-    this.server = undefined;
-    this.boundPort = 0;
-    this.startPromise = undefined;
-    if (!server) return;
-    try {
-      (server as any).closeIdleConnections?.();
-      (server as any).closeAllConnections?.();
-    } catch {}
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, 1_000);
-      timer.unref?.();
+    if (this.disposePromise) return this.disposePromise;
+    this.disposePromise = (async () => {
+      if (this.startPromise) await this.startPromise.catch(() => {});
+      const server = this.server;
+      this.server = undefined;
+      this.boundPort = 0;
+      this.startPromise = undefined;
+      if (!server) return;
       try {
-        server.close(() => {
+        (server as any).closeIdleConnections?.();
+        (server as any).closeAllConnections?.();
+      } catch {}
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 1_000);
+        timer.unref?.();
+        try {
+          server.close(() => {
+            clearTimeout(timer);
+            resolve();
+          });
+        } catch {
           clearTimeout(timer);
           resolve();
-        });
-      } catch {
-        clearTimeout(timer);
-        resolve();
-      }
-    });
+        }
+      });
+    })();
+    return this.disposePromise;
   }
 
   private writeJson(res: http.ServerResponse, status: number, payload: unknown): void {

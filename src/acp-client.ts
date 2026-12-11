@@ -315,6 +315,8 @@ export class AcpProcess {
   private stderrLines: string[] = [];
   private closed = false;
   private exitNotified = false;
+  private disposePromise?: Promise<void>;
+  private disposeImmediate = false;
   private binary: string;
   private stderrSecrets: readonly string[];
   private _agentVersion?: string;
@@ -676,19 +678,33 @@ export class AcpProcess {
     return this.request("session/close", { sessionId }, 5_000).catch(() => undefined);
   }
 
-  async dispose(graceMs = 1500): Promise<void> {
+  dispose(graceMs = 1500): Promise<void> {
+    if (this.disposePromise) {
+      if (graceMs <= 0 && !this.disposeImmediate) {
+        this.disposeImmediate = true;
+        return terminateProcessTree(this.proc, 0)
+          .catch(() => {})
+          .then(() => this.disposePromise!);
+      }
+      return this.disposePromise;
+    }
     const alreadyExited = this.closed || this.proc.exitCode !== null || this.proc.signalCode !== null;
+    const immediate = alreadyExited || graceMs <= 0;
+    this.disposeImmediate = immediate;
     this.closed = true;
     this.failAllPending(new Error(graceMs <= 0 ? "AcpProcess halted immediately" : "AcpProcess disposed"));
-    if (alreadyExited || graceMs <= 0) {
-      await terminateProcessTree(this.proc, 0);
+    this.disposePromise = (async () => {
+      if (immediate) {
+        await terminateProcessTree(this.proc, 0);
+        this.destroyStreams();
+        return;
+      }
+      try {
+        this.proc.stdin.end();
+      } catch {}
+      await terminateProcessTree(this.proc, graceMs);
       this.destroyStreams();
-      return;
-    }
-    try {
-      this.proc.stdin.end();
-    } catch {}
-    await terminateProcessTree(this.proc, graceMs);
-    this.destroyStreams();
+    })();
+    return this.disposePromise;
   }
 }

@@ -273,8 +273,15 @@ export function buildAgySpawnEnv(
 
 /** Terminates a child process gracefully, escalating to tree kill or SIGKILL after `graceMs`. */
 export function terminateProcessTree(proc: ChildProcess, graceMs = 1500): Promise<void> {
-  if (proc.exitCode !== null || proc.signalCode !== null) return Promise.resolve();
   const isWin = process.platform === "win32";
+  if (proc.exitCode !== null || proc.signalCode !== null) {
+    if (!isWin && proc.pid !== undefined) {
+      try {
+        process.kill(-proc.pid, "SIGKILL");
+      } catch {}
+    }
+    return Promise.resolve();
+  }
   return new Promise<void>((resolve) => {
     let settled = false;
     let graceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -544,18 +551,19 @@ function runAgyUsage(
   return new Promise<string>((resolve, reject) => {
     const maxBuffer = 1024 * 1024;
     const child = spawn(binary, [...args], {
-      cwd,
+      cwd: cwd?.trim() ? cwd : os.tmpdir(),
       env,
       stdio: ["ignore", "pipe", "pipe"],
       shell: false,
       windowsHide: true,
-      detached: false,
+      detached: process.platform !== "win32",
     });
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     let stdoutBytes = 0;
     let stderrBytes = 0;
     let settled = false;
+    let aborting = false;
 
     const stderrTail = () =>
       scrubSecrets(Buffer.concat(stderrChunks).toString("utf8").trim().slice(-600), apiKey ? [apiKey] : undefined);
@@ -564,6 +572,12 @@ function runAgyUsage(
       settled = true;
       clearTimeout(timer);
       reject(err);
+    };
+    const abortWithError = (err: Error) => {
+      if (settled || aborting) return;
+      aborting = true;
+      clearTimeout(timer);
+      void terminateProcessTree(child, 0).finally(() => finishError(err));
     };
     const finishSuccess = (text: string) => {
       if (settled) return;
@@ -575,17 +589,15 @@ function runAgyUsage(
     const timer = setTimeout(() => {
       const tail = stderrTail();
       const detail = `agy ${args.join(" ")} timed out after ${timeoutMs}ms`;
-      void terminateProcessTree(child, 0);
-      finishError(new Error(tail ? `${detail}\n${tail}` : detail));
+      abortWithError(new Error(tail ? `${detail}\n${tail}` : detail));
     }, timeoutMs);
     timer.unref?.();
 
     child.stdout.on("data", (chunk: Buffer) => {
-      if (settled) return;
+      if (settled || aborting) return;
       stdoutBytes += chunk.length;
       if (stdoutBytes > maxBuffer) {
-        void terminateProcessTree(child, 0);
-        finishError(new Error(`agy ${args.join(" ")} stdout exceeded ${maxBuffer} bytes`));
+        abortWithError(new Error(`agy ${args.join(" ")} stdout exceeded ${maxBuffer} bytes`));
         return;
       }
       stdoutChunks.push(chunk);

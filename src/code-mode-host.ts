@@ -227,13 +227,8 @@ class StdioMcpProxyClient {
   ) {
     this.envSecrets = collectEnvSecrets(target.env);
     proc.stdin.on("error", () => {});
-    const rejectAll = (reason: string) => {
-      for (const entry of this.pending.values()) {
-        clearTimeout(entry.timer);
-        entry.reject(new Error(reason));
-      }
-      this.pending.clear();
-    };
+    proc.stdout.on("error", () => {});
+    proc.stderr.on("error", () => {});
     const parser = createNdjsonLineParser(
       (line) => {
         let msg: any;
@@ -268,7 +263,7 @@ class StdioMcpProxyClient {
         maxBytes: maxTransportBytes,
         onOverflow: () => {
           this.closed = true;
-          rejectAll(`MCP server "${target.name}" response exceeded ${maxTransportBytes}-byte limit`);
+          this.rejectAll(`MCP server "${target.name}" response exceeded ${maxTransportBytes}-byte limit`);
           void terminateProcessTree(proc, 0);
           onExit();
         },
@@ -280,15 +275,23 @@ class StdioMcpProxyClient {
     proc.stdout.on("data", (chunk: Buffer) => parser.push(chunk));
     proc.on("error", (err) => {
       this.closed = true;
-      rejectAll(scrubSecrets(`${target.name} process error: ${err.message}`, this.envSecrets));
+      this.rejectAll(scrubSecrets(`${target.name} process error: ${err.message}`, this.envSecrets));
       onExit();
     });
     proc.on("exit", (code, signal) => {
       this.closed = true;
       const tail = scrubSecrets(this.stderrTail.trim().split("\n").at(-1) ?? "", this.envSecrets);
-      rejectAll(`${target.name} exited (code=${code}, signal=${signal})${tail ? `: ${tail}` : ""}`);
+      this.rejectAll(`${target.name} exited (code=${code}, signal=${signal})${tail ? `: ${tail}` : ""}`);
       onExit();
     });
+  }
+
+  private rejectAll(reason: string): void {
+    for (const entry of this.pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error(reason));
+    }
+    this.pending.clear();
   }
 
   private request(method: string, params: unknown, timeoutMs: number): Promise<unknown> {
@@ -301,7 +304,20 @@ class StdioMcpProxyClient {
       }, timeoutMs);
       timer.unref?.();
       this.pending.set(id, { resolve, reject, timer });
-      this.proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+      try {
+        this.proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`, (err) => {
+          if (!err) return;
+          const entry = this.pending.get(id);
+          if (!entry) return;
+          this.pending.delete(id);
+          clearTimeout(entry.timer);
+          entry.reject(new Error(scrubSecrets(`${this.target.name} stdin write failed: ${err.message}`, this.envSecrets)));
+        });
+      } catch (err) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        reject(new Error(scrubSecrets(`${this.target.name} stdin write failed: ${err instanceof Error ? err.message : String(err)}`, this.envSecrets)));
+      }
     });
   }
 
@@ -316,6 +332,7 @@ class StdioMcpProxyClient {
       cwd: os.tmpdir(),
       windowsHide: true,
       shell: false,
+      detached: process.platform !== "win32",
       stdio: ["pipe", "pipe", "pipe"],
       env: buildSanitizedEnv(process.env, target.env) as NodeJS.ProcessEnv,
     });
@@ -351,7 +368,13 @@ class StdioMcpProxyClient {
 
   async close(): Promise<void> {
     this.closed = true;
+    this.rejectAll(`MCP server "${this.target.name}" was closed`);
     await terminateProcessTree(this.proc, 250).catch(() => {});
+    for (const s of [this.proc.stdin, this.proc.stdout, this.proc.stderr] as const) {
+      try {
+        (s as { destroy?: () => void }).destroy?.();
+      } catch {}
+    }
   }
 }
 
@@ -360,12 +383,20 @@ export class CodeModeHost {
   private readonly limits: NormalizedCodeModeOptions;
   private readonly server: LoopbackMcpHttpServer<SessionCapability>;
   private readonly activeWorkers = new Map<string, Set<ChildProcess>>();
+  private readonly pendingTerminations = new Set<Promise<void>>();
   private activeExecutions = 0;
-  private readonly executionWaiters: Array<() => void> = [];
+  private readonly executionWaiters: Array<{
+    readonly sessionID: string;
+    readonly resolve: () => void;
+    readonly reject: (err: Error) => void;
+    readonly cleanup: () => void;
+  }> = [];
   private readonly proxiedClients = new Map<string, StdioMcpProxyClient>();
   private readonly proxiedConnectLocks = new Map<string, Promise<StdioMcpProxyClient>>();
   private reaperTimer?: ReturnType<typeof setInterval>;
   private lastResolvedNodeBinary?: string;
+  private isDisposed = false;
+  private disposePromise?: Promise<void>;
 
   constructor(
     private readonly defaultCwd: string,
@@ -478,6 +509,7 @@ export class CodeModeHost {
   /** Registers a session capability and returns the HTTP MCP entry for `agy acp`. */
   async buildMcpServer(sessionID: string, cwd: string): Promise<AcpHttpMcpServer | undefined> {
     if (!this.limits.enabled) return undefined;
+    if (this.isDisposed || this.server.disposed) throw new Error("CodeModeHost has been disposed");
     if (!fs.existsSync(WORKER_PATH)) {
       throw new Error(`opencode-agy-client Code Mode worker is missing: ${WORKER_PATH}`);
     }
@@ -495,6 +527,9 @@ export class CodeModeHost {
       this.lastResolvedNodeBinary = resolveNodeBinary();
     }
     await this.server.ensureStarted();
+    if (this.isDisposed || this.server.disposed) {
+      throw new Error("CodeModeHost has been disposed");
+    }
     const existing = this.server.capabilities.get(sessionID);
     let token: string;
     let tokenHash: Buffer;
@@ -530,25 +565,44 @@ export class CodeModeHost {
 
   async revokeSession(sessionID: string): Promise<void> {
     this.server.capabilities.delete(sessionID);
+    for (let i = this.executionWaiters.length - 1; i >= 0; i -= 1) {
+      if (this.executionWaiters[i].sessionID !== sessionID) continue;
+      const [waiter] = this.executionWaiters.splice(i, 1);
+      waiter.cleanup();
+      waiter.reject(new Error("Code Mode session was revoked"));
+    }
     const workers = this.activeWorkers.get(sessionID);
     if (!workers) return;
     this.activeWorkers.delete(sessionID);
     await Promise.allSettled([...workers].map((w) => terminateProcessTree(w, 0)));
   }
 
-  async dispose(): Promise<void> {
+  dispose(): Promise<void> {
+    if (this.disposePromise) return this.disposePromise;
+    this.isDisposed = true;
     if (this.reaperTimer) {
       clearInterval(this.reaperTimer);
       this.reaperTimer = undefined;
     }
+    for (const waiter of this.executionWaiters.splice(0)) {
+      waiter.cleanup();
+      waiter.reject(new Error("CodeModeHost has been disposed"));
+    }
+    const serverDispose = this.server.dispose();
     const allWorkers = [...this.activeWorkers.values()].flatMap((set) => [...set]);
     this.activeWorkers.clear();
-    await Promise.allSettled(allWorkers.map((w) => terminateProcessTree(w, 0)));
     const clients = [...this.proxiedClients.values()];
     this.proxiedClients.clear();
     this.proxiedConnectLocks.clear();
-    await Promise.allSettled(clients.map((c) => c.close()));
-    await this.server.dispose();
+    this.disposePromise = (async () => {
+      await Promise.allSettled([
+        ...allWorkers.map((w) => terminateProcessTree(w, 0)),
+        ...this.pendingTerminations,
+        ...clients.map((c) => c.close()),
+        serverDispose,
+      ]);
+    })();
+    return this.disposePromise;
   }
 
   private buildInstructions(proxiedNames: readonly string[]): string {
@@ -615,6 +669,7 @@ export class CodeModeHost {
   }
 
   private async getOrConnectProxiedClient(target: CodeModeProxiedMcpTarget): Promise<StdioMcpProxyClient> {
+    if (this.isDisposed || this.server.disposed) throw new Error("CodeModeHost disposed");
     if (target.type !== "stdio") throw new Error(`Unsupported proxied MCP transport for "${target.name}"`);
     const existing = this.proxiedClients.get(target.name);
     if (existing) {
@@ -634,14 +689,16 @@ export class CodeModeHost {
           if (this.proxiedClients.get(target.name) === exited) this.proxiedClients.delete(target.name);
         },
       );
-      if (this.server.disposed) {
+      if (this.isDisposed || this.server.disposed) {
         await client.close();
         throw new Error("CodeModeHost disposed");
       }
       this.proxiedClients.set(target.name, client);
       return client;
     })().finally(() => {
-      this.proxiedConnectLocks.delete(target.name);
+      if (this.proxiedConnectLocks.get(target.name) === connectPromise) {
+        this.proxiedConnectLocks.delete(target.name);
+      }
     });
     this.proxiedConnectLocks.set(target.name, connectPromise);
     return connectPromise;
@@ -1019,36 +1076,54 @@ export class CodeModeHost {
     return client.callTool(toolName, input.args ?? {}, Math.max(1_000, deadlineMs - Date.now()));
   }
 
-  private acquireExecutionSlot(): Promise<void> {
+  private acquireExecutionSlot(sessionID: string): Promise<void> {
+    if (this.isDisposed || this.server.disposed) {
+      return Promise.reject(new Error("CodeModeHost has been disposed"));
+    }
     if (this.activeExecutions < MAX_CONCURRENT_EXECUTIONS) {
       this.activeExecutions += 1;
       return Promise.resolve();
     }
     return new Promise((resolve, reject) => {
-      const waiter = () => {
-        clearTimeout(timer);
-        resolve();
+      const entry = {
+        sessionID,
+        resolve: () => {
+          entry.cleanup();
+          resolve();
+        },
+        reject: (err: Error) => {
+          entry.cleanup();
+          reject(err);
+        },
+        cleanup: () => clearTimeout(timer),
       };
       const timer = setTimeout(() => {
-        const idx = this.executionWaiters.indexOf(waiter);
+        const idx = this.executionWaiters.indexOf(entry);
         if (idx !== -1) this.executionWaiters.splice(idx, 1);
         reject(new Error(`Code Mode execution queue timed out after ${CODE_MODE_TIMEOUT_MS}ms`));
       }, CODE_MODE_TIMEOUT_MS);
       timer.unref?.();
-      this.executionWaiters.push(waiter);
+      this.executionWaiters.push(entry);
     });
   }
 
   private releaseExecutionSlot(): void {
     const next = this.executionWaiters.shift();
-    if (next) next();
+    if (next) next.resolve();
     else this.activeExecutions = Math.max(0, this.activeExecutions - 1);
   }
 
   private async runInWorker(cap: SessionCapability, code: string, abortSignal: AbortSignal): Promise<unknown> {
     if (Buffer.byteLength(code, "utf8") > MAX_HTTP_BODY_BYTES) throw new Error("Code Mode input exceeds the 4 MiB limit");
-    await this.acquireExecutionSlot();
-    if (abortSignal.aborted || this.server.disposed) {
+    await this.acquireExecutionSlot(cap.sessionID);
+    const currentCap = this.server.capabilities.get(cap.sessionID);
+    if (
+      abortSignal.aborted ||
+      this.isDisposed ||
+      this.server.disposed ||
+      !currentCap ||
+      currentCap.token !== cap.token
+    ) {
       this.releaseExecutionSlot();
       throw new Error("Code Mode execution was cancelled");
     }
@@ -1059,6 +1134,7 @@ export class CodeModeHost {
       cwd: os.tmpdir(),
       windowsHide: true,
       shell: false,
+      detached: process.platform !== "win32",
       stdio: ["pipe", "pipe", "pipe"],
       env: buildSanitizedEnv(process.env, {
         OPENCODE_AGY_CLIENT_WORKSPACE_ROOT: path.resolve(cap.cwd),
@@ -1091,7 +1167,9 @@ export class CodeModeHost {
           if (set.size === 0) this.activeWorkers.delete(cap.sessionID);
         }
         this.releaseExecutionSlot();
-        void terminateProcessTree(child, 0);
+        const killPromise = terminateProcessTree(child, 0).catch(() => {});
+        this.pendingTerminations.add(killPromise);
+        void killPromise.finally(() => this.pendingTerminations.delete(killPromise));
         if (err) reject(err);
         else resolve(value);
       };

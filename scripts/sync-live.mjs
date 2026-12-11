@@ -94,6 +94,19 @@ function checkResult(result, label) {
   }
 }
 
+function writeFileWithRetry(targetPath, content) {
+  const transient = new Set(["EBUSY", "EPERM", "EACCES"]);
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      writeFileSync(targetPath, content);
+      return;
+    } catch (err) {
+      if (attempt === 4 || !transient.has(err?.code)) throw err;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50 * (attempt + 1));
+    }
+  }
+}
+
 export function syncDirectoryInPlace(sourceDir, targetDir) {
   mkdirSync(targetDir, { recursive: true });
   const sourceEntries = new Map(readdirSync(sourceDir, { withFileTypes: true }).map((entry) => [entry.name, entry]));
@@ -101,7 +114,7 @@ export function syncDirectoryInPlace(sourceDir, targetDir) {
     const next = sourceEntries.get(existing.name);
     const targetPath = path.join(targetDir, existing.name);
     if (!next || existing.isDirectory() !== next.isDirectory()) {
-      rmSync(targetPath, { recursive: true, force: true });
+      rmSync(targetPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   }
   for (const entry of sourceEntries.values()) {
@@ -112,7 +125,7 @@ export function syncDirectoryInPlace(sourceDir, targetDir) {
     } else if (entry.isFile()) {
       const content = readFileSync(sourcePath);
       if (existsSync(targetPath) && readFileSync(targetPath).equals(content)) continue;
-      writeFileSync(targetPath, content);
+      writeFileWithRetry(targetPath, content);
     }
   }
 }
@@ -120,7 +133,7 @@ export function syncDirectoryInPlace(sourceDir, targetDir) {
 function syncFileInPlace(sourceFile, targetFile) {
   const content = readFileSync(sourceFile);
   if (existsSync(targetFile) && readFileSync(targetFile).equals(content)) return;
-  writeFileSync(targetFile, content);
+  writeFileWithRetry(targetFile, content);
 }
 
 function main() {

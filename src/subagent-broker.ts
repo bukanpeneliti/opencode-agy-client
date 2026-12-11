@@ -606,6 +606,9 @@ export class SubagentBroker {
     }
     await this.start();
     const capability = await this.issueCapability(parentSessionID, cwd, resolvedAgent);
+    if (this.disposed || this.mcpServer.disposed) {
+      throw new SubagentFailure("DISPOSED", "SubagentRun broker was disposed");
+    }
     return {
       type: "http",
       name: SUBAGENT_SERVER_NAME,
@@ -874,41 +877,46 @@ export class SubagentBroker {
     ].join("\n");
   }
 
-  async dispose(): Promise<void> {
-    if (this.disposed) return;
+  private disposePromise?: Promise<void>;
+
+  dispose(): Promise<void> {
+    if (this.disposePromise) return this.disposePromise;
     this.disposed = true;
     this.started = false;
     this.mcpServer.capabilities.clear();
-    if (this.startPromise) await this.startPromise.catch(() => {});
-    const persisted: PersistedInterruptedSubagentRun[] = [];
-    const now = Date.now();
-    for (const run of this.runs.values()) {
-      if (typeof run.childSessionID === "string" && run.childSessionID && !run.childSettled && !run.controller.signal.aborted) {
-        this.reloadCancelledChildren.set(run.childSessionID, now);
-        persisted.push({
-          runID: run.runID,
-          parentSessionID: run.parentSessionID,
-          childSessionID: run.childSessionID,
-          parentCwd: run.parentCwd,
-          description: run.description,
-          agent: run.agent,
-          model: run.model,
-          readOnly: run.readOnly,
-        });
+    this.disposePromise = (async () => {
+      if (this.startPromise) await this.startPromise.catch(() => {});
+      const persisted: PersistedInterruptedSubagentRun[] = [];
+      const now = Date.now();
+      for (const run of this.runs.values()) {
+        if (typeof run.childSessionID === "string" && run.childSessionID && !run.childSettled && !run.controller.signal.aborted) {
+          this.reloadCancelledChildren.set(run.childSessionID, now);
+          persisted.push({
+            runID: run.runID,
+            parentSessionID: run.parentSessionID,
+            childSessionID: run.childSessionID,
+            parentCwd: run.parentCwd,
+            description: run.description,
+            agent: run.agent,
+            model: run.model,
+            readOnly: run.readOnly,
+          });
+        }
       }
-    }
-    if (persisted.length > 0 && typeof this.ctx.storage?.set === "function") {
-      await this.ctx.storage.set(INTERRUPTED_SUBAGENT_RUNS_STORAGE_KEY, { savedAt: Date.now(), runs: persisted }).catch(() => {});
-    }
-    await Promise.allSettled([...this.runs.values()].map((run) => this.cancelRun(run, "DISPOSED", "SubagentRun broker was disposed", { removeIfUnsettled: false })));
-    await this.mcpServer.dispose();
-    await this.disposeHooks();
-    this.runs.clear();
-    this.parentRuns.clear();
-    this.childRuns.clear();
-    this.settledChildren.clear();
-    this.completedRuns.clear();
-    this.agentCatalogCache.clear();
+      if (persisted.length > 0 && typeof this.ctx.storage?.set === "function") {
+        await this.ctx.storage.set(INTERRUPTED_SUBAGENT_RUNS_STORAGE_KEY, { savedAt: Date.now(), runs: persisted }).catch(() => {});
+      }
+      await Promise.allSettled([...this.runs.values()].map((run) => this.cancelRun(run, "DISPOSED", "SubagentRun broker was disposed", { removeIfUnsettled: false })));
+      await this.mcpServer.dispose();
+      await this.disposeHooks();
+      this.runs.clear();
+      this.parentRuns.clear();
+      this.childRuns.clear();
+      this.settledChildren.clear();
+      this.completedRuns.clear();
+      this.agentCatalogCache.clear();
+    })();
+    return this.disposePromise;
   }
 
   /** Restores OpenCode subagent child sessions interrupted by a recent plugin unload within the recovery TTL. */

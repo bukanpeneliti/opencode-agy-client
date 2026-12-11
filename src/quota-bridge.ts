@@ -224,20 +224,31 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
   const boundPort = address && typeof address === "object" ? address.port : requestedPort;
 
   let closed = false;
-  const close = async (): Promise<void> => {
-    if (closed) return;
+  let closePromise: Promise<void> | undefined;
+  const close = (): Promise<void> => {
+    if (closePromise) return closePromise;
     closed = true;
     clearGeneratedEnvToken();
-    try {
-      server.closeIdleConnections?.();
-    } catch {}
-    await new Promise<void>((resolve) => {
+    closePromise = (async () => {
       try {
-        server.close(() => resolve());
-      } catch {
-        resolve();
-      }
-    });
+        server.closeIdleConnections?.();
+        (server as any).closeAllConnections?.();
+      } catch {}
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 1_000);
+        timer.unref?.();
+        try {
+          server.close(() => {
+            clearTimeout(timer);
+            resolve();
+          });
+        } catch {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+    })();
+    return closePromise;
   };
 
   return {
@@ -245,7 +256,9 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
     port: boundPort,
     requestedPort,
     token,
-    active: true,
+    get active(): boolean {
+      return !closed;
+    },
     close,
   };
 }

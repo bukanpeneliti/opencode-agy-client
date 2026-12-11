@@ -629,28 +629,17 @@ function runAgyUsage(
   });
 }
 
-/** Runs `agy usage --json` (on >= 1.5.22 or when version is unknown) with TSV fallback and returns a formatted Markdown quota summary. */
+/** Fetches `agy usage` via the shared 60-second cache and in-flight coalescing, returning a formatted Markdown quota summary. */
 export async function fetchAgyQuota(options?: {
   readonly authMethod?: string;
   readonly apiKey?: string;
   readonly cwd?: string;
   readonly timeoutMs?: number;
   readonly agyVersion?: string;
+  readonly cacheTtlMs?: number;
 }): Promise<string> {
-  const binary = resolveAgyBinary(process.env);
-  const env = buildAgySpawnEnv(process.env, process.platform, options?.authMethod, options?.apiKey);
-  const timeoutMs = options?.timeoutMs ?? 60_000;
-  const tryJson = !options?.agyVersion || isVersionAtLeast(options.agyVersion, MIN_AGY_JSON_QUOTA_VERSION);
-  if (tryJson) {
-    try {
-      const stdout = await runAgyUsage(binary, ["usage", "--json"], options?.cwd, env, timeoutMs, options?.apiKey);
-      return formatAgyQuotaJson(stdout) ?? formatAgyQuota(stdout);
-    } catch (err) {
-      if (err instanceof AgyNotFoundError) throw err;
-    }
-  }
-  const stdout = await runAgyUsage(binary, ["usage"], options?.cwd, env, timeoutMs, options?.apiKey);
-  return formatAgyQuota(stdout);
+  const snapshot = await fetchAgyQuotaStructured(options);
+  return formatAgyQuotaBuckets(snapshot.buckets);
 }
 
 const DEFAULT_AGY_QUOTA_CACHE_TTL_MS = 60_000;

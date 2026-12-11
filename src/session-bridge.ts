@@ -165,6 +165,16 @@ export interface BridgeContext {
   readonly agent?: {
     get?(input: { readonly agentID: string; readonly location?: { readonly directory: string } }): Promise<any>;
   };
+  readonly config?: {
+    get?(input?: { readonly location?: { readonly directory?: string } }): Promise<any>;
+  };
+  readonly websearch?: {
+    providers?(input?: { readonly location?: { readonly directory?: string } }): Promise<any>;
+    query?(
+      input: { readonly location?: { readonly directory?: string }; readonly query: string; readonly providerID?: string },
+      requestOptions?: { readonly signal?: AbortSignal },
+    ): Promise<any>;
+  };
   readonly skill?: OpenCodeSkillApi;
 }
 
@@ -1183,11 +1193,14 @@ export function buildCodeModeInstructionBlock(
     openCodeTools.length > 0
       ? ` Read-only OpenCode tools are available under \`tools.opencode\` (${openCodeTools.map((t) => `tools.opencode.${t}`).join(", ")}).`
       : "";
+  const websearchRouting = openCodeTools.includes("websearch")
+    ? " For web search, use tools.opencode.websearch inside execute for multi-query or search-then-fetch scripts, and native search_web for quick single lookups."
+    : "";
   const proxied =
     proxiedNames.length > 0
       ? ` It also reaches proxied read-only OpenCode MCP servers (${proxiedNames.join(", ")}): call await search({ query?, server?, namespace?, tool?, includeSchema?, limit? }) then await tools.<server>.<tool>(args).`
       : "";
-  return `${base}${openCode}${proxied} Combine independent read-only calls in one script with Promise.allSettled and return a compact JSON-serializable summary. Use native read for single small files and native shell for commands that need external binaries or modify files.`;
+  return `${base}${openCode}${websearchRouting}${proxied} Combine independent read-only calls in one script with Promise.allSettled and return a compact JSON-serializable summary. Use native read for single small files and native shell for commands that need external binaries or modify files.`;
 }
 
 function scrubUnknownValue(value: unknown, scrub: boolean): unknown {
@@ -1799,7 +1812,16 @@ export class AgySessionBridge {
         defaultCwd,
         options?.codeMode,
         () => this.bridgeOptions.getOpenCodeMcpServers?.() ?? [],
-        { projectID: ctx.location?.project?.id, model: ctx.model, provider: ctx.provider, worktree: ctx.worktree },
+        {
+          projectID: ctx.location?.project?.id,
+          model: ctx.model,
+          provider: ctx.provider,
+          worktree: ctx.worktree,
+          config: ctx.config,
+          websearch: ctx.websearch,
+          permission: ctx.permission,
+        },
+        (sessionID) => this.sessions.get(sessionID)?.agent,
       );
     }
     if (options?.skills !== false) {
@@ -1822,6 +1844,11 @@ export class AgySessionBridge {
     this.reaperTimer = setInterval(() => void this.reapIdleSessions(), Math.min(SESSION_IDLE_TIMEOUT_MS, 60_000));
     this.reaperTimer.unref?.();
     if (options?.disableHandover !== true) this.adoptHandoverProcesses();
+  }
+
+  async refreshCodeModeWebsearchState(directory?: string): Promise<boolean> {
+    if (!this.codeModeHost) return false;
+    return this.codeModeHost.refreshWebsearchState(directory ?? this.defaultCwd);
   }
 
   private adoptHandoverProcesses(): void {

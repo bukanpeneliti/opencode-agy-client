@@ -150,6 +150,7 @@ export default Plugin.define({
     await bridge.hydrateCatalog().catch((err) => {
       bridge.addStartupWarning("model catalog", scrubSecrets(err instanceof Error ? err.message : String(err)));
     });
+    await bridge.refreshCodeModeWebsearchState().catch(() => {});
 
     const quotaBridgeRaw =
       rawOpts.quotaBridge && typeof rawOpts.quotaBridge === "object" ? (rawOpts.quotaBridge as Record<string, unknown>) : undefined;
@@ -631,7 +632,7 @@ export default Plugin.define({
           try {
             const events = ctx.event.subscribe({
               types: [
-                "agent.updated", "model.updated", "provider.updated", "config.updated",
+                "agent.updated", "model.updated", "provider.updated", "config.updated", "websearch.updated",
                 "credential.switched", "credential.updated",
                 "session.execution.interrupted", "session.execution.failed", "session.deleted", "session.archived",
                 "session.model.selected", "session.renamed", "session.revert.staged", "session.revert.cleared",
@@ -650,9 +651,17 @@ export default Plugin.define({
                 }
                 continue;
               }
+              if (evt.type === "websearch.updated") {
+                received = true;
+                await bridge.refreshCodeModeWebsearchState().catch(() => {});
+                continue;
+              }
               if (evt.type === "agent.updated" || evt.type === "model.updated" || evt.type === "provider.updated" || evt.type === "config.updated") {
                 received = true;
                 await subagentBroker?.handleEvent(evt).catch(() => {});
+                if (evt.type === "config.updated") {
+                  await bridge.refreshCodeModeWebsearchState().catch(() => {});
+                }
                 continue;
               }
               if (evt.type === "mcp.status.changed") {

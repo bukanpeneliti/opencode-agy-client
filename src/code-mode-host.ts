@@ -52,6 +52,25 @@ export interface CodeModeOpenCodeContext {
   readonly worktree?: {
     list?(input: { readonly projectID: string }): Promise<any>;
   };
+  readonly config?: {
+    get?(input?: { readonly location?: { readonly directory?: string } }): Promise<any>;
+  };
+  readonly websearch?: {
+    providers?(input?: { readonly location?: { readonly directory?: string } }): Promise<any>;
+    query?(
+      input: { readonly location?: { readonly directory?: string }; readonly query: string; readonly providerID?: string },
+      requestOptions?: { readonly signal?: AbortSignal },
+    ): Promise<any>;
+  };
+  readonly permission?: {
+    assert?(input: {
+      readonly sessionID: string;
+      readonly agent?: string;
+      readonly action: string;
+      readonly resources: readonly string[];
+      readonly metadata?: Record<string, unknown>;
+    }): Promise<void>;
+  };
 }
 
 const MUTATING_TOOL_WORDS = new Set([
@@ -397,12 +416,16 @@ export class CodeModeHost {
   private lastResolvedNodeBinary?: string;
   private isDisposed = false;
   private disposePromise?: Promise<void>;
+  private websearchStateInitialized = false;
+  private websearchEnabled = false;
+  private websearchProviders: Array<{ readonly id: string; readonly name: string }> = [];
 
   constructor(
     private readonly defaultCwd: string,
     rawOptions: CodeModeOptions | undefined,
     private readonly getOpenCodeMcpServers: () => ReadonlyArray<readonly [string, any]>,
     private readonly openCodeCtx?: CodeModeOpenCodeContext,
+    private readonly getSessionAgent?: (sessionID: string) => string | undefined,
   ) {
     this.limits = normalizeCodeModeOptions(rawOptions);
     this.server = new LoopbackMcpHttpServer<SessionCapability>({
@@ -441,6 +464,52 @@ export class CodeModeHost {
     return this.getOpenCodeVirtualTools().map((t) => t.name);
   }
 
+  /** Refreshes whether OpenCode websearch is enabled and has at least one available provider. */
+  async refreshWebsearchState(directory = this.defaultCwd): Promise<boolean> {
+    this.websearchStateInitialized = true;
+    const ws = this.openCodeCtx?.websearch;
+    const perm = this.openCodeCtx?.permission;
+    if (typeof ws?.query !== "function" || typeof ws?.providers !== "function" || typeof perm?.assert !== "function") {
+      this.websearchEnabled = false;
+      this.websearchProviders = [];
+      return false;
+    }
+    try {
+      if (typeof this.openCodeCtx?.config?.get === "function") {
+        const rawCfg = await this.openCodeCtx.config.get({ location: { directory } });
+        const cfg = rawCfg && typeof rawCfg === "object" && "data" in rawCfg ? rawCfg.data : rawCfg;
+        if (cfg && typeof cfg === "object" && (cfg as Record<string, unknown>).websearch === false) {
+          this.websearchEnabled = false;
+          this.websearchProviders = [];
+          return false;
+        }
+      }
+      const rawProviders = await ws.providers({ location: { directory } });
+      const list = Array.isArray(rawProviders)
+        ? rawProviders
+        : Array.isArray(rawProviders?.data)
+          ? rawProviders.data
+          : [];
+      const providers: Array<{ readonly id: string; readonly name: string }> = [];
+      const seen = new Set<string>();
+      for (const item of list) {
+        if (!item || typeof item !== "object") continue;
+        const id = typeof item.id === "string" ? item.id.trim() : "";
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        const name = typeof item.name === "string" && item.name.trim() ? item.name.trim() : id;
+        providers.push({ id, name });
+      }
+      this.websearchProviders = providers;
+      this.websearchEnabled = providers.length > 0;
+      return this.websearchEnabled;
+    } catch {
+      this.websearchEnabled = false;
+      this.websearchProviders = [];
+      return false;
+    }
+  }
+
   private getOpenCodeVirtualTools(): McpToolRecord[] {
     const tools: McpToolRecord[] = [];
     if (typeof this.openCodeCtx?.model?.list === "function") {
@@ -473,6 +542,32 @@ export class CodeModeHost {
         inputSchema: {
           type: "object",
           properties: {},
+          additionalProperties: false,
+        },
+      });
+    }
+    if (
+      this.websearchEnabled &&
+      typeof this.openCodeCtx?.websearch?.query === "function" &&
+      typeof this.openCodeCtx?.permission?.assert === "function"
+    ) {
+      const providerHint =
+        this.websearchProviders.length > 0
+          ? ` Available providers: ${this.websearchProviders.map((p) => p.id).join(", ")}.`
+          : "";
+      tools.push({
+        name: "websearch",
+        description:
+          `Search the web via OpenCode's configured websearch provider and return structured results ({ providerID, results: [{ url, title?, content?, published?, truncated? }] }). Use inside execute for multi-query or search-then-fetch scripts; use native search_web for quick single lookups.${providerHint}`,
+        inputSchema: {
+          type: "object",
+          properties: {
+            query: { type: "string", description: "Web search query text." },
+            providerID: { type: "string", description: "Optional OpenCode websearch provider ID override." },
+            limit: { type: "integer", minimum: 1, maximum: 20, description: "Maximum number of results to return. Defaults to 10." },
+            maxContentChars: { type: "integer", minimum: 100, maximum: 20000, description: "Maximum characters per result content snippet. Defaults to 4000." },
+          },
+          required: ["query"],
           additionalProperties: false,
         },
       });
@@ -525,6 +620,9 @@ export class CodeModeHost {
     }
     if (!this.lastResolvedNodeBinary) {
       this.lastResolvedNodeBinary = resolveNodeBinary();
+    }
+    if (!this.websearchStateInitialized) {
+      await this.refreshWebsearchState(resolvedCwd);
     }
     await this.server.ensureStarted();
     if (this.isDisposed || this.server.disposed) {
@@ -613,11 +711,14 @@ export class CodeModeHost {
       openCodeTools.length > 0
         ? ` Read-only OpenCode tools are available under \`tools.opencode\` (${openCodeTools.map((t) => `tools.opencode.${t}`).join(", ")}).`
         : "";
+    const websearchRouting = openCodeTools.includes("websearch")
+      ? " For web search, use tools.opencode.websearch inside execute for multi-query or search-then-fetch scripts, and native search_web for quick single lookups."
+      : "";
     const proxied =
       proxiedNames.length > 0
         ? ` It also reaches proxied read-only OpenCode MCP servers (${proxiedNames.join(", ")}): call await search({ query?, server?, namespace?, tool?, includeSchema?, limit? }) then await tools.<server>.<tool>(args).`
         : "";
-    return `${base}${openCodePart}${proxied} Combine independent read-only calls in one script with Promise.allSettled and return a compact JSON-serializable summary.`;
+    return `${base}${openCodePart}${websearchRouting}${proxied} Combine independent read-only calls in one script with Promise.allSettled and return a compact JSON-serializable summary.`;
   }
 
   private buildToolDefinition(proxiedNames: readonly string[]) {
@@ -638,7 +739,7 @@ export class CodeModeHost {
         "Workspace tools: await tools.read({ path, offset?, limit? }) -> { path, content, totalLines, truncated }; " +
         "await tools.glob({ pattern, path?, includeStats?, sortBy? }) -> { files, truncated }; " +
         "await tools.grep({ pattern, path?, include?, limit?, caseSensitive?, literal?, filesOnly?, contextLines?, maxMatchesPerFile? }) -> { matches | files, truncated }; " +
-        `await tools.webfetch({ url, timeoutMs?, format?, maxChars? }) -> { url, status, contentType, content | json, truncated }.${openCodeDesc}${mcpDesc} File access stays inside the workspace; shell, edit, write, process, credential, and session administration access are unavailable.`,
+        `await tools.webfetch({ url, timeoutMs?, format?: "markdown" | "text" | "raw" | "json", maxChars? }) -> { url, status, contentType, content | json, truncated } (defaults to "markdown").${openCodeDesc}${mcpDesc} File access stays inside the workspace; shell, edit, write, process, credential, and session administration access are unavailable.`,
       inputSchema: {
         $schema: "https://json-schema.org/draft/2020-12/schema",
         type: "object",
@@ -956,6 +1057,113 @@ export class CodeModeHost {
     return { worktrees };
   }
 
+  private async executeOpenCodeWebsearch(
+    cap: SessionCapability,
+    rawArgs: unknown,
+    deadlineMs: number,
+  ): Promise<Record<string, unknown>> {
+    if (
+      !this.websearchEnabled ||
+      typeof this.openCodeCtx?.websearch?.query !== "function" ||
+      typeof this.openCodeCtx?.permission?.assert !== "function"
+    ) {
+      throw new Error("tools.opencode.websearch is unavailable in this OpenCode host");
+    }
+    if (typeof rawArgs !== "object" || rawArgs === null || Array.isArray(rawArgs)) {
+      throw new TypeError("websearch input must be an object");
+    }
+    const args = rawArgs as Record<string, unknown>;
+    const allowedKeys = new Set(["query", "providerID", "limit", "maxContentChars"]);
+    for (const key of Object.keys(args)) {
+      if (!allowedKeys.has(key)) throw new TypeError(`Unknown websearch argument: ${key}`);
+    }
+    const query = typeof args.query === "string" ? args.query.trim() : "";
+    if (!query) throw new TypeError("websearch requires a non-empty string query");
+    if (query.length > 2_000) throw new TypeError("websearch query exceeds 2000 characters");
+
+    let providerID: string | undefined;
+    if (args.providerID !== undefined) {
+      if (typeof args.providerID !== "string" || !args.providerID.trim()) {
+        throw new TypeError("websearch providerID must be a non-empty string");
+      }
+      providerID = args.providerID.trim();
+    }
+
+    let limit = 10;
+    if (args.limit !== undefined) {
+      if (typeof args.limit !== "number" || !Number.isFinite(args.limit)) {
+        throw new TypeError("websearch limit must be a finite integer");
+      }
+      limit = Math.min(20, Math.max(1, Math.trunc(args.limit)));
+    }
+
+    let maxContentChars = 4_000;
+    if (args.maxContentChars !== undefined) {
+      if (typeof args.maxContentChars !== "number" || !Number.isFinite(args.maxContentChars)) {
+        throw new TypeError("websearch maxContentChars must be a finite integer");
+      }
+      maxContentChars = Math.min(20_000, Math.max(100, Math.trunc(args.maxContentChars)));
+    }
+
+    const agent = this.getSessionAgent?.(cap.sessionID);
+    await this.openCodeCtx.permission.assert({
+      sessionID: cap.sessionID,
+      ...(agent ? { agent } : {}),
+      action: "websearch",
+      resources: [query],
+      metadata: { query, ...(providerID ? { providerID } : {}) },
+    });
+
+    const controller = new AbortController();
+    const timeoutMs = Math.max(1_000, deadlineMs - Date.now());
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let raw: any;
+    try {
+      raw = await this.openCodeCtx.websearch.query(
+        {
+          location: { directory: cap.cwd },
+          query,
+          ...(providerID ? { providerID } : {}),
+        },
+        { signal: controller.signal },
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+
+    const payload = raw && typeof raw === "object" && "data" in raw ? raw.data : raw;
+    const resolvedProviderID =
+      typeof payload?.providerID === "string" && payload.providerID.trim()
+        ? payload.providerID.trim()
+        : providerID ?? "";
+    const rawResults: unknown[] = Array.isArray(payload?.results) ? payload.results : [];
+    const results: Array<Record<string, unknown>> = [];
+    for (const item of rawResults.slice(0, limit)) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      const url = typeof rec.url === "string" ? scrubSecrets(rec.url.trim()) : "";
+      if (!url) continue;
+      const entry: Record<string, unknown> = { url };
+      if (typeof rec.title === "string" && rec.title.trim()) {
+        entry.title = scrubSecrets(rec.title.trim());
+      }
+      if (typeof rec.content === "string" && rec.content) {
+        let content = scrubSecrets(rec.content);
+        if (content.length > maxContentChars) {
+          content = content.slice(0, maxContentChars);
+          entry.truncated = true;
+        }
+        entry.content = content;
+      }
+      const timeObj = rec.time && typeof rec.time === "object" ? (rec.time as Record<string, unknown>) : undefined;
+      if (typeof timeObj?.published === "number" && Number.isFinite(timeObj.published)) {
+        entry.published = timeObj.published;
+      }
+      results.push(entry);
+    }
+    return { providerID: resolvedProviderID, results };
+  }
+
   private async handleProxiedSearch(input: {
     readonly query?: unknown;
     readonly server?: unknown;
@@ -1051,6 +1259,9 @@ export class CodeModeHost {
     if (serverName === OPENCODE_NAMESPACE) {
       if (toolName === "models") return this.executeOpenCodeModels(cap.cwd, input.args);
       if (toolName === "worktree_list") return this.executeOpenCodeWorktreeList(input.args);
+      if (toolName === "websearch" && this.websearchEnabled) {
+        return this.executeOpenCodeWebsearch(cap, input.args, deadlineMs);
+      }
       const available = this.getOpenCodeToolNames();
       const suffix = available.length > 0 ? `. Available read-only tools: ${available.join(", ")}` : "";
       throw new Error(`Tool "${toolName}" is unavailable or blocked as non-read-only on namespace "${OPENCODE_NAMESPACE}"${suffix}`);

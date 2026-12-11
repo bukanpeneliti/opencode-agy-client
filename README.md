@@ -124,7 +124,7 @@ As a smoke test, launch the new subagent on a small read-only task and confirm t
 
 Two separate allowlists decide which OpenCode MCP servers an `agy` session can call:
 
-- `codeMode.mcpAllow` supplies servers to the sandbox worker. Code Mode is enabled by default and proxies no external MCP servers until you add their names here. Calls run on the host through a read-only proxy, and tools that change data are filtered out. Without this list, Code Mode provides `read`, `glob`, `grep`, `webfetch`, plus read-only `tools.opencode.models` and `tools.opencode.worktree_list`.
+- `codeMode.mcpAllow` supplies servers to the sandbox worker. Code Mode is enabled by default and proxies no external MCP servers until you add their names here. Calls run on the host through a read-only proxy, and tools that change data are filtered out. Without this list, Code Mode provides `read`, `glob`, `grep`, `webfetch` (`markdown` default, plus `text`, `raw`, and `json`), plus read-only `tools.opencode.models`, `tools.opencode.worktree_list`, and (when OpenCode websearch is enabled with a provider) `tools.opencode.websearch`.
 - `mcpForward.allow` passes servers into the Antigravity session as native `agy` MCP tools for direct calls in the `agy` tool loop. Setting `mcpForward.enabled` to `true` with an empty allowlist forwards nothing.
 
 Server names in these lists must match your OpenCode MCP server names exactly.

@@ -1,7 +1,12 @@
-import { expect } from "bun:test";
+import { describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
-import { isPrivateAddress, isPrivateIpv4, isPrivateIpv6, normalizeGlobPattern } from "../src/code-mode-mcp.mjs";
+import { CodeModeHost } from "../src/code-mode-host.js";
+import { htmlToMarkdown, htmlToText, isPrivateAddress, isPrivateIpv4, isPrivateIpv6, normalizeGlobPattern } from "../src/code-mode-mcp.mjs";
+import { buildCodeModeInstructionBlock } from "../src/session-bridge.js";
 import { hasSensitiveShellToken, isAgyCommand } from "../src/subagent-broker.js";
 
 const octet = gen.int({ min: 0, max: 255 });
@@ -133,3 +138,217 @@ propTest(
     expect(hasSensitiveShellToken(command)).toBe(expected);
   }),
 );
+
+function withTempDir<T>(prefix: string, fn: (dir: string) => T | Promise<T>): Promise<T> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return Promise.resolve()
+    .then(() => fn(dir))
+    .finally(() => {
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+}
+
+async function callCodeModeRpc(
+  server: { readonly url: string; readonly headers: readonly { readonly name: string; readonly value: string }[] },
+  method: string,
+  params?: unknown,
+) {
+  const token = server.headers[0]!.value.replace(/^Bearer /, "");
+  const res = await fetch(server.url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  });
+  expect(res.status).toBe(200);
+  return (await res.json()) as any;
+}
+
+describe("Code Mode webfetch htmlToMarkdown", () => {
+  test("converts headings, links, code blocks, lists, blockquotes, tables, and strips scripts/unsafe links", () => {
+    const html = `
+      <!doctype html>
+      <html>
+        <head><title>Ignored Head</title><style>body{color:red}</style></head>
+        <body>
+          <!-- secret comment -->
+          <script>alert("xss")</script>
+          <h1>Guide &amp; API</h1>
+          <p>Read <a href="/docs/tools">the docs</a>, <a href="javascript:alert(1)">bad link</a>, and <strong>bold</strong> <em>text</em> with <code>npm test</code>.</p>
+          <pre><code class="language-ts">const x = 1 &lt; 2;\n</code></pre>
+          <ul><li>First item</li><li>Second<br/>line</li></ul>
+          <ol><li>Step A</li><li>Step B</li></ol>
+          <blockquote><p>Quoted note</p></blockquote>
+          <table><tr><th>Key</th><th>Value</th></tr><tr><td>a</td><td>b</td></tr></table>
+        </body>
+      </html>
+    `;
+    const md = htmlToMarkdown(html, "https://example.com/start/index.html");
+    expect(md).not.toContain("Ignored Head");
+    expect(md).not.toContain("alert(");
+    expect(md).not.toContain("secret comment");
+    expect(md).toContain("# Guide & API");
+    expect(md).toContain("[the docs](https://example.com/docs/tools)");
+    expect(md).toContain("bad link");
+    expect(md).not.toContain("javascript:");
+    expect(md).toContain("**bold** *text*");
+    expect(md).toContain("`npm test`");
+    expect(md).toContain("```ts\nconst x = 1 < 2;\n```");
+    expect(md).toContain("- First item\n- Second\n  line");
+    expect(md).toContain("1. Step A\n2. Step B");
+    expect(md).toContain("> Quoted note");
+    expect(md).toContain("| Key | Value |\n| --- | --- |\n| a | b |");
+
+    const plain = htmlToText("<h1>Title</h1><p>Hello &amp; world</p>");
+    expect(plain).toBe("Title\nHello & world");
+  });
+});
+
+describe("Code Mode tools.opencode.websearch", () => {
+  test("stays hidden when disabled by config, without providers, or without permission.assert", async () => {
+    await withTempDir("agy-cm-ws-hidden-", async (root) => {
+      const disabledHost = new CodeModeHost(root, { enabled: true }, () => [], {
+        config: { get: async () => ({ data: { websearch: false } }) },
+        websearch: {
+          providers: async () => ({ data: [{ id: "tavily", name: "Tavily" }] }),
+          query: async () => ({ data: { providerID: "tavily", results: [] } }),
+        },
+        permission: { assert: async () => {} },
+      });
+      const emptyHost = new CodeModeHost(root, { enabled: true }, () => [], {
+        config: { get: async () => ({ data: {} }) },
+        websearch: {
+          providers: async () => ({ data: [] }),
+          query: async () => ({ data: { providerID: "tavily", results: [] } }),
+        },
+        permission: { assert: async () => {} },
+      });
+      const noPermHost = new CodeModeHost(root, { enabled: true }, () => [], {
+        config: { get: async () => ({ data: {} }) },
+        websearch: {
+          providers: async () => ({ data: [{ id: "tavily", name: "Tavily" }] }),
+          query: async () => ({ data: { providerID: "tavily", results: [] } }),
+        },
+      });
+      try {
+        expect(await disabledHost.refreshWebsearchState(root)).toBe(false);
+        expect(disabledHost.getOpenCodeToolNames()).not.toContain("websearch");
+
+        expect(await emptyHost.refreshWebsearchState(root)).toBe(false);
+        expect(emptyHost.getOpenCodeToolNames()).not.toContain("websearch");
+
+        expect(await noPermHost.refreshWebsearchState(root)).toBe(false);
+        expect(noPermHost.getOpenCodeToolNames()).not.toContain("websearch");
+      } finally {
+        await Promise.all([disabledHost.dispose(), emptyHost.dispose(), noPermHost.dispose()]);
+      }
+    });
+  });
+
+  test("executes via code:execute with websearch permission check, providerID forwarding, secret scrubbing, and snippet capping", async () => {
+    await withTempDir("agy-cm-ws-active-", async (root) => {
+      const asserted: any[] = [];
+      const queried: any[] = [];
+      let deny = false;
+      const host = new CodeModeHost(
+        root,
+        { enabled: true },
+        () => [],
+        {
+          config: { get: async () => ({ data: { websearch: { provider: "tavily" } } }) },
+          websearch: {
+            providers: async () => ({ data: [{ id: "tavily", name: "Tavily" }, { id: "exa", name: "Exa" }] }),
+            query: async (input) => {
+              queried.push(input);
+              return {
+                data: {
+                  providerID: input.providerID ?? "tavily",
+                  results: [
+                    {
+                      url: "https://example.com/a",
+                      title: "Result A",
+                      content: `Secret sk-ant-api03-1234567890abcdef1234567890abcdef and ${"x".repeat(300)}`,
+                      time: { published: 1700000000 },
+                    },
+                    {
+                      url: "https://example.com/b",
+                      title: "Result B",
+                      content: "Second item",
+                      time: {},
+                    },
+                  ],
+                },
+              };
+            },
+          },
+          permission: {
+            assert: async (input) => {
+              asserted.push(input);
+              if (deny) throw new Error("Permission denied for websearch");
+            },
+          },
+        },
+        () => "build",
+      );
+      try {
+        const server = await host.buildMcpServer("sess-ws-1", root);
+        expect(server).toBeDefined();
+        expect(host.getOpenCodeToolNames()).toContain("websearch");
+
+        const instructions = buildCodeModeInstructionBlock([], host.getOpenCodeToolNames());
+        expect(instructions).toContain("tools.opencode.websearch");
+        expect(instructions).toContain("native search_web");
+
+        const init = await callCodeModeRpc(server!, "initialize", {});
+        expect(init.result.instructions).toContain("tools.opencode.websearch");
+        const listed = await callCodeModeRpc(server!, "tools/list", {});
+        expect(listed.result.tools[0].description).toContain('format?: "markdown" | "text" | "raw" | "json"');
+
+        const okCall = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: {
+            code: `
+              const found = await search({ namespace: "opencode", tool: "websearch" });
+              const res = await tools.opencode.websearch({ query: "bun release notes", providerID: "exa", limit: 1, maxContentChars: 120 });
+              return { foundCount: found.length, res };
+            `,
+          },
+        });
+        expect(okCall.result.isError).not.toBe(true);
+        const parsed = JSON.parse(okCall.result.content[0].text).result;
+        expect(parsed.foundCount).toBe(1);
+        expect(parsed.res.providerID).toBe("exa");
+        expect(parsed.res.results).toHaveLength(1);
+        expect(parsed.res.results[0].url).toBe("https://example.com/a");
+        expect(parsed.res.results[0].published).toBe(1700000000);
+        expect(parsed.res.results[0].truncated).toBe(true);
+        expect(parsed.res.results[0].content.length).toBeLessThanOrEqual(120);
+        expect(parsed.res.results[0].content).not.toContain("sk-ant-api03");
+        expect(asserted[0]).toMatchObject({
+          sessionID: "sess-ws-1",
+          agent: "build",
+          action: "websearch",
+          resources: ["bun release notes"],
+        });
+        expect(queried[0]).toMatchObject({ query: "bun release notes", providerID: "exa" });
+
+        deny = true;
+        const deniedCall = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: { code: `return await tools.opencode.websearch({ query: "blocked query" });` },
+        });
+        expect(deniedCall.result.isError).toBe(true);
+        expect(deniedCall.result.content[0].text).toContain("Permission denied for websearch");
+        expect(queried).toHaveLength(1);
+
+        const badFormat = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: { code: `return await tools.webfetch({ url: "https://example.com", format: "xml" });` },
+        });
+        expect(badFormat.result.isError).toBe(true);
+        expect(badFormat.result.content[0].text).toContain("format must be one of 'markdown', 'text', 'raw', or 'json'");
+      } finally {
+        await host.dispose();
+      }
+    });
+  });
+});

@@ -322,16 +322,224 @@ async function grepTool(input, root, limits) {
   return filesOnly ? { files: fileCounts, truncated } : { matches, truncated };
 }
 
-function htmlToText(html) {
-  return html
-    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<li\b[^>]*>/gi, "- ")
-    .replace(/<\/(?:p|div|h[1-6]|li|tr|section|article)>/gi, "\n")
-    .replace(/<[^>]+>/g, "")
-    .replace(/&(?:nbsp|amp|lt|gt|quot|#39);/gi, (m) => ({ "&nbsp;": " ", "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'" }[m.toLowerCase()] ?? m))
-    .replace(/&#(\d+);/g, (_m, c) => (Number(c) <= 0x10ffff ? String.fromCodePoint(Number(c)) : ""))
-    .replace(/\u00a0/g, " ")
+const NAMED_HTML_ENTITIES = {
+  "&nbsp;": " ",
+  "&amp;": "&",
+  "&lt;": "<",
+  "&gt;": ">",
+  "&quot;": '"',
+  "&#39;": "'",
+  "&apos;": "'",
+  "&ndash;": "-",
+  "&mdash;": "--",
+  "&hellip;": "...",
+  "&copy;": "(c)",
+  "&rarr;": "->",
+  "&larr;": "<-",
+};
+
+function decodeHtmlEntities(text) {
+  return text
+    .replace(/&(?:nbsp|amp|lt|gt|quot|#39|apos|ndash|mdash|hellip|copy|rarr|larr);/gi, (m) => NAMED_HTML_ENTITIES[m.toLowerCase()] ?? m)
+    .replace(/&#(\d+);/g, (_m, c) => {
+      const code = Number(c);
+      return Number.isInteger(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (_m, h) => {
+      const code = Number.parseInt(h, 16);
+      return Number.isInteger(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+    })
+    .replace(/\u00a0/g, " ");
+}
+
+function getHtmlAttr(attrs, name) {
+  const re = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>` + "`" + `]+))`, "i");
+  const match = re.exec(attrs);
+  if (!match) return undefined;
+  return decodeHtmlEntities(match[1] ?? match[2] ?? match[3] ?? "").trim();
+}
+
+function resolveSafeMarkdownUrl(rawHref, baseUrl) {
+  const trimmed = typeof rawHref === "string" ? rawHref.trim() : "";
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith("#")) return trimmed;
+  if (/^mailto:/i.test(trimmed)) return trimmed;
+  try {
+    const resolved = baseUrl ? new URL(trimmed, baseUrl) : new URL(trimmed);
+    if (resolved.protocol === "http:" || resolved.protocol === "https:") return resolved.href;
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function inlineCodeFence(text) {
+  const runs = text.match(/`+/g);
+  const maxRun = runs ? Math.max(...runs.map((r) => r.length)) : 0;
+  const fence = "`".repeat(maxRun + 1);
+  const pad = text.startsWith("`") || text.endsWith("`") || (text.startsWith(" ") && text.endsWith(" ")) ? " " : "";
+  return `${fence}${pad}${text}${pad}${fence}`;
+}
+
+function blockCodeFence(text, lang) {
+  const runs = text.match(/`{3,}/g);
+  const maxRun = runs ? Math.max(...runs.map((r) => r.length)) : 2;
+  const fence = "`".repeat(maxRun + 1);
+  const cleanLang = typeof lang === "string" ? lang.replace(/[^a-z0-9_+#.-]/gi, "") : "";
+  const body = text.replace(/^\r?\n/, "").replace(/\r?\n$/, "");
+  return `\n\n${fence}${cleanLang}\n${body}\n${fence}\n\n`;
+}
+
+function convertInlineHtmlToMarkdown(fragment, baseUrl) {
+  let s = fragment;
+  const inlineCodes = [];
+  s = s.replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, (_m, inner) => {
+    const text = decodeHtmlEntities(inner.replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim();
+    if (!text) return "";
+    const idx = inlineCodes.length;
+    inlineCodes.push(inlineCodeFence(text));
+    return `\u0000IC${idx}\u0000`;
+  });
+  s = s.replace(/<img\b([^>]*)>/gi, (_m, attrs) => {
+    const alt = (getHtmlAttr(attrs, "alt") ?? "").replace(/[\[\]]/g, "\\$&").trim();
+    const src = resolveSafeMarkdownUrl(getHtmlAttr(attrs, "src"), baseUrl);
+    if (src && alt) return `![${alt}](${src})`;
+    return alt;
+  });
+  s = s.replace(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi, (_m, attrs, inner) => {
+    const label = convertInlineHtmlToMarkdown(inner, baseUrl).replace(/\s+/g, " ").trim();
+    const href = resolveSafeMarkdownUrl(getHtmlAttr(attrs, "href"), baseUrl);
+    if (!href) return label;
+    if (!label) return href;
+    if (label === href) return href;
+    const escapedLabel = label.replace(/\[/g, "\\[").replace(/\]/g, "\\]");
+    return `[${escapedLabel}](${href})`;
+  });
+  s = s.replace(/<(?:strong|b)\b[^>]*>([\s\S]*?)<\/(?:strong|b)>/gi, (_m, inner) => {
+    const text = convertInlineHtmlToMarkdown(inner, baseUrl).trim();
+    return text ? `**${text}**` : "";
+  });
+  s = s.replace(/<(?:em|i)\b[^>]*>([\s\S]*?)<\/(?:em|i)>/gi, (_m, inner) => {
+    const text = convertInlineHtmlToMarkdown(inner, baseUrl).trim();
+    return text ? `*${text}*` : "";
+  });
+  s = s.replace(/<(?:del|s)\b[^>]*>([\s\S]*?)<\/(?:del|s)>/gi, (_m, inner) => {
+    const text = convertInlineHtmlToMarkdown(inner, baseUrl).trim();
+    return text ? `~~${text}~~` : "";
+  });
+  s = s.replace(/<br\s*\/?>/gi, "\n");
+  s = s.replace(/<[^>]+>/g, "");
+  s = decodeHtmlEntities(s);
+  s = s.replace(/\u0000IC(\d+)\u0000/g, (_m, i) => inlineCodes[Number(i)] ?? "");
+  return s;
+}
+
+function convertTableToMarkdown(tableHtml, baseUrl) {
+  const rows = [];
+  for (const rowMatch of tableHtml.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)) {
+    const cells = [];
+    for (const cellMatch of rowMatch[1].matchAll(/<(t[hd])\b[^>]*>([\s\S]*?)<\/\1>/gi)) {
+      const text = convertInlineHtmlToMarkdown(cellMatch[2], baseUrl)
+        .replace(/\r?\n/g, " ")
+        .replace(/\s+/g, " ")
+        .replace(/\|/g, "\\|")
+        .trim();
+      cells.push(text);
+    }
+    if (cells.length > 0) rows.push(cells);
+  }
+  if (rows.length === 0) return "";
+  const width = Math.max(...rows.map((r) => r.length));
+  const padRow = (r) => {
+    const padded = r.length < width ? [...r, ...Array(width - r.length).fill("")] : r;
+    return `| ${padded.join(" | ")} |`;
+  };
+  const header = padRow(rows[0]);
+  const sep = `| ${Array(width).fill("---").join(" | ")} |`;
+  const body = rows.slice(1).map(padRow);
+  return `\n\n${[header, sep, ...body].join("\n")}\n\n`;
+}
+
+export function htmlToMarkdown(html, baseUrl) {
+  if (typeof html !== "string" || !html) return "";
+  let s = html.replace(/\r\n?/g, "\n");
+  s = s
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/<(script|style|noscript|template|svg|head)\b[^>]*>[\s\S]*?<\/\1>/gi, "");
+
+  const placeholders = [];
+  const putPlaceholder = (value) => {
+    const idx = placeholders.length;
+    placeholders.push(value);
+    return `\n\n\u0000MD${idx}\u0000\n\n`;
+  };
+
+  s = s.replace(/<pre\b[^>]*>\s*(?:<code\b([^>]*)>([\s\S]*?)<\/code>|([\s\S]*?))\s*<\/pre>/gi, (_m, codeAttrs, codeInner, preInner) => {
+    const attrs = codeAttrs ?? "";
+    const cls = getHtmlAttr(attrs, "class") ?? "";
+    const langMatch = /(?:^|\s)(?:language|lang)-([a-z0-9_+#.-]+)/i.exec(cls);
+    const raw = decodeHtmlEntities((codeInner ?? preInner ?? "").replace(/<[^>]+>/g, ""));
+    return putPlaceholder(blockCodeFence(raw, langMatch?.[1]));
+  });
+
+  s = s.replace(/<table\b[^>]*>([\s\S]*?)<\/table>/gi, (m) => {
+    const md = convertTableToMarkdown(m, baseUrl);
+    return md ? putPlaceholder(md) : "";
+  });
+
+  s = s.replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_m, level, inner) => {
+    const text = convertInlineHtmlToMarkdown(inner, baseUrl).replace(/\s+/g, " ").trim();
+    return text ? `\n\n${"#".repeat(Number(level))} ${text}\n\n` : "";
+  });
+
+  s = s.replace(/<blockquote\b[^>]*>([\s\S]*?)<\/blockquote>/gi, (_m, inner) => {
+    const text = htmlToMarkdown(inner, baseUrl);
+    if (!text) return "";
+    const quoted = text.split("\n").map((line) => (line.trim() ? `> ${line}` : ">")).join("\n");
+    return putPlaceholder(`\n\n${quoted}\n\n`);
+  });
+
+  s = s.replace(/<(ol|ul)\b[^>]*>([\s\S]*?)<\/\1>/gi, (_m, tag, inner) => {
+    const ordered = tag.toLowerCase() === "ol";
+    const items = [];
+    let index = 1;
+    for (const liMatch of inner.matchAll(/<li\b[^>]*>([\s\S]*?)<\/li>/gi)) {
+      const text = convertInlineHtmlToMarkdown(liMatch[1], baseUrl)
+        .replace(/[ \t]+\n/g, "\n")
+        .replace(/\n[ \t]+/g, "\n")
+        .replace(/\n+/g, "\n  ")
+        .trim();
+      if (!text) continue;
+      items.push(ordered ? `${index}. ${text}` : `- ${text}`);
+      index += 1;
+    }
+    return items.length > 0 ? putPlaceholder(`\n\n${items.join("\n")}\n\n`) : "";
+  });
+
+  s = s.replace(/<hr\b[^>]*\/?>/gi, "\n\n---\n\n");
+  s = s.replace(/<\/(?:p|div|section|article|main|header|footer|nav|aside|figure|figcaption|dl|dt|dd)>/gi, "\n\n");
+  s = s.replace(/<(?:p|div|section|article|main|header|footer|nav|aside)\b[^>]*>/gi, "\n");
+  s = convertInlineHtmlToMarkdown(s, baseUrl);
+
+  s = s
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n[ \t]+/g, "\n")
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/\n{3,}/g, "\n\n");
+
+  s = s.replace(/\u0000MD(\d+)\u0000/g, (_m, i) => placeholders[Number(i)] ?? "");
+  return s.replace(/\n{3,}/g, "\n\n").trim();
+}
+
+export function htmlToText(html) {
+  return decodeHtmlEntities(
+    html
+      .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
+      .replace(/<br\s*\/?>/gi, "\n")
+      .replace(/<li\b[^>]*>/gi, "- ")
+      .replace(/<\/(?:p|div|h[1-6]|li|tr|section|article)>/gi, "\n")
+      .replace(/<[^>]+>/g, ""),
+  )
     .replace(/[ \t]+\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
@@ -409,9 +617,15 @@ async function assertPublicUrl(rawUrl) {
 async function webfetchTool(input, limits) {
   const rawUrl = requiredString(input, "url");
   const timeoutMs = boundedNumber(input.timeoutMs, 30_000, 1_000, 120_000);
-  const format = optionalString(input, "format") ?? "text";
-  if (format !== "text" && format !== "raw" && format !== "json") throw new TypeError("format must be one of 'text', 'raw', or 'json'");
+  const format = optionalString(input, "format") ?? "markdown";
+  if (format !== "markdown" && format !== "text" && format !== "raw" && format !== "json") {
+    throw new TypeError("format must be one of 'markdown', 'text', 'raw', or 'json'");
+  }
   const maxChars = input.maxChars === undefined ? undefined : boundedNumber(input.maxChars, limits.maxOutputBytes, 100, limits.maxOutputBytes);
+  const acceptHeader =
+    format === "markdown"
+      ? "text/markdown;q=1.0, text/html;q=0.9, application/xhtml+xml;q=0.8, application/json;q=0.7, text/plain;q=0.6, */*;q=0.1"
+      : "text/html,application/xhtml+xml,application/json,text/plain,*/*";
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -421,7 +635,7 @@ async function webfetchTool(input, limits) {
       response = await fetch(url, {
         signal: controller.signal,
         redirect: "manual",
-        headers: { Accept: "text/html,application/xhtml+xml,application/json,text/plain,*/*", "User-Agent": "code/0.5.0" },
+        headers: { Accept: acceptHeader, "User-Agent": "code/0.5.0" },
       });
       const location = response.headers.get("location");
       if (![301, 302, 303, 307, 308].includes(response.status) || !location) break;
@@ -460,8 +674,8 @@ async function webfetchTool(input, limits) {
       if (truncated) throw new Error(`webfetch JSON response exceeded ${limits.maxFileBytes}-byte read limit`);
       return { url: url.href, status: response.status, contentType, json: JSON.parse(content), truncated: false };
     }
-    if (format === "text") {
-      if (/html/i.test(contentType)) content = htmlToText(content);
+    if (format === "markdown" || format === "text") {
+      if (/html/i.test(contentType)) content = format === "markdown" ? htmlToMarkdown(content, url.href) : htmlToText(content);
       if (/json/i.test(contentType) && !truncated) {
         try {
           content = JSON.stringify(JSON.parse(content));

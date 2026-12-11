@@ -124,7 +124,6 @@ export default Plugin.define({
         // `SubagentBroker` declares `session.interrupt` as `Promise<void>`; the OpenCode v2 client returns a response.
         ctx as any,
         ctx.location.directory,
-        rawOpts.subagents === false ? { enabled: false } : rawOpts.subagents ?? {},
       );
       await subagentBroker.hydrateReloadCancelledChildren().catch(() => {});
     } catch (error) {
@@ -138,6 +137,7 @@ export default Plugin.define({
       getOpenCodeMcpServers: () => openCodeMcpServers,
       subagentBroker,
       subagentWarning,
+      ...(rawOpts.skills === false ? { skills: false } : {}),
     });
     await bridge.hydrateCatalog().catch((err) => {
       bridge.addStartupWarning("model catalog", scrubSecrets(err instanceof Error ? err.message : String(err)));
@@ -617,6 +617,7 @@ export default Plugin.define({
           try {
             const events = ctx.event.subscribe({
               types: [
+                "agent.updated", "model.updated", "provider.updated", "config.updated",
                 "credential.switched", "credential.updated",
                 "session.execution.interrupted", "session.execution.failed", "session.deleted", "session.archived",
                 "session.model.selected", "session.renamed", "session.revert.staged", "session.revert.cleared",
@@ -633,6 +634,11 @@ export default Plugin.define({
                   void disposePlugin({ allowHandover: false });
                   break;
                 }
+                continue;
+              }
+              if (evt.type === "agent.updated" || evt.type === "model.updated" || evt.type === "provider.updated" || evt.type === "config.updated") {
+                received = true;
+                await subagentBroker?.handleEvent(evt).catch(() => {});
                 continue;
               }
               if (evt.type === "mcp.status.changed") {

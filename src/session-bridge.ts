@@ -27,7 +27,26 @@ import {
 import { AgyNotFoundError, isKnownAcpAuthMethod, resolveAgyBinaryDiagnostic, resolveAuthMethodDetailed, scrubSecrets } from "./binary.js";
 import { buildForwardedMcpServers, normalizeCodeModeOptions, type AcpMcpServer, type CodeModeOptions, type McpForwardOptions } from "./code-mode-config.js";
 import { CodeModeHost } from "./code-mode-host.js";
+import {
+  SkillBridgeHost,
+  buildOpenCodeSkillsInstructionBlock,
+  extractOpenCodeSkillEntries,
+  isOpenCodeSkillToolName,
+  resolveOpenCodeSkills,
+  type OpenCodeSkillApi,
+  type OpenCodeSkillEntry,
+  type ResolvedOpenCodeSkill,
+} from "./skill-bridge.js";
 import type { SubagentBroker } from "./subagent-broker.js";
+export {
+  buildOpenCodeSkillsInstructionBlock,
+  extractOpenCodeSkillEntries,
+  isOpenCodeSkillToolName,
+  resolveOpenCodeSkills,
+  type OpenCodeSkillApi,
+  type OpenCodeSkillEntry,
+  type ResolvedOpenCodeSkill,
+};
 import {
   ACP_PROVIDER_ID,
   ACP_STREAM_API_ERROR_NOTICE_PATTERN,
@@ -58,7 +77,7 @@ export interface BridgeStorage {
 }
 
 export interface BridgeContext {
-  readonly location: { readonly directory: string };
+  readonly location: { readonly directory: string; readonly project?: { readonly id: string } };
   readonly storage: BridgeStorage;
   readonly session: {
     get(input: { readonly sessionID: string }): Promise<any>;
@@ -92,7 +111,17 @@ export interface BridgeContext {
     list?(input: { readonly sessionID: string }): Promise<ReadonlyArray<any>>;
     reply?(input: { readonly sessionID: string; readonly requestID: string; readonly decision: "once" | "always" | "reject"; readonly message?: string }): Promise<void>;
   };
-  readonly provider: { reload(): Promise<void> };
+  readonly provider: {
+    reload(): Promise<void>;
+    list?(input?: { readonly location?: { readonly directory?: string } }): Promise<any>;
+  };
+  readonly model?: {
+    list?(input?: { readonly location?: { readonly directory?: string }; readonly types?: ReadonlyArray<string> }): Promise<any>;
+    default?(input?: { readonly location?: { readonly directory?: string } }): Promise<any>;
+  };
+  readonly worktree?: {
+    list?(input: { readonly projectID: string }): Promise<any>;
+  };
   readonly integration?: {
     readonly connect?: {
       external?(input: {
@@ -114,6 +143,7 @@ export interface BridgeContext {
   readonly agent?: {
     get?(input: { readonly agentID: string; readonly location?: { readonly directory: string } }): Promise<any>;
   };
+  readonly skill?: OpenCodeSkillApi;
 }
 
 /** Resolved auth for the ACP bridge, from an OpenCode connection or fallback sources. */
@@ -134,6 +164,7 @@ export interface AgyBridgeOptions {
   readonly getOpenCodeMcpServers?: () => ReadonlyArray<readonly [string, any]>;
   readonly subagentBroker?: SubagentBroker;
   readonly subagentWarning?: string;
+  readonly skills?: boolean;
   readonly disableHandover?: boolean;
 }
 
@@ -214,10 +245,14 @@ interface BridgeSession {
   pendingModelId?: string;
   hasConfigModelOption?: boolean;
   subagentAttached?: boolean;
+  subagentOmittedForCatalog?: boolean;
   subagentAgent?: string;
+  skillBridgeDesired?: boolean;
+  skillBridgeAttached?: boolean;
   injectedAgentInstructions?: string;
   openCodeInstructions?: string;
   openCodeSkills?: readonly OpenCodeSkillEntry[];
+  resolvedOpenCodeSkills?: readonly ResolvedOpenCodeSkill[];
   injectedOpenCodeInstructionsHash?: string;
   openCodeDate?: string;
   lastOpenCodeDate?: string;
@@ -351,12 +386,6 @@ export type UnifiedFinishReason = "stop" | "length" | "content-filter" | "error"
 const OPEN_CODE_INSTRUCTIONS_MAX_CHARS = 32_000;
 const SKIPPED_CORE_INSTRUCTIONS = new Set(["core/date", "core/environment", "core/codemode", "core/mcp-guidance", "core/skill-guidance"]);
 
-/** One OpenCode skill advertised through `core/skill-guidance` system instructions. */
-export interface OpenCodeSkillEntry {
-  readonly id: string;
-  readonly description: string;
-}
-
 /**
  * Extracts the non-core OpenCode system instructions that Antigravity must receive as prompt text.
  *
@@ -418,158 +447,6 @@ export function extractOpenCodeDate(system: unknown): string | undefined {
  */
 export function formatDateRolloverNotice(dateText: string): string {
   return `[Current date updated: ${dateText}]`;
-}
-
-const OPEN_CODE_SKILLS_MAX_CHARS = 6_000;
-const SKILL_DESCRIPTION_MAX_CHARS = 240;
-const OPEN_CODE_SKILLS_HEADER =
-  "[OpenCode-only skills]\nThese OpenCode skills are not in Antigravity's native skill catalog. When a task matches one, load it by reading its SKILL.md path with read:";
-const OPEN_CODE_SKILLS_OMITTED = "... (additional OpenCode skills omitted)";
-const XML_ENTITY_VALUES: Readonly<Record<string, string>> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
-
-function decodeXmlEntities(value: string): string {
-  return value.replace(/&(amp|lt|gt|quot|apos);/g, (match, name: string) => XML_ENTITY_VALUES[name] ?? match);
-}
-
-const normalizeSkillId = (id: string): string => (process.platform === "win32" ? id.toLowerCase() : id);
-
-/**
- * Extracts skill entries advertised by OpenCode `core/skill-guidance` system instructions.
- *
- * @param system - OpenCode `input.system` value, an array of `SystemPart` objects.
- * @returns Deduplicated skill entries in first-occurrence order, or `[]` when none are advertised.
- */
-export function extractOpenCodeSkillEntries(system: unknown): OpenCodeSkillEntry[] {
-  if (!Array.isArray(system) || system.length <= 1) return [];
-  const seen = new Set<string>();
-  const out: OpenCodeSkillEntry[] = [];
-  for (const part of system.slice(1) as readonly any[]) {
-    const instructions = part?.metadata?.experimental?.instructions;
-    if (!Array.isArray(instructions)) continue;
-    for (const entry of instructions) {
-      if (entry?.key !== "core/skill-guidance" || typeof entry?.text !== "string") continue;
-      for (const block of entry.text.matchAll(/<skill>([\s\S]*?)<\/skill>/g)) {
-        const body = block[1] ?? "";
-        const idMatch = /<id>([\s\S]*?)<\/id>/.exec(body);
-        if (!idMatch) continue;
-        const id = decodeXmlEntities(idMatch[1] ?? "").trim();
-        if (!id || id.includes("..") || !/^[A-Za-z0-9._-]+$/.test(id)) continue;
-        if (seen.has(id)) continue;
-        const descriptionMatch = /<description>([\s\S]*?)<\/description>/.exec(body);
-        const description = descriptionMatch
-          ? decodeXmlEntities(descriptionMatch[1] ?? "").replace(/\s+/g, " ").trim()
-          : "";
-        seen.add(id);
-        out.push({ id, description });
-      }
-    }
-  }
-  return out;
-}
-
-function collectNativeSkillIds(root: string, into: Set<string>): void {
-  let names: string[];
-  try {
-    names = fs.readdirSync(root);
-  } catch {
-    return;
-  }
-  for (const name of names) {
-    try {
-      if (fs.statSync(path.join(root, name, "SKILL.md")).isFile()) into.add(normalizeSkillId(name));
-    } catch {
-      continue;
-    }
-  }
-}
-
-function normalizeSkillRoot(root: string): string {
-  const resolved = path.resolve(root);
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
-}
-
-/**
- * Builds the prompt block listing OpenCode skills that Antigravity's native skill catalog does not provide.
- *
- * The block is omitted when every advertised skill is either mirrored in a native skill directory or
- * has no on-disk `SKILL.md` (virtual skills), so mirrored setups add no prompt tokens.
- *
- * @param entries - Skills advertised by OpenCode `core/skill-guidance`.
- * @param cwd - Session workspace directory used to resolve project skill roots.
- * @param options - Overrides for the home directory and environment used to resolve config roots.
- * @returns The formatted instruction block, or `undefined` when no OpenCode-only skill resolves.
- */
-export function buildOpenCodeSkillsInstructionBlock(
-  entries: readonly OpenCodeSkillEntry[],
-  cwd: string,
-  options?: { readonly homeDir?: string; readonly env?: NodeJS.ProcessEnv },
-): string | undefined {
-  if (entries.length === 0) return undefined;
-  const homeDir = options?.homeDir ?? os.homedir();
-  const env = options?.env ?? process.env;
-
-  const nativeIds = new Set<string>();
-  for (const nativeRoot of [
-    path.join(homeDir, ".gemini", "config", "skills"),
-    path.join(homeDir, ".gemini", "skills"),
-    path.join(cwd, ".gemini", "skills"),
-    path.join(cwd, ".agents", "skills"),
-  ]) {
-    collectNativeSkillIds(nativeRoot, nativeIds);
-  }
-
-  const rootKeys = new Set<string>();
-  const skillRoots: string[] = [];
-  for (const candidate of [
-    path.join(cwd, ".opencode", "skills"),
-    env.OPENCODE_CONFIG_DIR ? path.join(env.OPENCODE_CONFIG_DIR, "skills") : undefined,
-    env.XDG_CONFIG_HOME ? path.join(env.XDG_CONFIG_HOME, "opencode", "skills") : undefined,
-    path.join(homeDir, ".config", "opencode", "skills"),
-  ]) {
-    if (!candidate) continue;
-    const key = normalizeSkillRoot(candidate);
-    if (rootKeys.has(key)) continue;
-    rootKeys.add(key);
-    skillRoots.push(candidate);
-  }
-
-  const lines: string[] = [];
-  for (const entry of entries) {
-    if (nativeIds.has(normalizeSkillId(entry.id))) continue;
-    let skillFilePath: string | undefined;
-    for (const root of skillRoots) {
-      const candidate = path.join(root, entry.id, "SKILL.md");
-      try {
-        if (fs.statSync(candidate).isFile()) {
-          skillFilePath = candidate;
-          break;
-        }
-      } catch {
-        continue;
-      }
-    }
-    if (!skillFilePath) continue;
-    const description = entry.description.replace(/\s+/g, " ").trim();
-    const trimmed =
-      description.length > SKILL_DESCRIPTION_MAX_CHARS
-        ? `${description.slice(0, SKILL_DESCRIPTION_MAX_CHARS)}...`
-        : description;
-    lines.push(trimmed ? `- ${entry.id}: ${trimmed} (path: ${skillFilePath})` : `- ${entry.id} (path: ${skillFilePath})`);
-  }
-  if (lines.length === 0) return undefined;
-
-  const fullText = [OPEN_CODE_SKILLS_HEADER, ...lines].join("\n");
-  if (fullText.length <= OPEN_CODE_SKILLS_MAX_CHARS) return fullText;
-
-  const selected: string[] = [];
-  let used = OPEN_CODE_SKILLS_HEADER.length;
-  for (const line of lines) {
-    if (used + 1 + line.length + 1 + OPEN_CODE_SKILLS_OMITTED.length > OPEN_CODE_SKILLS_MAX_CHARS) break;
-    selected.push(line);
-    used += 1 + line.length;
-  }
-  if (selected.length === 0) return undefined;
-  return [OPEN_CODE_SKILLS_HEADER, ...selected, OPEN_CODE_SKILLS_OMITTED].join("\n");
 }
 
 /** Maps an ACP stopReason into an AI SDK v3 unified finish reason while preserving the raw string. */
@@ -913,6 +790,8 @@ export function normalizeToolDisplayName(rawName: string, kind?: string): string
   if (lower === "update_steps") return "steps";
   if (lower === "mcp_opencode-subagent_run" || lower === "mcp_opencode-delegate_run") return "subagent";
   if (lower === "mcp_opencode-subagent_cancel" || lower === "mcp_opencode-delegate_cancel") return "subagent cancel";
+  if (lower === "mcp_opencode-skill_load") return "skill";
+  if (lower === "mcp_opencode-skill_list") return "skill list";
   if (lower === "exit_plan_mode") return "plan handoff";
   if (isCodeModeToolName(trimmed)) return "execute";
   const mappedBuiltin = ACP_TOOL_DISPLAY_NAME_MAP[lower];
@@ -1161,14 +1040,21 @@ export function truncateToolOutput(text: string): string {
 }
 
 /** Builds a concise Code Mode preference block for OpenCode session instructions. */
-export function buildCodeModeInstructionBlock(proxiedNames: readonly string[]): string {
+export function buildCodeModeInstructionBlock(
+  proxiedNames: readonly string[],
+  openCodeTools: readonly string[] = [],
+): string {
   const base =
     "Prefer the `code` MCP server's `execute` tool for read-only workspace discovery (tools.glob, tools.grep), reading 2 or more files or filtering large files (tools.read), and web fetches (tools.webfetch).";
+  const openCode =
+    openCodeTools.length > 0
+      ? ` Read-only OpenCode tools are available under \`tools.opencode\` (${openCodeTools.map((t) => `tools.opencode.${t}`).join(", ")}).`
+      : "";
   const proxied =
     proxiedNames.length > 0
-      ? ` It also reaches proxied read-only OpenCode MCP servers (${proxiedNames.join(", ")}): call await search({ query?, server?, tool?, includeSchema? }) then await tools.<server>.<tool>(args).`
+      ? ` It also reaches proxied read-only OpenCode MCP servers (${proxiedNames.join(", ")}): call await search({ query?, server?, namespace?, tool?, includeSchema?, limit? }) then await tools.<server>.<tool>(args).`
       : "";
-  return `${base}${proxied} Combine independent read-only calls in one script with Promise.allSettled and return a compact JSON-serializable summary. Use native read for single small files and native shell for commands that need external binaries or modify files.`;
+  return `${base}${openCode}${proxied} Combine independent read-only calls in one script with Promise.allSettled and return a compact JSON-serializable summary. Use native read for single small files and native shell for commands that need external binaries or modify files.`;
 }
 
 function scrubUnknownValue(value: unknown, scrub: boolean): unknown {
@@ -1737,6 +1623,7 @@ export class AgySessionBridge {
     }
   >();
   private codeModeWarning?: string;
+  private skillBridgeWarning?: string;
   private subagentWarning?: string;
   private quotaBridgeInfo: QuotaBridgeStatusInfo = { enabled: true, active: false };
   private startupWarnings: Array<{ readonly category: string; readonly message: string }> = [];
@@ -1760,6 +1647,7 @@ export class AgySessionBridge {
   }> = [];
   private readonly bridgeOptions: AgyBridgeOptions;
   private readonly codeModeHost?: CodeModeHost;
+  private readonly skillBridgeHost?: SkillBridgeHost;
   private readonly locationKey: string;
   private createProcFn: (options: AcpProcessOptions) => AcpProcess;
 
@@ -1771,7 +1659,21 @@ export class AgySessionBridge {
     this.bridgeOptions = options ?? {};
     this.locationKey = handoverLocationKey(defaultCwd);
     if (normalizeCodeModeOptions(options?.codeMode).enabled) {
-      this.codeModeHost = new CodeModeHost(defaultCwd, options?.codeMode, () => this.bridgeOptions.getOpenCodeMcpServers?.() ?? []);
+      this.codeModeHost = new CodeModeHost(
+        defaultCwd,
+        options?.codeMode,
+        () => this.bridgeOptions.getOpenCodeMcpServers?.() ?? [],
+        { projectID: ctx.location?.project?.id, model: ctx.model, provider: ctx.provider, worktree: ctx.worktree },
+      );
+    }
+    if (options?.skills !== false) {
+      this.skillBridgeHost = new SkillBridgeHost(async (sessionID, cwd) => {
+        const session = this.sessions.get(sessionID);
+        if (!session?.openCodeSkills?.length) return [];
+        const resolved = await resolveOpenCodeSkills(session.openCodeSkills, cwd, { skillApi: this.ctx.skill });
+        session.resolvedOpenCodeSkills = resolved;
+        return resolved;
+      });
     }
     this.subagentWarning = options?.subagentWarning;
     this.createProcFn = options?.createProc ?? ((opts) => new AcpProcess(opts));
@@ -2188,6 +2090,7 @@ export class AgySessionBridge {
   setSessionSkills(sessionID: string, skills: readonly OpenCodeSkillEntry[]): void {
     const s = this.getOrCreateSession(sessionID);
     s.openCodeSkills = skills.length > 0 ? skills : undefined;
+    s.resolvedOpenCodeSkills = undefined;
   }
 
   setSessionDate(sessionID: string, dateText?: string): void {
@@ -2225,8 +2128,13 @@ export class AgySessionBridge {
     return Boolean(this.bridgeOptions.subagentBroker?.isEnabled);
   }
 
+  private isSkillBridgeEnabled(): boolean {
+    return Boolean(this.skillBridgeHost?.isEnabled);
+  }
+
   private async revokeSessionCapabilities(sessionID: string): Promise<void> {
     await this.codeModeHost?.revokeSession(sessionID).catch(() => {});
+    await this.skillBridgeHost?.revokeSession(sessionID).catch(() => {});
     await this.bridgeOptions.subagentBroker?.revokeSession(sessionID).catch(() => {});
   }
 
@@ -2242,7 +2150,10 @@ export class AgySessionBridge {
       s.pendingModelId = undefined;
       s.hasConfigModelOption = undefined;
       s.subagentAttached = undefined;
+      s.subagentOmittedForCatalog = undefined;
       s.subagentAgent = undefined;
+      s.skillBridgeDesired = undefined;
+      s.skillBridgeAttached = undefined;
     }
     if (!proc) return;
     this.intentionallyDisposed.add(proc);
@@ -2256,9 +2167,17 @@ export class AgySessionBridge {
     cwd: string,
     includeSubagents = true,
     parentAgent?: string,
-  ): Promise<{ readonly servers: AcpMcpServer[]; readonly subagentWarning?: string }> {
+    includeSkills = false,
+  ): Promise<{
+    readonly servers: AcpMcpServer[];
+    readonly subagentWarning?: string;
+    readonly subagentServerAttached: boolean;
+    readonly skillServerAttached: boolean;
+  }> {
     const servers: AcpMcpServer[] = [];
     let subagentWarning = this.bridgeOptions.subagentWarning;
+    let subagentServerAttached = false;
+    let skillServerAttached = false;
     if (this.codeModeHost) {
       try {
         const server = await this.codeModeHost.buildMcpServer(sessionID, cwd);
@@ -2269,12 +2188,33 @@ export class AgySessionBridge {
         await this.codeModeHost.revokeSession(sessionID).catch(() => {});
       }
     }
+    if (this.skillBridgeHost) {
+      if (includeSkills) {
+        try {
+          const server = await this.skillBridgeHost.buildMcpServer(sessionID, cwd);
+          this.skillBridgeWarning = undefined;
+          if (server) {
+            servers.push(server);
+            skillServerAttached = true;
+          }
+        } catch (error) {
+          this.skillBridgeWarning = scrubSecrets(error instanceof Error ? error.message : String(error));
+          await this.skillBridgeHost.revokeSession(sessionID).catch(() => {});
+        }
+      } else {
+        this.skillBridgeWarning = undefined;
+        await this.skillBridgeHost.revokeSession(sessionID).catch(() => {});
+      }
+    }
     if (this.bridgeOptions.subagentBroker) {
       if (includeSubagents) {
         try {
           const server = await this.bridgeOptions.subagentBroker.buildMcpServer(sessionID, cwd, parentAgent);
           subagentWarning = undefined;
-          if (server) servers.push(server);
+          if (server) {
+            servers.push(server);
+            subagentServerAttached = true;
+          }
         } catch (error) {
           subagentWarning = scrubSecrets(error instanceof Error ? error.message : String(error));
           await this.bridgeOptions.subagentBroker.revokeSession(sessionID).catch(() => {});
@@ -2291,16 +2231,17 @@ export class AgySessionBridge {
     } else {
       this.forwardedMcpNames = [];
     }
-    return { servers, subagentWarning };
+    return { servers, subagentWarning, subagentServerAttached, skillServerAttached };
   }
 
   getStatusSummary(sessionID?: string): string {
     const diag = this.codeModeHost?.getDiagnostics();
+    const openCodeTools = this.codeModeHost?.getOpenCodeToolNames() ?? [];
     const codeModeStatus = !this.codeModeHost
       ? "disabled"
       : this.codeModeWarning
         ? `unavailable (${this.codeModeWarning})`
-        : `enabled (HTTP MCP, read-only; proxied MCP: ${this.codeModeHost.getProxiedMcpNames().join(", ") || "none"}; live MCPs: ${diag?.connectedMcps.length ?? 0}, active runs: ${diag?.activeExecutions ?? 0})`;
+        : `enabled (HTTP MCP, read-only; opencode tools: ${openCodeTools.join(", ") || "none"}; proxied MCP: ${this.codeModeHost.getProxiedMcpNames().join(", ") || "none"}; live MCPs: ${diag?.connectedMcps.length ?? 0}, active runs: ${diag?.activeExecutions ?? 0})`;
     const forwardedNames =
       this.forwardedMcpNames.length > 0
         ? this.forwardedMcpNames
@@ -2346,7 +2287,8 @@ export class AgySessionBridge {
     const lines = [
       `opencode-agy-client status: ${this.sessions.size} tracked session(s), ${this.activeProcs.size} live ACP process(es), ${modelCountLabel}.`,
       `Code Mode: ${codeModeStatus}.`,
-      `Subagents: ${this.subagentWarning ? `unavailable (${this.subagentWarning})` : this.bridgeOptions.subagentBroker ? (this.bridgeOptions.subagentBroker.hasConfiguredModel ? this.bridgeOptions.subagentBroker.getStatusSummary() : "disabled (no subagents.model configured)") : "disabled"}.`,
+      `Skills: ${this.skillBridgeWarning ? `unavailable (${this.skillBridgeWarning})` : this.skillBridgeHost ? this.skillBridgeHost.getStatusSummary() : "disabled"}.`,
+      `Subagents: ${this.subagentWarning ? `unavailable (${this.subagentWarning})` : this.bridgeOptions.subagentBroker ? this.bridgeOptions.subagentBroker.getStatusSummary() : "disabled"}.`,
       `Forwarded MCP: ${forwardedNames.length > 0 ? forwardedNames.join(", ") : "disabled"}.`,
       ...(this.lastKnownAgyVersion ? [`agy CLI: v${this.lastKnownAgyVersion}.`] : []),
       ...(typeof this.lastKnownCommandCount === "number" ? [`ACP native commands: ${this.lastKnownCommandCount} discovered.`] : []),
@@ -2361,6 +2303,7 @@ export class AgySessionBridge {
     if (target) {
       const parts = [`Session ${target.sessionID}`, `agent: ${target.agent}`, `model: ${target.lastModelId ?? "unknown"}`];
       if (target.subagentAttached === false && this.isSubagentBrokerEnabled()) parts.push("subagents: omitted (orchestrator)");
+      else if (target.subagentOmittedForCatalog) parts.push("subagents: omitted (no eligible non-agy-client subagents)");
       if (typeof target.lastContextUsed === "number") {
         parts.push(
           typeof target.lastContextSize === "number" && target.lastContextSize > 0
@@ -2446,11 +2389,13 @@ export class AgySessionBridge {
 
       const knownModelId = targetModelId ?? s.lastModelId;
       const wantSubagentsKnown = knownModelId !== undefined ? this.isSubagentBrokerEnabled() && !isOrchestratorModel(knownModelId) : undefined;
+      const wantSkills = this.isSkillBridgeEnabled() && Boolean(s.openCodeSkills?.length);
       if (
         s.proc &&
         !s.proc.isClosed &&
         s.acpSessionId &&
         s.authIdentity === auth.identity &&
+        s.skillBridgeDesired === wantSkills &&
         (wantSubagentsKnown === undefined || (s.subagentAttached === wantSubagentsKnown && (!wantSubagentsKnown || s.subagentAgent === s.agent)))
       ) {
         return { proc: s.proc, acpSessionId: s.acpSessionId, sessionState: "live" };
@@ -2485,16 +2430,20 @@ export class AgySessionBridge {
         }
 
         const includeSubagents = this.isSubagentBrokerEnabled() && !isOrchestratorModel(knownModelId ?? sessionInfoModelId);
+        const includeSkills = this.isSkillBridgeEnabled() && Boolean(s.openCodeSkills?.length);
         const warmProc = s.proc && !s.proc.isClosed && !s.acpSessionId && (!s.authIdentity || s.authIdentity === auth.identity) ? s.proc : undefined;
         if (s.proc && !warmProc) {
           await this.disposeSessionProcess(s.sessionID).catch(() => {});
         }
 
         let disposedByBridge = false;
+        let skillServerAttached = false;
         let proc: AcpProcess;
         try {
-          const mcp = await this.buildMcpServers(s.sessionID, s.cwd, includeSubagents, s.agent);
+          const mcp = await this.buildMcpServers(s.sessionID, s.cwd, includeSubagents, s.agent, includeSkills);
           s.subagentWarning = mcp.subagentWarning;
+          s.subagentOmittedForCatalog = includeSubagents && !mcp.subagentServerAttached && !mcp.subagentWarning;
+          skillServerAttached = mcp.skillServerAttached;
           proc = warmProc ?? this.createProcFn({
             cwd: s.cwd,
             authMethod: auth.method,
@@ -2621,6 +2570,8 @@ export class AgySessionBridge {
           }
           s.subagentAttached = includeSubagents;
           s.subagentAgent = includeSubagents ? s.agent : undefined;
+          s.skillBridgeDesired = includeSkills;
+          s.skillBridgeAttached = skillServerAttached;
           s.lastActivityAt = Date.now();
           if (resumeFailed) s.resumeFallbackWarning = "Previous Antigravity ACP session could not be resumed; started a fresh session.";
           const currentModelId = res?.models?.currentModelId;
@@ -2652,6 +2603,7 @@ export class AgySessionBridge {
       if (s.authIdentity !== auth.identity) continue;
       if (!s.proc || !s.acpSessionId) throw new Error("Failed to establish Antigravity ACP session");
       if (wantSubagentsKnown !== undefined && (s.subagentAttached !== wantSubagentsKnown || (wantSubagentsKnown && s.subagentAgent !== s.agent))) continue;
+      if (s.skillBridgeDesired !== wantSkills) continue;
       return { proc: s.proc, acpSessionId: s.acpSessionId, sessionState };
     }
   }
@@ -2664,8 +2616,13 @@ export class AgySessionBridge {
     const toolName = String(params.toolCall?.name ?? params.toolCall?.kind ?? "unknown");
     const rawKind = String(params.toolCall?.kind ?? "").toLowerCase();
     const codeMode = isCodeModeToolName(toolName);
+    const skillTool = isOpenCodeSkillToolName(toolName);
     const kindMap: Record<string, string> = { read: "read", search: "read", edit: "edit", delete: "edit", move: "edit", execute: "shell", fetch: "webfetch" };
-    const mappedAction = codeMode ? "antigravity.opencode_execute" : kindMap[rawKind] ?? `antigravity.${params.toolCall?.kind ?? toolName}`;
+    const mappedAction = codeMode
+      ? "antigravity.opencode_execute"
+      : skillTool
+        ? "skill"
+        : kindMap[rawKind] ?? `antigravity.${params.toolCall?.kind ?? toolName}`;
 
     const securityWarnings: string[] = [];
     for (const opt of opts) {
@@ -2715,6 +2672,10 @@ export class AgySessionBridge {
     const resources: string[] = [];
     if (codeMode) {
       resources.push(s.cwd);
+    } else if (skillTool) {
+      const rawObj = params.toolCall?.rawInput as Record<string, unknown> | undefined;
+      const skillId = rawObj && typeof rawObj === "object" && typeof rawObj.id === "string" ? rawObj.id.trim() : "";
+      if (skillId) resources.push(skillId);
     } else {
       for (const loc of Array.isArray(params.toolCall?.locations) ? params.toolCall.locations : []) {
         if (loc?.path) resources.push(loc.path);
@@ -2939,6 +2900,7 @@ export class AgySessionBridge {
       s.lastModelId = undefined;
       s.hasConfigModelOption = undefined;
       s.subagentAttached = undefined;
+      s.subagentOmittedForCatalog = undefined;
       s.subagentAgent = undefined;
     }
   }
@@ -3109,6 +3071,7 @@ export class AgySessionBridge {
           : {}),
         resumeFallbackWarning: undefined,
         subagentWarning: undefined,
+        subagentOmittedForCatalog: undefined,
         subagentAgent: undefined,
         injectedAgentInstructions: undefined,
         injectedOpenCodeInstructionsHash: undefined,
@@ -3568,6 +3531,7 @@ export class AgySessionBridge {
     await Promise.allSettled(jobs);
     await this.cancelPendingForms();
     await this.codeModeHost?.dispose().catch(() => {});
+    await this.skillBridgeHost?.dispose().catch(() => {});
     if (parked.length > 0) registerHandover(this.locationKey, parked);
     this.activeProcs.clear();
     this.sessions.clear();
@@ -4489,10 +4453,22 @@ export class AgySessionBridge {
           if (sessionState === "fresh") s.injectedOpenCodeInstructionsHash = undefined;
           const codeModeBlock =
             bridge.codeModeHost && !bridge.codeModeWarning
-              ? buildCodeModeInstructionBlock(bridge.codeModeHost.getProxiedMcpNames())
+              ? buildCodeModeInstructionBlock(
+                  bridge.codeModeHost.getProxiedMcpNames(),
+                  bridge.codeModeHost.getOpenCodeToolNames(),
+                )
               : undefined;
           const baseInstructions = s.openCodeInstructions?.trim() || undefined;
-          const skillsBlock = s.openCodeSkills?.length ? buildOpenCodeSkillsInstructionBlock(s.openCodeSkills, s.cwd) : undefined;
+          const resolvedSkills =
+            s.openCodeSkills?.length && bridge.isSkillBridgeEnabled()
+              ? await resolveOpenCodeSkills(s.openCodeSkills, s.cwd, { skillApi: bridge.ctx.skill })
+              : undefined;
+          s.resolvedOpenCodeSkills = resolvedSkills?.length ? resolvedSkills : undefined;
+          const skillsBlock = s.resolvedOpenCodeSkills?.length
+            ? buildOpenCodeSkillsInstructionBlock(s.resolvedOpenCodeSkills, s.cwd, {
+                useMcp: s.skillBridgeAttached === true && !bridge.skillBridgeWarning,
+              })
+            : undefined;
           const nextInstructions = [codeModeBlock, skillsBlock, baseInstructions].filter(Boolean).join("\n\n") || undefined;
           const nextHash = nextInstructions ? createHash("sha256").update(nextInstructions).digest("hex") : "";
           if (nextInstructions && s.injectedOpenCodeInstructionsHash !== nextHash) {

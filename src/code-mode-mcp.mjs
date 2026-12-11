@@ -670,8 +670,10 @@ export function startCodeModeWorker() {
         type: "mcp_search",
         ...(typeof input.query === "string" ? { query: input.query } : {}),
         ...(typeof input.server === "string" ? { server: input.server } : {}),
+        ...(typeof input.namespace === "string" ? { namespace: input.namespace } : {}),
         ...(typeof input.tool === "string" ? { tool: input.tool } : {}),
         ...(typeof input.includeSchema === "boolean" ? { includeSchema: input.includeSchema } : {}),
+        ...(typeof input.limit === "number" && Number.isFinite(input.limit) ? { limit: Math.trunc(input.limit) } : {}),
       }),
     call: (input) => requestHost({ type: "mcp_call", server: input.server, tool: input.tool, args: input.args ?? {} }),
   };

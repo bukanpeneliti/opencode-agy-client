@@ -25,14 +25,6 @@ export interface SubagentModel {
   readonly variant?: string;
 }
 
-export interface SubagentOptions {
-  readonly enabled: boolean;
-  readonly model?: SubagentModel;
-  readonly defaultAgent: string;
-}
-
-export type NormalizedSubagentOptions = SubagentOptions;
-
 export interface SubagentCapability extends McpSessionCapability {
   readonly parentSessionID: string;
   readonly parentAgent: string;
@@ -95,6 +87,10 @@ interface SubagentContext {
   readonly agent?: {
     list(input: { readonly location: { readonly directory: string } }): Promise<{ readonly data: ReadonlyArray<any> }>;
   };
+  readonly model?: {
+    list?(input?: { readonly location?: { readonly directory?: string }; readonly types?: ReadonlyArray<string> }): Promise<{ readonly data: ReadonlyArray<any> }>;
+    default?(input?: { readonly location?: { readonly directory?: string } }): Promise<{ readonly data: any }>;
+  };
 }
 
 export interface AgentPermissionRule {
@@ -115,9 +111,13 @@ interface AgentCatalog {
 
 interface SubagentTarget {
   readonly id: string;
-  readonly model: SubagentModel;
+  readonly model?: SubagentModel;
   readonly readOnly: boolean;
   readonly description: string;
+}
+
+interface ResolvedSubagentTarget extends SubagentTarget {
+  readonly model: SubagentModel;
 }
 
 interface SubagentRun {
@@ -393,18 +393,26 @@ function buildSubagentInstructions(
   options?: { readonly isCustomSubagentPolicy?: boolean },
 ): string {
   const sorted = [...subagents].sort((a, b) => a.id.localeCompare(b.id));
-  const summary = sorted.map((a) => `- ${a.id}${a.readOnly ? " [read-only]" : ""}${a.description ? `: ${a.description}` : ""}`).join("\n");
+  const summary = sorted
+    .map((a) => `- ${a.id}${a.readOnly ? " [read-only]" : ""}${a.model ? "" : " [requires model]"}${a.description ? `: ${a.description}` : ""}`)
+    .join("\n");
   const subagentTempRoot = path.join(os.tmpdir(), "opencode");
   const hasGeneral = sorted.some((a) => a.id === "general");
+  const hasModelRequired = sorted.some((a) => !a.model);
   return (
     "Launch scoped tasks to OpenCode subagents. When the user addresses an OpenCode subagent with @<agent-name> " +
     "(for example, @explore), invoke run with agent set to that name (without @) and a self-contained prompt. " +
     (options?.isCustomSubagentPolicy
       ? 'In this agent, this tool (opencode-subagent run) is the OpenCode "subagent" tool; use it for all OpenCode subagent runs. '
       : "") +
-    (hasGeneral
-      ? 'When the user requests a specific OpenCode model that is not a named subagent (for example, the configured subagents.model), call run with agent set to "general" (or "explore" for read-only work) and model set to "provider/model" or "provider/model#variant" (never "agy-client/*"). '
+    "Model resolution follows OpenCode v2 order: explicit model argument > agent's configured model > OpenCode default model (non-agy-client only). " +
+    (hasModelRequired
+      ? 'Subagents marked [requires model] have no configured model and OpenCode has no non-agy-client default model, so pass model as "provider/model" or "provider/model#variant" (never "agy-client/*"). '
       : "") +
+    (hasGeneral
+      ? 'When the user requests a specific OpenCode model that is not a named subagent, call run with agent set to "general" (or "explore" for read-only work) and model set to "provider/model" or "provider/model#variant" (never "agy-client/*"). '
+      : "") +
+    "To look up available OpenCode model IDs and variants, call tools.opencode.models({ type: \"chat\" }) inside the `code` MCP server's `execute` tool. " +
     "Multiple independent calls can run concurrently. When launching parallel subagents, specify a concise structured output format in each prompt so returned summaries stay compact. Subagents always start asynchronously in the background immediately and notify this session via <background-result kind=\"subagent\"> when idle; " +
     "pass sessionID to continue a previous subagent session. " +
     "DO NOT poll or duplicate a running subagent's work; end your response or work on non-overlapping tasks while waiting. " +
@@ -440,7 +448,7 @@ function buildSubagentTools(subagents: readonly SubagentTarget[]) {
             type: "string",
             minLength: 3,
             maxLength: 160,
-            description: 'Optional non-agy-client model override in "provider/model" or "provider/model#variant" format (for example, the configured subagents.model). Use with agent "general" or "explore" when the requested model has no named subagent.',
+            description: 'Optional non-agy-client model override in "provider/model" or "provider/model#variant" format (required for subagents marked [requires model]; look up IDs via tools.opencode.models).',
           },
           sessionID: { ...sessionIdProp, description: "Child session ID to continue an earlier subagent conversation." },
         },
@@ -460,42 +468,19 @@ function buildSubagentTools(subagents: readonly SubagentTarget[]) {
   ];
 }
 
-/** Validates and normalizes `subagents` plugin options. */
-export function normalizeSubagentOptions(raw: unknown): NormalizedSubagentOptions {
-  const input = isRecord(raw) ? raw : {};
-  let model: SubagentModel | undefined;
-  if (input.model !== undefined) {
-    if (!isRecord(input.model)) throw new TypeError("subagents.model must be an object");
-    const providerID = typeof input.model.providerID === "string" ? input.model.providerID.trim() : "";
-    const id = typeof input.model.id === "string" ? input.model.id.trim() : "";
-    if (!providerID) throw new TypeError("subagents.model.providerID must be a non-empty string");
-    if (!id) throw new TypeError("subagents.model.id must be a non-empty string");
-    if (providerID.toLowerCase() === ACP_PROVIDER_ID) throw new TypeError("subagents.model must not use the agy-client provider");
-    if (input.model.variant !== undefined && (typeof input.model.variant !== "string" || !input.model.variant.trim())) {
-      throw new TypeError("subagents.model.variant must be a non-empty string when set");
-    }
-    const rawVar = typeof input.model.variant === "string" ? input.model.variant.trim() : "";
-    model = rawVar && rawVar.toLowerCase() !== "default" ? { providerID, id, variant: rawVar } : { providerID, id };
-  }
-  const defaultAgent = input.defaultAgent !== undefined
-    ? (() => {
-        if (typeof input.defaultAgent !== "string" || !AGENT_ID_PATTERN.test(input.defaultAgent.trim())) {
-          throw new TypeError("subagents.defaultAgent must be a valid agent identifier");
-        }
-        return input.defaultAgent.trim();
-      })()
-    : "explore";
-  return Object.freeze({
-    enabled: input.enabled !== false,
-    ...(model ? { model: Object.freeze(model) } : {}),
-    defaultAgent,
-  });
+function parseModelObject(raw: unknown): SubagentModel | undefined {
+  if (!isRecord(raw)) return undefined;
+  const providerID = typeof raw.providerID === "string" ? raw.providerID.trim() : "";
+  const idRaw = typeof raw.id === "string" ? raw.id.trim() : typeof raw.modelID === "string" ? raw.modelID.trim() : "";
+  if (!providerID || !idRaw || providerID.toLowerCase() === ACP_PROVIDER_ID) return undefined;
+  const rawVar = typeof raw.variant === "string" ? raw.variant.trim() : "";
+  const variant = rawVar && rawVar.toLowerCase() !== "default" ? rawVar : undefined;
+  return variant ? { providerID, id: idRaw, variant } : { providerID, id: idRaw };
 }
 
 /** Local loopback HTTP MCP server and security broker for OpenCode subagent child sessions. */
 export class SubagentBroker {
   private readonly workspaceRoot: string;
-  private readonly options: NormalizedSubagentOptions;
   private readonly mcpServer: LoopbackMcpHttpServer<Capability>;
   private readonly runs = new Map<string, SubagentRun>();
   private readonly parentRuns = new Map<string, Set<string>>();
@@ -509,10 +494,9 @@ export class SubagentBroker {
   private started = false;
   private disposed = false;
 
-  constructor(private readonly ctx: SubagentContext, workspaceRoot: string, options?: Partial<SubagentOptions>) {
+  constructor(private readonly ctx: SubagentContext, workspaceRoot: string) {
     if (typeof workspaceRoot !== "string" || !workspaceRoot.trim()) throw new TypeError("SubagentBroker requires a workspace root");
     this.workspaceRoot = canonicalPath(workspaceRoot);
-    this.options = normalizeSubagentOptions(options ?? {});
     this.mcpServer = new LoopbackMcpHttpServer<Capability>({
       label: "SubagentBroker",
       maxBodyBytes: MAX_REQUEST_BYTES,
@@ -522,11 +506,7 @@ export class SubagentBroker {
   }
 
   get isEnabled(): boolean {
-    return this.options.enabled && this.options.model !== undefined && !this.disposed;
-  }
-
-  get hasConfiguredModel(): boolean {
-    return this.options.model !== undefined;
+    return !this.disposed;
   }
 
   async start(): Promise<void> {
@@ -534,10 +514,6 @@ export class SubagentBroker {
     if (this.started) return;
     if (this.startPromise) return this.startPromise;
     this.startPromise = (async () => {
-      if (!this.isEnabled) {
-        this.started = true;
-        return;
-      }
       try {
         this.registrations.push(await this.ctx.permission.hook("evaluate", (e) => this.evaluatePermission(e)));
         this.registrations.push(await this.ctx.session.hook("context", (e) => this.prepareChildContext(e)));
@@ -560,8 +536,6 @@ export class SubagentBroker {
 
   async issueCapability(parentSessionID: string, cwd: string, parentAgent?: string): Promise<SubagentCapability> {
     if (this.disposed) throw new SubagentFailure("DISPOSED", "SubagentRun broker was disposed");
-    if (!this.options.enabled) throw new SubagentFailure("DISABLED", "OpenCode subagents are disabled");
-    if (!this.options.model) throw new SubagentFailure("DISABLED", "OpenCode subagents are disabled (no subagents.model configured)");
     if (!parentSessionID) throw new SubagentFailure("INVALID_PARENT", "A parent session ID is required");
     if (typeof cwd !== "string" || !cwd.trim()) throw new SubagentFailure("INVALID_WORKSPACE", "A workspace directory is required");
     const normalizedCwd = canonicalPath(cwd);
@@ -605,8 +579,33 @@ export class SubagentBroker {
 
   async buildMcpServer(parentSessionID: string, cwd: string, parentAgent?: string): Promise<AcpHttpMcpServer | undefined> {
     if (!this.isEnabled) return undefined;
+    if (!parentSessionID) throw new SubagentFailure("INVALID_PARENT", "A parent session ID is required");
+    if (typeof cwd !== "string" || !cwd.trim()) throw new SubagentFailure("INVALID_WORKSPACE", "A workspace directory is required");
+    const normalizedCwd = canonicalPath(cwd);
+    if (!isPathInsideRoot(this.workspaceRoot, normalizedCwd)) {
+      throw new SubagentFailure("INVALID_WORKSPACE", "SubagentRun directory is outside the plugin workspace");
+    }
+    let parent: SessionInfo;
+    try {
+      parent = await this.validateParent(parentSessionID, normalizedCwd);
+    } catch (error) {
+      await this.revokeSession(parentSessionID).catch(() => {});
+      throw error;
+    }
+    const resolvedAgent =
+      typeof parentAgent === "string" && parentAgent.trim()
+        ? parentAgent.trim()
+        : typeof parent.agent === "string" && parent.agent.trim()
+          ? parent.agent.trim()
+          : "build";
+    const boundCwd = canonicalPath(parent.location!.directory);
+    const { subagents } = await this.discoverSubagentsForParent(boundCwd, resolvedAgent);
+    if (subagents.size === 0) {
+      await this.revokeSession(parentSessionID).catch(() => {});
+      return undefined;
+    }
     await this.start();
-    const capability = await this.issueCapability(parentSessionID, cwd, parentAgent);
+    const capability = await this.issueCapability(parentSessionID, cwd, resolvedAgent);
     return {
       type: "http",
       name: SUBAGENT_SERVER_NAME,
@@ -637,7 +636,7 @@ export class SubagentBroker {
 
   /** Hydrates recently reload-interrupted child IDs immediately on startup so early parent notifications are suppressed before restore runs. */
   async hydrateReloadCancelledChildren(): Promise<void> {
-    if (this.disposed || !this.options.enabled || typeof this.ctx.storage?.get !== "function") return;
+    if (this.disposed || typeof this.ctx.storage?.get !== "function") return;
     const raw = (await this.ctx.storage.get(INTERRUPTED_SUBAGENT_RUNS_STORAGE_KEY).catch(() => undefined)) as
       | { savedAt?: unknown; runs?: unknown }
       | undefined;
@@ -689,11 +688,45 @@ export class SubagentBroker {
     }
   }
 
+  private async resolveModelEnvironment(cwd: string): Promise<{
+    readonly defaultModel?: SubagentModel;
+    readonly hasNonAgyChatModels: boolean;
+  }> {
+    let defaultModel: SubagentModel | undefined;
+    let hasNonAgyChatModels = false;
+    let listedModels = false;
+    const [defaultRes, listRes] = await Promise.all([
+      typeof this.ctx.model?.default === "function"
+        ? Promise.resolve(this.ctx.model.default({ location: { directory: cwd } })).catch(() => undefined)
+        : Promise.resolve(undefined),
+      typeof this.ctx.model?.list === "function"
+        ? Promise.resolve(this.ctx.model.list({ location: { directory: cwd }, types: ["chat"] })).catch(() => undefined)
+        : Promise.resolve(undefined),
+    ]);
+    const rawDefault = isRecord(defaultRes) && "data" in defaultRes ? defaultRes.data : defaultRes;
+    defaultModel = parseModelObject(rawDefault);
+    const rawList = isRecord(listRes) && Array.isArray(listRes.data) ? listRes.data : Array.isArray(listRes) ? listRes : undefined;
+    if (rawList) {
+      listedModels = true;
+      for (const entry of rawList) {
+        if (!isRecord(entry) || entry.enabled === false) continue;
+        if (typeof entry.type === "string" && entry.type !== "chat") continue;
+        if (parseModelObject(entry)) {
+          hasNonAgyChatModels = true;
+          break;
+        }
+      }
+    }
+    if (!listedModels) hasNonAgyChatModels = defaultModel !== undefined;
+    return { defaultModel, hasNonAgyChatModels: hasNonAgyChatModels || defaultModel !== undefined };
+  }
+
   private async discoverAgentCatalog(cwd: string): Promise<AgentCatalog> {
     const key = canonicalPath(cwd);
     const cached = this.agentCatalogCache.get(key);
     if (cached && cached.expiresAt > Date.now()) return cached.data;
 
+    const { defaultModel, hasNonAgyChatModels } = await this.resolveModelEnvironment(cwd);
     const subagents = new Map<string, SubagentTarget>();
     const primaryAgents = new Map<string, PrimaryAgentPolicy>();
     if (typeof this.ctx.agent?.list === "function") {
@@ -713,19 +746,14 @@ export class SubagentBroker {
           let model: SubagentModel | undefined;
           if (isRecord(entry.model)) {
             const providerID = typeof entry.model.providerID === "string" ? entry.model.providerID.trim() : "";
-            const modelID = typeof entry.model.id === "string" ? entry.model.id.trim() : "";
             if (providerID.toLowerCase() === ACP_PROVIDER_ID) continue;
-            if (providerID && modelID) {
-              const rawVar = typeof entry.model.variant === "string" ? entry.model.variant.trim() : "";
-              const variant = rawVar && rawVar.toLowerCase() !== "default" ? rawVar : undefined;
-              model = variant ? { providerID, id: modelID, variant } : { providerID, id: modelID };
-            }
+            model = parseModelObject(entry.model);
           }
-          model ??= this.options.model;
-          if (!model) continue;
+          model ??= defaultModel;
+          if (!model && !hasNonAgyChatModels) continue;
           const deniesEdit = evaluateExplicitPermission(permissions, "edit", "*") === "deny";
           const description = sanitizeText(String(entry?.description ?? "").replace(/\s+/g, " "), [], 160);
-          subagents.set(id, { id, model, readOnly: id === "explore" || deniesEdit, description });
+          subagents.set(id, { id, ...(model ? { model } : {}), readOnly: id === "explore" || deniesEdit, description });
         }
         const catalog: AgentCatalog = { subagents, primaryAgents };
         this.agentCatalogCache.set(key, { expiresAt: Date.now() + CATALOG_CACHE_TTL_MS, data: catalog });
@@ -733,10 +761,19 @@ export class SubagentBroker {
       } catch {}
     }
 
-    const fallbackModel = this.options.model;
-    if (fallbackModel) {
-      subagents.set("explore", { id: "explore", model: fallbackModel, readOnly: true, description: "Fast read-only codebase exploration subagent." });
-      subagents.set("general", { id: "general", model: fallbackModel, readOnly: false, description: "General-purpose coding and editing subagent." });
+    if (defaultModel || hasNonAgyChatModels) {
+      subagents.set("explore", {
+        id: "explore",
+        ...(defaultModel ? { model: defaultModel } : {}),
+        readOnly: true,
+        description: "Fast read-only codebase exploration subagent.",
+      });
+      subagents.set("general", {
+        id: "general",
+        ...(defaultModel ? { model: defaultModel } : {}),
+        readOnly: false,
+        description: "General-purpose coding and editing subagent.",
+      });
     }
     const fallbackCatalog: AgentCatalog = { subagents, primaryAgents };
     this.agentCatalogCache.set(key, { expiresAt: Date.now() + CATALOG_CACHE_TTL_MS, data: fallbackCatalog });
@@ -772,8 +809,13 @@ export class SubagentBroker {
   }
 
   async handleEvent(event: { readonly type: string; readonly data?: Record<string, unknown> }): Promise<void> {
-    if (this.disposed || typeof event?.type !== "string" || !isRecord(event.data)) return;
+    if (this.disposed || typeof event?.type !== "string") return;
     const { type, data } = event;
+    if (type === "agent.updated" || type === "model.updated" || type === "provider.updated" || type === "config.updated") {
+      this.agentCatalogCache.clear();
+      return;
+    }
+    if (!isRecord(data)) return;
     const sessionID = typeof data.sessionID === "string" ? data.sessionID : "";
     if (!sessionID) return;
 
@@ -824,19 +866,11 @@ export class SubagentBroker {
   }
 
   getStatusSummary(): string {
-    const configuredModel = this.options.model;
-    if (this.options.enabled && !this.disposed && !configuredModel) {
-      return [
-        "subagents: disabled (no subagents.model configured)",
-        `max output: ${SUBAGENT_MAX_OUTPUT_BYTES} bytes`,
-        `model: none (no subagents.model configured); default agent: ${this.options.defaultAgent}`,
-      ].join("\n");
-    }
-    const state = this.disposed ? "disposed" : !this.options.enabled ? "disabled" : this.started ? "running" : "stopped";
+    const state = this.disposed ? "disposed" : this.started ? "running" : "ready";
     return [
       `opencode-agy-client subagents: ${state} (${SUBAGENT_SERVER_NAME}, HTTP MCP), active runs: ${this.runs.size}`,
       `max output: ${SUBAGENT_MAX_OUTPUT_BYTES} bytes`,
-      `model: ${configuredModel ? formatModel(configuredModel) : "none (no subagents.model configured)"}; default agent: ${this.options.defaultAgent}`,
+      "model resolution: override > agent.model > OpenCode default (non-agy-client)",
     ].join("\n");
   }
 
@@ -879,7 +913,7 @@ export class SubagentBroker {
 
   /** Restores OpenCode subagent child sessions interrupted by a recent plugin unload within the recovery TTL. */
   async restoreInterruptedRuns(): Promise<void> {
-    if (this.disposed || !this.options.enabled || typeof this.ctx.storage?.get !== "function") return;
+    if (this.disposed || typeof this.ctx.storage?.get !== "function") return;
     const raw = (await this.ctx.storage.get(INTERRUPTED_SUBAGENT_RUNS_STORAGE_KEY).catch(() => undefined)) as
       | { savedAt?: unknown; runs?: unknown }
       | undefined;
@@ -1036,7 +1070,7 @@ export class SubagentBroker {
       if (toolName !== SUBAGENT_TOOL_NAME && toolName !== SUBAGENT_CANCEL_TOOL_NAME) {
         throw new RpcError(-32602, `Unknown tool: ${String(toolName)}`);
       }
-      if (!this.options.enabled || !this.options.model) return this.formatMcpErrorResult("DISABLED", this.options.model ? "OpenCode subagents are disabled" : "OpenCode subagents are disabled (no subagents.model configured)", capability.token);
+      if (this.disposed) return this.formatMcpErrorResult("DISPOSED", "SubagentRun broker was disposed", capability.token);
 
       try {
         const validated = this.validateInput(isRecord(params.arguments) ? { ...params.arguments, action: toolName } : { action: toolName });
@@ -1135,7 +1169,7 @@ export class SubagentBroker {
   private beginRun(
     cap: Capability,
     description: string,
-    target: SubagentTarget,
+    target: ResolvedSubagentTarget,
     options?: { readonly continueSessionID?: string; readonly autoAllowedByParentAgent?: boolean },
   ): SubagentRun {
     if (this.disposed) throw new SubagentFailure("DISPOSED", "SubagentRun broker was disposed");
@@ -1263,14 +1297,25 @@ export class SubagentBroker {
     validated: Extract<ValidatedSubagentInput, { readonly action: "run" }>,
     subagents: ReadonlyMap<string, SubagentTarget>,
     capability: Capability,
-  ): Promise<SubagentTarget> {
+  ): Promise<ResolvedSubagentTarget> {
     if (!validated.sessionID) {
-      const base = this.lookupAllowedTarget(validated.agent ?? this.options.defaultAgent, subagents);
-      if (!validated.model) return base;
-      if (validated.model.providerID.toLowerCase() === ACP_PROVIDER_ID) {
+      const defaultAgentName = subagents.has("explore")
+        ? "explore"
+        : subagents.has("general")
+          ? "general"
+          : [...subagents.keys()].sort((a, b) => a.localeCompare(b))[0] ?? "explore";
+      const base = this.lookupAllowedTarget(validated.agent ?? defaultAgentName, subagents);
+      const model = validated.model ?? base.model;
+      if (!model) {
+        throw new SubagentFailure(
+          "MODEL_REQUIRED",
+          `Subagent "${base.id}" has no configured model and OpenCode has no non-agy-client default model. Pass model as "provider/model" or "provider/model#variant" (look up available models via tools.opencode.models), or configure a model on "${base.id}" in OpenCode.`,
+        );
+      }
+      if (model.providerID.toLowerCase() === ACP_PROVIDER_ID) {
         throw new SubagentFailure("MODEL_INVALID", "Subagent model must not use agy-client");
       }
-      return { ...base, model: validated.model };
+      return { ...base, model };
     }
     const child = await this.verifyOwnedChildSession(capability.parentSessionID, validated.sessionID);
     const childAgent =
@@ -1289,6 +1334,12 @@ export class SubagentBroker {
         ? child.metadata.opencodeAgyClientSubagent.model
         : undefined;
     const expectedModel = recordedModelRaw ? parseSubagentModel(recordedModelRaw) : target.model;
+    if (!expectedModel) {
+      throw new SubagentFailure(
+        "MODEL_REQUIRED",
+        `OpenCode subagent child session "${validated.sessionID}" has no recorded model and "${childAgent}" has no default model.`,
+      );
+    }
     if (validated.model && !isModelSame(expectedModel, validated.model)) {
       throw new SubagentFailure("MODEL_INVALID", `Requested model "${formatModel(validated.model)}" does not match existing subagent session model "${formatModel(expectedModel)}"`);
     }

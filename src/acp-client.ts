@@ -455,7 +455,8 @@ export class AcpProcess {
     } catch {
       return;
     }
-    if (msg.id !== undefined && msg.method === undefined) {
+    if (!msg || typeof msg !== "object" || Array.isArray(msg)) return;
+    if (msg.id !== undefined && msg.id !== null && msg.method === undefined) {
       const entry = this.settlePending(Number(msg.id));
       if (!entry) return;
       if (msg.error) {
@@ -485,23 +486,30 @@ export class AcpProcess {
       }
       return;
     }
-    if (msg.id !== undefined && typeof msg.method === "string") {
+    if (msg.id !== undefined && msg.id !== null && typeof msg.method === "string") {
       if (msg.method === "session/request_permission" && this.options.onPermissionRequest) {
-        void this.options
-          .onPermissionRequest(msg.params as AcpPermissionRequestParams)
+        void Promise.resolve()
+          .then(() => this.options.onPermissionRequest!(msg.params as AcpPermissionRequestParams))
           .then((outcome) => this.write({ jsonrpc: "2.0", id: msg.id, result: { outcome } }))
           .catch(() => this.write({ jsonrpc: "2.0", id: msg.id, result: { outcome: { outcome: "cancelled" } } }));
       } else if (msg.method === "session/request_permission") {
-        const reject = (msg.params?.options ?? []).find((o: any) => (o.kind ?? "").toLowerCase().includes("reject"));
+        const reject = (Array.isArray(msg.params?.options) ? msg.params.options : []).find(
+          (o: any) => typeof o?.kind === "string" && o.kind.toLowerCase().includes("reject"),
+        );
         this.write({
           jsonrpc: "2.0",
           id: msg.id,
-          result: { outcome: reject ? { outcome: "selected", optionId: reject.optionId } : { outcome: "cancelled" } },
+          result: {
+            outcome:
+              typeof reject?.optionId === "string"
+                ? { outcome: "selected", optionId: reject.optionId }
+                : { outcome: "cancelled" },
+          },
         });
       } else if (msg.method === "elicitation/create") {
         if (this.options.onElicitationRequest) {
-          void this.options
-            .onElicitationRequest(msg.params as AcpElicitationRequestParams)
+          void Promise.resolve()
+            .then(() => this.options.onElicitationRequest!(msg.params as AcpElicitationRequestParams))
             .then((result) => this.write({ jsonrpc: "2.0", id: msg.id, result }))
             .catch(() => this.write({ jsonrpc: "2.0", id: msg.id, result: { action: "cancel" } }));
         } else {
@@ -512,7 +520,7 @@ export class AcpProcess {
       }
       return;
     }
-    if (msg.method === "session/update" && msg.params?.update) {
+    if (msg.method === "session/update" && msg.params?.update && typeof msg.params.update === "object") {
       this.options.onUpdate?.(String(msg.params.sessionId ?? ""), msg.params.update as AcpSessionUpdate);
     }
   }

@@ -293,6 +293,9 @@ export function terminateProcessTree(proc: ChildProcess, graceMs = 1500): Promis
       killTimer = setTimeout(finish, isWin ? 2_000 : 500);
       killTimer.unref?.();
       if (isWin && proc.pid !== undefined) {
+        // Wait for taskkill /T /F to finish terminating descendants before settling.
+        proc.removeListener("exit", finish);
+        proc.removeListener("close", finish);
         const taskkillPath = path.join(process.env.SystemRoot || process.env.WINDIR || "C:\\Windows", "System32", "taskkill.exe");
         execFile(taskkillPath, ["/PID", String(proc.pid), "/T", "/F"], { windowsHide: true }, () => finish());
         return;
@@ -307,7 +310,7 @@ export function terminateProcessTree(proc: ChildProcess, graceMs = 1500): Promis
       }
       if (isWin) finish();
     };
-    proc.once("exit", finish);
+    if (!isWin) proc.once("exit", finish);
     proc.once("close", finish);
     if (graceMs <= 0) return forceKill();
     try {

@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import os from "node:os";
 import { StringDecoder } from "node:string_decoder";
 import type { AcpMcpServer } from "./code-mode-config.js";
 import { createNdjsonLineParser } from "./mcp-http.js";
@@ -100,6 +101,7 @@ export const DEFAULT_ACP_ARGS = ["acp", "--stdio"] as const;
 
 export interface AcpProcessOptions {
   readonly cwd: string;
+  readonly spawnCwd?: string;
   readonly binaryPath?: string;
   readonly authMethod?: string;
   readonly apiKey?: string;
@@ -291,6 +293,17 @@ export function collectMcpEnvSecrets(servers?: readonly AcpMcpServer[]): readonl
   return [...values];
 }
 
+/**
+ * Resolves the OS working directory for spawning `agy acp --stdio`.
+ * Uses `os.tmpdir()` by default (unless `spawnCwd` is explicitly provided) so the ACP child process
+ * and its stdio MCP descendants do not hold an OS directory lock on the session workspace while
+ * `session/new`, `session/resume`, and `session/fork` receive the workspace `cwd` over ACP.
+ */
+export function resolveAcpSpawnCwd(options: Pick<AcpProcessOptions, "spawnCwd">): string {
+  if (typeof options.spawnCwd === "string" && options.spawnCwd.trim()) return options.spawnCwd;
+  return os.tmpdir();
+}
+
 /** Manages a single unmodified `agy acp --stdio` child process over NDJSON JSON-RPC. */
 export class AcpProcess {
   private proc: ChildProcessWithoutNullStreams;
@@ -320,7 +333,7 @@ export class AcpProcess {
       },
     });
     this.proc = spawn(this.binary, options.args ? [...options.args] : [...DEFAULT_ACP_ARGS], {
-      cwd: options.cwd,
+      cwd: resolveAcpSpawnCwd(options),
       stdio: ["pipe", "pipe", "pipe"],
       env: buildAgySpawnEnv(baseEnv, process.platform, options.authMethod, options.apiKey),
       shell: false,
@@ -668,7 +681,8 @@ export class AcpProcess {
     this.closed = true;
     this.failAllPending(new Error(graceMs <= 0 ? "AcpProcess halted immediately" : "AcpProcess disposed"));
     if (alreadyExited || graceMs <= 0) {
-      void terminateProcessTree(this.proc, 0).finally(() => this.destroyStreams());
+      await terminateProcessTree(this.proc, 0);
+      this.destroyStreams();
       return;
     }
     try {

@@ -13,7 +13,14 @@ import {
   sanitizeForNonAcpModel,
   summarizeTitleFromMessages,
 } from "./prompt-guard.js";
-import { AgySessionBridge, extractOpenCodeDate, extractOpenCodeInstructions, extractOpenCodeSkillEntries } from "./session-bridge.js";
+import {
+  AgySessionBridge,
+  clearReloadHandoverForLocation,
+  extractOpenCodeDate,
+  extractOpenCodeInstructions,
+  extractOpenCodeSkillEntries,
+  isTempDirectory,
+} from "./session-bridge.js";
 import { AgyRpc } from "./rpc.js";
 import { resolveTuiOptions } from "./tui-helpers.js";
 
@@ -580,14 +587,23 @@ export default Plugin.define({
     let disposePromise: Promise<void> | undefined;
     const reconnectDelays = [250, 1_000, 3_000, 5_000] as const;
     const disposePlugin = (opts?: { readonly allowHandover?: boolean }): Promise<void> => {
-      if (disposePromise) return disposePromise;
+      const allowHandover = opts?.allowHandover === true && !isTempDirectory(ctx.location?.directory);
+      if (disposePromise) {
+        if (opts?.allowHandover === false && typeof ctx.location?.directory === "string") {
+          return disposePromise.then(() => clearReloadHandoverForLocation(ctx.location.directory).catch(() => {}));
+        }
+        return disposePromise;
+      }
       stopped = true;
       if (resumeTimer) clearTimeout(resumeTimer);
       lifecycleAbort.abort();
       disposePromise = (async () => {
         await rpcRegistration?.dispose().catch(() => {});
         await subagentBroker?.dispose().catch(() => {});
-        await bridge.disposeAll({ allowHandover: opts?.allowHandover === true });
+        await bridge.disposeAll({ allowHandover });
+        if (!allowHandover && typeof ctx.location?.directory === "string") {
+          await clearReloadHandoverForLocation(ctx.location.directory).catch(() => {});
+        }
         await quotaBridgeHandle?.close().catch(() => {});
       })();
       return disposePromise;
@@ -711,6 +727,6 @@ export default Plugin.define({
     }, 300);
     resumeTimer.unref?.();
 
-    return () => disposePlugin({ allowHandover: true });
+    return () => disposePlugin({ allowHandover: !isTempDirectory(ctx.location?.directory) });
   },
 });

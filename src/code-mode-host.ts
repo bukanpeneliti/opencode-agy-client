@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { terminateProcessTree } from "./binary.js";
@@ -312,7 +313,7 @@ class StdioMcpProxyClient {
   ): Promise<StdioMcpProxyClient> {
     const resolved = resolveStdioSpawn(target.command, target.args);
     const proc = spawn(resolved.command, [...resolved.args], {
-      cwd: defaultCwd,
+      cwd: os.tmpdir(),
       windowsHide: true,
       shell: false,
       stdio: ["pipe", "pipe", "pipe"],
@@ -1055,7 +1056,7 @@ export class CodeModeHost {
     const mcpServerNames = this.getAllNamespaceNames();
     const deadlineMs = Date.now() + CODE_MODE_TIMEOUT_MS;
     const child = spawn(resolveNodeBinary(), [WORKER_PATH], {
-      cwd: cap.cwd,
+      cwd: os.tmpdir(),
       windowsHide: true,
       shell: false,
       stdio: ["pipe", "pipe", "pipe"],

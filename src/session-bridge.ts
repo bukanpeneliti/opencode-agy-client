@@ -341,6 +341,24 @@ const handoverLocationKey = (dir: string): string => {
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 };
 
+const canonicalPathForCompare = (dir: string): string => {
+  const resolved = path.resolve(dir);
+  let canonical = resolved;
+  try {
+    canonical = fs.realpathSync.native(resolved);
+  } catch {}
+  return process.platform === "win32" ? canonical.toLowerCase() : canonical;
+};
+
+/** Returns true when `dir` equals or sits inside the OS temporary directory (`os.tmpdir()`). */
+export function isTempDirectory(dir: string | undefined): boolean {
+  if (typeof dir !== "string" || !dir.trim()) return false;
+  const tmpRoot = canonicalPathForCompare(os.tmpdir());
+  const target = canonicalPathForCompare(dir.trim());
+  const rel = path.relative(tmpRoot, target);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
 function registerHandover(locationKey: string, entries: ParkedProcessEntry[]): void {
   const prior = handoverRegistry.get(locationKey);
   handoverRegistry.delete(locationKey);
@@ -358,6 +376,16 @@ function registerHandover(locationKey: string, entries: ParkedProcessEntry[]): v
   }, RELOAD_HANDOVER_MS);
   entry.timer.unref?.();
   handoverRegistry.set(locationKey, entry);
+}
+
+/** Disposes any ACP processes parked for `dir` during a plugin reload. */
+export async function clearReloadHandoverForLocation(dir: string): Promise<void> {
+  if (!dir.trim()) return;
+  const locationKey = handoverLocationKey(dir);
+  const entry = handoverRegistry.get(locationKey);
+  if (!entry) return;
+  handoverRegistry.delete(locationKey);
+  await entry.dispose();
 }
 
 /** Disposes every ACP process parked for a plugin reload and clears the registry. */
@@ -3177,15 +3205,17 @@ export class AgySessionBridge {
     if (s?.proc) await this.clearSessionProc(s, s.proc);
   }
 
-  /** Retires an idle child session's ACP process immediately while keeping its stored session resumable. */
+  /** Retires an idle child or temp-workspace session's ACP process immediately while keeping its stored session resumable. */
   async retireIdleChildSession(sessionID: string, backgroundCount = 0): Promise<boolean> {
     if (!sessionID || this.disposed || backgroundCount > 0) return false;
     const s = this.sessions.get(sessionID);
     if (!s?.proc || s.activeTurn || s.startLock || s.bufferedBackgroundResults?.length) return false;
     if (this.bridgeOptions.subagentBroker?.hasActiveRuns(sessionID)) return false;
-    const raw = await Promise.resolve(this.ctx.session?.get?.({ sessionID })).catch(() => undefined);
-    const info = raw?.data && typeof raw.data === "object" ? raw.data : raw;
-    if (typeof info?.parentID !== "string" || !info.parentID.trim()) return false;
+    if (!isTempDirectory(s.cwd)) {
+      const raw = await Promise.resolve(this.ctx.session?.get?.({ sessionID })).catch(() => undefined);
+      const info = raw?.data && typeof raw.data === "object" ? raw.data : raw;
+      if (typeof info?.parentID !== "string" || !info.parentID.trim()) return false;
+    }
     if (
       this.disposed ||
       !s.proc ||
@@ -3575,7 +3605,7 @@ export class AgySessionBridge {
       if (s.proc) {
         const { proc, acpSessionId: sid } = s;
         if (hadActiveTurn && !proc.isClosed && sid) proc.notifyCancel(sid);
-        if (allowHandover && !hadActiveTurn && !proc.isClosed) {
+        if (allowHandover && !hadActiveTurn && !proc.isClosed && !isTempDirectory(s.cwd)) {
           parked.push({
             sessionID: s.sessionID,
             proc,

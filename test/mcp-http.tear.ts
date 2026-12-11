@@ -18,6 +18,8 @@ interface Snap {
   readonly capCount: number;
   readonly hasS1: boolean;
   readonly hasS2: boolean;
+  readonly everBuiltS1: boolean;
+  readonly everBuiltS2: boolean;
   readonly boundPort: number;
   readonly serverListening: boolean;
   readonly disposeFinished: boolean;
@@ -29,12 +31,27 @@ type Act =
   | { readonly op: "build"; readonly sid: SessionID }
   | { readonly op: "revoke"; readonly sid: SessionID }
   | { readonly op: "callList"; readonly sid: SessionID }
+  | { readonly op: "callUnauthorized"; readonly sid: SessionID }
   | { readonly op: "dispose" };
 
 type Reply =
   | { readonly op: "build"; readonly sid: SessionID; readonly ok: boolean; readonly url?: string; readonly error?: string }
   | { readonly op: "revoke"; readonly sid: SessionID }
-  | { readonly op: "callList"; readonly sid: SessionID; readonly status: number | "err" }
+  | {
+      readonly op: "callList";
+      readonly sid: SessionID;
+      readonly status: number | "err";
+      readonly hadMatchingCapThroughout: boolean;
+      readonly hadNoCapThroughout: boolean;
+      readonly disposedDuringCall: boolean;
+      readonly hasToolsArray: boolean;
+    }
+  | {
+      readonly op: "callUnauthorized";
+      readonly sid: SessionID;
+      readonly status: number | "err";
+      readonly disposedDuringCall: boolean;
+    }
   | { readonly op: "dispose" };
 
 const skillHost = host<App, Act, Reply, Snap>({
@@ -74,17 +91,103 @@ const skillHost = host<App, Act, Reply, Snap>({
     }
     if (a.op === "callList") {
       const target = app.lastServerBySession.get(a.sid);
-      if (!target) return { op: "callList", sid: a.sid, status: "err" };
+      const internal = (app.host as any).httpServer;
+      if (!target) {
+        return {
+          op: "callList",
+          sid: a.sid,
+          status: "err",
+          hadMatchingCapThroughout: false,
+          hadNoCapThroughout: !internal.capabilities.has(a.sid),
+          disposedDuringCall: Boolean(internal.disposed),
+          hasToolsArray: false,
+        };
+      }
+      const sentToken = target.auth.startsWith("Bearer ") ? target.auth.slice(7) : "";
+      const capBefore = internal.capabilities.get(a.sid);
+      const disposedBefore = Boolean(internal.disposed);
       try {
         const res = await fetch(target.url, {
           method: "POST",
           headers: { "Content-Type": "application/json", Authorization: target.auth },
           body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
         });
-        await res.text().catch(() => {});
-        return { op: "callList", sid: a.sid, status: res.status };
+        const bodyText = await res.text().catch(() => "");
+        let hasToolsArray = false;
+        if (res.status === 200) {
+          try {
+            const parsed = JSON.parse(bodyText);
+            hasToolsArray = Array.isArray(parsed?.result?.tools);
+          } catch {}
+        }
+        const capAfter = internal.capabilities.get(a.sid);
+        const disposedAfter = Boolean(internal.disposed);
+        const hadMatchingCapThroughout =
+          !disposedBefore &&
+          !disposedAfter &&
+          Boolean(sentToken) &&
+          capBefore?.token === sentToken &&
+          capAfter?.token === sentToken;
+        const hadNoCapThroughout = capBefore === undefined && capAfter === undefined;
+        return {
+          op: "callList",
+          sid: a.sid,
+          status: res.status,
+          hadMatchingCapThroughout,
+          hadNoCapThroughout,
+          disposedDuringCall: disposedBefore || disposedAfter,
+          hasToolsArray,
+        };
       } catch {
-        return { op: "callList", sid: a.sid, status: "err" };
+        const capAfter = internal.capabilities.get(a.sid);
+        const disposedAfter = Boolean(internal.disposed);
+        const hadMatchingCapThroughout =
+          !disposedBefore &&
+          !disposedAfter &&
+          Boolean(sentToken) &&
+          capBefore?.token === sentToken &&
+          capAfter?.token === sentToken;
+        const hadNoCapThroughout = capBefore === undefined && capAfter === undefined;
+        return {
+          op: "callList",
+          sid: a.sid,
+          status: "err",
+          hadMatchingCapThroughout,
+          hadNoCapThroughout,
+          disposedDuringCall: disposedBefore || disposedAfter,
+          hasToolsArray: false,
+        };
+      }
+    }
+    if (a.op === "callUnauthorized") {
+      const target = app.lastServerBySession.get(a.sid);
+      const internal = (app.host as any).httpServer;
+      if (!target) {
+        return { op: "callUnauthorized", sid: a.sid, status: "err", disposedDuringCall: Boolean(internal.disposed) };
+      }
+      const disposedBefore = Boolean(internal.disposed);
+      try {
+        const res = await fetch(target.url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer wrong-token" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+        });
+        await res.text().catch(() => {});
+        const disposedAfter = Boolean(internal.disposed);
+        return {
+          op: "callUnauthorized",
+          sid: a.sid,
+          status: res.status,
+          disposedDuringCall: disposedBefore || disposedAfter,
+        };
+      } catch {
+        const disposedAfter = Boolean(internal.disposed);
+        return {
+          op: "callUnauthorized",
+          sid: a.sid,
+          status: "err",
+          disposedDuringCall: disposedBefore || disposedAfter,
+        };
       }
     }
     const internal = (app.host as any).httpServer;
@@ -104,6 +207,8 @@ const skillHost = host<App, Act, Reply, Snap>({
       capCount: internal.capabilities.size,
       hasS1: internal.capabilities.has("s1"),
       hasS2: internal.capabilities.has("s2"),
+      everBuiltS1: app.lastServerBySession.has("s1"),
+      everBuiltS2: app.lastServerBySession.has("s2"),
       boundPort: Number(internal.boundPort ?? 0),
       serverListening: Boolean(internal.server?.listening),
       disposeFinished: app.disposeFinished,
@@ -131,8 +236,14 @@ export default test<Act, Record<string, never>, { skillHost: typeof skillHost }>
       choice({ op: "revoke", sid: "s2" }, 1),
       choice({ op: "dispose" }, 2),
     ];
-    if (snap.hasS1) opts.push(choice({ op: "callList", sid: "s1" }, 2));
-    if (snap.hasS2) opts.push(choice({ op: "callList", sid: "s2" }, 1));
+    if (snap.everBuiltS1) {
+      opts.push(choice({ op: "callList", sid: "s1" }, 2));
+      opts.push(choice({ op: "callUnauthorized", sid: "s1" }, 1));
+    }
+    if (snap.everBuiltS2) {
+      opts.push(choice({ op: "callList", sid: "s2" }, 1));
+      opts.push(choice({ op: "callUnauthorized", sid: "s2" }, 1));
+    }
     return opts;
   },
   act(w, a) {
@@ -144,6 +255,40 @@ export default test<Act, Record<string, never>, { skillHost: typeof skillHost }>
         !/not started/i.test(reply.error ?? ""),
         "build-no-not-started-error",
         `buildMcpServer threw unexpected 'not started' error during race: ${reply.error}`,
+      );
+    }
+    if (sent.action.op === "callList" && reply.op === "callList") {
+      assert(
+        reply.status === 200 || reply.status === 401 || reply.status === "err",
+        "call-list-valid-status",
+        `unexpected HTTP status for callList(${reply.sid}): ${reply.status}`,
+      );
+      if (reply.hadMatchingCapThroughout) {
+        assert(
+          reply.status === 200 && reply.hasToolsArray,
+          "active-cap-returns-200-tools",
+          `expected 200 with tools array for active cap ${reply.sid}, got status=${reply.status} hasToolsArray=${reply.hasToolsArray}`,
+        );
+      }
+      if (reply.hadNoCapThroughout) {
+        const revokedOk = reply.disposedDuringCall
+          ? reply.status === 401 || reply.status === "err"
+          : reply.status === 401;
+        assert(
+          revokedOk,
+          "revoked-cap-returns-401",
+          `expected 401 (or err when disposed) for revoked ${reply.sid}, got ${reply.status}`,
+        );
+      }
+    }
+    if (sent.action.op === "callUnauthorized" && reply.op === "callUnauthorized") {
+      const ok = reply.disposedDuringCall
+        ? reply.status === 401 || reply.status === "err"
+        : reply.status === 401;
+      assert(
+        ok,
+        "wrong-token-returns-401",
+        `expected 401 (or err when disposed) for unauthorized ${reply.sid}, got ${reply.status}`,
       );
     }
   },

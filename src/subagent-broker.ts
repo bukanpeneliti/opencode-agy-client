@@ -1367,6 +1367,7 @@ export class SubagentBroker {
       run.childSessionID = child.id;
       this.childRuns.set(child.id, run);
       this.checkChildModel(run, child);
+      this.throwIfAborted(run);
       await this.waitWithAbort(Promise.resolve(this.ctx.session.prompt({ sessionID: child.id, text: prompt, delivery: "steer" })), run);
       return { childSessionID: child.id, priorAssistantCount };
     } catch (error) {
@@ -1531,6 +1532,7 @@ export class SubagentBroker {
   }
 
   private async requestApproval(run: SubagentRun): Promise<void> {
+    this.throwIfAborted(run);
     const approval = Promise.resolve().then(() =>
       this.ctx.permission.assert({
         sessionID: run.parentSessionID,
@@ -1715,8 +1717,11 @@ export class SubagentBroker {
   }
 
   private waitWithAbort<T>(promise: Promise<T>, run: SubagentRun): Promise<T> {
+    if (run.controller.signal.aborted) {
+      promise.catch(() => {});
+      return Promise.reject(this.abortFailure(run));
+    }
     return new Promise<T>((resolve, reject) => {
-      if (run.controller.signal.aborted) return reject(this.abortFailure(run));
       const cleanup = () => run.controller.signal.removeEventListener("abort", onAbort);
       const onAbort = () => { cleanup(); reject(this.abortFailure(run)); };
       run.controller.signal.addEventListener("abort", onAbort, { once: true });

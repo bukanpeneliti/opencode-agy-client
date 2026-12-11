@@ -2,6 +2,8 @@ import net from "node:net";
 import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt";
 import { startAgyQuotaBridge, type AgyQuotaBridgeHandle } from "../src/quota-bridge.js";
 
+const VALID_TOKEN = "q".repeat(40);
+
 interface App {
   readonly handle: AgyQuotaBridgeHandle;
   readonly sockets: Set<net.Socket>;
@@ -22,18 +24,22 @@ interface Snap {
 type Act =
   | { readonly op: "openPartialConn" }
   | { readonly op: "reqUnauthorized" }
+  | { readonly op: "reqBadOrigin" }
+  | { readonly op: "reqWrongMethod" }
   | { readonly op: "close" };
 
 type Reply =
   | { readonly op: "openPartialConn" }
   | { readonly op: "reqUnauthorized"; readonly status: number | "err" }
+  | { readonly op: "reqBadOrigin"; readonly status: number | "err" }
+  | { readonly op: "reqWrongMethod"; readonly status: number | "err" }
   | { readonly op: "close"; readonly timedOut: boolean };
 
 const quotaHost = host<App, Act, Reply, Snap>({
   async open() {
     const handle = await startAgyQuotaBridge({
       getAgyVersion: () => "1.6.0",
-      token: "q".repeat(40),
+      token: VALID_TOKEN,
       port: 0,
       timeoutMs: 200,
     });
@@ -66,6 +72,29 @@ const quotaHost = host<App, Act, Reply, Snap>({
         return { op: "reqUnauthorized", status: res.status };
       } catch {
         return { op: "reqUnauthorized", status: "err" };
+      }
+    }
+    if (a.op === "reqBadOrigin") {
+      try {
+        const res = await fetch(app.handle.url, {
+          headers: { Authorization: `Bearer ${VALID_TOKEN}`, Origin: "https://evil.example" },
+        });
+        await res.text().catch(() => {});
+        return { op: "reqBadOrigin", status: res.status };
+      } catch {
+        return { op: "reqBadOrigin", status: "err" };
+      }
+    }
+    if (a.op === "reqWrongMethod") {
+      try {
+        const res = await fetch(app.handle.url, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${VALID_TOKEN}` },
+        });
+        await res.text().catch(() => {});
+        return { op: "reqWrongMethod", status: res.status };
+      } catch {
+        return { op: "reqWrongMethod", status: "err" };
       }
     }
     const isSecond = app.closeStarted;
@@ -114,11 +143,28 @@ export default test<Act, Record<string, never>, { quotaHost: typeof quotaHost }>
     return [
       choice({ op: "openPartialConn" }, 3),
       choice({ op: "reqUnauthorized" }, 2),
+      choice({ op: "reqBadOrigin" }, 2),
+      choice({ op: "reqWrongMethod" }, 2),
       choice({ op: "close" }, 3),
     ];
   },
   act(w, a) {
     w.hosts.quotaHost.send(a);
+  },
+  reply(w, sent, reply) {
+    const snap = w.snapshots.quotaHost;
+    if (sent.action.op === "reqUnauthorized" && reply.op === "reqUnauthorized") {
+      const ok = snap.closeStarted ? reply.status === 401 || reply.status === "err" : reply.status === 401;
+      assert(ok, "unauthorized-returns-401", `expected 401 (or err during close), got ${reply.status}`);
+    }
+    if (sent.action.op === "reqBadOrigin" && reply.op === "reqBadOrigin") {
+      const ok = snap.closeStarted ? reply.status === 403 || reply.status === "err" : reply.status === 403;
+      assert(ok, "bad-origin-returns-403", `expected 403 (or err during close), got ${reply.status}`);
+    }
+    if (sent.action.op === "reqWrongMethod" && reply.op === "reqWrongMethod") {
+      const ok = snap.closeStarted ? reply.status === 405 || reply.status === "err" : reply.status === 405;
+      assert(ok, "wrong-method-returns-405", `expected 405 (or err during close), got ${reply.status}`);
+    }
   },
   check(w) {
     const snap = w.snapshots.quotaHost;

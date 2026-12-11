@@ -3,11 +3,14 @@ import { SubagentBroker, type SubagentCapability } from "../src/subagent-broker.
 
 type BrokerContext = ConstructorParameters<typeof SubagentBroker>[0];
 
+const DENIED_DESCRIPTION = "deny-this-subagent";
+
 interface ChildState {
   readonly id: string;
   readonly parentID: string;
   readonly agent: string;
-  readonly model: { readonly providerID: string; readonly id: string };
+  model: { readonly providerID: string; readonly id: string };
+  readonly location: { readonly directory: string };
   readonly metadata: Record<string, unknown>;
   readonly permissions: readonly unknown[];
   inFlightPrompts: number;
@@ -26,9 +29,13 @@ interface BrokerApp {
   readonly store: Map<string, unknown>;
   readonly sessions: Map<string, any>;
   readonly knownChildren: string[];
+  readonly driftedChildren: Set<string>;
   maxConcurrentPromptsPerChild: number;
   concurrentPromptChildID: string | null;
   unexpectedRunError: string | null;
+  deniedChildCreated: boolean;
+  recursiveCapIssued: boolean;
+  driftedChildPrompted: boolean;
 }
 
 interface BrokerSnapshot {
@@ -37,6 +44,9 @@ interface BrokerSnapshot {
   readonly maxConcurrentPromptsPerChild: number;
   readonly concurrentPromptChildID: string | null;
   readonly unexpectedRunError: string | null;
+  readonly deniedChildCreated: boolean;
+  readonly recursiveCapIssued: boolean;
+  readonly driftedChildPrompted: boolean;
   readonly runsSize: number;
   readonly childRunsSize: number;
   readonly parentRunsSize: number;
@@ -47,16 +57,28 @@ interface BrokerSnapshot {
 
 type Action =
   | { readonly op: "runNew" }
+  | { readonly op: "runDenied" }
   | { readonly op: "continueChild"; readonly childSlot: 0 | 1 }
   | { readonly op: "cancelChild"; readonly childSlot: 0 | 1 }
+  | { readonly op: "issueChildCap"; readonly childSlot: 0 | 1 }
+  | { readonly op: "driftChildModel"; readonly childSlot: 0 | 1 }
   | { readonly op: "reissueCap"; readonly parentAgent: "build" | "plan" }
   | { readonly op: "parentInterrupt" }
   | { readonly op: "dispose" };
 
 type Reply =
   | { readonly op: "runNew"; readonly ok: boolean; readonly childSessionID: string | null; readonly errorCode: string | null }
-  | { readonly op: "continueChild"; readonly childSlot: 0 | 1; readonly ok: boolean; readonly errorCode: string | null }
+  | { readonly op: "runDenied"; readonly ok: boolean; readonly errorCode: string | null }
+  | {
+      readonly op: "continueChild";
+      readonly childSlot: 0 | 1;
+      readonly ok: boolean;
+      readonly errorCode: string | null;
+      readonly wasDriftedBefore: boolean;
+    }
   | { readonly op: "cancelChild"; readonly childSlot: 0 | 1; readonly ok: boolean; readonly errorCode: string | null }
+  | { readonly op: "issueChildCap"; readonly childSlot: 0 | 1; readonly ok: boolean; readonly errorCode: string | null }
+  | { readonly op: "driftChildModel"; readonly childSlot: 0 | 1 }
   | { readonly op: "reissueCap"; readonly parentAgent: "build" | "plan"; readonly ok: boolean; readonly errorCode: string | null }
   | { readonly op: "parentInterrupt" }
   | { readonly op: "dispose" };
@@ -149,12 +171,16 @@ function makeBrokerContext(app: BrokerApp): BrokerContext {
       },
       async create(input: any): Promise<any> {
         await yieldTick();
+        if (input.title === DENIED_DESCRIPTION) {
+          app.deniedChildCreated = true;
+        }
         const id = `c${++app.nextChildId}`;
         const child: ChildState = {
           id,
           parentID: input.parentID,
           agent: input.agent,
           model: input.model,
+          location: { directory: process.cwd() },
           metadata: input.metadata ?? {},
           permissions: Array.isArray(input.permissions) ? input.permissions : [],
           inFlightPrompts: 0,
@@ -168,6 +194,7 @@ function makeBrokerContext(app: BrokerApp): BrokerContext {
           parentID: child.parentID,
           agent: child.agent,
           model: child.model,
+          location: child.location,
           metadata: child.metadata,
           permissions: child.permissions,
         };
@@ -175,6 +202,9 @@ function makeBrokerContext(app: BrokerApp): BrokerContext {
       async prompt({ sessionID }: { readonly sessionID: string }): Promise<void> {
         const child = app.sessions.get(sessionID) as ChildState | undefined;
         if (!child) throw new Error(`session ${sessionID} not found`);
+        if (child.model.providerID === "agy-client") {
+          app.driftedChildPrompted = true;
+        }
         child.inFlightPrompts += 1;
         app.maxConcurrentPromptsPerChild = Math.max(app.maxConcurrentPromptsPerChild, child.inFlightPrompts);
         if (child.inFlightPrompts > 1) app.concurrentPromptChildID = sessionID;
@@ -216,8 +246,11 @@ function makeBrokerContext(app: BrokerApp): BrokerContext {
       hook: async () => registerHook(),
     },
     permission: {
-      async assert(): Promise<void> {
+      async assert(input?: { readonly metadata?: Record<string, unknown> }): Promise<void> {
         await yieldTick();
+        if (input?.metadata?.description === DENIED_DESCRIPTION) {
+          throw new Error("User denied subagent approval");
+        }
       },
       async list(): Promise<any[]> {
         await yieldTick();
@@ -274,9 +307,13 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       store: new Map(),
       sessions: new Map(),
       knownChildren: [],
+      driftedChildren: new Set(),
       maxConcurrentPromptsPerChild: 0,
       concurrentPromptChildID: null,
       unexpectedRunError: null,
+      deniedChildCreated: false,
+      recursiveCapIssued: false,
+      driftedChildPrompted: false,
     };
     app.broker = new SubagentBroker(makeBrokerContext(app), process.cwd());
     await app.broker.start();
@@ -292,13 +329,35 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       return { op: "runNew", ok: outcome.ok, childSessionID: outcome.childSessionID, errorCode: outcome.errorCode };
     }
 
+    if (action.op === "runDenied") {
+      const outcome = await callTool(app, "run", {
+        description: DENIED_DESCRIPTION,
+        prompt: "do denied work",
+        agent: "explore",
+      });
+      return { op: "runDenied", ok: outcome.ok, errorCode: outcome.errorCode };
+    }
+
     if (action.op === "continueChild") {
       const targetChildID = app.knownChildren[action.childSlot];
       if (!targetChildID) {
-        return { op: "continueChild", childSlot: action.childSlot, ok: false, errorCode: "NO_CHILD" };
+        return {
+          op: "continueChild",
+          childSlot: action.childSlot,
+          ok: false,
+          errorCode: "NO_CHILD",
+          wasDriftedBefore: false,
+        };
       }
+      const wasDriftedBefore = app.driftedChildren.has(targetChildID);
       const outcome = await callTool(app, "run", { description: "follow-up", prompt: "more work", sessionID: targetChildID });
-      return { op: "continueChild", childSlot: action.childSlot, ok: outcome.ok, errorCode: outcome.errorCode };
+      return {
+        op: "continueChild",
+        childSlot: action.childSlot,
+        ok: outcome.ok,
+        errorCode: outcome.errorCode,
+        wasDriftedBefore,
+      };
     }
 
     if (action.op === "cancelChild") {
@@ -308,6 +367,36 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       }
       const outcome = await callTool(app, "cancel", { sessionID: targetChildID });
       return { op: "cancelChild", childSlot: action.childSlot, ok: outcome.ok, errorCode: outcome.errorCode };
+    }
+
+    if (action.op === "issueChildCap") {
+      const targetChildID = app.knownChildren[action.childSlot];
+      if (!targetChildID) {
+        return { op: "issueChildCap", childSlot: action.childSlot, ok: false, errorCode: "NO_CHILD" };
+      }
+      try {
+        await app.broker.issueCapability(targetChildID, process.cwd(), "explore");
+        app.recursiveCapIssued = true;
+        return { op: "issueChildCap", childSlot: action.childSlot, ok: true, errorCode: null };
+      } catch (error) {
+        return { op: "issueChildCap", childSlot: action.childSlot, ok: false, errorCode: errorCodeOf(error) };
+      }
+    }
+
+    if (action.op === "driftChildModel") {
+      const targetChildID = app.knownChildren[action.childSlot];
+      if (targetChildID) {
+        const child = app.sessions.get(targetChildID) as ChildState | undefined;
+        if (child) {
+          child.model = { providerID: "agy-client", id: "gemini-4-neon" };
+          app.driftedChildren.add(targetChildID);
+          await app.broker.handleEvent({
+            type: "session.model.selected",
+            data: { sessionID: targetChildID, model: child.model },
+          });
+        }
+      }
+      return { op: "driftChildModel", childSlot: action.childSlot };
     }
 
     if (action.op === "reissueCap") {
@@ -348,6 +437,9 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       maxConcurrentPromptsPerChild: app.maxConcurrentPromptsPerChild,
       concurrentPromptChildID: app.concurrentPromptChildID,
       unexpectedRunError: app.unexpectedRunError,
+      deniedChildCreated: app.deniedChildCreated,
+      recursiveCapIssued: app.recursiveCapIssued,
+      driftedChildPrompted: app.driftedChildPrompted,
       runsSize: runs.size,
       childRunsSize: childRuns.size,
       parentRunsSize: parentRuns.size,
@@ -368,12 +460,17 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
   hosts: { broker: brokerHost },
   choices(w): Choice<Action>[] {
     const snap = w.snapshots.broker;
-    const options: Choice<Action>[] = [choice({ op: "runNew" }, 3)];
+    const options: Choice<Action>[] = [
+      choice({ op: "runNew" }, 3),
+      choice({ op: "runDenied" }, 2),
+    ];
     for (const childSlot of [0, 1] as const) {
       if (snap.knownChildrenCount <= childSlot) continue;
       options.push(choice({ op: "continueChild", childSlot }, 3));
       options.push(choice({ op: "continueChild", childSlot }, 3));
       options.push(choice({ op: "cancelChild", childSlot }, 2));
+      options.push(choice({ op: "issueChildCap", childSlot }, 1));
+      options.push(choice({ op: "driftChildModel", childSlot }, 1));
     }
     options.push(choice({ op: "reissueCap", parentAgent: "build" }, 2));
     options.push(choice({ op: "reissueCap", parentAgent: "plan" }, 2));
@@ -384,12 +481,46 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
   async act(w, action) {
     w.hosts.broker.send(action);
   },
+  reply(_w, sent, reply) {
+    if (sent.action.op === "runDenied" && reply.op === "runDenied") {
+      assert(!reply.ok, "denied-run-rejected", "runDenied succeeded despite permission denial");
+    }
+    if (sent.action.op === "issueChildCap" && reply.op === "issueChildCap" && reply.errorCode !== "NO_CHILD") {
+      assert(
+        !reply.ok && (reply.errorCode === "DEPTH_LIMIT" || reply.errorCode === "DISPOSED"),
+        "recursive-child-cap-rejected",
+        `expected DEPTH_LIMIT or DISPOSED for child capability, got ok=${reply.ok} code=${reply.errorCode}`,
+      );
+    }
+    if (sent.action.op === "continueChild" && reply.op === "continueChild" && reply.wasDriftedBefore) {
+      assert(
+        !reply.ok,
+        "drifted-child-cannot-continue",
+        `continueChild succeeded on drifted child slot ${reply.childSlot}`,
+      );
+    }
+  },
   check(w) {
     const snap = w.snapshots.broker;
     assert(
       snap.unexpectedRunError === null,
       "run-new-resolves-configured-subagent",
       `runNew failed with unexpected catalog/model error: ${snap.unexpectedRunError}`,
+    );
+    assert(
+      !snap.deniedChildCreated,
+      "denied-run-never-creates-child",
+      "session.create was called for a subagent run whose approval was denied",
+    );
+    assert(
+      !snap.recursiveCapIssued,
+      "no-recursive-child-capability",
+      "issueCapability succeeded for a derived child session",
+    );
+    assert(
+      !snap.driftedChildPrompted,
+      "no-prompt-on-drifted-agy-model",
+      "session.prompt ran on a child session whose model drifted to agy-client",
     );
     assert(
       snap.maxConcurrentPromptsPerChild <= 1,

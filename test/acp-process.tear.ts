@@ -85,7 +85,7 @@ process.stdin.on("data", (chunk) => {
 process.stdin.on("end", () => process.exit(0));
 `;
 
-type NoiseKind = "null" | "number" | "badPermOptions";
+type NoiseKind = "null" | "number" | "array" | "badPermOptions";
 
 type Action =
   | { readonly op: "echo"; readonly splitUtf8: boolean }
@@ -94,20 +94,26 @@ type Action =
   | { readonly op: "hold" }
   | { readonly op: "flushReverse"; readonly duplicate: boolean }
   | { readonly op: "emitNoise"; readonly kind: NoiseKind }
+  | { readonly op: "crashChild" }
   | { readonly op: "disposeNow" };
 
 interface AcpApp {
   readonly proc: AcpProcess;
   disposed: boolean;
+  crashed: boolean;
+  exitCount: number;
   inFlightRequests: number;
   doubleSettledCount: number;
 }
 
 interface AcpSnapshot {
   readonly disposed: boolean;
+  readonly crashed: boolean;
   readonly isClosed: boolean;
+  readonly exitCount: number;
   readonly pendingSize: number;
   readonly inFlightRequests: number;
+  readonly doubleSettledCount: number;
 }
 
 function yieldTick(): Promise<void> {
@@ -140,6 +146,8 @@ const acpHost = host<AcpApp, Action, void, AcpSnapshot>({
     const app: AcpApp = {
       proc: undefined as unknown as AcpProcess,
       disposed: false,
+      crashed: false,
+      exitCount: 0,
       inFlightRequests: 0,
       doubleSettledCount: 0,
     };
@@ -148,6 +156,9 @@ const acpHost = host<AcpApp, Action, void, AcpSnapshot>({
       command: process.execPath,
       args: ["-e", FAKE_CHILD_SCRIPT],
       onUpdate: () => {},
+      onExit: () => {
+        app.exitCount += 1;
+      },
     });
     return app;
   },
@@ -203,16 +214,44 @@ const acpHost = host<AcpApp, Action, void, AcpSnapshot>({
     }
 
     if (action.op === "flushReverse") {
+      let result: any;
       try {
-        await track(app, app.proc.request("test/flushReverse", { duplicate: action.duplicate }, 3000));
-      } catch {}
+        result = await track(app, app.proc.request("test/flushReverse", { duplicate: action.duplicate }, 3000));
+      } catch {
+        return;
+      }
+      assert(
+        typeof result?.flushed === "number",
+        "flush-reverse-ack",
+        `test/flushReverse resolved with unexpected payload: ${JSON.stringify(result)}`,
+      );
       return;
     }
 
     if (action.op === "emitNoise") {
+      let result: any;
       try {
-        await track(app, app.proc.request("test/emitNoise", { kind: action.kind }, 3000));
-      } catch {}
+        result = await track(app, app.proc.request("test/emitNoise", { kind: action.kind }, 3000));
+      } catch {
+        return;
+      }
+      assert(
+        result?.emitted === action.kind,
+        "emit-noise-ack",
+        `test/emitNoise(${action.kind}) resolved with unexpected payload: ${JSON.stringify(result)}`,
+      );
+      return;
+    }
+
+    if (action.op === "crashChild") {
+      app.crashed = true;
+      let outcome: "resolved" | "rejected" = "resolved";
+      try {
+        await track(app, app.proc.request("test/crash", {}, 3000));
+      } catch {
+        outcome = "rejected";
+      }
+      assert(outcome === "rejected", "crash-rejects-pending", "test/crash request unexpectedly resolved");
       return;
     }
 
@@ -222,9 +261,12 @@ const acpHost = host<AcpApp, Action, void, AcpSnapshot>({
   observe(app): AcpSnapshot {
     return {
       disposed: app.disposed,
+      crashed: app.crashed,
       isClosed: app.proc.isClosed,
+      exitCount: app.exitCount,
       pendingSize: (app.proc as any).pending.size,
       inFlightRequests: app.inFlightRequests,
+      doubleSettledCount: app.doubleSettledCount,
     };
   },
   async close(app) {
@@ -239,7 +281,7 @@ export default test<Action>({
   hosts: { acp: acpHost },
   choices(w): Choice<Action>[] {
     const snap = w.snapshots.acp;
-    if (snap.disposed) return [];
+    if (snap.disposed || snap.crashed) return [];
     return [
       choice({ op: "echo", splitUtf8: false }, 3),
       choice({ op: "echo", splitUtf8: true }, 4),
@@ -250,7 +292,9 @@ export default test<Action>({
       choice({ op: "flushReverse", duplicate: true }, 2),
       choice({ op: "emitNoise", kind: "null" }, 2),
       choice({ op: "emitNoise", kind: "number" }, 2),
+      choice({ op: "emitNoise", kind: "array" }, 2),
       choice({ op: "emitNoise", kind: "badPermOptions" }, 3),
+      choice({ op: "crashChild" }, 1),
       choice({ op: "disposeNow" }, 1),
     ];
   },
@@ -263,6 +307,22 @@ export default test<Action>({
       snap.inFlightRequests === 0 && snap.pendingSize === 0,
       "no-pending-at-rest",
       `${snap.inFlightRequests} in-flight request(s) and ${snap.pendingSize} pending RPC entr(ies) at quiet`,
+    );
+    assert(
+      snap.doubleSettledCount === 0,
+      "no-double-settlement",
+      `${snap.doubleSettledCount} RPC request(s) settled more than once`,
+    );
+    assert(
+      snap.exitCount <= 1,
+      "exit-notified-at-most-once",
+      `onExit fired ${snap.exitCount} times for one AcpProcess`,
+    );
+    assert(!snap.crashed || snap.isClosed, "closed-after-crash", "AcpProcess reports open after child crash");
+    assert(
+      !snap.crashed || snap.disposed || snap.exitCount === 1,
+      "exit-notified-on-crash",
+      `expected 1 onExit callback after child crash, got ${snap.exitCount}`,
     );
     assert(!snap.disposed || snap.isClosed, "closed-after-dispose", "AcpProcess reports open after dispose");
     assert(!snap.disposed || snap.pendingSize === 0, "no-pending-after-dispose", `${snap.pendingSize} pending RPC entr(ies) after dispose`);

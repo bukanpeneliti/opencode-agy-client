@@ -170,7 +170,11 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
         }
       }
     }
-    if (cooldownCovers(app.activeCooldownBucket, action.modelID) && rawFinish !== "circuit_open") {
+    if (
+      cooldownCovers(app.activeCooldownBucket, action.modelID) &&
+      rawFinish !== "circuit_open" &&
+      rawFinish !== "plugin_disposed"
+    ) {
       app.bypassedRequests += 1;
     }
     return { op: "sendPrompt", sessionID: action.sessionID, modelID: action.modelID, rawFinish };

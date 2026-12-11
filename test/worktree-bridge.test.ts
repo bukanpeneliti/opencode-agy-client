@@ -77,6 +77,13 @@ describe("opencode-worktree tool names and instructions", () => {
     expect(full).toContain("worktree_create");
     expect(full).toContain("session_move");
     expect(full).toContain("after the current turn completes");
+
+    const withCreate = buildOpenCodeWorktreeInstructionBlock(["worktree_list", "worktree_create"]);
+    expect(withCreate).toContain("worktree.directory");
+    expect(withCreate).toMatch(/omit/i);
+
+    const withoutCreate = buildOpenCodeWorktreeInstructionBlock(["worktree_list"]);
+    expect(withoutCreate).not.toContain("worktree.directory");
   });
 });
 
@@ -151,9 +158,21 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
         const fullInit = await callMcpRpc(server!.url, tokenOf(server!), "initialize", { protocolVersion: "2025-06-18" });
         expect(fullInit.body.result.instructions).toContain("worktree_create");
         expect(fullInit.body.result.instructions).toContain("session_move is queued");
+        expect(fullInit.body.result.instructions).toContain("worktree.directory");
         const sessionMove = listRes.body.result.tools.find((t: any) => t.name === "session_move");
         expect(sessionMove.inputSchema.required).toEqual(["directory"]);
         expect(sessionMove.inputSchema.additionalProperties).toBe(false);
+
+        const createTool = listRes.body.result.tools.find((t: any) => t.name === "worktree_create");
+        expect(createTool.description).toContain("worktree.directory");
+        expect(createTool.description).toMatch(/omit/i);
+        expect(createTool.inputSchema.properties.name.description).toContain("leaf");
+        expect(createTool.inputSchema.properties.branch.description).toContain("starting ref");
+        expect(createTool.inputSchema.properties.branch.description).toContain("does not create a new branch");
+        expect(createTool.inputSchema.properties.from.description).toContain("source checkout directory");
+        expect(createTool.inputSchema.properties.directory.description).toContain("parent directory override");
+        expect(createTool.inputSchema.properties.directory.description).toContain("worktree.directory");
+        expect(createTool.inputSchema.properties.directory.description).toMatch(/omit/i);
       } finally {
         await fullHost.dispose();
       }
@@ -211,7 +230,7 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
     });
   });
 
-  test("worktree_create validates arguments, rejects sensitive paths, and scrubs secrets", async () => {
+  test("worktree_create validates arguments, rejects Git refs and missing source directories, and scrubs secrets", async () => {
     await withTempDir("agy-worktree-create-", async (root) => {
       const inputs: any[] = [];
       const host = new WorktreeBridgeHost(
@@ -230,15 +249,19 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
       try {
         const server = await host.buildMcpServer("ses_create", root);
         const destination = path.join(root, "dest");
+        const source = path.join(root, "source");
         fs.mkdirSync(destination);
+        fs.mkdirSync(source);
+        fs.mkdirSync(path.join(root, "src-wt"));
+        fs.mkdirSync(path.join(root, ".ssh"));
         const created = await callTool(server!, "worktree_create", {
           name: "demo",
           branch: "feat/x",
-          from: "HEAD",
+          from: source,
           directory: destination,
         });
         expect(created.isError).toBeUndefined();
-        expect(inputs[0]).toEqual({ projectID: "proj_1", name: "demo", branch: "feat/x", from: "HEAD", directory: destination });
+        expect(inputs[0]).toEqual({ projectID: "proj_1", name: "demo", branch: "feat/x", from: source, directory: destination });
         const createdPayload = JSON.parse(created.content[0].text);
         expect(createdPayload.directory).toBe(`${destination} token=[REDACTED]`);
 
@@ -253,6 +276,16 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
         const home = await callTool(server!, "worktree_create", { directory: "~", from: "~" });
         expect(home.isError).toBeUndefined();
         expect(inputs[2]).toEqual({ projectID: "proj_1", directory: os.homedir(), from: os.homedir() });
+
+        const gitRef = await callTool(server!, "worktree_create", { from: "HEAD" });
+        expect(gitRef.isError).toBe(true);
+        expect(gitRef.content[0].text).toContain('"from"');
+        expect(gitRef.content[0].text).toContain("branch");
+
+        const missingSource = await callTool(server!, "worktree_create", { from: "missing-source-dir" });
+        expect(missingSource.isError).toBe(true);
+        expect(missingSource.content[0].text).toContain('"from"');
+        expect(missingSource.content[0].text).toContain("branch");
 
         const controlChars = await callTool(server!, "worktree_create", { name: "bad\u0001name" });
         expect(controlChars.isError).toBe(true);
@@ -269,8 +302,14 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
         expect(sensitiveDirectory.isError).toBe(true);
         expect(sensitiveDirectory.content[0].text).toContain("Refused sensitive path");
 
-        const sensitiveFrom = await callTool(server!, "worktree_create", { from: ".env" });
+        const sensitiveFrom = await callTool(server!, "worktree_create", { from: ".ssh" });
         expect(sensitiveFrom.isError).toBe(true);
+        expect(sensitiveFrom.content[0].text).toContain("Refused sensitive path");
+
+        const sensitiveFromEnv = await callTool(server!, "worktree_create", { from: ".env" });
+        expect(sensitiveFromEnv.isError).toBe(true);
+        expect(sensitiveFromEnv.content[0].text).toContain("Refused sensitive path");
+        expect(sensitiveFromEnv.content[0].text).not.toContain("does not exist");
 
         expect(inputs.length).toBe(3);
       } finally {

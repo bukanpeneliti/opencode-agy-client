@@ -68,6 +68,7 @@ interface SubagentContext {
       readonly text: string;
       readonly description?: string;
       readonly resume?: boolean;
+      readonly delivery?: "steer" | "queue";
     }): Promise<unknown>;
     wait(input: { readonly sessionID: string }): Promise<void>;
     context(input: { readonly sessionID: string }): Promise<ReadonlyArray<any>>;
@@ -498,10 +499,16 @@ export class SubagentBroker {
   private startPromise?: Promise<void>;
   private started = false;
   private disposed = false;
+  private resolveSessionProviderID?: (sessionID: string) => Promise<string | undefined>;
 
-  constructor(private readonly ctx: SubagentContext, workspaceRoot: string) {
+  constructor(
+    private readonly ctx: SubagentContext,
+    workspaceRoot: string,
+    options?: { readonly resolveSessionProviderID?: (sessionID: string) => Promise<string | undefined> },
+  ) {
     if (typeof workspaceRoot !== "string" || !workspaceRoot.trim()) throw new TypeError("SubagentBroker requires a workspace root");
     this.workspaceRoot = canonicalPath(workspaceRoot);
+    this.resolveSessionProviderID = options?.resolveSessionProviderID;
     this.mcpServer = new LoopbackMcpHttpServer<Capability>({
       label: "SubagentBroker",
       maxBodyBytes: MAX_REQUEST_BYTES,
@@ -642,10 +649,33 @@ export class SubagentBroker {
     return this.reloadCancelledChildren.has(childSessionID) || this.childRuns.has(childSessionID);
   }
 
+  private normalizedWorkspaceKey(): string {
+    return process.platform === "win32" ? this.workspaceRoot.toLowerCase() : this.workspaceRoot;
+  }
+
+  private interruptedRunsStorageKey(): string {
+    const hash = crypto.createHash("sha256").update(this.normalizedWorkspaceKey()).digest("hex").slice(0, 16);
+    return `${INTERRUPTED_SUBAGENT_RUNS_STORAGE_KEY}:${hash}`;
+  }
+
+  private runMatchesWorkspace(item: unknown): boolean {
+    if (!isRecord(item)) return false;
+    const parentCwd = typeof item.parentCwd === "string" ? item.parentCwd.trim() : "";
+    if (!parentCwd) return false;
+    const normalized = canonicalPath(parentCwd);
+    return (process.platform === "win32" ? normalized.toLowerCase() : normalized) === this.normalizedWorkspaceKey();
+  }
+
   /** Hydrates recently reload-interrupted child IDs immediately on startup so early parent notifications are suppressed before restore runs. */
   async hydrateReloadCancelledChildren(): Promise<void> {
     if (this.disposed || typeof this.ctx.storage?.get !== "function") return;
-    const raw = (await this.ctx.storage.get(INTERRUPTED_SUBAGENT_RUNS_STORAGE_KEY).catch(() => undefined)) as
+    await this.hydrateReloadCancelledChildrenFrom(this.interruptedRunsStorageKey(), false);
+    if (this.disposed) return;
+    await this.hydrateReloadCancelledChildrenFrom(INTERRUPTED_SUBAGENT_RUNS_STORAGE_KEY, true);
+  }
+
+  private async hydrateReloadCancelledChildrenFrom(storageKey: string, workspaceOnly: boolean): Promise<void> {
+    const raw = (await this.ctx.storage.get(storageKey).catch(() => undefined)) as
       | { savedAt?: unknown; runs?: unknown }
       | undefined;
     if (!raw || typeof raw !== "object") return;
@@ -657,6 +687,7 @@ export class SubagentBroker {
     const now = Date.now();
     for (const item of raw.runs) {
       if (!isRecord(item)) continue;
+      if (workspaceOnly && !this.runMatchesWorkspace(item)) continue;
       const childSessionID = typeof item.childSessionID === "string" ? item.childSessionID.trim() : "";
       if (childSessionID) this.reloadCancelledChildren.set(childSessionID, now);
     }
@@ -909,7 +940,7 @@ export class SubagentBroker {
         }
       }
       if (persisted.length > 0 && typeof this.ctx.storage?.set === "function") {
-        await this.ctx.storage.set(INTERRUPTED_SUBAGENT_RUNS_STORAGE_KEY, { savedAt: Date.now(), runs: persisted }).catch(() => {});
+        await this.ctx.storage.set(this.interruptedRunsStorageKey(), { savedAt: Date.now(), runs: persisted }).catch(() => {});
       }
       await Promise.allSettled([...this.runs.values()].map((run) => this.cancelRun(run, "DISPOSED", "SubagentRun broker was disposed", { removeIfUnsettled: false })));
       await this.mcpServer.dispose();
@@ -927,23 +958,58 @@ export class SubagentBroker {
   /** Restores OpenCode subagent child sessions interrupted by a recent plugin unload within the recovery TTL. */
   async restoreInterruptedRuns(): Promise<void> {
     if (this.disposed || typeof this.ctx.storage?.get !== "function") return;
-    const raw = (await this.ctx.storage.get(INTERRUPTED_SUBAGENT_RUNS_STORAGE_KEY).catch(() => undefined)) as
+    await this.restoreInterruptedRunsFrom(this.interruptedRunsStorageKey(), false);
+    if (this.disposed) return;
+    await this.restoreInterruptedRunsFrom(INTERRUPTED_SUBAGENT_RUNS_STORAGE_KEY, true);
+  }
+
+  private async restoreInterruptedRunsFrom(storageKey: string, workspaceOnly: boolean): Promise<void> {
+    const raw = (await this.ctx.storage.get(storageKey).catch(() => undefined)) as
       | { savedAt?: unknown; runs?: unknown }
       | undefined;
-    if (typeof this.ctx.storage?.remove === "function") {
-      await this.ctx.storage.remove(INTERRUPTED_SUBAGENT_RUNS_STORAGE_KEY).catch(() => {});
-    }
-    if (!raw || typeof raw !== "object") return;
-    if (typeof raw.savedAt !== "number" || !Number.isFinite(raw.savedAt) || Date.now() - raw.savedAt > RELOAD_RESUME_TTL_MS) {
+    if (
+      !raw ||
+      typeof raw !== "object" ||
+      typeof raw.savedAt !== "number" ||
+      !Number.isFinite(raw.savedAt) ||
+      Date.now() - raw.savedAt > RELOAD_RESUME_TTL_MS ||
+      !Array.isArray(raw.runs) ||
+      raw.runs.length === 0
+    ) {
+      if (typeof this.ctx.storage?.remove === "function") await this.ctx.storage.remove(storageKey).catch(() => {});
       return;
     }
-    if (!Array.isArray(raw.runs) || raw.runs.length === 0) return;
+    const savedAt = raw.savedAt;
+    const remaining = raw.runs.slice();
+    const candidates = workspaceOnly ? remaining.filter((item) => this.runMatchesWorkspace(item)) : remaining.slice();
+    if (candidates.length === 0) return;
+    const persistRemaining = async (): Promise<void> => {
+      if (this.disposed) return;
+      if (remaining.length === 0) {
+        if (typeof this.ctx.storage?.remove === "function") await this.ctx.storage.remove(storageKey).catch(() => {});
+        return;
+      }
+      if (typeof this.ctx.storage?.set === "function") {
+        await this.ctx.storage.set(storageKey, { savedAt, runs: remaining }).catch(() => {});
+      }
+    };
+    const drop = (item: unknown): void => {
+      const index = remaining.indexOf(item);
+      if (index >= 0) remaining.splice(index, 1);
+    };
+    const dropAndPersist = async (item: unknown): Promise<void> => {
+      drop(item);
+      await persistRemaining();
+    };
 
     await this.start();
     const seenChildren = new Set<string>();
-    for (const item of raw.runs) {
+    for (const item of candidates) {
       if (this.disposed) return;
-      if (!isRecord(item)) continue;
+      if (!isRecord(item)) {
+        await dropAndPersist(item);
+        continue;
+      }
       const parentSessionID = typeof item.parentSessionID === "string" ? item.parentSessionID.trim() : "";
       const childSessionID = typeof item.childSessionID === "string" ? item.childSessionID.trim() : "";
       const parentCwd = typeof item.parentCwd === "string" ? item.parentCwd.trim() : "";
@@ -968,16 +1034,26 @@ export class SubagentBroker {
         seenChildren.has(childSessionID) ||
         this.childRuns.has(childSessionID)
       ) {
+        await dropAndPersist(item);
         continue;
       }
       seenChildren.add(childSessionID);
 
       const parent = await this.ctx.session.get({ sessionID: parentSessionID }).catch(() => undefined);
-      const parentProvider = parent?.model?.providerID ?? (parent as any)?.data?.model?.providerID;
-      if (!parent || parent.time?.archived || parentProvider !== ACP_PROVIDER_ID) continue;
+      const resolvedParentProvider = this.resolveSessionProviderID
+        ? await this.resolveSessionProviderID(parentSessionID).catch(() => undefined)
+        : undefined;
+      const parentProvider = resolvedParentProvider ?? parent?.model?.providerID ?? (parent as any)?.data?.model?.providerID;
+      if (!parent || parent.time?.archived || parentProvider !== ACP_PROVIDER_ID) {
+        await dropAndPersist(item);
+        continue;
+      }
 
       const child = await this.ctx.session.get({ sessionID: childSessionID }).catch(() => undefined);
-      if (!child || child.time?.archived || child.parentID !== parentSessionID) continue;
+      if (!child || child.time?.archived || child.parentID !== parentSessionID) {
+        await dropAndPersist(item);
+        continue;
+      }
 
       await this.withTimeout(Promise.resolve(this.ctx.session.wait({ sessionID: childSessionID })), CHILD_SETTLE_MS).catch(() => {});
       if (this.disposed) return;
@@ -1020,6 +1096,7 @@ export class SubagentBroker {
             sessionID: childSessionID,
             text: resumeText,
             description: "opencode-agy-client subagent reload resume",
+            delivery: "queue",
             resume: true,
           });
         } else {
@@ -1027,8 +1104,12 @@ export class SubagentBroker {
         }
       } catch {
         this.finishRun(run);
+        drop(item);
+        await persistRemaining();
         continue;
       }
+      drop(item);
+      await persistRemaining();
 
       run.completionPromise = (async () => {
         try {

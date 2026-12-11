@@ -6,7 +6,7 @@ import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
 import { CodeModeHost } from "../src/code-mode-host.js";
 import { htmlToMarkdown, htmlToText, isPrivateAddress, isPrivateIpv4, isPrivateIpv6, normalizeGlobPattern } from "../src/code-mode-mcp.mjs";
-import { buildCodeModeInstructionBlock } from "../src/session-bridge.js";
+import { buildCodeModeInstructionBlock, AgySessionBridge } from "../src/session-bridge.js";
 import { hasSensitiveShellToken, isAgyCommand } from "../src/subagent-broker.js";
 
 const octet = gen.int({ min: 0, max: 255 });
@@ -349,6 +349,320 @@ describe("Code Mode tools.opencode.websearch", () => {
       } finally {
         await host.dispose();
       }
+    });
+  });
+});
+
+interface ReloadTestStorage {
+  readonly data: Map<string, unknown>;
+  get(key: string): Promise<unknown>;
+  set(key: string, value: unknown): Promise<void>;
+  remove(key: string): Promise<void>;
+}
+
+function createReloadTestStorage(): ReloadTestStorage {
+  const data = new Map<string, unknown>();
+  return {
+    data,
+    get: async (key) => data.get(key),
+    set: async (key, value) => {
+      data.set(key, value);
+    },
+    remove: async (key) => {
+      data.delete(key);
+    },
+  };
+}
+
+function createReloadTestBridge(options: {
+  readonly directory: string;
+  readonly storage: ReloadTestStorage;
+  readonly session: Record<string, unknown>;
+  readonly resolveSessionProviderID?: (sessionID: string) => Promise<string | undefined>;
+}): AgySessionBridge {
+  const ctx = {
+    location: { directory: options.directory, project: { id: "proj_reload" } },
+    storage: options.storage,
+    permission: { assert: async () => {} },
+    provider: { reload: async () => {} },
+    session: options.session,
+  } as any;
+  return new AgySessionBridge(ctx, options.directory, {
+    disableHandover: true,
+    codeMode: { enabled: false },
+    skills: false,
+    worktrees: false,
+    ...(options.resolveSessionProviderID ? { resolveSessionProviderID: options.resolveSessionProviderID } : {}),
+  } as any);
+}
+
+function markInterruptedTurn(bridge: AgySessionBridge, sessionID: string): void {
+  const session = (bridge as any).getOrCreateSession(sessionID);
+  session.activeTurn = {
+    modelID: "gemini-3-pro-preview",
+    partSeq: 0,
+    activeNativeTools: new Map(),
+    emittedStepCallIds: new Set(),
+    pendingStepCallIds: new Set(),
+    resolvedQuestionsByCallId: new Map(),
+    resolvedQuestionQueue: [],
+    hasStreamedContent: false,
+  };
+}
+
+const RELOAD_RESUME_PROMPT = "[OpenCode plugin reloaded; continue from where you left off.]";
+const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+describe("AgySessionBridge reload auto-resume", () => {
+  test("isolates interrupted turn records by location and leaves foreign records intact", async () => {
+    await withTempDir("agy-reload-location-", async (root) => {
+      const dirA = path.join(root, "a");
+      const dirB = path.join(root, "b");
+      fs.mkdirSync(dirA);
+      fs.mkdirSync(dirB);
+      const storage = createReloadTestStorage();
+      const synthetic: any[] = [];
+      const session = {
+        get: async ({ sessionID }: any) => ({ data: { id: sessionID, model: { providerID: "agy-client" } } }),
+        wait: async () => {},
+        synthetic: async (input: any) => {
+          synthetic.push(input);
+        },
+      };
+
+      const owner = createReloadTestBridge({ directory: dirA, storage, session });
+      markInterruptedTurn(owner, "ses_loc");
+      await owner.disposeAll({ allowHandover: false });
+      expect(storage.data.size).toBe(1);
+
+      const foreign = createReloadTestBridge({ directory: dirB, storage, session });
+      await foreign.resumeInterruptedTurns();
+      expect(synthetic).toHaveLength(0);
+      expect(storage.data.size).toBe(1);
+      await foreign.disposeAll({ allowHandover: false });
+
+      const ownerReloaded = createReloadTestBridge({ directory: dirA, storage, session });
+      await ownerReloaded.resumeInterruptedTurns({ jitterMaxMs: 0 });
+      expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_loc"]);
+      expect(storage.data.size).toBe(0);
+      await ownerReloaded.disposeAll({ allowHandover: false });
+    });
+  });
+
+  test("claims only matching sessions from a legacy unscoped interrupted-turns record", async () => {
+    await withTempDir("agy-reload-legacy-", async (root) => {
+      const dirA = path.join(root, "a");
+      const dirB = path.join(root, "b");
+      fs.mkdirSync(dirA);
+      fs.mkdirSync(dirB);
+      const storage = createReloadTestStorage();
+      const legacyKey = "opencode-agy-client:interrupted-turns";
+      storage.data.set(legacyKey, { savedAt: Date.now(), sessions: ["ses_legacy_a", "ses_legacy_b"] });
+      const synthetic: any[] = [];
+      const locations: Record<string, string> = { ses_legacy_a: dirA, ses_legacy_b: dirB };
+      const session = {
+        get: async ({ sessionID }: any) => ({
+          data: { id: sessionID, model: { providerID: "agy-client" }, location: { directory: locations[sessionID] } },
+        }),
+        wait: async () => {},
+        synthetic: async (input: any) => {
+          synthetic.push(input);
+        },
+      };
+
+      const bridgeA = createReloadTestBridge({ directory: dirA, storage, session });
+      await bridgeA.resumeInterruptedTurns({ jitterMaxMs: 0 });
+      expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_legacy_a"]);
+      expect(storage.data.get(legacyKey)).toEqual({ savedAt: expect.any(Number), sessions: ["ses_legacy_b"] });
+      await bridgeA.disposeAll({ allowHandover: false });
+
+      const bridgeB = createReloadTestBridge({ directory: dirB, storage, session });
+      await bridgeB.resumeInterruptedTurns({ jitterMaxMs: 0 });
+      expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_legacy_a", "ses_legacy_b"]);
+      expect(storage.data.has(legacyKey)).toBe(false);
+      await bridgeB.disposeAll({ allowHandover: false });
+    });
+  });
+
+  test("keeps the record when a second reload disposes during a pending settle wait", async () => {
+    await withTempDir("agy-reload-rapid-", async (root) => {
+      const directory = path.join(root, "loc");
+      fs.mkdirSync(directory);
+      const storage = createReloadTestStorage();
+      const synthetic: any[] = [];
+      let blockWait = true;
+      let signalWaitStarted: () => void = () => {};
+      const waitStarted = new Promise<void>((resolve) => {
+        signalWaitStarted = resolve;
+      });
+      const session = {
+        get: async ({ sessionID }: any) => ({ data: { id: sessionID, model: { providerID: "agy-client" } } }),
+        wait: async () => {
+          if (!blockWait) return;
+          signalWaitStarted();
+          await new Promise<void>(() => {});
+        },
+        synthetic: async (input: any) => {
+          synthetic.push(input);
+        },
+      };
+
+      const owner = createReloadTestBridge({ directory, storage, session });
+      markInterruptedTurn(owner, "ses_rapid");
+      await owner.disposeAll({ allowHandover: false });
+
+      const reloading = createReloadTestBridge({ directory, storage, session });
+      const resume = reloading.resumeInterruptedTurns({ jitterMaxMs: 0 });
+      await Promise.race([waitStarted, delay(50)]);
+      await reloading.disposeAll({ allowHandover: false });
+      await resume;
+      expect(synthetic).toHaveLength(0);
+      expect(storage.data.size).toBe(1);
+
+      blockWait = false;
+      const third = createReloadTestBridge({ directory, storage, session });
+      await third.resumeInterruptedTurns({ jitterMaxMs: 0 });
+      expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_rapid"]);
+      expect(storage.data.size).toBe(0);
+      await third.disposeAll({ allowHandover: false });
+    });
+  });
+
+  test("waits for the session to settle before queueing the synthetic resume", async () => {
+    await withTempDir("agy-reload-order-", async (root) => {
+      const directory = path.join(root, "loc");
+      fs.mkdirSync(directory);
+      const storage = createReloadTestStorage();
+      const events: string[] = [];
+      const synthetic: any[] = [];
+      const session = {
+        get: async ({ sessionID }: any) => ({ data: { id: sessionID, model: { providerID: "agy-client" } } }),
+        wait: async () => {
+          await delay(5);
+          events.push("wait:resolved");
+        },
+        synthetic: async (input: any) => {
+          events.push(`synthetic:${input.delivery ?? "none"}`);
+          synthetic.push(input);
+        },
+      };
+
+      const owner = createReloadTestBridge({ directory, storage, session });
+      markInterruptedTurn(owner, "ses_idle");
+      await owner.disposeAll({ allowHandover: false });
+
+      const reloading = createReloadTestBridge({ directory, storage, session });
+      await reloading.resumeInterruptedTurns({ jitterMaxMs: 0 });
+      expect(events).toEqual(["wait:resolved", "synthetic:queue"]);
+      expect(synthetic[0]).toEqual({
+        sessionID: "ses_idle",
+        text: RELOAD_RESUME_PROMPT,
+        description: "opencode-agy-client reload resume",
+        delivery: "queue",
+        resume: true,
+      });
+      expect(storage.data.size).toBe(0);
+      await reloading.disposeAll({ allowHandover: false });
+    });
+  });
+
+  test("retries a transient synthetic failure and clears the record on success", async () => {
+    await withTempDir("agy-reload-retry-", async (root) => {
+      const directory = path.join(root, "loc");
+      fs.mkdirSync(directory);
+      const storage = createReloadTestStorage();
+      const synthetic: any[] = [];
+      let attempts = 0;
+      const session = {
+        get: async ({ sessionID }: any) => ({ data: { id: sessionID, model: { providerID: "agy-client" } } }),
+        wait: async () => {},
+        synthetic: async (input: any) => {
+          attempts += 1;
+          if (attempts === 1) throw new Error("transient delivery failure");
+          synthetic.push(input);
+        },
+      };
+
+      const owner = createReloadTestBridge({ directory, storage, session });
+      markInterruptedTurn(owner, "ses_retry");
+      await owner.disposeAll({ allowHandover: false });
+
+      const reloading = createReloadTestBridge({ directory, storage, session });
+      await reloading.resumeInterruptedTurns({ retryDelaysMs: [5], jitterMaxMs: 0 });
+      expect(attempts).toBe(2);
+      expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_retry"]);
+      expect(storage.data.size).toBe(0);
+      expect(reloading.getStartupWarnings()).toHaveLength(0);
+      await reloading.disposeAll({ allowHandover: false });
+    });
+  });
+
+  test("records a startup warning and clears the record when retries are exhausted", async () => {
+    await withTempDir("agy-reload-exhausted-", async (root) => {
+      const directory = path.join(root, "loc");
+      fs.mkdirSync(directory);
+      const storage = createReloadTestStorage();
+      let attempts = 0;
+      const session = {
+        get: async ({ sessionID }: any) => ({ data: { id: sessionID, model: { providerID: "agy-client" } } }),
+        wait: async () => {},
+        synthetic: async () => {
+          attempts += 1;
+          throw new Error("permanent delivery failure");
+        },
+      };
+
+      const owner = createReloadTestBridge({ directory, storage, session });
+      markInterruptedTurn(owner, "ses_exhaust");
+      await owner.disposeAll({ allowHandover: false });
+
+      const reloading = createReloadTestBridge({ directory, storage, session });
+      await reloading.resumeInterruptedTurns({ retryDelaysMs: [1, 1], jitterMaxMs: 0 });
+      expect(attempts).toBe(3);
+      const warnings = reloading.getStartupWarnings();
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0].category).toBe("reload resume");
+      expect(warnings[0].message).toContain("ses_exhaust");
+      expect(warnings[0].message).toContain("permanent delivery failure");
+      expect(storage.data.size).toBe(0);
+      expect(reloading.getStatusSummary()).toContain("reload resume");
+      await reloading.disposeAll({ allowHandover: false });
+    });
+  });
+
+  test("resumes an agent-inherited agy-client session that has no model field", async () => {
+    await withTempDir("agy-reload-agent-", async (root) => {
+      const directory = path.join(root, "loc");
+      fs.mkdirSync(directory);
+      const storage = createReloadTestStorage();
+      const synthetic: any[] = [];
+      const resolved: string[] = [];
+      const session = {
+        get: async ({ sessionID }: any) => ({ data: { id: sessionID, agent: "build" } }),
+        wait: async () => {},
+        synthetic: async (input: any) => {
+          synthetic.push(input);
+        },
+      };
+
+      const owner = createReloadTestBridge({ directory, storage, session });
+      markInterruptedTurn(owner, "ses_agent");
+      await owner.disposeAll({ allowHandover: false });
+
+      const reloading = createReloadTestBridge({
+        directory,
+        storage,
+        session,
+        resolveSessionProviderID: async (sessionID) => {
+          resolved.push(sessionID);
+          return "agy-client";
+        },
+      });
+      await reloading.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
+      expect(resolved).toEqual(["ses_agent"]);
+      expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_agent"]);
+      expect(storage.data.size).toBe(0);
+      await reloading.disposeAll({ allowHandover: false });
     });
   });
 });

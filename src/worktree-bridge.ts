@@ -75,6 +75,11 @@ export function buildOpenCodeWorktreeInstructionBlock(toolNames: readonly string
       `\`${WORKTREE_TOOL_SESSION_MOVE}\` is queued and takes effect after the current turn completes. End the turn after calling it without running destination-dependent edits or commands so the next turn starts in the destination directory.`,
     );
   }
+  if (available.includes(WORKTREE_TOOL_CREATE)) {
+    lines.push(
+      `Omit \`directory\` in \`${WORKTREE_TOOL_CREATE}\` so OpenCode's configured \`worktree.directory\` applies as the parent directory. Pass \`name\` for the leaf folder and \`branch\` only for an existing starting ref.`,
+    );
+  }
   return lines.join("\n");
 }
 
@@ -130,10 +135,6 @@ function expandDirectory(raw: string, cwd: string): string {
   if (raw === "~") return os.homedir();
   if (raw.startsWith("~/") || raw.startsWith("~\\")) return path.join(os.homedir(), raw.slice(2));
   return path.isAbsolute(raw) ? raw : path.resolve(cwd, raw);
-}
-
-function isPathLike(raw: string): boolean {
-  return raw === "~" || /^(?:~[\\/]|[\\/]|\.{1,2}[\\/]|[A-Za-z]:[\\/])/.test(raw);
 }
 
 function validateStringArg(raw: unknown, field: string): Validated<string> {
@@ -273,6 +274,11 @@ export class WorktreeBridgeHost {
         `${WORKTREE_TOOL_SESSION_MOVE} is queued and takes effect after the current turn completes; end the turn without destination-dependent edits or commands.`,
       );
     }
+    if (tools.includes(WORKTREE_TOOL_CREATE)) {
+      lines.push(
+        `Omit ${WORKTREE_TOOL_CREATE} directory so OpenCode's configured worktree.directory applies as the parent directory; pass name for the leaf folder and branch only for an existing starting ref.`,
+      );
+    }
     return lines.join(" ");
   }
 
@@ -317,14 +323,24 @@ export class WorktreeBridgeHost {
           tools.push({
             name,
             description:
-              "Create an OpenCode worktree for this project and return its directory. Optional relative or ~ paths resolve against the current session directory.",
+              "Create an OpenCode worktree for this project and return its directory. Omitting directory uses OpenCode's configured worktree.directory parent, or OpenCode's default data directory, and OpenCode creates the worktree subdirectory under that parent. Relative and ~ paths resolve against the current session directory.",
             inputSchema: {
               type: "object",
               properties: {
-                name: { type: "string", description: "Optional worktree name." },
-                branch: { type: "string", description: "Optional starting ref for the new worktree." },
-                from: { type: "string", description: "Optional source path or ref to create the worktree from." },
-                directory: { type: "string", description: "Optional destination directory for the worktree." },
+                name: { type: "string", description: "Optional leaf directory name created under the parent directory." },
+                branch: {
+                  type: "string",
+                  description:
+                    "Optional existing Git starting ref (branch, tag, or commit) to base the new worktree on. This selects the base commit and does not create a new branch name.",
+                },
+                from: {
+                  type: "string",
+                  description: "Optional source checkout directory path (absolute, relative, or ~, resolved against the current session directory).",
+                },
+                directory: {
+                  type: "string",
+                  description: "Optional parent directory override for new worktrees. Omit it to use OpenCode's configured worktree.directory.",
+                },
               },
               additionalProperties: false,
             },
@@ -415,10 +431,22 @@ export class WorktreeBridgeHost {
       }
       if (field === "from") {
         const resolved = expandDirectory(validated.value, cap.cwd);
-        if (isSensitiveResource(resolved) || isSensitiveResource(canonicalizeDirectory(resolved))) {
-          return fail(`Refused sensitive path "${field}".`);
+        if (isSensitiveResource(resolved)) return fail(`Refused sensitive path "${field}".`);
+        let stat: fs.Stats;
+        try {
+          stat = fs.statSync(resolved);
+        } catch {
+          return fail(
+            `Parameter "from" must be an existing source directory ("${resolved}" does not exist). Pass "branch" to select a starting ref (branch, tag, or commit).`,
+          );
         }
-        input.from = isPathLike(validated.value) ? resolved : validated.value;
+        if (!stat.isDirectory()) {
+          return fail(
+            `Parameter "from" must be an existing source directory ("${resolved}" is not a directory). Pass "branch" to select a starting ref (branch, tag, or commit).`,
+          );
+        }
+        if (isSensitiveResource(canonicalizeDirectory(resolved))) return fail(`Refused sensitive path "${field}".`);
+        input.from = resolved;
         continue;
       }
       input[field] = validated.value;

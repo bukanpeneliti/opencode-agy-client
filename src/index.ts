@@ -124,6 +124,47 @@ export default Plugin.define({
     await refreshOpenCodeMcpServers();
     const mcpForward: McpForwardOptions | undefined =
       rawOpts.mcpForward && typeof rawOpts.mcpForward === "object" ? (rawOpts.mcpForward as McpForwardOptions) : undefined;
+    const extractProviderID = (model: unknown): string | undefined => {
+      if (typeof model === "string") {
+        const trimmed = model.trim();
+        const sep = trimmed.indexOf("/");
+        if (sep > 0) return trimmed.slice(0, sep).trim() || undefined;
+        return undefined;
+      }
+      if (model && typeof model === "object") {
+        const providerID = (model as { providerID?: unknown }).providerID;
+        if (typeof providerID === "string" && providerID.trim()) return providerID.trim();
+      }
+      return undefined;
+    };
+
+    const resolveSessionProviderID = async (sessionID: string): Promise<string | undefined> => {
+      let raw: any;
+      if (typeof ctx.session?.get === "function") {
+        raw = await Promise.resolve(ctx.session.get({ sessionID })).catch(() => undefined);
+      }
+      const session: any = raw?.data && typeof raw.data === "object" ? raw.data : raw;
+      const fromSession = extractProviderID(session?.model);
+      if (fromSession) return fromSession;
+      const agentID = typeof session?.agent === "string" ? session.agent.trim() : "";
+      if (agentID && typeof ctx.agent?.get === "function") {
+        const rawAgent: any = await Promise.resolve(ctx.agent.get({ agentID })).catch(() => undefined);
+        const agent: any = rawAgent?.data && typeof rawAgent.data === "object" ? rawAgent.data : rawAgent;
+        const fromAgent = extractProviderID(agent?.model);
+        if (fromAgent) return fromAgent;
+      }
+      let defaultProvider: string | undefined;
+      if (typeof ctx.model?.transform === "function") {
+        const reg: any = await Promise.resolve(ctx.model.transform((editor: any) => {
+          defaultProvider = extractProviderID(editor?.default?.get?.());
+        })).catch(() => undefined);
+        if (typeof reg?.dispose === "function") {
+          await reg.dispose().catch(() => {});
+        }
+      }
+      return defaultProvider;
+    };
+
     let subagentBroker: SubagentBroker | undefined;
     let subagentWarning: string | undefined;
     try {
@@ -131,6 +172,7 @@ export default Plugin.define({
         // `SubagentBroker` declares `session.interrupt` as `Promise<void>`; the OpenCode v2 client returns a response.
         ctx as any,
         ctx.location.directory,
+        { resolveSessionProviderID },
       );
       await subagentBroker.hydrateReloadCancelledChildren().catch(() => {});
     } catch (error) {
@@ -144,6 +186,7 @@ export default Plugin.define({
       getOpenCodeMcpServers: () => openCodeMcpServers,
       subagentBroker,
       subagentWarning,
+      resolveSessionProviderID,
       ...(rawOpts.skills === false ? { skills: false } : {}),
       ...(rawOpts.worktrees === false ? { worktrees: false } : {}),
     });
@@ -259,47 +302,6 @@ export default Plugin.define({
     await ctx.aisdk.hook("sdk", (input: any) => {
       input.sdk = { languageModel: (id: string) => bridge.createLanguageModel(id) };
     }, { providerID: ACP_PROVIDER_ID });
-
-    const extractProviderID = (model: unknown): string | undefined => {
-      if (typeof model === "string") {
-        const trimmed = model.trim();
-        const sep = trimmed.indexOf("/");
-        if (sep > 0) return trimmed.slice(0, sep).trim() || undefined;
-        return undefined;
-      }
-      if (model && typeof model === "object") {
-        const providerID = (model as { providerID?: unknown }).providerID;
-        if (typeof providerID === "string" && providerID.trim()) return providerID.trim();
-      }
-      return undefined;
-    };
-
-    const resolveSessionProviderID = async (sessionID: string): Promise<string | undefined> => {
-      let raw: any;
-      if (typeof ctx.session?.get === "function") {
-        raw = await Promise.resolve(ctx.session.get({ sessionID })).catch(() => undefined);
-      }
-      const session: any = raw?.data && typeof raw.data === "object" ? raw.data : raw;
-      const fromSession = extractProviderID(session?.model);
-      if (fromSession) return fromSession;
-      const agentID = typeof session?.agent === "string" ? session.agent.trim() : "";
-      if (agentID && typeof ctx.agent?.get === "function") {
-        const rawAgent: any = await Promise.resolve(ctx.agent.get({ agentID })).catch(() => undefined);
-        const agent: any = rawAgent?.data && typeof rawAgent.data === "object" ? rawAgent.data : rawAgent;
-        const fromAgent = extractProviderID(agent?.model);
-        if (fromAgent) return fromAgent;
-      }
-      let defaultProvider: string | undefined;
-      if (typeof ctx.model?.transform === "function") {
-        const reg: any = await Promise.resolve(ctx.model.transform((editor: any) => {
-          defaultProvider = extractProviderID(editor?.default?.get?.());
-        })).catch(() => undefined);
-        if (typeof reg?.dispose === "function") {
-          await reg.dispose().catch(() => {});
-        }
-      }
-      return defaultProvider;
-    };
 
     const isLocalCommandReportMessage = (msg: any): boolean =>
       msg?.role === "user" && Boolean(msg?.metadata?.[ACP_PROVIDER_ID]?.localStatus);
@@ -727,10 +729,7 @@ export default Plugin.define({
 
     resumeTimer = setTimeout(() => {
       if (stopped) return;
-      void (async () => {
-        await subagentBroker?.restoreInterruptedRuns().catch(() => {});
-        await bridge.resumeInterruptedTurns().catch(() => {});
-      })();
+      void Promise.allSettled([subagentBroker?.restoreInterruptedRuns(), bridge.resumeInterruptedTurns()]);
     }, 300);
     resumeTimer.unref?.();
 

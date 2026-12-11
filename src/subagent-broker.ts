@@ -575,6 +575,7 @@ export class SubagentBroker {
       await this.revokeSession(parentSessionID).catch(() => {});
       throw error;
     }
+    if (this.disposed) throw new SubagentFailure("DISPOSED", "SubagentRun broker was disposed");
     const resolvedAgent =
       typeof parentAgent === "string" && parentAgent.trim()
         ? parentAgent.trim()
@@ -588,6 +589,7 @@ export class SubagentBroker {
       return { ...existing };
     }
     if (existing) await this.revokeSession(parentSessionID).catch(() => {});
+    if (this.disposed) throw new SubagentFailure("DISPOSED", "SubagentRun broker was disposed");
     const token = crypto.randomBytes(32).toString("base64url");
     const cap: Capability = {
       sessionID: parentSessionID,
@@ -1136,6 +1138,7 @@ export class SubagentBroker {
     target: SubagentTarget,
     options?: { readonly continueSessionID?: string; readonly autoAllowedByParentAgent?: boolean },
   ): SubagentRun {
+    if (this.disposed) throw new SubagentFailure("DISPOSED", "SubagentRun broker was disposed");
     if (options?.continueSessionID && this.childRuns.has(options.continueSessionID)) {
       throw new SubagentFailure("BUSY", `OpenCode subagent child session "${options.continueSessionID}" already has an active run`);
     }
@@ -1156,6 +1159,7 @@ export class SubagentBroker {
       succeeded: false,
       childSettled: false,
     };
+    if (options?.continueSessionID) this.childRuns.set(options.continueSessionID, run);
     this.runs.set(run.runID, run);
     let parentSet = this.parentRuns.get(cap.parentSessionID);
     if (!parentSet) {
@@ -1166,7 +1170,7 @@ export class SubagentBroker {
     return run;
   }
 
-  private async verifyOwnedChildSession(parentSessionID: string, childSessionID: string): Promise<SessionInfo> {
+  private async verifyOwnedChildSession(parentSessionID: string, childSessionID: string, expectedRun?: SubagentRun): Promise<SessionInfo> {
     const child = await this.ctx.session.get({ sessionID: childSessionID }).catch(() => undefined);
     if (!child || child.id !== childSessionID) throw new SubagentFailure("INVALID_INPUT", `OpenCode subagent child session "${childSessionID}" was not found`);
     if (child.time?.archived) throw new SubagentFailure("INVALID_INPUT", `OpenCode subagent child session "${childSessionID}" is archived`);
@@ -1175,10 +1179,15 @@ export class SubagentBroker {
       throw new SubagentFailure("DEPTH_LIMIT", `Session "${childSessionID}" is not an OpenCode subagent child of this parent session`);
     }
     const active = this.childRuns.get(child.id);
-    if (active?.childSettled && active.completionPromise) {
-      await Promise.race([active.completionPromise, delay(2_000)]);
+    if (active && active !== expectedRun) {
+      if (active.childSettled && active.completionPromise) {
+        await Promise.race([active.completionPromise, delay(2_000)]);
+      }
+      const stillActive = this.childRuns.get(child.id);
+      if (stillActive && stillActive !== expectedRun) {
+        throw new SubagentFailure("BUSY", `OpenCode subagent child session "${child.id}" already has an active run`);
+      }
     }
-    if (this.childRuns.has(child.id)) throw new SubagentFailure("BUSY", `OpenCode subagent child session "${child.id}" already has an active run`);
     return child;
   }
 
@@ -1196,7 +1205,7 @@ export class SubagentBroker {
       let child: SessionInfo;
       let priorAssistantCount = 0;
       if (run.continueSessionID) {
-        child = await this.verifyOwnedChildSession(run.parentSessionID, run.continueSessionID);
+        child = await this.verifyOwnedChildSession(run.parentSessionID, run.continueSessionID, run);
         const messages = await this.ctx.session.context({ sessionID: child.id }).catch(() => []);
         priorAssistantCount = Array.isArray(messages) ? messages.filter((m) => m?.type === "assistant").length : 0;
       } else {
@@ -1628,10 +1637,9 @@ export class SubagentBroker {
       parentSet.delete(run.runID);
       if (parentSet.size === 0) this.parentRuns.delete(run.parentSessionID);
     }
-    if (run.childSessionID) {
-      if (run.succeeded) this.reloadCancelledChildren.delete(run.childSessionID);
-      if (this.childRuns.get(run.childSessionID) === run) this.childRuns.delete(run.childSessionID);
-    }
+    if (run.childSessionID && run.succeeded) this.reloadCancelledChildren.delete(run.childSessionID);
+    const claimedChildID = run.childSessionID ?? run.continueSessionID;
+    if (claimedChildID && this.childRuns.get(claimedChildID) === run) this.childRuns.delete(claimedChildID);
   }
 
   private async disposeHooks(): Promise<void> {

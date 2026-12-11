@@ -1,5 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type {
   LanguageModelV3,
@@ -215,6 +217,7 @@ interface BridgeSession {
   subagentAgent?: string;
   injectedAgentInstructions?: string;
   openCodeInstructions?: string;
+  openCodeSkills?: readonly OpenCodeSkillEntry[];
   injectedOpenCodeInstructionsHash?: string;
   bufferedBackgroundResults?: string[];
   batchFlushTimer?: ReturnType<typeof setTimeout>;
@@ -345,6 +348,12 @@ export type UnifiedFinishReason = "stop" | "length" | "content-filter" | "error"
 const OPEN_CODE_INSTRUCTIONS_MAX_CHARS = 32_000;
 const SKIPPED_CORE_INSTRUCTIONS = new Set(["core/date", "core/environment", "core/codemode", "core/mcp-guidance", "core/skill-guidance"]);
 
+/** One OpenCode skill advertised through `core/skill-guidance` system instructions. */
+export interface OpenCodeSkillEntry {
+  readonly id: string;
+  readonly description: string;
+}
+
 /**
  * Extracts the non-core OpenCode system instructions that Antigravity must receive as prompt text.
  *
@@ -374,6 +383,158 @@ export function extractOpenCodeInstructions(system: unknown): string | undefined
   }
   const joined = [...priorityTexts, ...coreTexts].join("\n\n").trim();
   return joined ? joined.slice(0, OPEN_CODE_INSTRUCTIONS_MAX_CHARS) : undefined;
+}
+
+const OPEN_CODE_SKILLS_MAX_CHARS = 6_000;
+const SKILL_DESCRIPTION_MAX_CHARS = 240;
+const OPEN_CODE_SKILLS_HEADER =
+  "[OpenCode-only skills]\nThese OpenCode skills are not in Antigravity's native skill catalog. When a task matches one, load it by reading its SKILL.md path with read:";
+const OPEN_CODE_SKILLS_OMITTED = "... (additional OpenCode skills omitted)";
+const XML_ENTITY_VALUES: Readonly<Record<string, string>> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+
+function decodeXmlEntities(value: string): string {
+  return value.replace(/&(amp|lt|gt|quot|apos);/g, (match, name: string) => XML_ENTITY_VALUES[name] ?? match);
+}
+
+const normalizeSkillId = (id: string): string => (process.platform === "win32" ? id.toLowerCase() : id);
+
+/**
+ * Extracts skill entries advertised by OpenCode `core/skill-guidance` system instructions.
+ *
+ * @param system - OpenCode `input.system` value, an array of `SystemPart` objects.
+ * @returns Deduplicated skill entries in first-occurrence order, or `[]` when none are advertised.
+ */
+export function extractOpenCodeSkillEntries(system: unknown): OpenCodeSkillEntry[] {
+  if (!Array.isArray(system) || system.length <= 1) return [];
+  const seen = new Set<string>();
+  const out: OpenCodeSkillEntry[] = [];
+  for (const part of system.slice(1) as readonly any[]) {
+    const instructions = part?.metadata?.experimental?.instructions;
+    if (!Array.isArray(instructions)) continue;
+    for (const entry of instructions) {
+      if (entry?.key !== "core/skill-guidance" || typeof entry?.text !== "string") continue;
+      for (const block of entry.text.matchAll(/<skill>([\s\S]*?)<\/skill>/g)) {
+        const body = block[1] ?? "";
+        const idMatch = /<id>([\s\S]*?)<\/id>/.exec(body);
+        if (!idMatch) continue;
+        const id = decodeXmlEntities(idMatch[1] ?? "").trim();
+        if (!id || id.includes("..") || !/^[A-Za-z0-9._-]+$/.test(id)) continue;
+        if (seen.has(id)) continue;
+        const descriptionMatch = /<description>([\s\S]*?)<\/description>/.exec(body);
+        const description = descriptionMatch
+          ? decodeXmlEntities(descriptionMatch[1] ?? "").replace(/\s+/g, " ").trim()
+          : "";
+        seen.add(id);
+        out.push({ id, description });
+      }
+    }
+  }
+  return out;
+}
+
+function collectNativeSkillIds(root: string, into: Set<string>): void {
+  let names: string[];
+  try {
+    names = fs.readdirSync(root);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    try {
+      if (fs.statSync(path.join(root, name, "SKILL.md")).isFile()) into.add(normalizeSkillId(name));
+    } catch {
+      continue;
+    }
+  }
+}
+
+function normalizeSkillRoot(root: string): string {
+  const resolved = path.resolve(root);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+/**
+ * Builds the prompt block listing OpenCode skills that Antigravity's native skill catalog does not provide.
+ *
+ * The block is omitted when every advertised skill is either mirrored in a native skill directory or
+ * has no on-disk `SKILL.md` (virtual skills), so mirrored setups add no prompt tokens.
+ *
+ * @param entries - Skills advertised by OpenCode `core/skill-guidance`.
+ * @param cwd - Session workspace directory used to resolve project skill roots.
+ * @param options - Overrides for the home directory and environment used to resolve config roots.
+ * @returns The formatted instruction block, or `undefined` when no OpenCode-only skill resolves.
+ */
+export function buildOpenCodeSkillsInstructionBlock(
+  entries: readonly OpenCodeSkillEntry[],
+  cwd: string,
+  options?: { readonly homeDir?: string; readonly env?: NodeJS.ProcessEnv },
+): string | undefined {
+  if (entries.length === 0) return undefined;
+  const homeDir = options?.homeDir ?? os.homedir();
+  const env = options?.env ?? process.env;
+
+  const nativeIds = new Set<string>();
+  for (const nativeRoot of [
+    path.join(homeDir, ".gemini", "config", "skills"),
+    path.join(homeDir, ".gemini", "skills"),
+    path.join(cwd, ".gemini", "skills"),
+    path.join(cwd, ".agents", "skills"),
+  ]) {
+    collectNativeSkillIds(nativeRoot, nativeIds);
+  }
+
+  const rootKeys = new Set<string>();
+  const skillRoots: string[] = [];
+  for (const candidate of [
+    path.join(cwd, ".opencode", "skills"),
+    env.OPENCODE_CONFIG_DIR ? path.join(env.OPENCODE_CONFIG_DIR, "skills") : undefined,
+    env.XDG_CONFIG_HOME ? path.join(env.XDG_CONFIG_HOME, "opencode", "skills") : undefined,
+    path.join(homeDir, ".config", "opencode", "skills"),
+  ]) {
+    if (!candidate) continue;
+    const key = normalizeSkillRoot(candidate);
+    if (rootKeys.has(key)) continue;
+    rootKeys.add(key);
+    skillRoots.push(candidate);
+  }
+
+  const lines: string[] = [];
+  for (const entry of entries) {
+    if (nativeIds.has(normalizeSkillId(entry.id))) continue;
+    let skillFilePath: string | undefined;
+    for (const root of skillRoots) {
+      const candidate = path.join(root, entry.id, "SKILL.md");
+      try {
+        if (fs.statSync(candidate).isFile()) {
+          skillFilePath = candidate;
+          break;
+        }
+      } catch {
+        continue;
+      }
+    }
+    if (!skillFilePath) continue;
+    const description = entry.description.replace(/\s+/g, " ").trim();
+    const trimmed =
+      description.length > SKILL_DESCRIPTION_MAX_CHARS
+        ? `${description.slice(0, SKILL_DESCRIPTION_MAX_CHARS)}...`
+        : description;
+    lines.push(trimmed ? `- ${entry.id}: ${trimmed} (path: ${skillFilePath})` : `- ${entry.id} (path: ${skillFilePath})`);
+  }
+  if (lines.length === 0) return undefined;
+
+  const fullText = [OPEN_CODE_SKILLS_HEADER, ...lines].join("\n");
+  if (fullText.length <= OPEN_CODE_SKILLS_MAX_CHARS) return fullText;
+
+  const selected: string[] = [];
+  let used = OPEN_CODE_SKILLS_HEADER.length;
+  for (const line of lines) {
+    if (used + 1 + line.length + 1 + OPEN_CODE_SKILLS_OMITTED.length > OPEN_CODE_SKILLS_MAX_CHARS) break;
+    selected.push(line);
+    used += 1 + line.length;
+  }
+  if (selected.length === 0) return undefined;
+  return [OPEN_CODE_SKILLS_HEADER, ...selected, OPEN_CODE_SKILLS_OMITTED].join("\n");
 }
 
 /** Maps an ACP stopReason into an AI SDK v3 unified finish reason while preserving the raw string. */
@@ -1987,6 +2148,11 @@ export class AgySessionBridge {
   setSessionInstructions(sessionID: string, instructions: string | undefined): void {
     const s = this.getOrCreateSession(sessionID);
     s.openCodeInstructions = instructions?.trim() || undefined;
+  }
+
+  setSessionSkills(sessionID: string, skills: readonly OpenCodeSkillEntry[]): void {
+    const s = this.getOrCreateSession(sessionID);
+    s.openCodeSkills = skills.length > 0 ? skills : undefined;
   }
 
   private getOrCreateSession(sessionID: string): BridgeSession {
@@ -4263,11 +4429,8 @@ export class AgySessionBridge {
               ? buildCodeModeInstructionBlock(bridge.codeModeHost.getProxiedMcpNames())
               : undefined;
           const baseInstructions = s.openCodeInstructions?.trim() || undefined;
-          const nextInstructions = codeModeBlock
-            ? baseInstructions
-              ? `${codeModeBlock}\n\n${baseInstructions}`
-              : codeModeBlock
-            : baseInstructions;
+          const skillsBlock = s.openCodeSkills?.length ? buildOpenCodeSkillsInstructionBlock(s.openCodeSkills, s.cwd) : undefined;
+          const nextInstructions = [codeModeBlock, skillsBlock, baseInstructions].filter(Boolean).join("\n\n") || undefined;
           const nextHash = nextInstructions ? createHash("sha256").update(nextInstructions).digest("hex") : "";
           if (nextInstructions && s.injectedOpenCodeInstructionsHash !== nextHash) {
             promptBlocks = [

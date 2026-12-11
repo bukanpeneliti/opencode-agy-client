@@ -6,8 +6,17 @@ import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
 import { CodeModeHost } from "../src/code-mode-host.js";
 import { htmlToMarkdown, htmlToText, isPrivateAddress, isPrivateIpv4, isPrivateIpv6, normalizeGlobPattern } from "../src/code-mode-mcp.mjs";
-import { buildCodeModeInstructionBlock, AgySessionBridge } from "../src/session-bridge.js";
-import { hasSensitiveShellToken, isAgyCommand } from "../src/subagent-broker.js";
+import {
+  AgySessionBridge,
+  buildCodeModeInstructionBlock,
+  clearReloadHandoverRegistry,
+  deriveToolTitle,
+  normalizeToolDisplayName,
+  unwrapLazyMcpToolCall,
+} from "../src/session-bridge.js";
+import { isOpenCodeSkillToolName } from "../src/skill-bridge.js";
+import { hasSensitiveShellToken, isAgyCommand, isBlockedSubagentName } from "../src/subagent-broker.js";
+import { isOpenCodeWorktreeToolName } from "../src/worktree-bridge.js";
 
 const octet = gen.int({ min: 0, max: 255 });
 const ipv4 = gen.tuple(octet, octet, octet, octet);
@@ -665,4 +674,389 @@ describe("AgySessionBridge reload auto-resume", () => {
       await reloading.disposeAll({ allowHandover: false });
     });
   });
+});
+
+describe("ACP MCP server hash-suffix normalization and reload handover", () => {
+    test("strips 8-hex disambiguation suffixes from plugin MCP tool names and preserves third-party names", () => {
+      expect(
+        unwrapLazyMcpToolCall("call_mcp_tool", {
+          ServerName: "code_f5437ac6",
+          ToolName: "execute",
+          Arguments: { code: "return 1;" },
+        }),
+      ).toEqual({
+        effectiveName: "mcp_code_execute",
+        effectiveInput: { code: "return 1;" },
+        unwrapped: true,
+      });
+      expect(
+        unwrapLazyMcpToolCall("call_mcp_tool", {
+          ServerName: "opencode-subagent_ddd60268",
+          ToolName: "run",
+          Arguments: { agent: "explore" },
+        }).effectiveName,
+      ).toBe("mcp_opencode-subagent_run");
+      expect(
+        unwrapLazyMcpToolCall("call_mcp_tool", {
+          ServerName: "opencode-skill_9a5aebfa",
+          ToolName: "load",
+          Arguments: { id: "commit" },
+        }).effectiveName,
+      ).toBe("mcp_opencode-skill_load");
+      expect(
+        unwrapLazyMcpToolCall("call_mcp_tool", {
+          ServerName: "opencode-worktree_31d11329",
+          ToolName: "worktree_create",
+          Arguments: { name: "feat" },
+        }).effectiveName,
+      ).toBe("mcp_opencode-worktree_worktree_create");
+      expect(
+        unwrapLazyMcpToolCall("call_mcp_tool", {
+          ServerName: "custom_deadbeef",
+          ToolName: "query",
+          Arguments: {},
+        }).effectiveName,
+      ).toBe("mcp_custom_deadbeef_query");
+
+      expect(normalizeToolDisplayName("mcp_code_f5437ac6_execute")).toBe("execute");
+      expect(normalizeToolDisplayName("mcp_opencode-subagent_ddd60268_run")).toBe("subagent");
+      expect(normalizeToolDisplayName("mcp_opencode-subagent_40ef021d_cancel")).toBe("subagent cancel");
+      expect(normalizeToolDisplayName("mcp_opencode-skill_9a5aebfa_load")).toBe("skill");
+      expect(normalizeToolDisplayName("mcp_opencode-skill_af993202_list")).toBe("skill list");
+      expect(normalizeToolDisplayName("mcp_opencode-worktree_31d11329_worktree_create")).toBe("worktree create");
+      expect(normalizeToolDisplayName("mcp_opencode-worktree_7638040d_worktree_list")).toBe("worktree list");
+      expect(normalizeToolDisplayName("mcp_opencode-worktree_7638040d_worktree_remove")).toBe("worktree remove");
+      expect(normalizeToolDisplayName("mcp_opencode-worktree_7638040d_session_move")).toBe("session move");
+
+      expect(isOpenCodeSkillToolName("mcp_opencode-skill_9a5aebfa_load")).toBe(true);
+      expect(isOpenCodeWorktreeToolName("mcp_opencode-worktree_31d11329_worktree_create")).toBe(true);
+      expect(isBlockedSubagentName("run", "opencode-subagent_ddd60268")).toBe(true);
+      expect(isBlockedSubagentName("opencode-subagent_ddd60268")).toBe(true);
+      expect(isBlockedSubagentName("worktree_remove", "opencode-worktree_31d11329")).toBe(true);
+
+      expect(
+        deriveToolTitle(
+          {
+            sessionUpdate: "tool_call",
+            title: "mcp_code_f5437ac6_execute",
+            rawInput: { code: "return await tools.read({ path: 'README.md' });" },
+          } as any,
+          "execute",
+          true,
+        ),
+      ).toBe("read");
+    });
+
+    test("maps suffixed Code Mode, skill, and worktree permission requests to canonical actions and omits Code Mode script", async () => {
+      const asserted: any[] = [];
+      const directory = process.cwd();
+      const bridge = new AgySessionBridge(
+        {
+          location: { directory, project: { id: "proj_perm" } },
+          storage: createReloadTestStorage(),
+          permission: {
+            assert: async (req: any) => {
+              asserted.push(req);
+            },
+          },
+          provider: { reload: async () => {} },
+          session: { get: async () => ({ data: { id: "ses_perm" } }) },
+        } as any,
+        directory,
+        { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false },
+      );
+
+      try {
+        const s = (bridge as any).getOrCreateSession("ses_perm");
+        s.cwd = directory;
+        s.agent = "build";
+        const permOpts = [{ optionId: "allow_once", kind: "allow_once", name: "Allow" }];
+
+        await (bridge as any).handlePermissionRequest(s, {
+          sessionId: "acp-1",
+          options: permOpts,
+          toolCall: {
+            toolCallId: "c1",
+            name: "call_mcp_tool",
+            title: "Run call_mcp_tool",
+            rawInput: {
+              ServerName: "code_f5437ac6",
+              ToolName: "execute",
+              Arguments: { code: "return tools.read({ path: 'secret.txt' });" },
+            },
+          },
+        });
+        await (bridge as any).handlePermissionRequest(s, {
+          sessionId: "acp-1",
+          options: permOpts,
+          toolCall: {
+            toolCallId: "c2",
+            name: "call_mcp_tool",
+            title: "Run call_mcp_tool",
+            rawInput: {
+              ServerName: "opencode-skill_9a5aebfa",
+              ToolName: "load",
+              Arguments: { id: "commit" },
+            },
+          },
+        });
+        await (bridge as any).handlePermissionRequest(s, {
+          sessionId: "acp-1",
+          options: permOpts,
+          toolCall: {
+            toolCallId: "c3",
+            name: "call_mcp_tool",
+            title: "Run call_mcp_tool",
+            rawInput: {
+              ServerName: "opencode-worktree_31d11329",
+              ToolName: "worktree_create",
+              Arguments: { name: "feat-hash" },
+            },
+          },
+        });
+
+        expect(asserted[0].action).toBe("antigravity.opencode_execute");
+        expect(asserted[0].metadata.rawInput).toBeUndefined();
+        expect(asserted[0].metadata.readOnly).toBe(true);
+        expect(asserted[1].action).toBe("skill");
+        expect(asserted[1].resources).toEqual(["commit"]);
+        expect(asserted[2].action).toBe("antigravity.opencode_worktree");
+        expect(asserted[2].resources).toEqual(["feat-hash"]);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+
+    test("cold-spawns agy acp on reload when plugin-hosted loopback MCP servers rotate and still resumes saved session ID", async () => {
+      await clearReloadHandoverRegistry();
+      const directory = process.cwd();
+      const storage = createReloadTestStorage();
+      const procs: Array<{ id: number; disposed: boolean; resumedIds: string[] }> = [];
+      let nextProcId = 0;
+
+      const makeProc = (options: any): any => {
+        const id = ++nextProcId;
+        const handlers = { onUpdate: options?.onUpdate, onExit: options?.onExit };
+        const rec = { id, disposed: false, resumedIds: [] as string[] };
+        procs.push(rec);
+        const proc: any = {
+          id,
+          isClosed: false,
+          agentVersion: "1.6.0",
+          supportsEmbeddedContext: () => true,
+          supportsImage: () => true,
+          supportsResumeSession: () => true,
+          supportsForkSession: () => true,
+          supportsCloseSession: () => true,
+          initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
+          authenticateIfConfigured: async () => false,
+          withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
+          newSession: async () => ({ sessionId: `acp-${id}`, models: { currentModelId: "gemini-4-neon" } }),
+          resumeSession: async (sid: string) => {
+            rec.resumedIds.push(sid);
+            return { sessionId: sid, models: { currentModelId: "gemini-4-neon" } };
+          },
+          setConfigOption: async () => ({ configOptions: [] }),
+          setModel: async () => ({}),
+          prompt: async () => {
+            handlers.onUpdate?.("acp-1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
+            return { stopReason: "end_turn" };
+          },
+          notifyCancel: () => {},
+          closeSession: async () => {},
+          rebindHandlers: (next: any) => Object.assign(handlers, next),
+          setMcpServers: () => {},
+          dispose: async () => {
+            if (rec.disposed) return;
+            rec.disposed = true;
+            proc.isClosed = true;
+            handlers.onExit?.(0, null, "");
+          },
+        };
+        return proc;
+      };
+
+      const makeBridge = (port: number, token: string) =>
+        new AgySessionBridge(
+          {
+            location: { directory, project: { id: "proj_handover" } },
+            storage,
+            permission: { assert: async () => {} },
+            provider: { reload: async () => {} },
+            session: { get: async ({ sessionID }: any) => ({ data: { id: sessionID, location: { directory } } }) },
+          } as any,
+          directory,
+          {
+            codeMode: { enabled: false },
+            skills: false,
+            worktrees: false,
+            subagentBroker: {
+              isEnabled: true,
+              hasActiveRuns: () => false,
+              buildMcpServer: async () => ({
+                type: "http",
+                name: "opencode-subagent",
+                url: `http://127.0.0.1:${port}/mcp`,
+                headers: [{ name: "Authorization", value: `Bearer ${token}` }],
+              }),
+              revokeSession: async () => {},
+            } as any,
+            createProc: makeProc,
+          },
+        );
+
+      const runTurn = async (bridge: AgySessionBridge, historyTurns: number) => {
+        const prompt: any[] = [];
+        for (let i = 0; i < historyTurns; i++) {
+          prompt.push({ role: "user", content: [{ type: "text", text: `turn-${i}` }] });
+          prompt.push({ role: "assistant", content: [{ type: "text", text: "ok" }] });
+        }
+        prompt.push({ role: "user", content: [{ type: "text", text: `turn-${historyTurns}` }] });
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const { stream } = await model.doStream({
+          prompt,
+          headers: { "x-opencode-session-id": "ses_rot", "x-opencode-request-kind": "primary", "x-opencode-agent": "build" },
+        } as any);
+        const reader = stream.getReader();
+        for (;;) {
+          const { done } = await reader.read();
+          if (done) break;
+        }
+      };
+
+      const b1 = makeBridge(41001, "tok-1");
+      let b2: AgySessionBridge | undefined;
+      try {
+        await runTurn(b1, 0);
+        expect(procs.length).toBe(1);
+        await b1.disposeAll({ allowHandover: true });
+        expect(procs[0].disposed).toBe(true);
+
+        b2 = makeBridge(41002, "tok-2");
+        await runTurn(b2, 1);
+        expect(procs.length).toBe(2);
+        expect(procs[1].resumedIds).toEqual(["acp-1"]);
+      } finally {
+        await b2?.disposeAll({ allowHandover: false }).catch(() => {});
+        await clearReloadHandoverRegistry();
+      }
+    });
+
+    test("cold-spawns agy acp when forwarded MCP config changes across handover, and reuses proc when unchanged", async () => {
+      await clearReloadHandoverRegistry();
+      const directory = process.cwd();
+      const storage = createReloadTestStorage();
+      const procs: Array<{ id: number; disposed: boolean; resumedIds: string[] }> = [];
+      let nextProcId = 0;
+
+      const makeProc = (options: any): any => {
+        const id = ++nextProcId;
+        const handlers = { onUpdate: options?.onUpdate, onExit: options?.onExit };
+        const rec = { id, disposed: false, resumedIds: [] as string[] };
+        procs.push(rec);
+        const proc: any = {
+          id,
+          isClosed: false,
+          agentVersion: "1.6.0",
+          supportsEmbeddedContext: () => true,
+          supportsImage: () => true,
+          supportsResumeSession: () => true,
+          supportsForkSession: () => true,
+          supportsCloseSession: () => true,
+          initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
+          authenticateIfConfigured: async () => false,
+          withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
+          newSession: async () => ({ sessionId: `acp-${id}`, models: { currentModelId: "gemini-4-neon" } }),
+          resumeSession: async (sid: string) => {
+            rec.resumedIds.push(sid);
+            return { sessionId: sid, models: { currentModelId: "gemini-4-neon" } };
+          },
+          setConfigOption: async () => ({ configOptions: [] }),
+          setModel: async () => ({}),
+          prompt: async () => {
+            handlers.onUpdate?.("acp-1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
+            return { stopReason: "end_turn" };
+          },
+          notifyCancel: () => {},
+          closeSession: async () => {},
+          rebindHandlers: (next: any) => Object.assign(handlers, next),
+          setMcpServers: () => {},
+          dispose: async () => {
+            if (rec.disposed) return;
+            rec.disposed = true;
+            proc.isClosed = true;
+            handlers.onExit?.(0, null, "");
+          },
+        };
+        return proc;
+      };
+
+      const makeBridge = (argVersion: string) =>
+        new AgySessionBridge(
+          {
+            location: { directory, project: { id: "proj_handover_fwd" } },
+            storage,
+            permission: { assert: async () => {} },
+            provider: { reload: async () => {} },
+            session: { get: async ({ sessionID }: any) => ({ data: { id: sessionID, location: { directory } } }) },
+          } as any,
+          directory,
+          {
+            codeMode: { enabled: false },
+            skills: false,
+            worktrees: false,
+            mcpForward: { enabled: true, allow: ["browse"], deny: [] },
+            getOpenCodeMcpServers: () =>
+              new Map([["browse", { type: "local", command: ["node", "browse.mjs", argVersion] }]]),
+            createProc: makeProc,
+          },
+        );
+
+      const runTurn = async (bridge: AgySessionBridge, historyTurns: number) => {
+        const prompt: any[] = [];
+        for (let i = 0; i < historyTurns; i++) {
+          prompt.push({ role: "user", content: [{ type: "text", text: `turn-${i}` }] });
+          prompt.push({ role: "assistant", content: [{ type: "text", text: "ok" }] });
+        }
+        prompt.push({ role: "user", content: [{ type: "text", text: `turn-${historyTurns}` }] });
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const { stream } = await model.doStream({
+          prompt,
+          headers: { "x-opencode-session-id": "ses_fwd", "x-opencode-request-kind": "primary", "x-opencode-agent": "build" },
+        } as any);
+        const reader = stream.getReader();
+        for (;;) {
+          const { done } = await reader.read();
+          if (done) break;
+        }
+      };
+
+      const b1 = makeBridge("--v1");
+      let b2: AgySessionBridge | undefined;
+      let b3: AgySessionBridge | undefined;
+      try {
+        await runTurn(b1, 0);
+        expect(procs.length).toBe(1);
+        await b1.disposeAll({ allowHandover: true });
+        expect(procs[0].disposed).toBe(false);
+
+        // Unchanged forwarded MCP config reuses parked proc 1.
+        b2 = makeBridge("--v1");
+        await runTurn(b2, 1);
+        expect(procs.length).toBe(1);
+        expect(procs[0].resumedIds).toEqual(["acp-1"]);
+        await b2.disposeAll({ allowHandover: true });
+        expect(procs[0].disposed).toBe(false);
+
+        // Changed forwarded MCP config discards parked proc 1 and cold-spawns proc 2.
+        b3 = makeBridge("--v2");
+        await runTurn(b3, 2);
+        expect(procs[0].disposed).toBe(true);
+        expect(procs.length).toBe(2);
+        expect(procs[1].resumedIds).toEqual(["acp-1"]);
+      } finally {
+        await b3?.disposeAll({ allowHandover: false }).catch(() => {});
+        await clearReloadHandoverRegistry();
+      }
+    });
 });

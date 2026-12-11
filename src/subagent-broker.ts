@@ -216,10 +216,13 @@ const BLOCKED_SUBAGENT_NAMESPACES = new Set(["opencode-subagent", "opencode_suba
 const AGY_COMMAND_PATTERN =
   /(?:^|[;&|(\n`]|(?:\$\()|\b(?:start-process|cmd(?:\.exe)?\s+\/c|pwsh(?:\.exe)?\s+-[a-z]*c\w*|powershell(?:\.exe)?\s+-[a-z]*c\w*)\s+)(?:\s*&\s*)?\s*["']?(?:[^\s"'`;&|()]*[\\/])?agy(?:\.(?:exe|cmd|bat|ps1))?(?:["']|\b)(?=\s|$|[;&|)])/i;
 
+const BLOCKED_SUBAGENT_HASH_SUFFIX_RE =
+  /^((?:mcp_)?(?:opencode[-_]subagent|opencode[-_]delegate|opencode[-_]worktree))_[0-9a-f]{8}(?=$|[_:/])/i;
+
 export function isBlockedSubagentName(name: string, namespace?: string): boolean {
-  const ns = (namespace ?? "").trim().toLowerCase();
+  const ns = (namespace ?? "").trim().toLowerCase().replace(BLOCKED_SUBAGENT_HASH_SUFFIX_RE, "$1");
   if (ns && BLOCKED_SUBAGENT_NAMESPACES.has(ns)) return true;
-  const lower = name.trim().toLowerCase();
+  const lower = name.trim().toLowerCase().replace(BLOCKED_SUBAGENT_HASH_SUFFIX_RE, "$1");
   return (
     BLOCKED_SUBAGENT_NAMES.has(lower) ||
     lower.startsWith("mcp_opencode-subagent_") ||

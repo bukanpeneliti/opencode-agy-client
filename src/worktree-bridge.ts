@@ -21,7 +21,7 @@ const SESSION_MOVE_NOTE =
 
 /** Matches ACP or MCP tool names belonging to the `opencode-worktree` server. */
 export const isOpenCodeWorktreeToolName = (name: string): boolean =>
-  /^(?:mcp_)?opencode[-_]worktree(?:_(?:worktree_(?:list|create|remove)|session_move))?$/i.test(name.trim());
+  /^(?:mcp_)?opencode[-_]worktree(?:_[0-9a-f]{8})?(?:_(?:worktree_(?:list|create|remove)|session_move))?$/i.test(name.trim());
 
 /** Minimal `ctx.worktree` interface required to list, create, and remove OpenCode worktrees. */
 export interface OpenCodeWorktreeApi {

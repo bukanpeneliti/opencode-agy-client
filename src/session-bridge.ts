@@ -286,6 +286,8 @@ interface BridgeSession {
   skillBridgeDesired?: boolean;
   skillBridgeAttached?: boolean;
   worktreeBridgeAttached?: boolean;
+  hasPluginHostedMcp?: boolean;
+  lastMcpSignature?: string;
   injectedAgentInstructions?: string;
   openCodeInstructions?: string;
   openCodeSkills?: readonly OpenCodeSkillEntry[];
@@ -360,7 +362,11 @@ interface ParkedProcessEntry {
   readonly authIdentity?: string;
   readonly lastContextUsed?: number;
   readonly lastActiveAt: number;
+  readonly mcpSignature?: string;
 }
+
+const computeMcpServersSignature = (servers: readonly AcpMcpServer[]): string =>
+  createHash("sha256").update(JSON.stringify(servers)).digest("hex");
 
 interface HandoverEntry {
   readonly entries: ParkedProcessEntry[];
@@ -803,7 +809,19 @@ function filterSettledBackgroundPrompt(
   return { suppressTurn: false, prompt: filteredPrompt };
 }
 
-const isCodeModeToolName = (name: string): boolean => /^(?:(?:mcp_)?code_execute|(?:mcp_)?opencode[-_]code[-_]mode(?:[_-]execute)?|(?:antigravity\.)?opencode[_-]execute)$/i.test(name.trim());
+const PLUGIN_MCP_HASH_SUFFIX_RE =
+  /^((?:mcp_)?(?:code|opencode[-_]code[-_]mode|opencode[-_]skill|opencode[-_]worktree|opencode[-_]subagent|opencode[-_]delegate))_[0-9a-f]{8}(?=$|[_:/])/i;
+
+/** Strips Antigravity's `_<8-hex>` disambiguation suffix from plugin-owned MCP server/tool names. */
+export function canonicalizePluginMcpToolName(name: string): string {
+  const trimmed = name.trim();
+  return trimmed ? trimmed.replace(PLUGIN_MCP_HASH_SUFFIX_RE, "$1") : "";
+}
+
+const isCodeModeToolName = (name: string): boolean =>
+  /^(?:(?:mcp_)?code_execute|(?:mcp_)?opencode[-_]code[-_]mode(?:[_-]execute)?|(?:antigravity\.)?opencode[_-]execute)$/i.test(
+    canonicalizePluginMcpToolName(name),
+  );
 
 type WorktreeToolKind = "list" | "create" | "remove" | "session_move";
 
@@ -838,7 +856,7 @@ export function unwrapLazyMcpToolCall(
     return { effectiveName: rawName, effectiveInput: rawInput, unwrapped: false };
   }
   const obj = rawInput as Record<string, unknown>;
-  const serverName = typeof obj.ServerName === "string" ? obj.ServerName.trim() : "";
+  const serverName = canonicalizePluginMcpToolName(typeof obj.ServerName === "string" ? obj.ServerName : "");
   const toolName = typeof obj.ToolName === "string" ? obj.ToolName.trim() : "";
   if (!serverName || !toolName) {
     return { effectiveName: rawName, effectiveInput: rawInput, unwrapped: false };
@@ -890,7 +908,7 @@ const toWords = (raw: string): string =>
 
 /** Normalizes raw ACP and MCP tool names into concise OpenCode display names. */
 export function normalizeToolDisplayName(rawName: string, kind?: string): string {
-  const trimmed = rawName.trim();
+  const trimmed = canonicalizePluginMcpToolName(rawName);
   if (!trimmed) {
     const kindKey = typeof kind === "string" ? kind.trim().toLowerCase() : "";
     return (kindKey && ACP_KIND_DISPLAY_NAME_MAP[kindKey]) || "tool";
@@ -1055,7 +1073,11 @@ export function deriveToolTitle(update: AcpSessionUpdate, fallbackName: string, 
     const desc = typeof rawObj?.description === "string" ? rawObj.description.trim() : "";
     if (desc) return scrubSecrets(desc).slice(0, 120);
   }
-  if (isCodeMode && (!rawTitle || /^(?:code|execute|code_mode|mcp_code_execute|Code Mode)$/i.test(rawTitle)) && typeof rawObj?.code === "string") {
+  if (
+    isCodeMode &&
+    (!rawTitle || /^(?:code|execute|code_mode|mcp_code_execute|Code Mode)$/i.test(canonicalizePluginMcpToolName(rawTitle))) &&
+    typeof rawObj?.code === "string"
+  ) {
     const firstComment = /^\s*\/\/\s*(.+)$/.exec(rawObj.code.trimStart().split(/\r?\n/, 1)[0] ?? "")?.[1]?.trim();
     if (firstComment) return scrubSecrets(firstComment).slice(0, 120);
     const calls = [...rawObj.code.matchAll(/\btools(?:\.([A-Za-z0-9_]+)|\[["']([A-Za-z0-9_.-]+)["']\])/g)]
@@ -1875,6 +1897,8 @@ export class AgySessionBridge {
       s.authIdentity = parked.authIdentity;
       s.lastContextUsed = parked.lastContextUsed;
       s.lastActivityAt = parked.lastActiveAt;
+      s.hasPluginHostedMcp = false;
+      s.lastMcpSignature = parked.mcpSignature;
       this.activeProcs.add(proc);
       proc.rebindHandlers({
         onUpdate: (_sid, update) => this.handleAcpUpdate(s, update),
@@ -2336,6 +2360,8 @@ export class AgySessionBridge {
       s.skillBridgeDesired = undefined;
       s.skillBridgeAttached = undefined;
       s.worktreeBridgeAttached = undefined;
+      s.hasPluginHostedMcp = undefined;
+      s.lastMcpSignature = undefined;
     }
     if (!proc) return;
     this.intentionallyDisposed.add(proc);
@@ -2356,17 +2382,22 @@ export class AgySessionBridge {
     readonly subagentServerAttached: boolean;
     readonly skillServerAttached: boolean;
     readonly worktreeServerAttached: boolean;
+    readonly hasPluginHostedMcp: boolean;
   }> {
     const servers: AcpMcpServer[] = [];
     let subagentWarning = this.bridgeOptions.subagentWarning;
     let subagentServerAttached = false;
     let skillServerAttached = false;
     let worktreeServerAttached = false;
+    let hasPluginHostedMcp = false;
     if (this.codeModeHost) {
       try {
         const server = await this.codeModeHost.buildMcpServer(sessionID, cwd);
         this.codeModeWarning = undefined;
-        if (server) servers.push(server);
+        if (server) {
+          servers.push(server);
+          hasPluginHostedMcp = true;
+        }
       } catch (error) {
         this.codeModeWarning = scrubSecrets(error instanceof Error ? error.message : String(error));
         await this.codeModeHost.revokeSession(sessionID).catch(() => {});
@@ -2380,6 +2411,7 @@ export class AgySessionBridge {
           if (server) {
             servers.push(server);
             skillServerAttached = true;
+            hasPluginHostedMcp = true;
           }
         } catch (error) {
           this.skillBridgeWarning = scrubSecrets(error instanceof Error ? error.message : String(error));
@@ -2397,6 +2429,7 @@ export class AgySessionBridge {
         if (server) {
           servers.push(server);
           worktreeServerAttached = true;
+          hasPluginHostedMcp = true;
         }
       } catch (error) {
         this.worktreeBridgeWarning = scrubSecrets(error instanceof Error ? error.message : String(error));
@@ -2411,6 +2444,7 @@ export class AgySessionBridge {
           if (server) {
             servers.push(server);
             subagentServerAttached = true;
+            hasPluginHostedMcp = true;
           }
         } catch (error) {
           subagentWarning = scrubSecrets(error instanceof Error ? error.message : String(error));
@@ -2428,7 +2462,7 @@ export class AgySessionBridge {
     } else {
       this.forwardedMcpNames = [];
     }
-    return { servers, subagentWarning, subagentServerAttached, skillServerAttached, worktreeServerAttached };
+    return { servers, subagentWarning, subagentServerAttached, skillServerAttached, worktreeServerAttached, hasPluginHostedMcp };
   }
 
   getStatusSummary(sessionID?: string): string {
@@ -2643,7 +2677,7 @@ export class AgySessionBridge {
 
         const includeSubagents = this.isSubagentBrokerEnabled() && !isOrchestratorModel(knownModelId ?? sessionInfoModelId);
         const includeSkills = this.isSkillBridgeEnabled() && Boolean(s.openCodeSkills?.length);
-        const warmProc = s.proc && !s.proc.isClosed && !s.acpSessionId && (!s.authIdentity || s.authIdentity === auth.identity) ? s.proc : undefined;
+        let warmProc = s.proc && !s.proc.isClosed && !s.acpSessionId && (!s.authIdentity || s.authIdentity === auth.identity) ? s.proc : undefined;
         if (s.proc && !warmProc) {
           await this.disposeSessionProcess(s.sessionID).catch(() => {});
         }
@@ -2651,6 +2685,8 @@ export class AgySessionBridge {
         let disposedByBridge = false;
         let skillServerAttached = false;
         let worktreeServerAttached = false;
+        let hasPluginHostedMcp = false;
+        let nextMcpSignature = "";
         let proc: AcpProcess;
         try {
           assertActiveSession();
@@ -2660,6 +2696,21 @@ export class AgySessionBridge {
           s.subagentOmittedForCatalog = includeSubagents && !mcp.subagentServerAttached && !mcp.subagentWarning;
           skillServerAttached = mcp.skillServerAttached;
           worktreeServerAttached = mcp.worktreeServerAttached;
+          hasPluginHostedMcp = mcp.hasPluginHostedMcp;
+          nextMcpSignature = computeMcpServersSignature(mcp.servers);
+          if (warmProc && s.lastMcpSignature !== nextMcpSignature) {
+            // Reusing a running `agy acp` process with changed MCP URLs, headers, or args causes
+            // Antigravity to register conflicting servers under `<name>_<8-hex>` suffixes.
+            const staleProc = warmProc;
+            warmProc = undefined;
+            if (s.proc === staleProc) s.proc = undefined;
+            s.lastMcpSignature = undefined;
+            s.hasPluginHostedMcp = undefined;
+            this.intentionallyDisposed.add(staleProc);
+            this.activeProcs.delete(staleProc);
+            await staleProc.dispose().catch(() => {});
+            assertActiveSession();
+          }
           proc = warmProc ?? this.createProcFn({
             cwd: s.cwd,
             authMethod: auth.method,
@@ -2789,6 +2840,8 @@ export class AgySessionBridge {
           s.skillBridgeDesired = includeSkills;
           s.skillBridgeAttached = skillServerAttached;
           s.worktreeBridgeAttached = worktreeServerAttached;
+          s.hasPluginHostedMcp = hasPluginHostedMcp;
+          s.lastMcpSignature = nextMcpSignature;
           s.lastActivityAt = Date.now();
           if (resumeFailed) s.resumeFallbackWarning = "Previous Antigravity ACP session could not be resumed; started a fresh session.";
           const currentModelId = res?.models?.currentModelId;
@@ -3786,7 +3839,7 @@ export class AgySessionBridge {
         if (s.proc) {
           const { proc, acpSessionId: sid } = s;
           if (hadActiveTurn && !proc.isClosed && sid) proc.notifyCancel(sid);
-          if (allowHandover && !hadActiveTurn && !s.startLock && !proc.isClosed && !isTempDirectory(s.cwd)) {
+          if (allowHandover && !hadActiveTurn && !s.startLock && !proc.isClosed && !isTempDirectory(s.cwd) && !s.hasPluginHostedMcp) {
             parked.push({
               sessionID: s.sessionID,
               proc,
@@ -3794,6 +3847,7 @@ export class AgySessionBridge {
               authIdentity: s.authIdentity,
               lastContextUsed: s.lastContextUsed,
               lastActiveAt: s.lastActivityAt,
+              mcpSignature: s.lastMcpSignature,
             });
             this.activeProcs.delete(proc);
             s.proc = undefined;

@@ -54,7 +54,7 @@ export interface OpenCodeSkillApi {
 
 /** Matches ACP or MCP tool names belonging to the `opencode-skill` server. */
 export const isOpenCodeSkillToolName = (name: string): boolean =>
-  /^(?:mcp_)?opencode[-_]skill(?:_(?:load|list))?$/i.test(name.trim());
+  /^(?:mcp_)?opencode[-_]skill(?:_[0-9a-f]{8})?(?:_(?:load|list))?$/i.test(name.trim());
 
 /** Normalizes a skill ID for case-insensitive matching on Windows. */
 export const normalizeSkillId = (id: string): string => (process.platform === "win32" ? id.toLowerCase() : id);

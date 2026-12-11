@@ -293,8 +293,8 @@ async function grepTool(input, root, limits) {
         if (!expr.test(lines[i])) continue;
         const entry = { path: item.rel, line: i + 1, text: scrubSecrets(lines[i]) };
         if (contextLines > 0) {
-          entry.before = lines.slice(Math.max(0, i - contextLines), i).map(scrubSecrets);
-          entry.after = lines.slice(i + 1, Math.min(lines.length, i + 1 + contextLines)).map(scrubSecrets);
+          entry.before = lines.slice(Math.max(0, i - contextLines), i).map((line) => scrubSecrets(line));
+          entry.after = lines.slice(i + 1, Math.min(lines.length, i + 1 + contextLines)).map((line) => scrubSecrets(line));
         }
         matches.push(entry);
         perFile += 1;

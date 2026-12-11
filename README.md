@@ -6,11 +6,12 @@ This plugin runs Antigravity models inside OpenCode. It registers the `agy-clien
 
 Optional bridges connect an `agy` session to your OpenCode setup:
 
-- **Code Mode** gives `agy` a sandboxed `execute` tool with read-only file, web, and OpenCode catalog/worktree tools (`tools.opencode.models`, `tools.opencode.worktree_list`), plus proxied calls to allowed MCP servers.
+- **Code Mode** gives `agy` a sandboxed `execute` tool with read-only file, web, and OpenCode tools (`tools.opencode.models`, `tools.opencode.worktree_list`, and `tools.opencode.websearch` when OpenCode websearch is enabled), plus proxied calls to allowed MCP servers.
 - **OpenCode subagents** lets `agy` start OpenCode subagent sessions automatically whenever eligible non-`agy-client` subagents exist.
+- **OpenCode skills** attaches a read-only `opencode-skill` MCP server (`load`, `list`) backed by `ctx.skill.list()` whenever the session advertises OpenCode skills.
 - **OpenCode worktrees** gives `agy` an `opencode-worktree` MCP server (`worktree_list`, `worktree_create`, `worktree_remove`, `session_move`) to manage project worktrees and move the current session.
 
-Code Mode is enabled by default. It runs scripts in a confined `psychoscript` interpreter inside an isolated worker, exposes read-only `tools.opencode.models` and `tools.opencode.worktree_list` host-side, and proxies no external MCP servers until you add their names to `codeMode.mcpAllow`. Set `"codeMode": false` or `"codeMode": { "enabled": false }` to disable it explicitly. Set `"codeMode": true` or `"codeMode": { "enabled": true }` to enable it explicitly. OpenCode subagents are enabled automatically whenever eligible non-`agy-client` subagents exist, with no plugin option required.
+Code Mode is enabled by default. It runs scripts in a confined `psychoscript` interpreter inside an isolated worker, exposes read-only `tools.opencode.models`, `tools.opencode.worktree_list`, and gated `tools.opencode.websearch` host-side, and proxies no external MCP servers until you add their names to `codeMode.mcpAllow`. Set `"codeMode": false` or `"codeMode": { "enabled": false }` to disable it explicitly. Set `"codeMode": true` or `"codeMode": { "enabled": true }` to enable it explicitly. OpenCode subagents are enabled automatically whenever eligible non-`agy-client` subagents exist, with no plugin option required.
 
 ## Before you start
 
@@ -114,7 +115,7 @@ Configure the subagent under the V2 `agents` key. This example uses a placeholde
 
 The Markdown form uses the same frontmatter fields in `.opencode/agents/<name>.md` for a project or `~/.config/opencode/agents/<name>.md` globally. The document body becomes the agent system prompt.
 
-Use a new agent name for ACP models. Overriding the built-in `explore` or `general` agent with an ACP model also removes that agent from the subagent broker catalog (src/subagent-broker.ts), which changes reverse subagents from `agy` to OpenCode. Do not name an ACP-model agent `orchestrator`; that combination is refused at src/session-bridge.ts.
+Use a new agent name for ACP models. Overriding the built-in `explore` or `general` agent with an ACP model also removes that agent from the subagent broker catalog (`src/subagent-broker.ts`), which changes reverse subagents from `agy` to OpenCode. Do not run the `orchestrator` agent on Antigravity Orchestrator models; that combination is refused at `src/session-bridge.ts` because OpenCode subagents are disabled on those models (standard Antigravity models are permitted).
 
 When the child session starts, the plugin injects the agent system instructions into the fresh ACP session. `agy` then runs its native tool loop and tools. OpenCode permission requests are forwarded for actions `agy` asks about, with partial mapping; calls `agy` allows internally follow the `agy` settings. The plugin caps concurrent ACP turns at 3 across all sessions. The existing subagent broker gates remain unchanged: `agy` as primary to a non-agy child, at depth one.
 
@@ -195,7 +196,7 @@ A minimal install needs only the package entry shown under Quick start. Code Mod
 
 The `./rpc` export publishes the `AgyRpc` contract under RPC ID `agy-client` for OpenCode hosts and other plugins:
 
-- `status`: accepts an optional `sessionID` and returns a status summary with `agyVersion`, `modelCount`, `activeSessionCount`, and `apiKeyAuth`.
+- `status`: accepts an optional `sessionID` and returns a status summary with `agyVersion`, `modelCount`, `activeSessionCount`, `apiKeyAuth`, and normalized `tui` options (`enabled`, `commands`, `quotaIndicator`).
 - `quota`: accepts `{}` and returns the formatted quota text plus structured `entries`. Failures return the `quota_failed` error with a message.
 - `reset`: accepts `{ sessionID }` and resets that session's ACP process.
 
@@ -208,7 +209,7 @@ The optional `./tui` entrypoint (`opencode-agy-client.tui`) adds a TUI surface f
 When enabled, it adds:
 
 - Command-palette commands that call `AgyRpc` and show the output in TUI dialogs and toasts: `Antigravity: Show status`, `Antigravity: Show quota`, and `Antigravity: Reset ACP session`.
-- A `prompt.footer` quota badge while an `agy-client/*` model is active. The badge reads `AGY`, a 5-cell progress bar, the rounded percentage, and a compact reset countdown (`· 45m`, `· 3h20m`, or `· 2d19h`). The bar and percentage use the Theme Semantic feedback color for the level (`ok` above 35%, `warn` at 35% or lower, `low` at 15% or lower), while the prefix and empty cells stay muted. Quota group matching follows the active model: `claude` and `gpt` models use the Claude/GPT buckets, `gemini` and orchestrator models use the Gemini buckets, and other models use every bucket; the lowest remaining bucket in that group sets the badge. The badge sits at the right edge of the footer, and it stays compact when an `opencode-quota` plugin is active. Click the badge to open the quota dialog. It refreshes on startup, when you switch to an `agy-client/*` model, on `quota_updated` events with a 5-second cooldown, and every 5 minutes.
+- A `prompt.footer` quota badge while an `agy-client/*` model is active. The badge reads `AGY`, a 5-cell progress bar, the rounded percentage, and a compact reset countdown (`· 45m`, `· 3h20m`, or `· 2d19h`). The bar and percentage use the Theme Semantic feedback color for the level (`ok` above 35%, `warn` at 35% or lower, `low` at 15% or lower), while the prefix and empty cells stay muted. Quota group matching follows the active model: `claude` and `gpt` models use the Claude/GPT buckets, `gemini` and orchestrator models use the Gemini buckets, and other models use every bucket; the lowest remaining bucket in that group sets the badge. The badge sits at the right edge of the footer, and keeps right-aligned spacing when forced on alongside an `opencode-quota` plugin. Click the badge to open the quota dialog. It refreshes on startup, when you switch to an `agy-client/*` model, on `quota_updated` events with a 5-second cooldown, and every 5 minutes.
 
 Configure the entry with the `tui` option:
 
@@ -329,7 +330,7 @@ The plugin provides local commands and forwarded Antigravity workflow commands.
 
 Local commands:
 
-- `/agy-status`: Displays ACP session, process, model catalog, and cooldown status. Model counts mark retired entries as `N model(s) (M deprecated)`. It also shows the resolved `agy` binary path (or its resolution error), auth method with source (`connection`, `option`, `environment`, or `cached-login`) and any auth warning, Code Mode worker Node and worker paths (or `not built yet`), quota bridge state and URL, startup warnings (including a failed RPC registration), and subagent broker status.
+- `/agy-status`: Displays ACP session, process, model catalog, and cooldown status. Model counts mark retired entries as `N model(s) (M deprecated)`. It also shows Code Mode status (including `opencode tools` and `proxied MCP`), `Skills`, `Worktrees`, `Subagents`, `Forwarded MCP`, the resolved `agy` binary path (or its resolution error), auth method with source (`connection`, `option`, `environment`, or `cached-login`) and any auth warning, Code Mode worker Node and worker paths (or `not built yet`), quota bridge state and URL, startup warnings (including a failed RPC registration), and per-session state (including `skills`, `subagents`, context usage, steps, and recent permission waits).
 - `/agy-quota`: Displays formatted Antigravity quota from `agy usage`.
 - `/agy-reset`: Resets the current session's ACP process and stored ACP session ID.
 
@@ -361,6 +362,8 @@ Native Antigravity tools map to OpenCode permissions as follows:
 Bridge tools use dedicated permissions:
 
 - Code Mode `execute` requests map to `antigravity.opencode_execute`.
+- OpenCode skill (`opencode-skill`) requests map to `skill`.
+- OpenCode worktree (`opencode-worktree`) requests map `worktree_list` to `read`, `worktree_create` to `antigravity.opencode_worktree`, `worktree_remove` to `edit`, and `session_move` to `antigravity.opencode_session_move`.
 - Subagents requests map to `opencode_agy_client.subagent` and require an explicit decision before a child session is created.
 
 Orchestrator models omit subagent tools by design.

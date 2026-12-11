@@ -164,8 +164,8 @@ if (inserted) {
 }
 console.log("");
 console.log("Next steps:");
-console.log("  1. Write the CHANGELOG.md release notes in the split-area format (### Highlights, optional ### Upgrade notes, then ### Provider / ### Code Mode / ### Subagents / ### Commands with #### Improvements / #### Bug fixes), then rename \"## Unreleased\" to \"## " + newVersion + " - YYYY-MM-DD\".");
-console.log("  2. Run: node scripts/release-check.mjs");
+console.log("  1. If not done yet, write the CHANGELOG.md release notes in the split-area format (### Highlights, optional ### Upgrade notes, then ### Provider / ### Code Mode / ### Subagents / ### Commands with #### Improvements / #### Bug fixes) under \"## " + newVersion + " - YYYY-MM-DD\".");
+console.log("  2. Run: bun test && node scripts/release-check.mjs --online");
 console.log("  3. Live smoke test in a prompted session: /agy-status and /agy-quota.");
 console.log("  4. Commit the release changes.");
 console.log(`  5. Tag with the plain version (never v-prefixed): git tag -a ${newVersion} -m "opencode-agy-client ${newVersion}"`);

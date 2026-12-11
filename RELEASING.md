@@ -22,8 +22,8 @@ Also confirm the maintainer npm account has 2FA with auth-and-writes enabled. Ex
 ## Normal release steps
 
 1. Update `CHANGELOG.md`: rename `## Unreleased` to `## X.Y.Z - YYYY-MM-DD` and write the entries in the split-area format (see [Release notes format](#release-notes-format)).
-2. Bump the version: `node scripts/bump-version.mjs X.Y.Z` (plain number, no leading `v`).
-3. Run the full gate: `node scripts/release-check.mjs --online`. It must PASS all checks (a WARN for "tag not created yet" is expected at this point).
+2. Bump the version: `node scripts/bump-version.mjs X.Y.Z` (plain number, no leading `v`). This also restores an empty `## Unreleased` heading above the new release section in `CHANGELOG.md`.
+3. Run tests and the full gate: `bun test` (and `npm run test:tear` when concurrency or lifecycle code changed), then `node scripts/release-check.mjs --online`. It must PASS all checks (a WARN for "tag not created yet" is expected at this point).
    - The gate runs `tsc --noEmit` as check `3b` when `typescript` is installed in `node_modules`. When it is missing, the gate warns and skips the typecheck, so install devDependencies before running the gate.
 4. Live smoke test on the maintainer machine, in a session that prompts the model:
    - `/agy-status` shows the `agy`, auth, worker, and quota lines.

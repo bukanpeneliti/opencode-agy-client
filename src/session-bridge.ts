@@ -2347,6 +2347,16 @@ export class AgySessionBridge {
     const target = sessionID ? this.sessions.get(sessionID) : this.sessions.size === 1 ? [...this.sessions.values()][0] : undefined;
     if (target) {
       const parts = [`Session ${target.sessionID}`, `agent: ${target.agent}`, `model: ${target.lastModelId ?? "unknown"}`];
+      if (this.isSkillBridgeEnabled()) {
+        const skillCount = target.resolvedOpenCodeSkills?.length ?? target.openCodeSkills?.length ?? 0;
+        if (target.skillBridgeAttached) {
+          parts.push(`skills: attached (${skillCount})`);
+        } else if (skillCount > 0) {
+          parts.push(`skills: detached (${skillCount})`);
+        } else if (target.skillBridgeDesired === false) {
+          parts.push("skills: none");
+        }
+      }
       if (target.subagentAttached === false && this.isSubagentBrokerEnabled()) parts.push("subagents: omitted (orchestrator)");
       else if (target.subagentOmittedForCatalog) parts.push("subagents: omitted (no eligible non-agy-client subagents)");
       if (typeof target.lastContextUsed === "number") {

@@ -12,6 +12,9 @@ export const SKILL_TOOL_LIST = "list";
 
 const SERVER_VERSION = "0.5.0";
 const MAX_SKILL_CONTENT_BYTES = 256 * 1024;
+const MAX_COMPANION_FILES = 30;
+const MAX_COMPANION_DEPTH = 4;
+const SKIPPED_COMPANION_DIRS = new Set([".git", "node_modules", "__pycache__", ".venv"]);
 const OPEN_CODE_SKILLS_MAX_CHARS = 6_000;
 const SKILL_DESCRIPTION_MAX_CHARS = 240;
 
@@ -447,6 +450,72 @@ function resolveSkillDirectory(skill: ResolvedOpenCodeSkill): string | undefined
   }
 }
 
+function listCompanionFiles(realDir: string): { readonly files: string[]; readonly truncated: boolean } {
+  const files: string[] = [];
+  let truncated = false;
+  const visitedDirs = new Set<string>([normalizePathKey(realDir)]);
+
+  const walk = (dir: string, relPrefix: string, depth: number): void => {
+    if (truncated || depth > MAX_COMPANION_DEPTH) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (truncated) return;
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      if (depth === 0 && entry.name.toLowerCase() === "skill.md") continue;
+      if (isSensitiveRelativePath(rel, { blockGitDir: true, blockColonSegments: true })) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isSymbolicLink()) {
+        let realTarget: string;
+        let stat: fs.Stats;
+        try {
+          realTarget = fs.realpathSync(full);
+          stat = fs.statSync(realTarget);
+        } catch {
+          continue;
+        }
+        if (!isPathInsideRoot(realDir, realTarget)) continue;
+        const realRel = path.relative(realDir, realTarget).replaceAll("\\", "/");
+        if (isSensitiveRelativePath(realRel, { blockGitDir: true, blockColonSegments: true })) continue;
+        if (stat.isDirectory()) {
+          if (SKIPPED_COMPANION_DIRS.has(entry.name.toLowerCase())) continue;
+          const dirKey = normalizePathKey(realTarget);
+          if (visitedDirs.has(dirKey)) continue;
+          visitedDirs.add(dirKey);
+          walk(realTarget, rel, depth + 1);
+        } else if (stat.isFile()) {
+          if (files.length >= MAX_COMPANION_FILES) {
+            truncated = true;
+            return;
+          }
+          files.push(rel);
+        }
+        continue;
+      }
+      if (entry.isDirectory()) {
+        if (SKIPPED_COMPANION_DIRS.has(entry.name.toLowerCase())) continue;
+        const dirKey = normalizePathKey(full);
+        if (visitedDirs.has(dirKey)) continue;
+        visitedDirs.add(dirKey);
+        walk(full, rel, depth + 1);
+      } else if (entry.isFile()) {
+        if (files.length >= MAX_COMPANION_FILES) {
+          truncated = true;
+          return;
+        }
+        files.push(rel);
+      }
+    }
+  };
+
+  walk(realDir, "", 0);
+  return { files, truncated };
+}
+
 function readCompanionFile(skill: ResolvedOpenCodeSkill, relativeFile: string): { readonly ok: true; readonly path: string; readonly content: string; readonly truncated: boolean } | { readonly ok: false; readonly error: string } {
   const raw = relativeFile.trim();
   if (!raw || raw.includes("\0")) return { ok: false, error: "Companion file path must be a non-empty relative path." };
@@ -698,6 +767,7 @@ export class SkillBridgeHost {
         if ("error" in loaded) {
           return { isError: true, content: [{ type: "text", text: scrubSecrets(loaded.error) }] };
         }
+        const companionListing = loaded.baseDir ? listCompanionFiles(loaded.baseDir) : undefined;
         const metaLines = [
           `<skill_content id="${skill.id}">`,
           ...(loaded.baseDir
@@ -707,8 +777,20 @@ export class SkillBridgeHost {
               ]
             : []),
         ];
+        const fileBlock =
+          companionListing && companionListing.files.length > 0
+            ? [
+                ...(companionListing.truncated
+                  ? [`Note: companion file list sampled (first ${MAX_COMPANION_FILES} files).`]
+                  : []),
+                "<skill_files>",
+                ...companionListing.files.map((f) => `<file>${f}</file>`),
+                "</skill_files>",
+              ].join("\n")
+            : undefined;
+        const bodyWithFiles = fileBlock ? `${loaded.content}\n\n${fileBlock}` : loaded.content;
         return {
-          content: [{ type: "text", text: `${metaLines.join("\n")}\n\n${loaded.content}\n</skill_content>` }],
+          content: [{ type: "text", text: `${metaLines.join("\n")}\n\n${bodyWithFiles}\n</skill_content>` }],
         };
       }
 

@@ -9,7 +9,7 @@ Two optional bridges connect an `agy` session to your OpenCode setup:
 - **Code Mode** gives `agy` a sandboxed `execute` tool with read-only file and web tools, plus proxied calls to allowed MCP servers.
 - **OpenCode subagents** lets `agy` start OpenCode subagent sessions on a model you choose.
 
-Code Mode is enabled by default. It runs scripts in a confined `psychoscript` interpreter inside an isolated worker, with no external MCP servers proxied until you add them to `codeMode.mcpAllow`. Set `"codeMode": false` to disable it. OpenCode subagents stay disabled by default until you configure `subagents.model` (see "Set up with your agent" below).
+Code Mode is enabled by default. It runs scripts in a confined `psychoscript` interpreter inside an isolated worker, and it proxies no external MCP servers until you add their names to `codeMode.mcpAllow`. Set `"codeMode": false` or `"codeMode": { "enabled": false }` to disable it explicitly. Set `"codeMode": true` or `"codeMode": { "enabled": true }` to enable it explicitly. OpenCode subagents stay disabled by default until you configure `subagents.model` (see "Set up with your agent" below).
 
 ## Before you start
 
@@ -119,7 +119,7 @@ As a smoke test, launch the new subagent on a small read-only task and confirm t
 
 Two separate allowlists decide which OpenCode MCP servers an `agy` session can call:
 
-- `codeMode.mcpAllow` supplies servers to the sandbox worker. Calls run on the host through a read-only proxy, and tools that change data are filtered out. When this list is empty, the worker still runs with `read`, `glob`, `grep`, and `webfetch`.
+- `codeMode.mcpAllow` supplies servers to the sandbox worker. Code Mode is enabled by default and proxies no external MCP servers until you add their names here. Calls run on the host through a read-only proxy, and tools that change data are filtered out. Without this list, Code Mode provides `read`, `glob`, `grep`, and `webfetch`.
 - `mcpForward.allow` passes servers into the Antigravity session as native `agy` MCP tools for direct calls in the `agy` tool loop. Setting `mcpForward.enabled` to `true` with an empty allowlist forwards nothing.
 
 Server names in these lists must match your OpenCode MCP server names exactly.
@@ -192,7 +192,7 @@ This full example shows maintainer values. Replace every server name, the subage
 }
 ```
 
-A minimal install needs only the package entry shown under Quick start. Code Mode is enabled by default with no external MCP servers proxied; add `codeMode.mcpAllow`, `mcpForward.allow`, or `subagents.model` to enable those bridges.
+A minimal install needs only the package entry shown under Quick start. Code Mode is enabled by default with no external MCP servers proxied until you add them to `codeMode.mcpAllow`; add `mcpForward.allow` or `subagents.model` to enable those bridges.
 
 </details>
 
@@ -254,8 +254,8 @@ The table below lists all plugin configuration options.
 | Option | Description |
 | --- | --- |
 | `authMethod` | ACP auth method: `oauth-personal`, `oauth-business`, `gemini-api-key`, or `agent-platform`. Omit this option to reuse the cached `agy` login. |
-| `codeMode` | Enabled by default. Set to `false` to disable Code Mode, or use an object with optional `enabled`, `mcpAllow`, and `mcpDeny` fields. |
-| `codeMode.mcpAllow` | OpenCode MCP server names eligible for host-side read-only proxying. Default: none. |
+| `codeMode` | Enabled by default with no external MCP servers proxied. Set to `false` or `{ enabled: false }` to disable it. Set to `true` or `{ enabled: true }` to enable it explicitly. The object accepts optional `enabled`, `mcpAllow`, and `mcpDeny` fields. |
+| `codeMode.mcpAllow` | OpenCode MCP server names eligible for host-side read-only proxying. Default: none. Add names to proxy external MCP servers. |
 | `codeMode.mcpDeny` | OpenCode MCP server names removed from the Code Mode allowlist. Default: empty. |
 | `mcpForward` | Object that configures MCP servers forwarded to Antigravity as ACP MCP servers. Default allowlist: none. |
 | `mcpForward.allow` / `mcpForward.deny` | Allow and deny lists for forwarded servers. Setting `mcpForward.enabled` to `true` with no `allow` list forwards nothing. |

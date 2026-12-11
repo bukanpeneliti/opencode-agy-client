@@ -23,7 +23,7 @@ import {
   type AcpSessionUpdate,
 } from "./acp-client.js";
 import { AgyNotFoundError, isKnownAcpAuthMethod, resolveAgyBinaryDiagnostic, resolveAuthMethodDetailed, scrubSecrets } from "./binary.js";
-import { buildForwardedMcpServers, type AcpMcpServer, type CodeModeOptions, type McpForwardOptions } from "./code-mode-config.js";
+import { buildForwardedMcpServers, normalizeCodeModeOptions, type AcpMcpServer, type CodeModeOptions, type McpForwardOptions } from "./code-mode-config.js";
 import { CodeModeHost } from "./code-mode-host.js";
 import type { SubagentBroker } from "./subagent-broker.js";
 import {
@@ -957,6 +957,24 @@ const TOOL_INPUT_TRUNCATE_SUFFIX = "...[truncated]";
 const DEFAULT_TOOL_INPUT_MAX_CHARS = 8_192;
 const TOOL_OUTPUT_MAX_CHARS = 65_536;
 
+/** Caps terminal tool output and appends a visible truncation marker when it exceeds the cap. */
+export function truncateToolOutput(text: string): string {
+  if (text.length <= TOOL_OUTPUT_MAX_CHARS) return text;
+  const suffix = `\n...[truncated by agy-client at ${TOOL_OUTPUT_MAX_CHARS} chars]`;
+  return `${text.slice(0, TOOL_OUTPUT_MAX_CHARS - suffix.length)}${suffix}`;
+}
+
+/** Builds a concise Code Mode preference block for OpenCode session instructions. */
+export function buildCodeModeInstructionBlock(proxiedNames: readonly string[]): string {
+  const base =
+    "Prefer the `code` MCP server's `execute` tool for read-only workspace discovery (tools.glob, tools.grep), reading 2 or more files or filtering large files (tools.read), and web fetches (tools.webfetch).";
+  const proxied =
+    proxiedNames.length > 0
+      ? ` It also reaches proxied read-only OpenCode MCP servers (${proxiedNames.join(", ")}): call await search({ query?, server?, tool?, includeSchema? }) then await tools.<server>.<tool>(args).`
+      : "";
+  return `${base}${proxied} Combine independent read-only calls in one script with Promise.allSettled and return a compact JSON-serializable summary. Use native read for single small files and native shell for commands that need external binaries or modify files.`;
+}
+
 function scrubUnknownValue(value: unknown, scrub: boolean): unknown {
   if (typeof value === "string") return scrub ? scrubSecrets(value) : value;
   if (Array.isArray(value)) return value.map((item) => scrubUnknownValue(item, scrub));
@@ -1556,7 +1574,7 @@ export class AgySessionBridge {
   ) {
     this.bridgeOptions = options ?? {};
     this.locationKey = handoverLocationKey(defaultCwd);
-    if (options?.codeMode?.enabled !== false) {
+    if (normalizeCodeModeOptions(options?.codeMode).enabled) {
       this.codeModeHost = new CodeModeHost(defaultCwd, options?.codeMode, () => this.bridgeOptions.getOpenCodeMcpServers?.() ?? []);
     }
     this.subagentWarning = options?.subagentWarning;
@@ -3844,16 +3862,16 @@ export class AgySessionBridge {
         const exitCode = toolState.displayName === "shell" ? extractToolExitCode(update, rawPayload) : undefined;
         let resultPayload: unknown = rawPayload ?? { status };
         if (typeof resultPayload === "string") {
-          resultPayload = scrubSecrets(resultPayload).slice(0, TOOL_OUTPUT_MAX_CHARS);
+          resultPayload = truncateToolOutput(scrubSecrets(resultPayload));
         } else {
           const serialized = scrubSecrets(JSON.stringify(resultPayload) ?? "{}");
           if (toolState.isCodeMode || serialized.length > TOOL_OUTPUT_MAX_CHARS) {
-            resultPayload = serialized.slice(0, TOOL_OUTPUT_MAX_CHARS);
+            resultPayload = truncateToolOutput(serialized);
           } else {
             try {
               resultPayload = JSON.parse(serialized);
             } catch {
-              resultPayload = serialized.slice(0, TOOL_OUTPUT_MAX_CHARS);
+              resultPayload = truncateToolOutput(serialized);
             }
           }
         }
@@ -4240,7 +4258,16 @@ export class AgySessionBridge {
             void bridge.ctx.storage.set(`${AGENT_STORAGE_KEY_PREFIX}${sessionID}`, s.agent).catch(() => {});
           }
           if (sessionState === "fresh") s.injectedOpenCodeInstructionsHash = undefined;
-          const nextInstructions = s.openCodeInstructions?.trim() || undefined;
+          const codeModeBlock =
+            bridge.codeModeHost && !bridge.codeModeWarning
+              ? buildCodeModeInstructionBlock(bridge.codeModeHost.getProxiedMcpNames())
+              : undefined;
+          const baseInstructions = s.openCodeInstructions?.trim() || undefined;
+          const nextInstructions = codeModeBlock
+            ? baseInstructions
+              ? `${codeModeBlock}\n\n${baseInstructions}`
+              : codeModeBlock
+            : baseInstructions;
           const nextHash = nextInstructions ? createHash("sha256").update(nextInstructions).digest("hex") : "";
           if (nextInstructions && s.injectedOpenCodeInstructionsHash !== nextHash) {
             promptBlocks = [

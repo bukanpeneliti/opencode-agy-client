@@ -423,7 +423,9 @@ export class CodeModeHost {
         throw new Error(`Code Mode cwd is outside the workspace root: ${cwd}`);
       }
     }
-    this.lastResolvedNodeBinary = resolveNodeBinary();
+    if (!this.lastResolvedNodeBinary) {
+      this.lastResolvedNodeBinary = resolveNodeBinary();
+    }
     await this.server.ensureStarted();
     const existing = this.server.capabilities.get(sessionID);
     let token: string;
@@ -482,11 +484,13 @@ export class CodeModeHost {
   }
 
   private buildInstructions(proxiedNames: readonly string[]): string {
-    const mcpLine =
+    const base =
+      `Prefer the \`${CODE_MODE_SERVER_NAME}\` MCP server's \`${CODE_MODE_TOOL_NAME}\` tool for read-only workspace discovery (tools.glob, tools.grep), reading 2 or more files or extracting and filtering slices from large files (tools.read), and web fetches (tools.webfetch).`;
+    const proxied =
       proxiedNames.length > 0
-        ? ` Proxied read-only MCPs: ${proxiedNames.join(", ")}. Call await search({ query?, server?, tool?, includeSchema? }) then await tools.<server>.<tool>(args).`
+        ? ` It also reaches proxied read-only OpenCode MCP servers (${proxiedNames.join(", ")}): call await search({ query?, server?, tool?, includeSchema? }) then await tools.<server>.<tool>(args).`
         : "";
-    return `Use \`${CODE_MODE_TOOL_NAME}\` for multi-step read-only tasks (3+ file reads/searches with Promise.allSettled, filtering, or aggregation in JS) so one call replaces multiple turns.${mcpLine} Return a compact JSON-serializable summary.`;
+    return `${base}${proxied} Combine independent read-only calls in one script with Promise.allSettled and return a compact JSON-serializable summary.`;
   }
 
   private buildToolDefinition(proxiedNames: readonly string[]) {

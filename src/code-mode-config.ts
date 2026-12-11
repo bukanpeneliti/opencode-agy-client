@@ -118,11 +118,18 @@ function filterNonEmptyStrings(values: unknown): string[] {
   return [...seen];
 }
 
-/** Normalizes Code Mode enablement and host-side MCP allow/deny lists. */
+/**
+ * Normalizes Code Mode enablement and host-side MCP allow/deny lists.
+ *
+ * Code Mode is enabled by default. An explicit `enabled: false` disables it.
+ * `mcpAllow` stays empty until configured, so no external MCP servers are
+ * proxied by default.
+ */
 export function normalizeCodeModeOptions(options?: CodeModeOptions): NormalizedCodeModeOptions {
+  const mcpAllow = Array.isArray(options?.mcpAllow) ? filterNonEmptyStrings(options.mcpAllow) : [...DEFAULT_CODE_MODE_MCP_ALLOW];
   return {
     enabled: options?.enabled !== false,
-    mcpAllow: Array.isArray(options?.mcpAllow) ? filterNonEmptyStrings(options.mcpAllow) : [...DEFAULT_CODE_MODE_MCP_ALLOW],
+    mcpAllow,
     mcpDeny: filterNonEmptyStrings(options?.mcpDeny),
   };
 }

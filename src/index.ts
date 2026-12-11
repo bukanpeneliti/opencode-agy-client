@@ -98,11 +98,13 @@ export default Plugin.define({
     const rawOpts: Record<string, any> = ctx.options && typeof ctx.options === "object" ? ctx.options : {};
     const tuiOptions = resolveTuiOptions(rawOpts);
     const codeMode =
-      rawOpts.codeMode === false
-        ? { enabled: false }
-        : rawOpts.codeMode && typeof rawOpts.codeMode === "object"
-          ? rawOpts.codeMode
-          : undefined;
+      rawOpts.codeMode === true
+        ? { enabled: true }
+        : rawOpts.codeMode === false
+          ? { enabled: false }
+          : rawOpts.codeMode && typeof rawOpts.codeMode === "object"
+            ? rawOpts.codeMode
+            : undefined;
     let openCodeMcpServers: ReadonlyArray<readonly [string, any]> = [];
     const refreshOpenCodeMcpServers = async () => {
       if (typeof ctx.mcp?.transform !== "function") return;

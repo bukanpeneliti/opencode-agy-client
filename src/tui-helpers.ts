@@ -236,3 +236,62 @@ export function formatRpcError(err: unknown): string {
     .join(" ");
   return line || "Antigravity request failed.";
 }
+
+export interface QuotaSequenceGuard {
+  /** Claims and returns the next monotonically increasing request sequence number. */
+  next(): number;
+  /** Returns true only when `seq` is the most recently issued request and has not been invalidated. */
+  isLatest(seq: number): boolean;
+  /** Invalidates all previously issued sequence numbers (for example, on plugin teardown). */
+  invalidate(): void;
+  /** Returns the current sequence number (0 before any claim or invalidation). */
+  current(): number;
+}
+
+/**
+ * Monotonic request-generation guard ensuring an older slow quota RPC reply
+ * cannot overwrite state applied by a newer refresh, command, or teardown.
+ */
+export function createQuotaSequenceGuard(): QuotaSequenceGuard {
+  let seq = 0;
+  return {
+    next() {
+      seq += 1;
+      return seq;
+    },
+    isLatest(candidate: number) {
+      return candidate > 0 && candidate === seq;
+    },
+    invalidate() {
+      seq += 1;
+    },
+    current() {
+      return seq;
+    },
+  };
+}
+
+export interface ServerConnectedSource {
+  readonly on?: (type: "server.connected", handler: () => void) => (() => void) | void;
+}
+
+/**
+ * Subscribes to `server.connected` when supported by `context.data`, returning
+ * an idempotent cleanup function that stops future callbacks after teardown.
+ */
+export function subscribeServerReconnect(
+  data: ServerConnectedSource | undefined,
+  onReconnect: () => void,
+): () => void {
+  if (typeof data?.on !== "function") return () => {};
+  let active = true;
+  const dispose = data.on("server.connected", () => {
+    if (!active) return;
+    onReconnect();
+  });
+  return () => {
+    if (!active) return;
+    active = false;
+    if (typeof dispose === "function") dispose();
+  };
+}

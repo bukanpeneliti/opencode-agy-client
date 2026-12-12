@@ -3,12 +3,14 @@ import { Plugin } from "@opencode/plugin/tui";
 import { Show, createEffect, createRoot } from "solid-js";
 import { AgyRpc } from "./rpc.js";
 import {
+  createQuotaSequenceGuard,
   formatQuotaBadge,
   formatQuotaDialogMessage,
   formatRpcError,
   hasOpencodeQuotaPlugin,
   resolveTuiOptions,
   shouldShowQuotaIndicator,
+  subscribeServerReconnect,
   type AgyTuiOptions,
   type QuotaBadgeLevel,
   type QuotaBadgeView,
@@ -36,8 +38,10 @@ export default Plugin.define({
     }
     if (!opts.enabled) return;
 
-    let refreshing = false;
+    let refreshingCount = 0;
+    let interactiveCount = 0;
     let lastRefreshedAt = 0;
+    const quotaSeq = createQuotaSequenceGuard();
     const QUOTA_EVENT_COOLDOWN_MS = 5_000;
 
     const [quotaState, updateQuotaState] = context.storage.memory("agy-quota-indicator", {
@@ -56,16 +60,17 @@ export default Plugin.define({
       return formatQuotaBadge(quotaState.entries, model.modelID);
     }
 
-    async function refreshQuota(): Promise<void> {
-      if (refreshing) return;
-      refreshing = true;
+    async function refreshQuota(options?: { readonly force?: boolean }): Promise<void> {
+      if (!options?.force && refreshingCount > 0) return;
+      const seq = quotaSeq.next();
+      refreshingCount += 1;
       try {
         const res = await rpc.quota({}, currentRpcOptions(currentSessionID())).catch(() => undefined);
-        if (!res) return;
+        if (!res || !quotaSeq.isLatest(seq)) return;
         lastRefreshedAt = Date.now();
         applyQuota(res.entries);
       } finally {
-        refreshing = false;
+        refreshingCount = Math.max(0, refreshingCount - 1);
       }
     }
 
@@ -211,10 +216,26 @@ export default Plugin.define({
     }
 
     async function runQuota(): Promise<void> {
+      const seq = quotaSeq.next();
+      interactiveCount += 1;
+      let res: Awaited<ReturnType<typeof rpc.quota>>;
       try {
-        const res = await rpc.quota({}, currentRpcOptions(currentSessionID()));
+        res = await rpc.quota({}, currentRpcOptions(currentSessionID()));
+      } catch (err) {
+        context.ui.toast.show({
+          title: "Antigravity Quota",
+          message: formatRpcError(err),
+          variant: "error",
+        });
+        return;
+      } finally {
+        interactiveCount = Math.max(0, interactiveCount - 1);
+      }
+      if (quotaSeq.isLatest(seq)) {
         lastRefreshedAt = Date.now();
         applyQuota(res.entries);
+      }
+      try {
         await context.ui.dialog.alert({
           title: "Antigravity Quota",
           message: formatQuotaDialogMessage(res.entries, res.text),
@@ -292,7 +313,7 @@ export default Plugin.define({
     }
     const showIndicator = shouldShowQuotaIndicator(opts.quotaIndicator, quotaPluginActive);
 
-    const cleanups: Array<() => void> = [];
+    const cleanups: Array<() => void> = [() => quotaSeq.invalidate()];
 
     if (showIndicator) {
       const disposeSlot = context.ui.slot({
@@ -353,8 +374,21 @@ export default Plugin.define({
 
       cleanups.push(
         rpc.events.on("quota_updated", () => {
-          if (!refreshing && Date.now() - lastRefreshedAt > QUOTA_EVENT_COOLDOWN_MS) {
+          if (
+            refreshingCount === 0 &&
+            interactiveCount === 0 &&
+            Date.now() - lastRefreshedAt > QUOTA_EVENT_COOLDOWN_MS
+          ) {
             void refreshQuota();
+          }
+        }),
+      );
+
+      cleanups.push(
+        subscribeServerReconnect(context.data, () => {
+          lastRefreshedAt = 0;
+          if (context.ui.model.current()?.providerID === PROVIDER_ID) {
+            void refreshQuota({ force: true });
           }
         }),
       );

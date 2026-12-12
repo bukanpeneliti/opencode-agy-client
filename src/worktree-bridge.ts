@@ -12,7 +12,7 @@ export const WORKTREE_TOOL_CREATE = "worktree_create";
 export const WORKTREE_TOOL_REMOVE = "worktree_remove";
 export const WORKTREE_TOOL_SESSION_MOVE = "session_move";
 
-const SERVER_VERSION = "0.7.0";
+const SERVER_VERSION = "0.7.1";
 const MAX_STRING_ARG_CHARS = 512;
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
 

@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 0.7.1 - 2026-12-12
+
+### Highlights
+
+- **Deduplicated Subagent Batch Results**: Prevents suppressed `subagent_batch_waiting` turns from re-buffering or duplicating earlier `<background-result>` blocks when OpenCode omits empty assistant messages, and matches trailing batch-flush markers reliably. ([`c4acf3f`](https://github.com/bukanpeneliti/opencode-agy-client/commit/c4acf3f))
+
+### Subagents
+
+#### Bug fixes
+
+- Deduplicated capped `<background-result>` entries when buffering during `subagent_batch_waiting` turns, omitted buffered blocks already present in `promptBlocks` on flush, and matched `[opencode-agy-client:batch-flush]` against the last trailing user message (`isBatchFlushMarkerPrompt`). ([`c4acf3f`](https://github.com/bukanpeneliti/opencode-agy-client/commit/c4acf3f))
+
 ## 0.7.0 - 2026-12-12
 
 ### Highlights

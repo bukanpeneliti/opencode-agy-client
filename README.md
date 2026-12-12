@@ -28,10 +28,10 @@ Run Antigravity models inside OpenCode through the unmodified Antigravity CLI (`
 
 ```sh
 # npm
-opencode plugin add opencode-agy-client@0.7.0
+opencode plugin add opencode-agy-client@0.7.1
 
 # or GitHub
-opencode plugin add github:bukanpeneliti/opencode-agy-client#0.7.0
+opencode plugin add github:bukanpeneliti/opencode-agy-client#0.7.1
 ```
 
 3. Start OpenCode, run `/connect` (or `opencode auth login agy-client`), and connect **Antigravity Client (ACP)**.
@@ -104,7 +104,7 @@ Use the exact MCP server names from your OpenCode config. Leave out servers alre
 {
   "plugins": [
     {
-      "package": "opencode-agy-client@0.7.0",
+      "package": "opencode-agy-client@0.7.1",
       "options": {
         "codeMode": {
           "mcpAllow": ["your-readonly-mcp"]
@@ -287,7 +287,7 @@ See [docs/advanced.md](https://github.com/bukanpeneliti/opencode-agy-client/blob
 ## Update and uninstall
 
 - **Update**: Run `opencode plugin update`.
-- **Pin a version**: Specify an exact version in your OpenCode config (for example, `opencode-agy-client@0.7.0`).
+- **Pin a version**: Specify an exact version in your OpenCode config (for example, `opencode-agy-client@0.7.1`).
 - **Disable**: Prefix the plugin entry in `plugins` with `-`.
 
 ## License

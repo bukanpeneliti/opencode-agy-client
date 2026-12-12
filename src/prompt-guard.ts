@@ -661,8 +661,15 @@ export function hasUnmatchedToolCall(messages: readonly any[]): boolean {
   return pending.size > 0;
 }
 
+const hasToolCallPart = (msg: any): boolean =>
+  Array.isArray(msg?.content) && msg.content.some((part: any) => part?.type === "tool-call");
+
 /** Decides whether live ACP history matches persisted checkpoints or needs delta catch-up. */
-export function decideHistorySync(priorPrompt: readonly any[], saved: readonly HistoryCheckpoint[]): HistorySyncDecision {
+export function decideHistorySync(
+  priorPrompt: readonly any[],
+  saved: readonly HistoryCheckpoint[],
+  options?: { readonly interrupted?: boolean },
+): HistorySyncDecision {
   if (!Array.isArray(saved) || saved.length === 0) return { kind: "untracked" };
   const priorGroups = fingerprintPromptGroups(priorPrompt, saved);
   if (priorGroups.length < saved.length) return { kind: "changed" };
@@ -671,14 +678,22 @@ export function decideHistorySync(priorPrompt: readonly any[], saved: readonly H
   }
   const matchedEnd = priorGroups[saved.length - 1]?.end ?? 0;
   if (matchedEnd > 0 && hasUnmatchedToolCall(priorPrompt.slice(0, matchedEnd))) return { kind: "changed" };
+  const interrupted = options?.interrupted === true;
   let idx = saved.length;
   while (idx < priorGroups.length && priorGroups[idx].role === "assistant") {
     const slice = priorPrompt.slice(priorGroups[idx].start, priorGroups[idx].end);
     const nonLocal = slice.filter((msg: any) => !isLocalStatusMessage(msg));
+    if (interrupted) {
+      if (nonLocal.some(hasToolCallPart)) return { kind: "changed" };
+      idx++;
+      continue;
+    }
     if (!nonLocal.every((msg: any) => hasAcpMarker(msg))) break;
     idx++;
   }
-  if (idx >= priorGroups.length) return { kind: "continue" };
+  if (idx >= priorGroups.length) {
+    return hasUnmatchedToolCall(priorPrompt) ? { kind: "changed" } : { kind: "continue" };
+  }
   return { kind: "catch-up", deltaStart: priorGroups[idx].start };
 }
 

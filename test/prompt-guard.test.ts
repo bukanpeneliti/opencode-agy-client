@@ -183,6 +183,96 @@ propTest(
   }),
 );
 
+describe("decideHistorySync interrupted turn handling", () => {
+  const user1 = { role: "user", content: [{ type: "text", text: "first prompt" }] };
+  const partialAssistantNoMarker = { role: "assistant", content: [{ type: "text", text: "partial reply before cancel" }] };
+  const secondPartialAssistantNoMarker = { role: "assistant", content: [{ type: "text", text: "second partial chunk" }] };
+  const savedAfterUser1 = fingerprintPromptGroups([user1]).map(({ hash, role }) => ({ hash, role }));
+
+  test("continues cleanly over trailing unmarked partial assistant replies when interrupted is true", () => {
+    expect(decideHistorySync([user1, partialAssistantNoMarker], savedAfterUser1)).toEqual({
+      kind: "catch-up",
+      deltaStart: 1,
+    });
+    expect(
+      decideHistorySync([user1, partialAssistantNoMarker], savedAfterUser1, { interrupted: true }),
+    ).toEqual({ kind: "continue" });
+    expect(
+      decideHistorySync(
+        [user1, partialAssistantNoMarker, secondPartialAssistantNoMarker],
+        savedAfterUser1,
+        { interrupted: true },
+      ),
+    ).toEqual({ kind: "continue" });
+  });
+
+  test("returns delta catch-up starting after skipped partial reply when an external model answered later", () => {
+    const prior = [
+      user1,
+      partialAssistantNoMarker,
+      { role: "user", content: [{ type: "text", text: "external question" }] },
+      { role: "assistant", content: [{ type: "text", text: "external model reply" }] },
+    ];
+    expect(decideHistorySync(prior, savedAfterUser1, { interrupted: true })).toEqual({
+      kind: "catch-up",
+      deltaStart: 2,
+    });
+  });
+
+  test("does not blindly skip interrupted partial assistant messages containing tool-call parts", () => {
+    const partialWithToolCall = {
+      role: "assistant",
+      content: [
+        { type: "text", text: "running tool..." },
+        { type: "tool-call", toolCallId: "tc_1", toolName: "read", input: { path: "README.md" } },
+      ],
+    };
+    const acpPartialWithMatchedTool = {
+      role: "assistant",
+      providerMetadata: { "agy-client": { acp: true } },
+      content: [
+        { type: "tool-call", toolCallId: "tc_2", toolName: "read", input: { path: "README.md" }, providerExecuted: true },
+        { type: "tool-result", toolCallId: "tc_2", toolName: "read", output: { status: "cancelled" } },
+      ],
+    };
+    const withSeparateToolResult = [
+      user1,
+      partialWithToolCall,
+      { role: "tool", content: [{ type: "tool-result", toolCallId: "tc_1", toolName: "read", output: "ok" }] },
+    ];
+
+    expect(decideHistorySync([user1, partialWithToolCall], savedAfterUser1, { interrupted: true })).toEqual({
+      kind: "changed",
+    });
+    expect(decideHistorySync(withSeparateToolResult, savedAfterUser1, { interrupted: true })).toEqual({
+      kind: "changed",
+    });
+    expect(decideHistorySync([user1, acpPartialWithMatchedTool], savedAfterUser1, { interrupted: true })).toEqual({
+      kind: "changed",
+    });
+  });
+
+  test("keeps changed behavior when prefix changed or contains an unmatched tool call", () => {
+    const editedUser1 = { role: "user", content: [{ type: "text", text: "first prompt edited" }] };
+    expect(
+      decideHistorySync([editedUser1, partialAssistantNoMarker], savedAfterUser1, { interrupted: true }),
+    ).toEqual({ kind: "changed" });
+
+    const prefixWithUnmatchedTool = [
+      user1,
+      {
+        role: "assistant",
+        content: [{ type: "tool-call", toolCallId: "tc_unmatched", toolName: "read", input: {} }],
+      },
+      { role: "user", content: [{ type: "text", text: "follow up" }] },
+    ];
+    const savedWithUnmatched = fingerprintPromptGroups(prefixWithUnmatchedTool).map(({ hash, role }) => ({ hash, role }));
+    expect(
+      decideHistorySync([...prefixWithUnmatchedTool, partialAssistantNoMarker], savedWithUnmatched, { interrupted: true }),
+    ).toEqual({ kind: "changed" });
+  });
+});
+
 const canonicalKey = gen.constantFrom("alpha", "beta", "gamma", "delta", "epsilon", "zeta");
 
 const canonicalPrimitive = gen.oneOf(

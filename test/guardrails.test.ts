@@ -4,6 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
+import { Model } from "@opencode/plugin";
+import { Schema } from "effect";
+import plugin from "../src/index.js";
 import { CodeModeHost } from "../src/code-mode-host.js";
 import { htmlToMarkdown, htmlToText, isPrivateAddress, isPrivateIpv4, isPrivateIpv6, normalizeGlobPattern } from "../src/code-mode-mcp.mjs";
 import {
@@ -1555,5 +1558,252 @@ describe("provider model registration", () => {
         await cleanup?.();
       }
     });
+  });
+});
+
+describe("Provider model limits and pricing lookup", () => {
+  test("AgySessionBridge.getPricingProviderId maps auth methods to reference pricing providers", async () => {
+    const prevEnvAuth = process.env.AGY_AUTH_METHOD;
+    delete process.env.AGY_AUTH_METHOD;
+    try {
+      await withTempDir("agy-pricing-provider-", async (root) => {
+        const storage = createReloadTestStorage();
+        let activeConnection: any;
+        let resolvedCredential: any;
+        const ctx: any = {
+          location: { directory: root, project: { id: "proj_pricing" } },
+          storage,
+          provider: { reload: async () => {} },
+          integration: {
+            connection: {
+              active: async () => activeConnection,
+              resolve: async () => ({ credential: resolvedCredential }),
+              status: async () => {},
+            },
+          },
+          session: { get: async () => ({}) },
+        };
+
+        const bridge = new AgySessionBridge(ctx, root, {
+          disableHandover: true,
+          codeMode: { enabled: false },
+          skills: false,
+          worktrees: false,
+        });
+        try {
+          expect(bridge.getPricingProviderId()).toBeUndefined();
+
+          activeConnection = { id: "conn_key", label: "API Key" };
+          resolvedCredential = { type: "key", key: "test-gemini-key" };
+          await bridge.resolveAuth();
+          expect(bridge.getPricingProviderId()).toBe("google");
+
+          activeConnection = { id: "conn_vertex", label: "Vertex AI" };
+          resolvedCredential = { type: "external", methodID: "agent-platform" };
+          await bridge.resolveAuth();
+          expect(bridge.getPricingProviderId()).toBe("google-vertex");
+
+          activeConnection = { id: "conn_oauth_personal", label: "Personal" };
+          resolvedCredential = { type: "external", methodID: "oauth-personal" };
+          await bridge.resolveAuth();
+          expect(bridge.getPricingProviderId()).toBeUndefined();
+
+          activeConnection = { id: "conn_oauth_business", label: "Business" };
+          resolvedCredential = { type: "external", methodID: "oauth-business" };
+          await bridge.resolveAuth();
+          expect(bridge.getPricingProviderId()).toBeUndefined();
+
+          activeConnection = undefined;
+          resolvedCredential = undefined;
+          await bridge.resolveAuth();
+          expect(bridge.getPricingProviderId()).toBeUndefined();
+        } finally {
+          await bridge.disposeAll({ allowHandover: false });
+        }
+
+        const optionVertexBridge = new AgySessionBridge(ctx, root, {
+          authMethod: "agent-platform",
+          disableHandover: true,
+          codeMode: { enabled: false },
+          skills: false,
+          worktrees: false,
+        });
+        try {
+          await optionVertexBridge.resolveAuth();
+          expect(optionVertexBridge.getPricingProviderId()).toBe("google-vertex");
+        } finally {
+          await optionVertexBridge.disposeAll({ allowHandover: false });
+        }
+      });
+    } finally {
+      if (prevEnvAuth === undefined) delete process.env.AGY_AUTH_METHOD;
+      else process.env.AGY_AUTH_METHOD = prevEnvAuth;
+    }
+  });
+
+  test("provider.transform sets limit.output to 0, omits limit.input, and resolves google, google-vertex, and OAuth pricing", async () => {
+    const prevEnvAuth = process.env.AGY_AUTH_METHOD;
+    delete process.env.AGY_AUTH_METHOD;
+    const googleProCost = [{ input: 1.25, output: 10, cache: { read: 0.31, write: 0 } }];
+    const vertexProCost = [{ input: 1.5, output: 12, cache: { read: 0.375, write: 0 } }];
+    const googleOnlyCost = [{ input: 0.5, output: 3, cache: { read: 0.1, write: 0 } }];
+
+    const runTransformForAuth = async (authCase: {
+      readonly connection?: any;
+      readonly credential?: any;
+    }): Promise<any[]> =>
+      withTempDir("agy-provider-transform-", async (root) => {
+        const storage = createReloadTestStorage();
+        await storage.set("opencode-agy-client:catalog:v1", {
+          version: 1,
+          models: [
+            {
+              id: "gemini-2.5-pro",
+              name: "Gemini 2.5 Pro",
+              variants: [{ id: "high", acpModelId: "gemini-2.5-pro-high", thoughtLevel: "high" }],
+              defaultAcpModelId: "gemini-2.5-pro",
+              contextLimit: 200_000,
+            },
+            {
+              id: "gemini-google-only",
+              name: "Gemini Google Only",
+              variants: [],
+              defaultAcpModelId: "gemini-google-only",
+            },
+          ],
+          probed: {},
+          contextLimits: {},
+        });
+        await storage.set("opencode-agy-client:integration-migrated:v1", true);
+
+        const catalogByProvider: Record<string, { readonly models: Map<string, any> }> = {
+          google: {
+            models: new Map([
+              ["gemini-2.5-pro", { family: "gemini-pro-google", cost: googleProCost }],
+              ["gemini-google-only", { family: "gemini-special-family", cost: googleOnlyCost }],
+            ]),
+          },
+          "google-vertex": {
+            models: new Map([
+              // Vertex omits `family` for gemini-2.5-pro to verify family falls back to `google`,
+              // and omits `gemini-google-only` to verify Vertex does not borrow `google` pricing.
+              ["gemini-2.5-pro", { cost: vertexProCost }],
+            ]),
+          },
+        };
+
+        let addedProvider: any;
+        const ctx: any = {
+          options: {
+            quotaBridge: { enabled: false },
+            codeMode: { enabled: false },
+            skills: false,
+            worktrees: false,
+          },
+          location: { directory: root, project: { id: "proj_transform" } },
+          storage,
+          integration: {
+            transform: async () => {},
+            connection: {
+              active: async () => authCase.connection,
+              resolve: async () => (authCase.credential ? { credential: authCase.credential } : undefined),
+              status: async () => {},
+            },
+          },
+          provider: {
+            reload: async () => {},
+            transform: async (fn: (editor: any) => void) => {
+              fn({
+                get: (id: string) => catalogByProvider[id],
+                remove: () => {},
+                add: (entry: any) => {
+                  addedProvider = entry;
+                },
+              });
+            },
+          },
+          aisdk: { hook: async () => {} },
+          session: {
+            hook: async () => {},
+            get: async () => ({}),
+          },
+        };
+
+        const dispose = await (plugin as any).setup(ctx);
+        try {
+          expect(addedProvider).toBeDefined();
+          return addedProvider.models as any[];
+        } finally {
+          if (typeof dispose === "function") await dispose();
+        }
+      });
+
+    try {
+      // 1. gemini-api-key -> google pricing + limit: { context, output: 0 }
+      const apiKeyModels = await runTransformForAuth({
+        connection: { id: "conn_key", label: "Gemini API key" },
+        credential: { type: "key", key: "test-gemini-key" },
+      });
+      const apiKeyPro = apiKeyModels.find((m) => m.id === "gemini-2.5-pro");
+      const apiKeyOnly = apiKeyModels.find((m) => m.id === "gemini-google-only");
+      expect(apiKeyPro.limit).toEqual({ context: 200_000, output: 0 });
+      expect(Object.hasOwn(apiKeyPro.limit, "input")).toBe(false);
+      expect(apiKeyPro.cost).toEqual(googleProCost);
+      expect(apiKeyPro.family).toBe("gemini-pro-google");
+      expect(apiKeyOnly.limit).toEqual({ context: 1_048_576, output: 0 });
+      expect(Object.hasOwn(apiKeyOnly.limit, "input")).toBe(false);
+      expect(apiKeyOnly.cost).toEqual(googleOnlyCost);
+      expect(apiKeyOnly.family).toBe("gemini-special-family");
+      for (const entry of apiKeyModels) {
+        expect(() => Schema.decodeUnknownSync(Model.Info)(entry)).not.toThrow();
+      }
+
+      // 2. agent-platform -> google-vertex pricing + google family fallback (no google cost bleed)
+      const vertexModels = await runTransformForAuth({
+        connection: { id: "conn_vertex", label: "Vertex AI" },
+        credential: { type: "external", methodID: "agent-platform" },
+      });
+      const vertexPro = vertexModels.find((m) => m.id === "gemini-2.5-pro");
+      const vertexOnly = vertexModels.find((m) => m.id === "gemini-google-only");
+      expect(vertexPro.limit).toEqual({ context: 200_000, output: 0 });
+      expect(Object.hasOwn(vertexPro.limit, "input")).toBe(false);
+      expect(vertexPro.cost).toEqual(vertexProCost);
+      expect(vertexPro.family).toBe("gemini-pro-google");
+      expect(vertexOnly.limit).toEqual({ context: 1_048_576, output: 0 });
+      expect(vertexOnly.cost).toEqual([]);
+      expect(vertexOnly.family).toBe("gemini-special-family");
+      for (const entry of vertexModels) {
+        expect(() => Schema.decodeUnknownSync(Model.Info)(entry)).not.toThrow();
+      }
+
+      // 3. OAuth personal / business / cached -> cost: [] with google family inference preserved
+      for (const oauthCase of [
+        {
+          connection: { id: "conn_oauth_p", label: "Personal" },
+          credential: { type: "external", methodID: "oauth-personal" },
+        },
+        {
+          connection: { id: "conn_oauth_b", label: "Business" },
+          credential: { type: "external", methodID: "oauth-business" },
+        },
+        {},
+      ]) {
+        const oauthModels = await runTransformForAuth(oauthCase);
+        const oauthPro = oauthModels.find((m) => m.id === "gemini-2.5-pro");
+        const oauthOnly = oauthModels.find((m) => m.id === "gemini-google-only");
+        expect(oauthPro.limit).toEqual({ context: 200_000, output: 0 });
+        expect(Object.hasOwn(oauthPro.limit, "input")).toBe(false);
+        expect(oauthPro.cost).toEqual([]);
+        expect(oauthPro.family).toBe("gemini-pro-google");
+        expect(oauthOnly.cost).toEqual([]);
+        expect(oauthOnly.family).toBe("gemini-special-family");
+        for (const entry of oauthModels) {
+          expect(() => Schema.decodeUnknownSync(Model.Info)(entry)).not.toThrow();
+        }
+      }
+    } finally {
+      if (prevEnvAuth === undefined) delete process.env.AGY_AUTH_METHOD;
+      else process.env.AGY_AUTH_METHOD = prevEnvAuth;
+    }
   });
 });

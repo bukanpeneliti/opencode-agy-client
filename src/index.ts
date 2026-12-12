@@ -59,21 +59,27 @@ function inferModelFamily(model: AcpDiscoveredModel, referenceFamily?: string): 
 function buildModelEntries(
   models: readonly AcpDiscoveredModel[],
   bridgeGeneration: string,
-  options?: { readonly referenceModels?: unknown; readonly includeCost?: boolean },
+  options?: { readonly pricingModels?: unknown; readonly referenceModels?: unknown },
 ): any[] {
   return models.map((m) => {
     const context =
       typeof m.contextLimit === "number" && Number.isFinite(m.contextLimit) && m.contextLimit > 0
         ? Math.trunc(m.contextLimit)
         : defaultContextLimitForModel(m.id);
-    const output = Math.min(65_536, Math.max(1, Math.floor(context / 2)));
-    const ref = lookupCatalogModel(options?.referenceModels, m.id);
+    const pricingRef = lookupCatalogModel(options?.pricingModels, m.id);
+    const referenceRef =
+      options?.referenceModels === options?.pricingModels
+        ? pricingRef
+        : lookupCatalogModel(options?.referenceModels, m.id);
+    const referenceFamily =
+      (typeof pricingRef?.family === "string" && pricingRef.family.trim() ? pricingRef.family : undefined) ??
+      referenceRef?.family;
     return {
       id: m.id,
       modelID: m.id,
       providerID: ACP_PROVIDER_ID,
       type: "chat",
-      family: inferModelFamily(m, ref?.family),
+      family: inferModelFamily(m, referenceFamily),
       name: m.name,
       package: "aisdk:agy-client",
       settings: {
@@ -83,10 +89,10 @@ function buildModelEntries(
       capabilities: { tools: true, temperature: false, input: ["text", "image", "pdf"], output: ["text"] },
       variants: m.variants.map((v) => ({ id: v.id })),
       time: { released: 0 },
-      cost: options?.includeCost && Array.isArray(ref?.cost) ? ref.cost : [],
+      cost: Array.isArray(pricingRef?.cost) ? pricingRef.cost : [],
       status: m.deprecated ? "deprecated" : "active",
       enabled: true,
-      limit: { context, input: Math.max(0, context - output), output },
+      limit: { context, output: 0 },
     };
   });
 }
@@ -285,7 +291,9 @@ export default Plugin.define({
     await bridge.resolveAuth().catch(() => {});
 
     await ctx.provider.transform((editor: any) => {
-      const googleModels = editor.get("google")?.models;
+      const pricingProvider = bridge.getPricingProviderId();
+      const pricingModels = pricingProvider ? editor.get(pricingProvider)?.models : undefined;
+      const googleModels = pricingProvider === "google" ? pricingModels : editor.get("google")?.models;
       if (editor.get(ACP_PROVIDER_ID)) editor.remove(ACP_PROVIDER_ID);
       const sourceConnection = bridge.getSourceConnection();
       editor.add({
@@ -297,8 +305,8 @@ export default Plugin.define({
           package: "aisdk:agy-client",
         },
         models: buildModelEntries(bridge.getModels(), bridgeGeneration, {
+          pricingModels,
           referenceModels: googleModels,
-          includeCost: bridge.isApiKeyAuth(),
         }),
         ...(sourceConnection ? { sourceConnection } : {}),
       });

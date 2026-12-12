@@ -2091,6 +2091,18 @@ export class AgySessionBridge {
     return this.lastAuthSummary?.method === "gemini-api-key";
   }
 
+  /**
+   * Returns the OpenCode reference provider ID whose pricing catalog matches the last resolved auth method.
+   *
+   * @returns `"google"` for `gemini-api-key`, `"google-vertex"` for `agent-platform`, or `undefined` for OAuth/cached auth.
+   */
+  getPricingProviderId(): "google" | "google-vertex" | undefined {
+    const method = this.lastAuthSummary?.method;
+    if (method === "gemini-api-key") return "google";
+    if (method === "agent-platform") return "google-vertex";
+    return undefined;
+  }
+
   async resolveAuth(): Promise<ResolvedBridgeAuth> {
     let connection: any;
     try {
@@ -2189,6 +2201,7 @@ export class AgySessionBridge {
   async handleCredentialChanged(integrationID?: string): Promise<boolean> {
     if (integrationID && integrationID !== ACP_PROVIDER_ID) return false;
     const prevKey = connectionKey(this.activeSourceConnection);
+    const prevPricingProvider = this.getPricingProviderId();
     const auth = await this.resolveAuth();
     this.tosDisabledState = undefined;
     this.clearGlobalBreaker();
@@ -2198,7 +2211,7 @@ export class AgySessionBridge {
         await this.disposeSessionProcess(sid).catch(() => {});
       }
     }
-    if (connectionKey(auth.connection) !== prevKey) {
+    if (connectionKey(auth.connection) !== prevKey || this.getPricingProviderId() !== prevPricingProvider) {
       await this.ctx.provider.reload().catch(() => {});
       return true;
     }

@@ -3847,6 +3847,8 @@ export class AgySessionBridge {
         this.isSkillBridgeEnabled() &&
         (Boolean(s.openCodeSkills?.length) ||
           (typeof this.ctx.permission?.assert === "function" && (await hasManualOpenCodeSkills(s.cwd, this.ctx.skill))));
+      assertActiveSession();
+      if (s.startLock) continue;
       if (
         s.proc &&
         !s.proc.isClosed &&

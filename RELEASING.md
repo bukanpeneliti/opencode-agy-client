@@ -26,7 +26,7 @@ Also confirm the maintainer npm account has 2FA with auth-and-writes enabled. Ex
 3. Run tests and the full gate: `bun test` (and `npm run test:tear` when concurrency or lifecycle code changed), then `node scripts/release-check.mjs --online`. It must PASS all checks (a WARN for "tag not created yet" is expected at this point).
    - The gate runs `tsc --noEmit` as check `3b` when `typescript` is installed in `node_modules`. When it is missing, the gate warns and skips the typecheck, so install devDependencies before running the gate.
 4. Live smoke test on the maintainer machine, in a session that prompts the model:
-   - `/agy-status` shows the `agy`, auth, worker, and quota lines.
+   - `/agy-status verbose` shows the `agy` binary, auth, Code Mode worker, and quota bridge lines.
    - The prompted-session `/agy-quota` delivers the quota table.
    - One normal read prompt succeeds.
    - `AgyRpc` `status` and `quota` calls return data. When testing TUI changes, also check the optional `./tui` commands and the footer quota badge.

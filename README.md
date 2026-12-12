@@ -35,7 +35,7 @@ opencode plugin add github:bukanpeneliti/opencode-agy-client#0.6.1
 
 3. Start OpenCode, run `/connect` (or `opencode auth login agy-client`), and connect **Antigravity Client (ACP)**.
 4. Select an `agy-client/*` model.
-5. Run `/agy-status` and confirm the `agy` binary path and model catalog look healthy.
+5. Run `/agy-status` (or `/agy-status verbose` for binary and bridge paths) and confirm the `agy` CLI status and model catalog look healthy.
 
 ![Antigravity Client (ACP) models in OpenCode Settings](https://raw.githubusercontent.com/bukanpeneliti/opencode-agy-client/main/docs/assets/models.png)
 
@@ -50,8 +50,8 @@ Install and verify opencode-agy-client for me.
 1. Check prerequisites: confirm agy is installed, signed in, version 1.5.1 or later, and on PATH.
 2. Report the exact version, or stop and show me the error if a check fails.
 3. Ask whether I want the npm or GitHub install route, then run `opencode plugin add` for that route.
-4. Restart OpenCode if required, run /connect (or `opencode auth login agy-client`), connect Antigravity Client (ACP), and select Google login (personal, via agy) or another auth method, then select an agy-client/* model and run /agy-status.
-5. Show me the binary path, auth source, and model catalog lines from /agy-status so I can confirm all three look healthy.
+4. Restart OpenCode if required, run /connect (or `opencode auth login agy-client`), connect Antigravity Client (ACP), and select Google login (personal, via agy) or another auth method, then select an agy-client/* model and run /agy-status verbose.
+5. Show me the agy binary path, auth source, and model catalog lines from /agy-status verbose so I can confirm all three look healthy.
 6. For optional bridges, ask me which MCP servers to allow.
 7. Edit only the plugin options block with my answers, and leave out example server names from documentation.
 8. Report anything unchanged that still needs my decision, and confirm when I can open normal sessions with an agy-client/* model.
@@ -133,8 +133,7 @@ Set up the optional bridges for opencode-agy-client in my opencode config.
    for my answers.
 3. Edit only the opencode-agy-client plugin options block. Use my
    answers. Leave out example server names from documentation.
-4. Run /agy-status and show me the binary path, auth source, and
-   subagents lines.
+4. Run /agy-status verbose and show me the agy binary path, auth source, and bridge status lines.
 ```
 
 </details>
@@ -263,7 +262,7 @@ Bridge tools use dedicated permissions:
 - **`agy` version too old**: Upgrade `agy` to `1.5.1+` for ACP or `1.5.22+` for JSON quota output.
 - **Unknown `authMethod` warning**: Use `oauth-personal`, `oauth-business`, `gemini-api-key`, or `agent-platform`.
 - **Code Mode worker missing**: Put Node.js `24+` or Bun `1.4+` on `PATH`, set `OPENCODE_AGY_CLIENT_NODE_BIN`, or disable Code Mode with `"codeMode": false`.
-- **Quota port collision (`(fallback port)`)**: Change `quotaBridge.port` or `OPENCODE_AGY_QUOTA_BRIDGE_PORT` to an unused loopback port.
+- **Quota port collision (`(fallback port)` in `/agy-status verbose`)**: Change `quotaBridge.port` or `OPENCODE_AGY_QUOTA_BRIDGE_PORT` to an unused loopback port.
 - **Subagent model entitlement errors**: Configure a non-`agy-client` model that your OpenCode provider account is entitled to use.
 
 </details>

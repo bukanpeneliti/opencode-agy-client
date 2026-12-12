@@ -260,13 +260,6 @@ export class WorktreeBridgeHost {
     };
   }
 
-  getStatusSummary(): string {
-    if (!this.isEnabled) return "disabled";
-    const tools = this.getAvailableToolNames();
-    if (tools.length === 0) return "enabled (HTTP MCP; no host APIs available)";
-    return `enabled (HTTP MCP; tools: ${tools.join(", ")}; ${this.httpServer.capabilities.size} active session(s))`;
-  }
-
   async dispose(): Promise<void> {
     await this.httpServer.dispose();
   }

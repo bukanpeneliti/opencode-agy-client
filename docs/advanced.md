@@ -6,7 +6,7 @@ This document covers developer interfaces, runtime internals, environment filter
 
 The `./rpc` export publishes the `AgyRpc` contract under RPC ID `agy-client` for OpenCode hosts and other plugins:
 
-- `status`: Accepts an optional `sessionID` and returns a status summary with `agyVersion`, `modelCount`, `activeSessionCount`, `apiKeyAuth`, and normalized `tui` options (`enabled`, `commands`, `quotaIndicator`).
+- `status`: Accepts optional `sessionID` and `verbose` (`boolean`) and returns a status summary with `agyVersion`, `modelCount`, `activeSessionCount`, `apiKeyAuth`, and normalized `tui` options (`enabled`, `commands`, `quotaIndicator`).
 - `quota`: Accepts `{}` and returns formatted quota text plus structured `entries`. Failures return a `quota_failed` error with a message.
 - `reset`: Accepts `{ sessionID }` and resets that session's ACP process.
 
@@ -41,7 +41,7 @@ Environment variables passed to the spawned `agy` child process depend on the ac
 
 Additional auth and catalog behavior:
 
-- An unknown `authMethod` value is ignored and triggers `/agy-status` output: `auth warning: Unknown authMethod "<value>" ignored; using cached agy login.`. Resolution continues to the next source and falls back to the cached `agy` login.
+- An unknown `authMethod` value is ignored and surfaces under `Alerts` in `/agy-status` as `Warning (\`auth\`): Unknown authMethod "<value>" ignored; using cached agy login.` (or `Warning [auth]: ...` in plain/TUI output). Resolution continues to the next source and falls back to the cached `agy` login.
 - `needs_auth` connection status messages include a help URL: `https://antigravity.google/docs/faq` for install and sign-in issues, `https://antigravity.google/terms` for Terms of Service notices, and `https://aistudio.google.com/apikey` for a missing Gemini API key.
 - The `agy-client` model catalog is scoped to the active `sourceConnection` and reloads automatically when credentials switch.
 - `gemini-api-key` connections look up reference pricing from OpenCode's `google` catalog; OAuth, subscription, and ADC connections keep empty cost (`[]`).
@@ -51,7 +51,7 @@ Additional auth and catalog behavior:
 
 ### Instructions, prompts, and checkpoints
 
-- The plugin forwards non-core OpenCode session instructions into ACP sessions, excluding OpenCode-tool-only `core/*` entries and capping forwarded text at 32,000 characters.
+- The plugin forwards non-core OpenCode session instructions into ACP sessions, excluding OpenCode-tool-only `core/*` entries plus `core/codemode-agents` and `core/secrets`, deduplicating file-backed rules already loaded natively by Antigravity from workspace and global rule directories, and capping forwarded text at 32,000 characters.
 - Injected instructions are tracked by SHA-256 hash across resume and fork, with an explicit cleared notice sent when instructions are removed.
 - Agent prompts resolve dynamically through `ctx.agent.get`, so edits apply immediately.
 - Persisted history checkpoints detect history edits, reverts, and cross-model turns across resumes and forks.
@@ -81,7 +81,7 @@ Additional auth and catalog behavior:
 
 ### Subagents and ACP concurrency
 
-- Subagent broker sessions run at depth one and reject `agy-client` child models to prevent `agy`-to-`agy` loops. The legacy `options.subagents` plugin block is unused.
+- Subagent broker sessions run at depth one and reject `agy-client` child models to prevent `agy`-to-`agy` loops.
 - Built-in model-less subagents (`explore`, `general`) remain callable when non-`agy-client` chat models exist, even if OpenCode's default model is `agy-client/*` or unset; the caller passes `model` explicitly (discoverable via `tools.opencode.models`).
 - Overriding built-in `explore` or `general` with an `agy-client/*` model removes that agent from the reverse subagent broker catalog (`src/subagent-broker.ts`).
 - Running the `orchestrator` agent on Antigravity Orchestrator models is refused (`src/session-bridge.ts`) because OpenCode subagents are disabled on those models; standard Antigravity models are permitted.
@@ -91,7 +91,8 @@ Additional auth and catalog behavior:
 
 - Loopback server binds `127.0.0.1` and serves `GET /quota` in `quota-v1` JSON format with `Authorization: Bearer <token>` (powered by `agy usage --json`; `agy` `1.5.22+` recommended).
 - Port precedence: `quotaBridge.port` (`0` to `65535`), then `OPENCODE_AGY_QUOTA_BRIDGE_PORT` (`1` to `65535`), then ephemeral `0`. Invalid values produce a startup warning in `/agy-status`.
-- If a configured nonzero port fails with `EADDRINUSE`, startup retries once on an ephemeral port and `/agy-status` marks the bridge `(fallback port)`.
+- If a configured nonzero port fails with `EADDRINUSE`, startup retries once on an ephemeral port and `/agy-status verbose` marks the bridge `(fallback port)`.
+- While a global cooldown or per-identity ToS account-disabled latch is active, `GET /quota` returns HTTP `503` without spawning `agy usage`, and `/agy-quota` and `AgyRpc.quota` pause with the same block message.
 - Token precedence: `quotaBridge.token` (minimum 32 characters), then `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN`, then an auto-generated token. Invalid values produce a startup warning in `/agy-status`.
 - When the plugin auto-generates `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN`, it writes the token to `process.env` so in-process `@slkiser/opencode-quota` can read it, and clears the variable on shutdown. Because OpenCode shell tools inherit `process.env`, configure `quotaBridge.token` explicitly if you want to avoid placing the token in `process.env`.
 - Standalone `opencode-quota` CLI commands running outside the OpenCode server process require `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN` to be exported in that shell.

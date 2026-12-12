@@ -657,12 +657,6 @@ export class SkillBridgeHost {
     return { enabled: this.isEnabled, activeSessions: this.httpServer.capabilities.size };
   }
 
-  getStatusSummary(): string {
-    if (!this.isEnabled) return "disabled";
-    const active = this.httpServer.capabilities.size;
-    return `enabled (HTTP MCP, read-only, OpenCode-preferred; ${active} active session(s))`;
-  }
-
   async dispose(): Promise<void> {
     await this.httpServer.dispose();
   }

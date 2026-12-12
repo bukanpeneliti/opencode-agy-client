@@ -366,30 +366,6 @@ function formatQuotaReset(resetTime: string | undefined, pctStr: string, nowMs: 
   return `${rel} (${utc})`;
 }
 
-/** Formats TSV output from `agy usage` into a Markdown table, falling back to scrubbed plain text. */
-export function formatAgyQuota(rawOutput: string, nowMs = Date.now()): string {
-  const trimmed = rawOutput.trim();
-  if (!trimmed) return "No quota information returned by `agy usage`.";
-  const rows = trimmed
-    .split(/\r?\n/)
-    .map((line) => line.split("\t"))
-    .filter((cols) => cols.length >= 3);
-  if (rows.length === 0) return scrubSecrets(trimmed);
-
-  const cell = (v: string) => v.replace(/\|/g, "\\|").replace(/\r?\n/g, " ").trim();
-  const lines = [
-    "## Antigravity Quota",
-    "",
-    "| Group | Window | Remaining | Resets |",
-    "| --- | --- | ---: | --- |",
-  ];
-  for (const [group = "", win = "", pct = "", reset] of rows) {
-    const cleanWin = win.replace(/\s+Remaining$/i, "");
-    lines.push(`| ${cell(group)} | ${cell(cleanWin)} | ${cell(pct)} | ${cell(formatQuotaReset(reset, pct, nowMs))} |`);
-  }
-  return scrubSecrets(lines.join("\n"));
-}
-
 export interface AgyQuotaBucket {
   readonly group: string;
   readonly window: string;
@@ -479,50 +455,7 @@ export function parseAgyUsageJson(rawJson: string): AgyQuotaBucket[] | undefined
   return undefined;
 }
 
-/** Formats structured JSON output from `agy usage --json` into a Markdown table, or returns undefined if unrecognized. */
-export function formatAgyQuotaJson(rawJson: string, nowMs = Date.now()): string | undefined {
-  let parsed: any;
-  try {
-    parsed = JSON.parse(rawJson);
-  } catch {
-    return undefined;
-  }
-  const groups = parsed?.command?.data?.groups;
-  if (Array.isArray(groups) && groups.length > 0) {
-    const cell = (v: string) => v.replace(/\|/g, "\\|").replace(/\r?\n/g, " ").trim();
-    const lines = [
-      "## Antigravity Quota",
-      "",
-      "| Group | Window | Remaining | Resets |",
-      "| --- | --- | ---: | --- |",
-    ];
-    let rowCount = 0;
-    for (const group of groups) {
-      const groupName = typeof group?.name === "string" ? group.name : String(group?.name ?? "");
-      const buckets = Array.isArray(group?.buckets) ? group.buckets : [];
-      for (const bucket of buckets) {
-        const pct =
-          typeof bucket?.remaining_fraction === "number" && Number.isFinite(bucket.remaining_fraction)
-            ? `${Math.round(Math.max(0, Math.min(1, bucket.remaining_fraction)) * 100)}%`
-            : "-";
-        const win =
-          typeof bucket?.name === "string" && bucket.name.trim()
-            ? bucket.name.replace(/\s+Remaining$/i, "")
-            : String(bucket?.window ?? "");
-        const reset = formatQuotaReset(typeof bucket?.reset_time === "string" ? bucket.reset_time : undefined, pct, nowMs);
-        lines.push(`| ${cell(groupName)} | ${cell(win)} | ${cell(pct)} | ${cell(reset)} |`);
-        rowCount++;
-      }
-    }
-    if (rowCount > 0) return scrubSecrets(lines.join("\n"));
-  }
-  if (typeof parsed?.response === "string" && parsed.response.trim()) {
-    return formatAgyQuota(parsed.response, nowMs);
-  }
-  return undefined;
-}
-
-/** Formats structured quota buckets into the same Markdown table as `formatAgyQuotaJson`. */
+/** Formats structured quota buckets into a Markdown table. */
 export function formatAgyQuotaBuckets(buckets: readonly AgyQuotaBucket[], nowMs = Date.now()): string {
   if (buckets.length === 0) return "No Antigravity quota data available.";
   const cell = (v: string) => v.replace(/\|/g, "\\|").replace(/\r?\n/g, " ").trim();

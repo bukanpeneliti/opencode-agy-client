@@ -907,11 +907,6 @@ export class SubagentBroker {
     };
   }
 
-  getStatusSummary(): string {
-    const info = this.getStatusInfo();
-    return `${info.state} (${info.serverName}, HTTP MCP; active runs: ${info.activeRuns}; max output: ${info.maxOutputBytes} bytes; model resolution: ${info.modelResolution})`;
-  }
-
   private disposePromise?: Promise<void>;
 
   dispose(): Promise<void> {

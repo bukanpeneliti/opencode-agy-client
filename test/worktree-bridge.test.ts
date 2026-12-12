@@ -129,7 +129,11 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
       });
       try {
         expect(await disabledHost.buildMcpServer("ses_off", root)).toBeUndefined();
-        expect(disabledHost.getStatusSummary()).toBe("disabled");
+        expect(disabledHost.getStatusInfo()).toEqual({
+          enabled: false,
+          tools: ["worktree_list"],
+          activeSessions: 0,
+        });
       } finally {
         await disabledHost.dispose();
       }

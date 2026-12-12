@@ -43,6 +43,7 @@ export interface ResolvedOpenCodeSkill {
   readonly id: string;
   readonly name?: string;
   readonly description: string;
+  readonly autoinvoke?: boolean;
   readonly path?: string;
   readonly content?: string;
 }
@@ -50,6 +51,17 @@ export interface ResolvedOpenCodeSkill {
 /** Minimal `ctx.skill` interface required to query registered OpenCode skills. */
 export interface OpenCodeSkillApi {
   list?(input?: { readonly location?: { readonly directory?: string } }): Promise<any>;
+}
+
+/** Minimal `ctx.permission` interface required to verify explicit manual skill loads. */
+export interface OpenCodeSkillPermissionApi {
+  assert?(input: {
+    readonly sessionID: string;
+    readonly agent?: string;
+    readonly action: string;
+    readonly resources: readonly string[];
+    readonly metadata?: Record<string, unknown>;
+  }): Promise<void>;
 }
 
 /** Matches ACP or MCP tool names belonging to the `opencode-skill` server. */
@@ -234,6 +246,50 @@ function isIdenticalToNativeSkill(skill: ResolvedOpenCodeSkill, nativePath: stri
   return normalizeComparableMarkdown(openCodeText) === normalizeComparableMarkdown(nativeText);
 }
 
+function extractSkillListItems(raw: unknown): readonly any[] {
+  if (Array.isArray(raw)) return raw;
+  if (raw && typeof raw === "object" && Array.isArray((raw as { data?: unknown }).data)) {
+    return (raw as { data: readonly any[] }).data;
+  }
+  return [];
+}
+
+function parseCatalogSkill(item: unknown): ResolvedOpenCodeSkill | undefined {
+  if (!item || typeof item !== "object") return undefined;
+  const record = item as Record<string, unknown>;
+  const id = typeof record.id === "string" ? record.id.trim() : "";
+  if (!isValidSkillId(id)) return undefined;
+  const skillPath = typeof record.path === "string" && record.path.trim() ? record.path.trim() : undefined;
+  const content = typeof record.content === "string" ? record.content : undefined;
+  if (content === undefined && !(skillPath && isExistingFile(skillPath))) return undefined;
+  const name = typeof record.name === "string" && record.name.trim() ? record.name.trim() : undefined;
+  const description = typeof record.description === "string" ? record.description.replace(/\s+/g, " ").trim() : "";
+  const autoinvoke = typeof record.autoinvoke === "boolean" ? record.autoinvoke : undefined;
+  return {
+    id,
+    ...(name ? { name } : {}),
+    description,
+    ...(autoinvoke !== undefined ? { autoinvoke } : {}),
+    ...(skillPath ? { path: skillPath } : {}),
+    ...(content !== undefined ? { content } : {}),
+  };
+}
+
+/** Returns true when `ctx.skill.list()` contains at least one loadable `autoinvoke: false` OpenCode skill. */
+export async function hasManualOpenCodeSkills(cwd: string, skillApi?: OpenCodeSkillApi): Promise<boolean> {
+  if (typeof skillApi?.list !== "function") return false;
+  try {
+    const raw = await Promise.resolve(skillApi.list({ location: { directory: cwd } }));
+    for (const item of extractSkillListItems(raw)) {
+      const parsed = parseCatalogSkill(item);
+      if (parsed?.autoinvoke === false) return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 /**
  * Resolves session-advertised OpenCode skills against `ctx.skill.list()`, with an on-disk fallback.
  *
@@ -257,7 +313,7 @@ export async function resolveOpenCodeSkills(
   if (typeof options?.skillApi?.list === "function") {
     try {
       const raw = await Promise.resolve(options.skillApi.list({ location: { directory: cwd } }));
-      const items: readonly any[] = Array.isArray(raw) ? raw : Array.isArray(raw?.data) ? raw.data : [];
+      const items = extractSkillListItems(raw);
       for (const item of items) {
         if (!item || typeof item !== "object") continue;
         const id = typeof item.id === "string" ? item.id.trim() : "";
@@ -352,6 +408,7 @@ export function buildOpenCodeSkillsInstructionBlock(
   const mirroredIds: string[] = [];
 
   for (const raw of skills) {
+    if ("autoinvoke" in raw && raw.autoinvoke === false) continue;
     const hasResolvedFields = "path" in raw || "content" in raw;
     let skill: ResolvedOpenCodeSkill = hasResolvedFields ? (raw as ResolvedOpenCodeSkill) : { id: raw.id, description: raw.description };
     if (!skill.path && skill.content === undefined) {
@@ -610,12 +667,23 @@ interface SkillSessionCapability extends McpSessionCapability {
 export class SkillBridgeHost {
   readonly isEnabled: boolean;
   private readonly httpServer: LoopbackMcpHttpServer<SkillSessionCapability>;
+  private readonly skillApi?: OpenCodeSkillApi;
+  private readonly permission?: OpenCodeSkillPermissionApi;
+  private readonly getSessionAgent?: (sessionID: string) => string | undefined;
 
   constructor(
     private readonly getSessionSkills: (sessionID: string, cwd: string) => Promise<readonly ResolvedOpenCodeSkill[]> | readonly ResolvedOpenCodeSkill[],
-    options?: { readonly enabled?: boolean },
+    options?: {
+      readonly enabled?: boolean;
+      readonly skillApi?: OpenCodeSkillApi;
+      readonly permission?: OpenCodeSkillPermissionApi;
+      readonly getSessionAgent?: (sessionID: string) => string | undefined;
+    },
   ) {
     this.isEnabled = options?.enabled !== false;
+    this.skillApi = options?.skillApi;
+    this.permission = options?.permission;
+    this.getSessionAgent = options?.getSessionAgent;
     this.httpServer = new LoopbackMcpHttpServer<SkillSessionCapability>({
       label: SKILL_MCP_SERVER_NAME,
       maxBodyBytes: 256 * 1024,
@@ -659,6 +727,60 @@ export class SkillBridgeHost {
 
   async dispose(): Promise<void> {
     await this.httpServer.dispose();
+  }
+
+  private async resolveExplicitManualSkill(
+    cap: SkillSessionCapability,
+    rawId: string,
+  ): Promise<{ readonly skill: ResolvedOpenCodeSkill } | { readonly error: string }> {
+    const notAvailable = `OpenCode skill "${scrubSecrets(rawId)}" is not available in this session. Call "${SKILL_TOOL_LIST}" to see available skills.`;
+    if (!isValidSkillId(rawId) || typeof this.skillApi?.list !== "function") {
+      return { error: notAvailable };
+    }
+    let items: readonly any[];
+    try {
+      const raw = await Promise.resolve(this.skillApi.list({ location: { directory: cap.cwd } }));
+      items = extractSkillListItems(raw);
+    } catch {
+      return { error: notAvailable };
+    }
+    const targetNorm = normalizeSkillId(rawId);
+    let byId: ResolvedOpenCodeSkill | undefined;
+    let byName: ResolvedOpenCodeSkill | undefined;
+    for (const item of items) {
+      const parsed = parseCatalogSkill(item);
+      if (!parsed || parsed.autoinvoke !== false) continue;
+      if (!byId && normalizeSkillId(parsed.id) === targetNorm) {
+        byId = parsed;
+        break;
+      }
+      if (!byName && parsed.name !== undefined && normalizeSkillId(parsed.name) === targetNorm) {
+        byName = parsed;
+      }
+    }
+    const candidate = byId ?? byName;
+    if (!candidate) {
+      return { error: notAvailable };
+    }
+    if (typeof this.permission?.assert !== "function") {
+      return {
+        error: `OpenCode skill "${candidate.id}" cannot be loaded because OpenCode skill permission verification is unavailable in this host.`,
+      };
+    }
+    const agent = this.getSessionAgent?.(cap.sessionID);
+    try {
+      await this.permission.assert({
+        sessionID: cap.sessionID,
+        ...(agent !== undefined ? { agent } : {}),
+        action: "skill",
+        resources: [candidate.id],
+        metadata: { tool: SKILL_TOOL_LOAD, autoinvoke: false },
+      });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      return { error: `OpenCode skill "${candidate.id}" was not approved (${detail}).` };
+    }
+    return { skill: candidate };
   }
 
   private async handleRpc(cap: SkillSessionCapability, message: any, _signal: AbortSignal): Promise<unknown> {
@@ -712,7 +834,8 @@ export class SkillBridgeHost {
       const args = params?.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
         ? (params.arguments as Record<string, unknown>)
         : {};
-      const skills = await Promise.resolve(this.getSessionSkills(cap.sessionID, cap.cwd));
+      const allSkills = await Promise.resolve(this.getSessionSkills(cap.sessionID, cap.cwd));
+      const skills = allSkills.filter((s) => s.autoinvoke !== false);
 
       if (toolName === SKILL_TOOL_LIST) {
         const items = skills.map((s) => ({
@@ -734,29 +857,28 @@ export class SkillBridgeHost {
             content: [{ type: "text", text: "Missing required string parameter \"id\"." }],
           };
         }
+        if (args.file !== undefined && (typeof args.file !== "string" || !args.file.trim())) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: "Parameter \"file\" must be a non-empty relative path string." }],
+          };
+        }
         const targetNorm = normalizeSkillId(rawId);
-        const skill = skills.find(
+        let skill = skills.find(
           (s) => normalizeSkillId(s.id) === targetNorm || (s.name !== undefined && normalizeSkillId(s.name) === targetNorm),
         );
         if (!skill) {
-          return {
-            isError: true,
-            content: [
-              {
-                type: "text",
-                text: `OpenCode skill "${scrubSecrets(rawId)}" is not available in this session. Call "${SKILL_TOOL_LIST}" to see available skills.`,
-              },
-            ],
-          };
-        }
-
-        if (args.file !== undefined) {
-          if (typeof args.file !== "string" || !args.file.trim()) {
+          const fallback = await this.resolveExplicitManualSkill(cap, rawId);
+          if ("error" in fallback) {
             return {
               isError: true,
-              content: [{ type: "text", text: "Parameter \"file\" must be a non-empty relative path string." }],
+              content: [{ type: "text", text: scrubSecrets(fallback.error) }],
             };
           }
+          skill = fallback.skill;
+        }
+
+        if (typeof args.file === "string") {
           const read = readCompanionFile(skill, args.file);
           if ("error" in read) {
             return { isError: true, content: [{ type: "text", text: scrubSecrets(read.error) }] };

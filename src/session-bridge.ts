@@ -41,6 +41,7 @@ import {
 import {
   SkillBridgeHost,
   buildOpenCodeSkillsInstructionBlock,
+  hasManualOpenCodeSkills,
   isOpenCodeSkillToolName,
   normalizeSkillId,
   resolveOpenCodeSkills,
@@ -2274,13 +2275,20 @@ export class AgySessionBridge {
       );
     }
     if (options?.skills !== false) {
-      this.skillBridgeHost = new SkillBridgeHost(async (sessionID, cwd) => {
-        const session = this.sessions.get(sessionID);
-        if (!session?.openCodeSkills?.length) return [];
-        const resolved = await resolveOpenCodeSkills(session.openCodeSkills, cwd, { skillApi: this.ctx.skill });
-        session.resolvedOpenCodeSkills = resolved;
-        return resolved;
-      });
+      this.skillBridgeHost = new SkillBridgeHost(
+        async (sessionID, cwd) => {
+          const session = this.sessions.get(sessionID);
+          if (!session?.openCodeSkills?.length) return [];
+          const resolved = await resolveOpenCodeSkills(session.openCodeSkills, cwd, { skillApi: this.ctx.skill });
+          session.resolvedOpenCodeSkills = resolved;
+          return resolved;
+        },
+        {
+          skillApi: this.ctx.skill,
+          permission: this.ctx.permission,
+          getSessionAgent: (sessionID) => this.sessions.get(sessionID)?.agent,
+        },
+      );
     }
     if (options?.worktrees !== false) {
       this.worktreeBridgeHost = new WorktreeBridgeHost(
@@ -3527,7 +3535,10 @@ export class AgySessionBridge {
 
       const knownModelId = targetModelId ?? s.lastModelId;
       const wantSubagentsKnown = knownModelId !== undefined ? this.isSubagentBrokerEnabled() && !isOrchestratorModel(knownModelId) : undefined;
-      const wantSkills = this.isSkillBridgeEnabled() && Boolean(s.openCodeSkills?.length);
+      const wantSkills =
+        this.isSkillBridgeEnabled() &&
+        (Boolean(s.openCodeSkills?.length) ||
+          (typeof this.ctx.permission?.assert === "function" && (await hasManualOpenCodeSkills(s.cwd, this.ctx.skill))));
       if (
         s.proc &&
         !s.proc.isClosed &&
@@ -3568,7 +3579,10 @@ export class AgySessionBridge {
         }
 
         const includeSubagents = this.isSubagentBrokerEnabled() && !isOrchestratorModel(knownModelId ?? sessionInfoModelId);
-        const includeSkills = this.isSkillBridgeEnabled() && Boolean(s.openCodeSkills?.length);
+        const includeSkills =
+          this.isSkillBridgeEnabled() &&
+          (Boolean(s.openCodeSkills?.length) ||
+            (typeof this.ctx.permission?.assert === "function" && (await hasManualOpenCodeSkills(s.cwd, this.ctx.skill))));
         let warmProc = s.proc && !s.proc.isClosed && !s.acpSessionId && (!s.authIdentity || s.authIdentity === auth.identity) ? s.proc : undefined;
         if (s.proc && !warmProc) {
           await this.disposeSessionProcess(s.sessionID).catch(() => {});

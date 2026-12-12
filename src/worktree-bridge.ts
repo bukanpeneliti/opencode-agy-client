@@ -26,6 +26,7 @@ export const isOpenCodeWorktreeToolName = (name: string): boolean =>
 /** Minimal `ctx.worktree` interface required to list, create, and remove OpenCode worktrees. */
 export interface OpenCodeWorktreeApi {
   list?(input: { readonly projectID: string }): Promise<any>;
+  refresh?(input: { readonly projectID: string }): Promise<void>;
   create?(input: {
     readonly projectID: string;
     readonly name?: string;
@@ -93,6 +94,51 @@ interface WorktreeSessionCapability extends McpSessionCapability {
 interface RecordedWorktree {
   readonly directory: string;
   readonly strategy?: string;
+}
+
+interface ExtractedWorktreeError {
+  readonly message: string;
+  readonly forceRequired: boolean;
+}
+
+function extractWorktreeError(error: unknown, seen = new Set<unknown>()): ExtractedWorktreeError | undefined {
+  if (!error || typeof error !== "object" || seen.has(error)) return undefined;
+  seen.add(error);
+  const record = error as Record<string, unknown>;
+  const data =
+    record.data && typeof record.data === "object" && !Array.isArray(record.data)
+      ? (record.data as Record<string, unknown>)
+      : undefined;
+  const isWorktreeError = record._tag === "WorktreeError" || record.name === "WorktreeError";
+  if (data && (isWorktreeError || typeof data.forceRequired === "boolean")) {
+    const rawMessage =
+      typeof data.message === "string" && data.message.trim()
+        ? data.message.trim()
+        : typeof record.message === "string" && record.message.trim()
+          ? record.message.trim()
+          : "";
+    return {
+      message: rawMessage || "Worktree operation failed.",
+      forceRequired: data.forceRequired === true,
+    };
+  }
+  for (const key of ["cause", "error", "failure", "reason"] as const) {
+    if (key in record) {
+      const nested = extractWorktreeError(record[key], seen);
+      if (nested) return nested;
+    }
+  }
+  if (Array.isArray(record.reasons)) {
+    for (const reason of record.reasons) {
+      const nested = extractWorktreeError(reason, seen);
+      if (nested) return nested;
+    }
+  }
+  for (const sym of Object.getOwnPropertySymbols(error)) {
+    const nested = extractWorktreeError((record as Record<symbol, unknown>)[sym], seen);
+    if (nested) return nested;
+  }
+  return undefined;
 }
 
 interface WorktreeHostOptions {
@@ -313,13 +359,28 @@ export class WorktreeBridgeHost {
     const tools: Array<Record<string, unknown>> = [];
     for (const name of this.getAvailableToolNames()) {
       switch (name) {
-        case WORKTREE_TOOL_LIST:
+        case WORKTREE_TOOL_LIST: {
+          const canRefresh = typeof this.openCodeCtx.worktree?.refresh === "function";
           tools.push({
             name,
-            description: "List OpenCode worktrees recorded for this project.",
-            inputSchema: { type: "object", properties: {}, additionalProperties: false },
+            description: canRefresh
+              ? "List OpenCode worktrees recorded for this project. Pass refresh: true to reconcile worktrees created or deleted outside OpenCode first."
+              : "List OpenCode worktrees recorded for this project.",
+            inputSchema: {
+              type: "object",
+              properties: canRefresh
+                ? {
+                    refresh: {
+                      type: "boolean",
+                      description: "When true, reconcile OpenCode's recorded worktree inventory from Git before listing.",
+                    },
+                  }
+                : {},
+              additionalProperties: false,
+            },
           });
           break;
+        }
         case WORKTREE_TOOL_CREATE:
           tools.push({
             name,
@@ -401,11 +462,22 @@ export class WorktreeBridgeHost {
   }
 
   private async callList(args: Record<string, unknown>): Promise<ToolResult> {
-    const parsed = validateOptionalArgs(args, [] as const);
+    const parsed = validateOptionalArgs(args, ["refresh"] as const);
     if ("error" in parsed) return fail(parsed.error);
+    const refreshRaw = parsed.value.refresh;
+    if (refreshRaw !== undefined && typeof refreshRaw !== "boolean") return fail('Parameter "refresh" must be a boolean.');
     const list = this.openCodeCtx.worktree?.list;
     const projectID = this.projectID();
     if (typeof list !== "function" || !projectID) return fail("worktree_list is unavailable in this OpenCode host.");
+    if (refreshRaw === true && typeof this.openCodeCtx.worktree?.refresh === "function") {
+      try {
+        await this.openCodeCtx.worktree.refresh.call(this.openCodeCtx.worktree, { projectID });
+      } catch (error) {
+        const worktreeError = extractWorktreeError(error);
+        const detail = worktreeError?.message ?? (error instanceof Error ? error.message : String(error));
+        return fail(`Failed to refresh OpenCode worktrees: ${detail}`);
+      }
+    }
     const raw = await list.call(this.openCodeCtx.worktree, { projectID });
     return ok({ worktrees: normalizeRecordedWorktrees(raw) });
   }
@@ -481,8 +553,17 @@ export class WorktreeBridgeHost {
     }
 
     const target = canonicalizeDirectory(expandDirectory(directoryArg.value, cap.cwd));
-    const recorded = normalizeRecordedWorktrees(await worktree.list.call(worktree, { projectID }));
-    const match = recorded.find((entry) => pathKey(canonicalizeDirectory(entry.directory)) === pathKey(target));
+    let recorded = normalizeRecordedWorktrees(await worktree.list.call(worktree, { projectID }));
+    let match = recorded.find((entry) => pathKey(canonicalizeDirectory(entry.directory)) === pathKey(target));
+    if (!match && typeof worktree.refresh === "function") {
+      try {
+        await worktree.refresh.call(worktree, { projectID });
+        recorded = normalizeRecordedWorktrees(await worktree.list.call(worktree, { projectID }));
+        match = recorded.find((entry) => pathKey(canonicalizeDirectory(entry.directory)) === pathKey(target));
+      } catch {
+        // Keep the recorded-worktree gate intact if refresh fails.
+      }
+    }
     if (!match) {
       return fail(
         `Refused to remove "${scrubSecrets(target)}": it is not a recorded OpenCode worktree for this project. Call ${WORKTREE_TOOL_LIST} to list recorded worktrees.`,
@@ -509,7 +590,20 @@ export class WorktreeBridgeHost {
         `worktree_remove was not approved (${error instanceof Error ? error.message : String(error)}).`,
       );
     }
-    await worktree.remove.call(worktree, { projectID, directory: match.directory, force });
+    try {
+      await worktree.remove.call(worktree, { projectID, directory: match.directory, force });
+    } catch (error) {
+      const worktreeError = extractWorktreeError(error);
+      if (worktreeError?.forceRequired) {
+        return fail(
+          `Cannot remove worktree "${scrubSecrets(matchedDirectory)}" without force (forceRequired: true): ${worktreeError.message} Ask the user before retrying ${WORKTREE_TOOL_REMOVE} with force: true.`,
+        );
+      }
+      if (worktreeError) {
+        return fail(`Failed to remove worktree "${scrubSecrets(matchedDirectory)}": ${worktreeError.message}`);
+      }
+      throw error;
+    }
     return ok({ removed: true, directory: scrubSecrets(matchedDirectory), force });
   }
 

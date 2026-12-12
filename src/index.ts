@@ -768,7 +768,7 @@ export default Plugin.define({
                 "agent.updated", "model.updated", "provider.updated", "config.updated", "websearch.updated",
                 "credential.switched", "credential.updated",
                 "session.execution.interrupted", "session.execution.failed", "session.deleted", "session.archived",
-                "session.model.selected", "session.renamed", "session.revert.staged", "session.revert.cleared",
+                "session.model.selected", "session.agent.selected", "session.renamed", "session.revert.staged", "session.revert.cleared",
                 "session.revert.committed", "session.forked", "session.moved",
                 "form.replied", "form.cancelled", "mcp.status.changed", "location.shutdown",
               ],

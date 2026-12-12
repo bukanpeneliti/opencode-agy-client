@@ -8,6 +8,7 @@ import {
   SkillBridgeHost,
   buildOpenCodeSkillsInstructionBlock,
   extractOpenCodeSkillEntries,
+  hasManualOpenCodeSkills,
   resolveOpenCodeSkills,
 } from "../src/skill-bridge.js";
 
@@ -298,6 +299,248 @@ describe("SkillBridgeHost loopback HTTP MCP server", () => {
         expect(text).toContain("Note: companion file list sampled (first 30 files).");
       } finally {
         await host.dispose();
+      }
+    });
+  });
+
+  test("supports permission-gated explicit load for autoinvoke: false skills while keeping them hidden from instructions and list", async () => {
+    await withTempDir("agy-skill-manual-", async (root) => {
+      const manualDir = path.join(root, ".opencode", "skills", "deploy-prod");
+      const refsDir = path.join(manualDir, "references");
+      fs.mkdirSync(refsDir, { recursive: true });
+      const manualMd = path.join(manualDir, "SKILL.md");
+      fs.writeFileSync(manualMd, "# Deploy Prod\nRun carefully.\n", "utf8");
+      fs.writeFileSync(path.join(refsDir, "checklist.md"), "Checklist token=ghp_1234567890abcdef\n", "utf8");
+      fs.writeFileSync(path.join(manualDir, ".env"), "PROD_SECRET=topsecret\n", "utf8");
+      fs.writeFileSync(path.join(root, "outside.txt"), "outside\n", "utf8");
+
+      const catalog = [
+        {
+          id: "advertised-skill",
+          name: "Advertised Skill",
+          description: "Visible skill",
+          content: "Advertised body",
+        },
+        {
+          id: "deploy-prod",
+          name: "Deploy Prod",
+          description: "Manual production deploy skill",
+          autoinvoke: false,
+          path: manualMd,
+          content: "# Deploy Prod\nRun carefully.\n",
+        },
+        {
+          id: "denied-auto-skill",
+          name: "Denied Auto Skill",
+          description: "Omitted auto skill",
+          autoinvoke: true,
+          content: "Must never load via manual fallback",
+        },
+      ];
+
+      // buildOpenCodeSkillsInstructionBlock hides autoinvoke: false entries even if passed directly
+      const instrBlock = buildOpenCodeSkillsInstructionBlock(
+        [
+          { id: "advertised-skill", description: "Visible skill", content: "Advertised body" },
+          { id: "deploy-prod", description: "Manual production deploy skill", autoinvoke: false, path: manualMd, content: "hidden" },
+        ],
+        root,
+        { useMcp: true, homeDir: root, env: {} },
+      );
+      expect(instrBlock).toContain("advertised-skill");
+      expect(instrBlock).not.toContain("deploy-prod");
+
+      // hasManualOpenCodeSkills detects loadable autoinvoke: false skills
+      expect(await hasManualOpenCodeSkills(root, { list: async () => catalog })).toBe(true);
+      expect(await hasManualOpenCodeSkills(root, { list: async () => [catalog[0], catalog[2]] })).toBe(false);
+
+      const permissionRequests: any[] = [];
+      let allowManual = true;
+      const host = new SkillBridgeHost(
+        async (_sessionID, cwd) =>
+          resolveOpenCodeSkills([{ id: "advertised-skill", description: "Visible skill" }], cwd, {
+            skillApi: { list: async () => catalog },
+          }),
+        {
+          skillApi: { list: async () => ({ data: catalog }) },
+          permission: {
+            assert: async (req) => {
+              permissionRequests.push(req);
+              if (!allowManual) throw new Error("denied by agent policy");
+            },
+          },
+          getSessionAgent: (sessionID) => (sessionID === "ses_manual" ? "plan" : undefined),
+        },
+      );
+
+      try {
+        const server = await host.buildMcpServer("ses_manual", root);
+        const token = server!.headers[0].value.replace(/^Bearer /, "");
+
+        // list omits autoinvoke: false skill
+        const listRes = await callMcpRpc(server!.url, token, "tools/call", { name: "list", arguments: {} });
+        const listPayload = JSON.parse(listRes.body.result.content[0].text);
+        expect(listPayload.skills.map((s: any) => s.id)).toEqual(["advertised-skill"]);
+
+        // Explicit load by name succeeds after permission.assert approves canonical skill.id
+        const loadManual = await callMcpRpc(server!.url, token, "tools/call", {
+          name: "load",
+          arguments: { id: "Deploy Prod" },
+        });
+        expect(loadManual.body.result.isError).toBeUndefined();
+        expect(loadManual.body.result.content[0].text).toContain('<skill_content id="deploy-prod">');
+        expect(loadManual.body.result.content[0].text).toContain("<file>references/checklist.md</file>");
+        expect(loadManual.body.result.content[0].text).not.toContain(".env");
+        expect(permissionRequests).toHaveLength(1);
+        expect(permissionRequests[0]).toMatchObject({
+          sessionID: "ses_manual",
+          agent: "plan",
+          action: "skill",
+          resources: ["deploy-prod"],
+        });
+
+        // Companion file read works with scrubbing and enforces traversal / sensitive-path checks
+        const compOk = await callMcpRpc(server!.url, token, "tools/call", {
+          name: "load",
+          arguments: { id: "deploy-prod", file: "references/checklist.md" },
+        });
+        expect(compOk.body.result.isError).toBeUndefined();
+        expect(compOk.body.result.content[0].text).toContain("Checklist token=[REDACTED]");
+
+        const compTraversal = await callMcpRpc(server!.url, token, "tools/call", {
+          name: "load",
+          arguments: { id: "deploy-prod", file: "../../../outside.txt" },
+        });
+        expect(compTraversal.body.result.isError).toBe(true);
+
+        const compSensitive = await callMcpRpc(server!.url, token, "tools/call", {
+          name: "load",
+          arguments: { id: "deploy-prod", file: ".env" },
+        });
+        expect(compSensitive.body.result.isError).toBe(true);
+
+        // Non-advertised skill with autoinvoke !== false does NOT fall back or prompt
+        const beforeDeniedAuto = permissionRequests.length;
+        const deniedAuto = await callMcpRpc(server!.url, token, "tools/call", {
+          name: "load",
+          arguments: { id: "denied-auto-skill" },
+        });
+        expect(deniedAuto.body.result.isError).toBe(true);
+        expect(deniedAuto.body.result.content[0].text).toContain("not available in this session");
+        expect(permissionRequests.length).toBe(beforeDeniedAuto);
+
+        // Fails closed when permission.assert rejects
+        allowManual = false;
+        const rejected = await callMcpRpc(server!.url, token, "tools/call", {
+          name: "load",
+          arguments: { id: "deploy-prod" },
+        });
+        expect(rejected.body.result.isError).toBe(true);
+        expect(rejected.body.result.content[0].text).toContain("was not approved");
+        expect(rejected.body.result.content[0].text).not.toContain("Run carefully");
+      } finally {
+        await host.dispose();
+      }
+
+      // Fails closed when permission.assert is unavailable
+      const noPermHost = new SkillBridgeHost(() => [], {
+        skillApi: { list: async () => catalog },
+      });
+      try {
+        const server = await noPermHost.buildMcpServer("ses_noperm", root);
+        const token = server!.headers[0].value.replace(/^Bearer /, "");
+        const blocked = await callMcpRpc(server!.url, token, "tools/call", {
+          name: "load",
+          arguments: { id: "deploy-prod" },
+        });
+        expect(blocked.body.result.isError).toBe(true);
+        expect(blocked.body.result.content[0].text).toContain("permission verification is unavailable");
+        expect(blocked.body.result.content[0].text).not.toContain("Run carefully");
+      } finally {
+        await noPermHost.dispose();
+      }
+    });
+  });
+
+  test("AgySessionBridge attaches opencode-skill for manual-only skills and verifies permission on load", async () => {
+    await withTempDir("agy-bridge-manual-skill-", async (root) => {
+      const asserted: any[] = [];
+      let capturedMcpServers: any[] = [];
+      const ctx: any = {
+        storage: { get: async () => undefined, set: async () => {}, remove: async () => {} },
+        permission: {
+          assert: async (req: any) => {
+            asserted.push(req);
+          },
+        },
+        session: { get: async () => ({ agent: "plan", location: { directory: root } }), setTitle: async () => {} },
+        skill: {
+          list: async () => [
+            {
+              id: "manual-only",
+              name: "Manual Only",
+              description: "Loaded only on explicit request",
+              autoinvoke: false,
+              content: "Manual body content",
+            },
+          ],
+        },
+      };
+
+      const bridge = new AgySessionBridge(ctx, root, {
+        disableHandover: true,
+        codeMode: { enabled: false },
+        worktrees: false,
+        createProc: (opts: any) => {
+          capturedMcpServers = opts.mcpServers ?? [];
+          return {
+            isClosed: false,
+            agentVersion: "0.0.0-test",
+            initialize: async () => ({ agentInfo: { version: "0.0.0-test" } }),
+            supportsEmbeddedContext: () => false,
+            supportsImage: () => false,
+            supportsResumeSession: () => false,
+            supportsForkSession: () => false,
+            supportsCloseSession: () => false,
+            authenticateIfConfigured: async () => false,
+            withAuthRetry: async (fn: () => Promise<any>) => fn(),
+            newSession: async () => ({ sessionId: "acp_manual_only", models: { currentModelId: "gemini-3-pro" } }),
+            setMcpServers: (servers: any[]) => {
+              capturedMcpServers = servers;
+            },
+            dispose: async () => {},
+          } as any;
+        },
+      });
+      try {
+        const session = (bridge as any).getOrCreateSession("ses_manual_only");
+        session.agent = "plan";
+        // No openCodeSkills advertised in core/skill-guidance, only an autoinvoke: false skill in ctx.skill.list()
+        await (bridge as any).ensureAcpSession(session, "gemini-3-pro");
+        expect(session.skillBridgeDesired).toBe(true);
+        expect(session.skillBridgeAttached).toBe(true);
+        const skillServer = capturedMcpServers.find((s: any) => s.name === "opencode-skill");
+        expect(skillServer).toBeDefined();
+        const token = skillServer.headers[0].value.replace(/^Bearer /, "");
+
+        const listRes = await callMcpRpc(skillServer.url, token, "tools/call", { name: "list", arguments: {} });
+        expect(JSON.parse(listRes.body.result.content[0].text)).toEqual({ skills: [] });
+
+        const loadRes = await callMcpRpc(skillServer.url, token, "tools/call", {
+          name: "load",
+          arguments: { id: "manual-only" },
+        });
+        expect(loadRes.body.result.isError).toBeUndefined();
+        expect(loadRes.body.result.content[0].text).toContain("Manual body content");
+        expect(asserted).toHaveLength(1);
+        expect(asserted[0]).toMatchObject({
+          sessionID: "ses_manual_only",
+          agent: "plan",
+          action: "skill",
+          resources: ["manual-only"],
+        });
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
       }
     });
   });

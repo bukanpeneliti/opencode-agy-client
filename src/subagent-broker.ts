@@ -778,12 +778,12 @@ export class SubagentBroker {
           const id = typeof entry?.id === "string" ? entry.id.trim() : "";
           if (!id || !AGENT_ID_PATTERN.test(id)) continue;
           const permissions: ReadonlyArray<AgentPermissionRule> = Array.isArray(entry.permissions) ? entry.permissions : [];
-          if (entry.mode === "primary") {
+          if (entry.mode === "primary" || entry.mode === "all") {
             const hasExplicitSubagentPolicy = permissions.some((p) => typeof p?.action === "string" && p.action.trim().toLowerCase() === "subagent");
             primaryAgents.set(id, { permissions, hasExplicitSubagentPolicy });
           }
           if (entry.hidden === true) continue;
-          if (entry.mode !== "subagent" && id !== "explore" && id !== "general") continue;
+          if (entry.mode === "primary") continue;
 
           let model: SubagentModel | undefined;
           if (isRecord(entry.model)) {
@@ -855,7 +855,12 @@ export class SubagentBroker {
 
     const childRun = this.childRuns.get(sessionID);
     if (childRun) {
-      if (typeof data.agent === "string" && data.agent && data.agent !== childRun.agent) {
+      if (type === "session.agent.selected") {
+        const nextAgent = typeof data.agent === "string" ? data.agent.trim() : "";
+        if (!nextAgent || nextAgent !== childRun.agent) {
+          await this.cancelRun(childRun, "AGENT_DRIFT", "OpenCode subagent child changed away from the configured agent");
+        }
+      } else if (typeof data.agent === "string" && data.agent && data.agent !== childRun.agent) {
         await this.cancelRun(childRun, "AGENT_DRIFT", "OpenCode subagent child changed away from the configured agent");
       } else if (type === "session.execution.interrupted" || type === "session.execution.failed" || type === "session.deleted") {
         childRun.childSettled = true;

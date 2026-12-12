@@ -524,6 +524,183 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
       }
     });
   });
+
+  test("worktree_list supports optional refresh reconciliation and validates refresh argument", async () => {
+    await withTempDir("agy-worktree-refresh-list-", async (root) => {
+      const initialDir = path.join(root, "wt-initial");
+      const externalDir = path.join(root, "wt-external");
+      let recorded = [{ directory: initialDir }];
+      const refreshCalls: Array<{ projectID: string }> = [];
+      let failRefresh = false;
+
+      const host = new WorktreeBridgeHost(
+        {
+          projectID: "proj_refresh",
+          worktree: {
+            list: async () => recorded,
+            refresh: async (input) => {
+              refreshCalls.push(input);
+              if (failRefresh) {
+                throw Object.assign(new Error("git worktree list failed"), {
+                  _tag: "WorktreeError",
+                  name: "WorktreeError",
+                  data: { message: "git worktree list failed token=ghp_1234567890abcdef" },
+                });
+              }
+              recorded = [{ directory: initialDir }, { directory: externalDir, strategy: "branch" }];
+            },
+          },
+        },
+        () => "build",
+      );
+      try {
+        const server = await host.buildMcpServer("ses_refresh_list", root);
+        const listRes = await callMcpRpc(server!.url, tokenOf(server!), "tools/list");
+        const listTool = listRes.body.result.tools.find((t: any) => t.name === "worktree_list");
+        expect(listTool.inputSchema.properties.refresh).toEqual({
+          type: "boolean",
+          description: expect.stringContaining("reconcile"),
+        });
+
+        const before = await callTool(server!, "worktree_list", {});
+        expect(JSON.parse(before.content[0].text)).toEqual({ worktrees: [{ directory: initialDir }] });
+        expect(refreshCalls).toEqual([]);
+
+        const badRefresh = await callTool(server!, "worktree_list", { refresh: "yes" });
+        expect(badRefresh.isError).toBe(true);
+        expect(badRefresh.content[0].text).toContain('Parameter "refresh" must be a boolean');
+
+        const after = await callTool(server!, "worktree_list", { refresh: true });
+        expect(after.isError).toBeUndefined();
+        expect(refreshCalls).toEqual([{ projectID: "proj_refresh" }]);
+        expect(JSON.parse(after.content[0].text)).toEqual({
+          worktrees: [{ directory: initialDir }, { directory: externalDir, strategy: "branch" }],
+        });
+
+        failRefresh = true;
+        const failed = await callTool(server!, "worktree_list", { refresh: true });
+        expect(failed.isError).toBe(true);
+        expect(failed.content[0].text).toContain("Failed to refresh OpenCode worktrees");
+        expect(failed.content[0].text).toContain("token=[REDACTED]");
+      } finally {
+        await host.dispose();
+      }
+    });
+  });
+
+  test("worktree_remove reconciles via refresh on lookup miss and surfaces WorktreeError.forceRequired cleanly", async () => {
+    await withTempDir("agy-worktree-refresh-remove-", async (root) => {
+      const cwd = path.join(root, "current");
+      const externalWt = path.join(root, "wt-external");
+      const dirtyWt = path.join(root, "wt-dirty");
+      const unrecordedDir = path.join(root, "wt-unrecorded");
+      for (const dir of [cwd, externalWt, dirtyWt, unrecordedDir]) fs.mkdirSync(dir);
+
+      let recorded: Array<{ directory: string }> = [{ directory: dirtyWt }];
+      const refreshCalls: Array<{ projectID: string }> = [];
+      const permissionCalls: any[] = [];
+      const removeCalls: any[] = [];
+      let removeErrorMode: "none" | "forceRequiredDirect" | "forceRequiredWrapped" | "genericWorktree" = "none";
+
+      const host = new WorktreeBridgeHost(
+        {
+          projectID: "proj_rem",
+          worktree: {
+            list: async () => recorded,
+            refresh: async (input) => {
+              refreshCalls.push(input);
+              if (!recorded.some((entry) => entry.directory === externalWt)) {
+                recorded = [...recorded, { directory: externalWt }];
+              }
+            },
+            remove: async (input) => {
+              removeCalls.push(input);
+              if (removeErrorMode === "forceRequiredDirect") {
+                throw Object.assign(new Error("WorktreeError"), {
+                  _tag: "WorktreeError",
+                  name: "WorktreeError",
+                  data: {
+                    message: "Worktree has uncommitted changes token=ghp_1234567890abcdef",
+                    forceRequired: true,
+                  },
+                });
+              }
+              if (removeErrorMode === "forceRequiredWrapped") {
+                const causeSym = Symbol.for("effect/Runtime/FiberFailure/Cause");
+                const wrapped = new Error("FiberFailure");
+                (wrapped as any)[causeSym] = {
+                  _tag: "Fail",
+                  error: {
+                    _tag: "WorktreeError",
+                    name: "WorktreeError",
+                    data: { message: "Worktree has untracked files", forceRequired: true },
+                  },
+                };
+                throw wrapped;
+              }
+              if (removeErrorMode === "genericWorktree") {
+                throw {
+                  _tag: "WorktreeError",
+                  name: "WorktreeError",
+                  data: { message: "Git failed to prune worktree" },
+                };
+              }
+            },
+          },
+          permission: {
+            assert: async (req) => {
+              permissionCalls.push(req);
+            },
+          },
+        },
+        () => "build",
+      );
+
+      try {
+        const server = await host.buildMcpServer("ses_rem_refresh", cwd);
+
+        // Lookup miss reconciles via refresh and still enforces edit permission
+        const reconciled = await callTool(server!, "worktree_remove", { directory: externalWt });
+        expect(reconciled.isError).toBeUndefined();
+        expect(refreshCalls).toEqual([{ projectID: "proj_rem" }]);
+        expect(permissionCalls).toHaveLength(1);
+        expect(permissionCalls[0].action).toBe("edit");
+        expect(removeCalls).toEqual([{ projectID: "proj_rem", directory: externalWt, force: false }]);
+
+        // Still refuses unrecorded directory even after refresh
+        const stillUnrecorded = await callTool(server!, "worktree_remove", { directory: unrecordedDir });
+        expect(stillUnrecorded.isError).toBe(true);
+        expect(stillUnrecorded.content[0].text).toContain("not a recorded OpenCode worktree");
+        expect(permissionCalls).toHaveLength(1);
+        expect(removeCalls).toHaveLength(1);
+
+        // Direct WorktreeError with forceRequired: true returns actionable tool error (not JSON-RPC -32603)
+        removeErrorMode = "forceRequiredDirect";
+        const forceDirect = await callTool(server!, "worktree_remove", { directory: dirtyWt });
+        expect(forceDirect.isError).toBe(true);
+        expect(forceDirect.content[0].text).toContain("forceRequired: true");
+        expect(forceDirect.content[0].text).toContain("force: true");
+        expect(forceDirect.content[0].text).toContain("uncommitted changes");
+        expect(forceDirect.content[0].text).toContain("token=[REDACTED]");
+
+        // Effect FiberFailure-wrapped WorktreeError with forceRequired: true
+        removeErrorMode = "forceRequiredWrapped";
+        const forceWrapped = await callTool(server!, "worktree_remove", { directory: dirtyWt });
+        expect(forceWrapped.isError).toBe(true);
+        expect(forceWrapped.content[0].text).toContain("forceRequired: true");
+        expect(forceWrapped.content[0].text).toContain("untracked files");
+
+        // Generic WorktreeError without forceRequired
+        removeErrorMode = "genericWorktree";
+        const genericErr = await callTool(server!, "worktree_remove", { directory: dirtyWt, force: true });
+        expect(genericErr.isError).toBe(true);
+        expect(genericErr.content[0].text).toContain("Git failed to prune worktree");
+        expect(genericErr.content[0].text).not.toContain("forceRequired: true");
+      } finally {
+        await host.dispose();
+      }
+    });
+  });
 });
 
 describe("session-bridge worktree integration", () => {

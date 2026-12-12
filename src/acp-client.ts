@@ -7,6 +7,7 @@ import {
   AgyNotFoundError,
   MIN_AGY_ACP_VERSION,
   buildAgySpawnEnv,
+  hasEnvGeminiApiKey,
   isVersionAtLeast,
   parseSemver,
   resolveAgyBinary,
@@ -15,7 +16,7 @@ import {
   terminateProcessTree,
 } from "./binary.js";
 
-export interface AcpModelVariant {
+interface AcpModelVariant {
   readonly id: string;
   readonly acpModelId: string;
   readonly thoughtLevel?: string;
@@ -31,7 +32,7 @@ export interface AcpDiscoveredModel {
   readonly deprecated?: boolean;
 }
 
-export interface AcpPermissionOption {
+interface AcpPermissionOption {
   readonly optionId: string;
   readonly name?: string;
   readonly kind?: string;
@@ -97,7 +98,7 @@ export interface AcpPromptResult {
   readonly usage?: Record<string, unknown>;
 }
 
-export const DEFAULT_ACP_ARGS = ["acp", "--stdio"] as const;
+const DEFAULT_ACP_ARGS = ["acp", "--stdio"] as const;
 
 export interface AcpProcessOptions {
   readonly spawnCwd?: string;
@@ -276,7 +277,7 @@ const MAX_STDERR_BUFFER_CHARS = 64 * 1024;
 
 const SECRET_ENV_KEY_PATTERN = /(?:key|token|secret|pass|pwd|auth|credential|cookie|private|bearer|session)/i;
 
-export function collectMcpEnvSecrets(servers?: readonly AcpMcpServer[]): readonly string[] {
+function collectMcpEnvSecrets(servers?: readonly AcpMcpServer[]): readonly string[] {
   const values = new Set<string>();
   for (const server of servers ?? []) {
     if (server.type === "http") {
@@ -298,7 +299,7 @@ export function collectMcpEnvSecrets(servers?: readonly AcpMcpServer[]): readonl
  * and its stdio MCP descendants do not hold an OS directory lock on the session workspace while
  * `session/new`, `session/resume`, and `session/fork` receive the workspace `cwd` over ACP.
  */
-export function resolveAcpSpawnCwd(options: Pick<AcpProcessOptions, "spawnCwd">): string {
+function resolveAcpSpawnCwd(options: Pick<AcpProcessOptions, "spawnCwd">): string {
   if (typeof options.spawnCwd === "string" && options.spawnCwd.trim()) return options.spawnCwd;
   return os.tmpdir();
 }
@@ -395,7 +396,7 @@ export class AcpProcess {
     this.options = { ...this.options, ...handlers };
   }
 
-  /** Replaces the MCP server list used by subsequent session/create and session/resume calls. */
+  /** Replaces the MCP server list used by subsequent `session/new`, `session/resume`, and `session/fork` calls. */
   setMcpServers(servers: readonly AcpMcpServer[]): void {
     this.options = { ...this.options, mcpServers: servers };
     const apiSecret = typeof this.options.apiKey === "string" && this.options.apiKey.trim() ? [this.options.apiKey.trim()] : [];
@@ -650,7 +651,7 @@ export class AcpProcess {
   async authenticate(explicitMethodId?: string): Promise<any | undefined> {
     const env = this.options.env ?? process.env;
     const methodId = explicitMethodId ?? resolveExplicitAcpAuthMethod(env, this.options.authMethod) ?? "oauth-personal";
-    const hasKey = Boolean(typeof this.options.apiKey === "string" && this.options.apiKey.trim()) || Object.entries(env).some(([k, v]) => (process.platform === "win32" ? k.toLowerCase() === "gemini_api_key" : k === "GEMINI_API_KEY") && !!v?.trim());
+    const hasKey = Boolean(typeof this.options.apiKey === "string" && this.options.apiKey.trim()) || hasEnvGeminiApiKey(env);
     if (methodId === "gemini-api-key" && !hasKey) {
       throw new Error('ACP auth method "gemini-api-key" requires a Gemini API key (via /connect or GEMINI_API_KEY).');
     }

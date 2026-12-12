@@ -6,9 +6,9 @@ import type { AcpHttpMcpServer } from "./code-mode-config.js";
 import { dispatchBaseMcpMethod, LoopbackMcpHttpServer, RpcError, sha256, type McpSessionCapability } from "./mcp-http.js";
 import { isPathInsideRoot, isSensitiveRelativePath, scrubSecrets } from "./security.mjs";
 
-export const SKILL_MCP_SERVER_NAME = "opencode-skill";
-export const SKILL_TOOL_LOAD = "load";
-export const SKILL_TOOL_LIST = "list";
+const SKILL_MCP_SERVER_NAME = "opencode-skill";
+const SKILL_TOOL_LOAD = "load";
+const SKILL_TOOL_LIST = "list";
 
 const SERVER_VERSION = "0.6.1";
 const MAX_SKILL_CONTENT_BYTES = 256 * 1024;
@@ -54,7 +54,7 @@ export interface OpenCodeSkillApi {
 }
 
 /** Minimal `ctx.permission` interface required to verify explicit manual skill loads. */
-export interface OpenCodeSkillPermissionApi {
+interface OpenCodeSkillPermissionApi {
   assert?(input: {
     readonly sessionID: string;
     readonly agent?: string;
@@ -349,19 +349,20 @@ export async function resolveOpenCodeSkills(
       }
     }
 
-    let fallbackPath: string | undefined;
-    for (const root of skillRoots) {
-      const candidate = path.resolve(root, entry.id, "SKILL.md");
-      if (!isPathInsideRoot(path.resolve(root), candidate)) continue;
-      if (isExistingFile(candidate)) {
-        fallbackPath = candidate;
-        break;
-      }
-    }
+    const fallbackPath = findFallbackSkillPath(skillRoots, entry.id);
     if (!fallbackPath) continue;
     resolved.push({ id: entry.id, description: entry.description, path: fallbackPath });
   }
   return resolved;
+}
+
+function findFallbackSkillPath(skillRoots: readonly string[], skillId: string): string | undefined {
+  for (const root of skillRoots) {
+    const candidate = path.resolve(root, skillId, "SKILL.md");
+    if (!isPathInsideRoot(path.resolve(root), candidate)) continue;
+    if (isExistingFile(candidate)) return candidate;
+  }
+  return undefined;
 }
 
 function isExistingFile(filePath: string): boolean {
@@ -412,14 +413,8 @@ export function buildOpenCodeSkillsInstructionBlock(
     const hasResolvedFields = "path" in raw || "content" in raw;
     let skill: ResolvedOpenCodeSkill = hasResolvedFields ? (raw as ResolvedOpenCodeSkill) : { id: raw.id, description: raw.description };
     if (!skill.path && skill.content === undefined) {
-      for (const root of skillRoots) {
-        const candidate = path.resolve(root, skill.id, "SKILL.md");
-        if (!isPathInsideRoot(path.resolve(root), candidate)) continue;
-        if (isExistingFile(candidate)) {
-          skill = { ...skill, path: candidate };
-          break;
-        }
-      }
+      const fallbackPath = findFallbackSkillPath(skillRoots, skill.id);
+      if (fallbackPath) skill = { ...skill, path: fallbackPath };
     }
     if (!useMcp && !skill.path) continue;
     if (useMcp && !skill.path && skill.content === undefined) continue;
@@ -526,40 +521,30 @@ function listCompanionFiles(realDir: string): { readonly files: string[]; readon
       if (depth === 0 && entry.name.toLowerCase() === "skill.md") continue;
       if (isSensitiveRelativePath(rel, { blockGitDir: true, blockColonSegments: true })) continue;
       const full = path.join(dir, entry.name);
+      let targetPath = full;
+      let isDir = entry.isDirectory();
+      let isFile = entry.isFile();
       if (entry.isSymbolicLink()) {
-        let realTarget: string;
         let stat: fs.Stats;
         try {
-          realTarget = fs.realpathSync(full);
-          stat = fs.statSync(realTarget);
+          targetPath = fs.realpathSync(full);
+          stat = fs.statSync(targetPath);
         } catch {
           continue;
         }
-        if (!isPathInsideRoot(realDir, realTarget)) continue;
-        const realRel = path.relative(realDir, realTarget).replaceAll("\\", "/");
+        if (!isPathInsideRoot(realDir, targetPath)) continue;
+        const realRel = path.relative(realDir, targetPath).replaceAll("\\", "/");
         if (isSensitiveRelativePath(realRel, { blockGitDir: true, blockColonSegments: true })) continue;
-        if (stat.isDirectory()) {
-          if (SKIPPED_COMPANION_DIRS.has(entry.name.toLowerCase())) continue;
-          const dirKey = normalizePathKey(realTarget);
-          if (visitedDirs.has(dirKey)) continue;
-          visitedDirs.add(dirKey);
-          walk(realTarget, rel, depth + 1);
-        } else if (stat.isFile()) {
-          if (files.length >= MAX_COMPANION_FILES) {
-            truncated = true;
-            return;
-          }
-          files.push(rel);
-        }
-        continue;
+        isDir = stat.isDirectory();
+        isFile = stat.isFile();
       }
-      if (entry.isDirectory()) {
+      if (isDir) {
         if (SKIPPED_COMPANION_DIRS.has(entry.name.toLowerCase())) continue;
-        const dirKey = normalizePathKey(full);
+        const dirKey = normalizePathKey(targetPath);
         if (visitedDirs.has(dirKey)) continue;
         visitedDirs.add(dirKey);
-        walk(full, rel, depth + 1);
-      } else if (entry.isFile()) {
+        walk(targetPath, rel, depth + 1);
+      } else if (isFile) {
         if (files.length >= MAX_COMPANION_FILES) {
           truncated = true;
           return;

@@ -7,8 +7,8 @@ import { scrubSecrets } from "./security.mjs";
 export const ACP_PROVIDER_ID = "agy-client";
 export const PLUGIN_ID = "opencode-agy-client";
 export const PLUGIN_VERSION = "0.6.1";
-export const DEFAULT_HANDOFF_MAX_CHARS = 64_000;
-export const DEFAULT_BACKGROUND_RESULT_MAX_BYTES = 32_768;
+const DEFAULT_HANDOFF_MAX_CHARS = 64_000;
+const DEFAULT_BACKGROUND_RESULT_MAX_BYTES = 32_768;
 
 export const API_ERROR_ABORT_PATTERN =
   /API error \(attempt \d+\)|RESOURCE_EXHAUSTED|Individual quota reached|(?:5-hour\s+(?:third-party\s+)?)?usage limit reached|disabled in this account for violation of Terms of Service|\(code 429\)|\(code 403\)|PERMISSION_DENIED/i;
@@ -30,12 +30,12 @@ export interface HistoryCheckpoint {
   readonly role: "user" | "assistant" | "tool";
 }
 
-export interface HistoryGroup extends HistoryCheckpoint {
+interface HistoryGroup extends HistoryCheckpoint {
   readonly start: number;
   readonly end: number;
 }
 
-export type HistorySyncDecision =
+type HistorySyncDecision =
   | { readonly kind: "untracked" }
   | { readonly kind: "continue" }
   | { readonly kind: "catch-up"; readonly deltaStart: number }
@@ -458,7 +458,7 @@ export function canonicalJson(value: unknown): string {
 }
 
 /** Returns the SHA-256 hex digest of the canonical JSON encoding of a value. */
-export function sha256Hex(value: unknown): string {
+function sha256Hex(value: unknown): string {
   return createHash("sha256").update(canonicalJson(value)).digest("hex");
 }
 
@@ -498,7 +498,7 @@ function normalizeFileData(data: unknown): unknown {
 }
 
 /** Returns the visible, hashable parts of a prompt message. */
-export function visibleMessageParts(msg: any): unknown[] {
+function visibleMessageParts(msg: any): unknown[] {
   if (!msg || typeof msg !== "object") return [];
   if (typeof msg.content === "string") return msg.content ? [{ type: "text", text: msg.content }] : [];
   if (!Array.isArray(msg.content)) return [];
@@ -560,7 +560,7 @@ export function visibleMessageParts(msg: any): unknown[] {
 }
 
 /** Returns true for an OpenCode tool-media attachment user message. */
-export function isToolMediaMessage(msg: any): boolean {
+function isToolMediaMessage(msg: any): boolean {
   if (!msg || msg.role !== "user" || !Array.isArray(msg.content) || msg.content.length < 2) return false;
   const first = msg.content[0];
   if (!first || first.type !== "text" || typeof first.text !== "string") return false;
@@ -649,7 +649,7 @@ export function fingerprintPromptGroups(prompt: readonly any[], prefix: readonly
 }
 
 /** Reports whether any `tool-call` part in the prompt slice has no matching `tool-result`. */
-export function hasUnmatchedToolCall(messages: readonly any[]): boolean {
+function hasUnmatchedToolCall(messages: readonly any[]): boolean {
   const pending = new Set<string>();
   for (const msg of messages) {
     if (!Array.isArray(msg?.content)) continue;

@@ -14,12 +14,12 @@ import {
 import { ACP_PROVIDER_ID, isOrchestratorModel } from "./prompt-guard.js";
 import { isPathInsideRoot, isSensitiveResource } from "./security.mjs";
 
-export const SUBAGENT_SERVER_NAME = "opencode-subagent";
-export const SUBAGENT_TOOL_NAME = "run";
-export const SUBAGENT_CANCEL_TOOL_NAME = "cancel";
-export const SUBAGENT_PERMISSION_ACTION = "opencode_agy_client.subagent";
+const SUBAGENT_SERVER_NAME = "opencode-subagent";
+const SUBAGENT_TOOL_NAME = "run";
+const SUBAGENT_CANCEL_TOOL_NAME = "cancel";
+const SUBAGENT_PERMISSION_ACTION = "opencode_agy_client.subagent";
 
-export interface SubagentModel {
+interface SubagentModel {
   readonly providerID: string;
   readonly id: string;
   readonly variant?: string;
@@ -94,7 +94,7 @@ interface SubagentContext {
   };
 }
 
-export interface AgentPermissionRule {
+interface AgentPermissionRule {
   readonly action?: string;
   readonly resource?: string;
   readonly effect?: string;
@@ -380,7 +380,7 @@ function matchPermissionResource(pattern: string, value: string): boolean {
 }
 
 /** Evaluates explicit rules for `action` on `resource` using OpenCode's last-match-wins precedence, ignoring `action: "*"` wildcards. */
-export function evaluateExplicitPermission(
+function evaluateExplicitPermission(
   permissions: ReadonlyArray<AgentPermissionRule> | undefined,
   action: string,
   resource: string,
@@ -549,8 +549,11 @@ export class SubagentBroker {
     }
   }
 
-  async issueCapability(parentSessionID: string, cwd: string, parentAgent?: string): Promise<SubagentCapability> {
-    if (this.disposed) throw new SubagentFailure("DISPOSED", "SubagentRun broker was disposed");
+  private async resolveValidatedParent(
+    parentSessionID: string,
+    cwd: string,
+    parentAgent?: string,
+  ): Promise<{ readonly resolvedAgent: string; readonly boundCwd: string }> {
     if (!parentSessionID) throw new SubagentFailure("INVALID_PARENT", "A parent session ID is required");
     if (typeof cwd !== "string" || !cwd.trim()) throw new SubagentFailure("INVALID_WORKSPACE", "A workspace directory is required");
     const normalizedCwd = canonicalPath(cwd);
@@ -564,7 +567,6 @@ export class SubagentBroker {
       await this.revokeSession(parentSessionID).catch(() => {});
       throw error;
     }
-    if (this.disposed) throw new SubagentFailure("DISPOSED", "SubagentRun broker was disposed");
     const resolvedAgent =
       typeof parentAgent === "string" && parentAgent.trim()
         ? parentAgent.trim()
@@ -572,6 +574,15 @@ export class SubagentBroker {
           ? parent.agent.trim()
           : "build";
     const boundCwd = canonicalPath(parent.location!.directory);
+    return { resolvedAgent, boundCwd };
+  }
+
+  private async issueValidatedCapability(
+    parentSessionID: string,
+    boundCwd: string,
+    resolvedAgent: string,
+  ): Promise<SubagentCapability> {
+    if (this.disposed) throw new SubagentFailure("DISPOSED", "SubagentRun broker was disposed");
     const existing = this.mcpServer.capabilities.get(parentSessionID);
     const sameCwd = existing && (process.platform === "win32" ? existing.cwd.toLowerCase() === boundCwd.toLowerCase() : existing.cwd === boundCwd);
     if (existing && sameCwd && existing.parentAgent === resolvedAgent) {
@@ -592,35 +603,22 @@ export class SubagentBroker {
     return { ...cap };
   }
 
+  async issueCapability(parentSessionID: string, cwd: string, parentAgent?: string): Promise<SubagentCapability> {
+    if (this.disposed) throw new SubagentFailure("DISPOSED", "SubagentRun broker was disposed");
+    const { resolvedAgent, boundCwd } = await this.resolveValidatedParent(parentSessionID, cwd, parentAgent);
+    return this.issueValidatedCapability(parentSessionID, boundCwd, resolvedAgent);
+  }
+
   async buildMcpServer(parentSessionID: string, cwd: string, parentAgent?: string): Promise<AcpHttpMcpServer | undefined> {
     if (!this.isEnabled) return undefined;
-    if (!parentSessionID) throw new SubagentFailure("INVALID_PARENT", "A parent session ID is required");
-    if (typeof cwd !== "string" || !cwd.trim()) throw new SubagentFailure("INVALID_WORKSPACE", "A workspace directory is required");
-    const normalizedCwd = canonicalPath(cwd);
-    if (!isPathInsideRoot(this.workspaceRoot, normalizedCwd)) {
-      throw new SubagentFailure("INVALID_WORKSPACE", "SubagentRun directory is outside the plugin workspace");
-    }
-    let parent: SessionInfo;
-    try {
-      parent = await this.validateParent(parentSessionID, normalizedCwd);
-    } catch (error) {
-      await this.revokeSession(parentSessionID).catch(() => {});
-      throw error;
-    }
-    const resolvedAgent =
-      typeof parentAgent === "string" && parentAgent.trim()
-        ? parentAgent.trim()
-        : typeof parent.agent === "string" && parent.agent.trim()
-          ? parent.agent.trim()
-          : "build";
-    const boundCwd = canonicalPath(parent.location!.directory);
+    const { resolvedAgent, boundCwd } = await this.resolveValidatedParent(parentSessionID, cwd, parentAgent);
     const { subagents } = await this.discoverSubagentsForParent(boundCwd, resolvedAgent);
     if (subagents.size === 0) {
       await this.revokeSession(parentSessionID).catch(() => {});
       return undefined;
     }
     await this.start();
-    const capability = await this.issueCapability(parentSessionID, cwd, resolvedAgent);
+    const capability = await this.issueValidatedCapability(parentSessionID, boundCwd, resolvedAgent);
     if (this.disposed || this.mcpServer.disposed) {
       throw new SubagentFailure("DISPOSED", "SubagentRun broker was disposed");
     }

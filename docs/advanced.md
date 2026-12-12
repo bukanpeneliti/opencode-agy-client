@@ -36,7 +36,7 @@ Sidebar quota and alert panel behavior:
 
 ## Experimental GUI entrypoint (`./gui-experimental`)
 
-The `./gui-experimental` export (`src/gui-experimental.cjs`, plugin ID `opencode-agy-client.gui`) targets OpenCode Desktop (Electron) over `AgyRpc` (OpenCode's standalone Web browser UI lists installed plugins by name without loading third-party `./gui-experimental` bundles):
+The `./gui-experimental` export (`src/gui-experimental.cjs`, inheriting plugin ID `opencode-agy-client` from the server plugin with no `id` declared in `Plugin.define`) targets OpenCode Desktop (Electron) over `AgyRpc` (OpenCode's standalone Web browser UI lists installed plugins by name without loading third-party `./gui-experimental` bundles):
 
 - Registers four command-palette actions: `Antigravity: Show status`, `Antigravity: Show verbose status`, `Antigravity: Show quota`, and `Antigravity: Refresh ACP session`, displaying status and quota output in scrollable `ctx.ui.Dialog` modals with `Markdown` / `Code` views and a `Copy` button.
 - Registers a `ComposerPill` showing the active model's lowest remaining quota bucket and reset countdown—or an active cooldown/ToS alert overriding stale cached quota—with read-only alert and per-bucket rows plus quick actions for status, verbose status, quota, and session refresh.
@@ -84,7 +84,7 @@ Additional auth and catalog behavior:
 ### Code Mode worker and diagnostics
 
 - Code Mode executes scripts in a confined `psychoscript` interpreter inside an on-demand isolated Node.js 24+ or Bun 1.4+ worker.
-- Single persistent `ctx.mcp.transform` and `ctx.websearch.transform` registrations (disposed on plugin unload) track OpenCode MCP server definitions and `websearch.default === false` without calling `ctx.config`, reconcile proxied MCP clients on config or `mcp.status.changed` updates, and invalidate cached tool lists on stdio `notifications/tools/list_changed` and `mcp.status.changed`.
+- A single persistent `ctx.mcp.transform` registration (disposed on plugin unload) tracks OpenCode MCP server definitions without calling `ctx.config`, while one-shot on-demand `ctx.websearch.transform` probes (disposed immediately in `finally` and re-probed on `websearch.updated` / `config.updated`) track `websearch.default === false`; proxied MCP clients reconcile on config or `mcp.status.changed` updates, and cached tool lists invalidate on stdio `notifications/tools/list_changed` and `mcp.status.changed`.
 - Proxied local MCP servers honor OpenCode `LocalConfig` options: servers with `codemode: false` are excluded, connect/list/call timeouts are clamped, `cwd` is validated via realpath and sensitive-path checks, and child processes run with `windowsHide: true`, `shell: false`, and sanitized environments.
 - Host-side read-only OpenCode tools expose `tools.opencode.models`, `tools.opencode.worktree_list`, and (when OpenCode websearch is enabled with a provider) `tools.opencode.websearch`.
 - `webfetch` defaults to `markdown` output and also supports `text`, `raw`, and `json`.

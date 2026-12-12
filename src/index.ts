@@ -441,6 +441,12 @@ export default Plugin.define({
     const isLocalCommandReportMessage = (msg: any): boolean =>
       msg?.role === "user" && Boolean(msg?.metadata?.[ACP_PROVIDER_ID]?.localStatus);
 
+    const stripLocalCommandReportMessages = (input: any): boolean => {
+      if (!Array.isArray(input?.messages) || !input.messages.some(isLocalCommandReportMessage)) return false;
+      input.messages = input.messages.filter((m: any) => !isLocalCommandReportMessage(m));
+      return true;
+    };
+
     const hasNonEmptyText = (messages: readonly any[]): boolean =>
       messages.some(
         (msg: any) =>
@@ -453,9 +459,7 @@ export default Plugin.define({
     }, { providerID: ACP_PROVIDER_ID });
 
     await ctx.session.hook("context", (input: any) => {
-      if (Array.isArray(input?.messages) && input.messages.some(isLocalCommandReportMessage)) {
-        input.messages = input.messages.filter((m: any) => !isLocalCommandReportMessage(m));
-      }
+      stripLocalCommandReportMessages(input);
       if (input.model?.providerID === ACP_PROVIDER_ID) {
         sanitizeForAcpModel(input.messages);
         bridge.setSessionAgent(input.sessionID, String(input.agent ?? "build"));
@@ -486,23 +490,16 @@ export default Plugin.define({
     }, { providerID: ACP_PROVIDER_ID });
 
     await ctx.session.hook("compaction", (input: any) => {
-      if (Array.isArray(input?.messages) && input.messages.some(isLocalCommandReportMessage)) {
-        input.messages = input.messages.filter((m: any) => !isLocalCommandReportMessage(m));
-      }
+      stripLocalCommandReportMessages(input);
     });
 
     await ctx.session.hook("generate", (input: any) => {
-      if (Array.isArray(input?.messages) && input.messages.some(isLocalCommandReportMessage)) {
-        input.messages = input.messages.filter((m: any) => !isLocalCommandReportMessage(m));
-      }
+      stripLocalCommandReportMessages(input);
     });
 
     await ctx.session.hook("title", (input: any) => {
-      if (Array.isArray(input?.messages) && input.messages.some(isLocalCommandReportMessage)) {
-        input.messages = input.messages.filter((m: any) => !isLocalCommandReportMessage(m));
-        if (!hasNonEmptyText(input.messages) && input.result === undefined) {
-          input.result = "";
-        }
+      if (stripLocalCommandReportMessages(input) && !hasNonEmptyText(input.messages) && input.result === undefined) {
+        input.result = "";
       }
     });
 
@@ -576,6 +573,52 @@ export default Plugin.define({
       } catch {}
     }
 
+    const extractCommandArgs = (input: any): string =>
+      typeof input?.prompt?.text === "string"
+        ? input.prompt.text
+        : typeof input?.text === "string"
+          ? input.text
+          : typeof input?.arguments === "string"
+            ? input.arguments
+            : "";
+
+    const fetchAndBroadcastQuota = async (options?: { readonly timeoutMs?: number }) => {
+      const auth = await bridge.resolveAuth().catch(() => undefined);
+      const block = await bridge.checkGlobalBlockState(auth?.identity).catch(() => ({ kind: "none" as const }));
+      if (block.kind !== "none") {
+        return {
+          ok: false as const,
+          blocked: true as const,
+          block,
+          message: block.message ?? "Antigravity quota check is paused.",
+        };
+      }
+      const authMethod = auth?.method ?? (typeof rawOpts.authMethod === "string" ? rawOpts.authMethod : undefined);
+      try {
+        const snapshot = await fetchAgyQuotaStructured({
+          authMethod,
+          apiKey: auth?.apiKey,
+          agyVersion: bridge.getAgyVersion(),
+          ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+        });
+        const text = formatAgyQuotaBuckets(snapshot.buckets);
+        const entries = toQuotaV1Payload(snapshot.buckets).entries.map((entry) => ({
+          name: entry.name,
+          percentRemaining: entry.percentRemaining,
+          label: entry.label,
+          ...(entry.resetTimeIso !== undefined ? { resetTimeIso: entry.resetTimeIso } : {}),
+        }));
+        await emitQuotaUpdated(entries, text);
+        return { ok: true as const, text, entries };
+      } catch (err) {
+        const message = scrubSecrets(
+          err instanceof Error ? err.message : String(err),
+          auth?.apiKey ? [auth.apiKey] : undefined,
+        );
+        return { ok: false as const, blocked: false as const, message };
+      }
+    };
+
     if (typeof ctx.command?.transform === "function") {
       const emitCommandOutput = async (sessionID: any, commandName: string, text: string, resolvedProviderID?: string) => {
         if (typeof sessionID !== "string" || !sessionID) {
@@ -626,15 +669,7 @@ export default Plugin.define({
           );
           return;
         }
-        const rawArgs =
-          typeof input?.prompt?.text === "string"
-            ? input.prompt.text
-            : typeof input?.text === "string"
-              ? input.text
-              : typeof input?.arguments === "string"
-                ? input.arguments
-                : "";
-        const trimmedArgs = rawArgs.trim();
+        const trimmedArgs = extractCommandArgs(input).trim();
         const promptText = trimmedArgs ? `/${cmd.acpCommand} ${trimmedArgs}` : `/${cmd.acpCommand}`;
         const promptInput = input?.prompt && typeof input.prompt === "object" ? input.prompt : undefined;
         const delivery = input?.delivery !== undefined ? { delivery: input.delivery } : {};
@@ -656,15 +691,7 @@ export default Plugin.define({
           description: "Show opencode-agy-client runtime, session, and bridge status (pass 'verbose' for diagnostics).",
           execute: async (input: any) => {
             await bridge.resolveAuth().catch(() => {});
-            const rawArgs =
-              typeof input?.prompt?.text === "string"
-                ? input.prompt.text
-                : typeof input?.text === "string"
-                  ? input.text
-                  : typeof input?.arguments === "string"
-                    ? input.arguments
-                    : "";
-            const verbose = /(?:^|\s)(?:--verbose|-v|verbose)(?:\s|$)/i.test(rawArgs.trim());
+            const verbose = /(?:^|\s)(?:--verbose|-v|verbose)(?:\s|$)/i.test(extractCommandArgs(input).trim());
             if (!websearchProbedAfterSetup) {
               await bridge.refreshCodeModeWebsearchState().catch(() => {});
             }
@@ -675,26 +702,12 @@ export default Plugin.define({
           name: "agy-quota",
           description: "Show formatted Antigravity model quota from agy usage.",
           execute: async (input: any) => {
-            const auth = await bridge.resolveAuth().catch(() => undefined);
-            const block = await bridge.checkGlobalBlockState(auth?.identity).catch(() => ({ kind: "none" as const }));
-            let output: string;
-            if (block.kind !== "none") {
-              output = block.message ?? "Antigravity quota check is paused.";
-            } else {
-              try {
-                const snapshot = await fetchAgyQuotaStructured({
-                  authMethod: auth?.method ?? (typeof rawOpts.authMethod === "string" ? rawOpts.authMethod : undefined),
-                  apiKey: auth?.apiKey,
-                  agyVersion: bridge.getAgyVersion(),
-                });
-                const text = formatAgyQuotaBuckets(snapshot.buckets);
-                const entries = toQuotaV1Payload(snapshot.buckets).entries;
-                await emitQuotaUpdated(entries, text);
-                output = text;
-              } catch (err) {
-                output = `Failed to fetch Antigravity quota: ${scrubSecrets(err instanceof Error ? err.message : String(err), auth?.apiKey ? [auth.apiKey] : undefined)}`;
-              }
-            }
+            const result = await fetchAndBroadcastQuota();
+            const output = result.ok
+              ? result.text
+              : result.blocked
+                ? result.message
+                : `Failed to fetch Antigravity quota: ${result.message}`;
             await emitCommandOutput(input?.sessionID, "agy-quota", output);
           },
         });
@@ -741,40 +754,18 @@ export default Plugin.define({
             };
           },
           quota: async (_input: any, rpcContext: any) => {
-            const auth = await bridge.resolveAuth().catch(() => undefined);
-            const block = await bridge.checkGlobalBlockState(auth?.identity).catch(() => ({ kind: "none" as const }));
-            if (block.kind !== "none") {
-              const message = block.message ?? "Antigravity quota check is paused.";
-              return rpcContext.error("quota_failed", message, {
-                message,
-                kind: block.kind,
-                ...(block.untilMs !== undefined ? { untilMs: block.untilMs } : {}),
-              });
+            const result = await fetchAndBroadcastQuota({ timeoutMs: 10_000 });
+            if (!result.ok) {
+              if (result.blocked) {
+                return rpcContext.error("quota_failed", result.message, {
+                  message: result.message,
+                  kind: result.block.kind,
+                  ...(result.block.untilMs !== undefined ? { untilMs: result.block.untilMs } : {}),
+                });
+              }
+              return rpcContext.error("quota_failed", result.message, { message: result.message, kind: "none" });
             }
-            const authMethod = auth?.method ?? (typeof rawOpts.authMethod === "string" ? rawOpts.authMethod : undefined);
-            try {
-              const snapshot = await fetchAgyQuotaStructured({
-                authMethod,
-                apiKey: auth?.apiKey,
-                agyVersion: bridge.getAgyVersion(),
-                timeoutMs: 10_000,
-              });
-              const text = formatAgyQuotaBuckets(snapshot.buckets);
-              const entries = toQuotaV1Payload(snapshot.buckets).entries.map((entry) => ({
-                name: entry.name,
-                percentRemaining: entry.percentRemaining,
-                label: entry.label,
-                ...(entry.resetTimeIso !== undefined ? { resetTimeIso: entry.resetTimeIso } : {}),
-              }));
-              await emitQuotaUpdated(entries, text);
-              return { text, entries };
-            } catch (err) {
-              const message = scrubSecrets(
-                err instanceof Error ? err.message : String(err),
-                auth?.apiKey ? [auth.apiKey] : undefined,
-              );
-              return rpcContext.error("quota_failed", message, { message, kind: "none" });
-            }
+            return { text: result.text, entries: result.entries };
           },
           reset: async (input: any) => {
             const sessionID = typeof input?.sessionID === "string" ? input.sessionID.trim() : "";

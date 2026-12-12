@@ -4,11 +4,11 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { fetchAgyQuotaStructured, formatAgyQuotaBuckets, scrubSecrets, type AgyQuotaBucket } from "./binary.js";
 import { isAllowedLoopbackOrigin, isLoopbackHostHeader, sha256 } from "./mcp-http.js";
 
-export const DEFAULT_QUOTA_BRIDGE_PORT = 0;
-export const QUOTA_BRIDGE_PORT_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_PORT";
-export const QUOTA_BRIDGE_TOKEN_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN";
+const DEFAULT_QUOTA_BRIDGE_PORT = 0;
+const QUOTA_BRIDGE_PORT_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_PORT";
+const QUOTA_BRIDGE_TOKEN_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN";
 
-export interface QuotaV1PercentRow {
+interface QuotaV1PercentRow {
   readonly kind: "percent";
   readonly name: string;
   readonly resultType: "quota";
@@ -17,12 +17,12 @@ export interface QuotaV1PercentRow {
   readonly resetTimeIso?: string;
 }
 
-export interface QuotaV1Response {
+interface QuotaV1Response {
   readonly version: "quota-v1";
   readonly entries: readonly QuotaV1PercentRow[];
 }
 
-export interface AgyQuotaBridgeOptions {
+interface AgyQuotaBridgeOptions {
   readonly getAgyVersion: () => string | undefined;
   readonly authMethod?: string;
   readonly resolveAuth?: () => Promise<{ readonly authMethod?: string; readonly apiKey?: string; readonly identity?: string }>;

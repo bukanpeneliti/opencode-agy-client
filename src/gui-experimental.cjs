@@ -718,24 +718,6 @@ function formatGuiPillLabel(badge) {
 function formatGuiQuotaRowDetail(badge) {
   return `${badge.pctText.trim()}${badge.resetText}`;
 }
-function formatBucketDetail(entry, pct, nowMs) {
-  if (pct >= 100)
-    return "100%";
-  const iso = entry.resetTimeIso;
-  if (typeof iso !== "string" || iso.trim() === "")
-    return `${pct}%`;
-  const resetMs = Date.parse(iso);
-  if (!Number.isFinite(resetMs))
-    return `${pct}%`;
-  const diffMin = Math.floor((resetMs - nowMs) / 60000);
-  if (diffMin <= 0)
-    return `${pct}% · now`;
-  if (diffMin >= 1440)
-    return `${pct}% · ${Math.floor(diffMin / 1440)}d${Math.floor(diffMin % 1440 / 60)}h`;
-  if (diffMin >= 60)
-    return `${pct}% · ${Math.floor(diffMin / 60)}h${diffMin % 60}m`;
-  return `${pct}% · ${diffMin}m`;
-}
 function buildComposerPillView(input) {
   if (input.providerID !== GUI_PROVIDER_ID)
     return;
@@ -799,14 +781,14 @@ function buildComposerPillView(input) {
         continue;
       }
       const pct = Math.round(Math.min(100, Math.max(0, entry.percentRemaining)));
-      const level = pct <= 15 ? "low" : pct <= 35 ? "warn" : "ok";
+      const level = quotaLevel(pct);
       const bucketLabel = (entry.label || entry.name || "Quota").trim() || "Quota";
       rows.push({
         id: `bucket-${i}`,
         label: bucketLabel,
         icon: quotaLevelToPillIcon(level),
         tone: quotaLevelToPillTone(level),
-        detail: formatBucketDetail(entry, pct, nowMs)
+        detail: `${pct}%${formatBadgeReset(entry, pct, nowMs)}`
       });
     }
   }

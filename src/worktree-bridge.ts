@@ -6,7 +6,7 @@ import type { AcpHttpMcpServer } from "./code-mode-config.js";
 import { dispatchBaseMcpMethod, LoopbackMcpHttpServer, RpcError, sha256, type McpSessionCapability } from "./mcp-http.js";
 import { isPathInsideRoot, isSensitiveResource, scrubSecrets } from "./security.mjs";
 
-export const WORKTREE_MCP_SERVER_NAME = "opencode-worktree";
+const WORKTREE_MCP_SERVER_NAME = "opencode-worktree";
 export const WORKTREE_TOOL_LIST = "worktree_list";
 export const WORKTREE_TOOL_CREATE = "worktree_create";
 export const WORKTREE_TOOL_REMOVE = "worktree_remove";
@@ -24,7 +24,7 @@ export const isOpenCodeWorktreeToolName = (name: string): boolean =>
   /^(?:mcp_)?opencode[-_]worktree(?:_[0-9a-f]{8})?(?:_(?:worktree_(?:list|create|remove)|session_move))?$/i.test(name.trim());
 
 /** Minimal `ctx.worktree` interface required to list, create, and remove OpenCode worktrees. */
-export interface OpenCodeWorktreeApi {
+interface OpenCodeWorktreeApi {
   list?(input: { readonly projectID: string }): Promise<any>;
   refresh?(input: { readonly projectID: string }): Promise<void>;
   create?(input: {
@@ -38,7 +38,7 @@ export interface OpenCodeWorktreeApi {
 }
 
 /** Minimal `ctx.session` interface required to move the current session. */
-export interface OpenCodeSessionMoveApi {
+interface OpenCodeSessionMoveApi {
   move?(input: { readonly sessionID: string; readonly directory: string; readonly delivery?: "steer" | "queue" }): Promise<void>;
 }
 
@@ -237,7 +237,7 @@ function readArguments(raw: unknown): Validated<Record<string, unknown>> {
   return { value: raw as Record<string, unknown> };
 }
 
-function normalizeRecordedWorktrees(raw: unknown): RecordedWorktree[] {
+export function normalizeRecordedWorktrees(raw: unknown): RecordedWorktree[] {
   const items: readonly unknown[] = Array.isArray(raw) ? raw : Array.isArray((raw as { data?: unknown } | undefined)?.data) ? ((raw as { data: readonly unknown[] }).data) : [];
   const out: RecordedWorktree[] = [];
   for (const item of items) {

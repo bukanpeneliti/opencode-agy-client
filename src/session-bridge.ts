@@ -25,7 +25,7 @@ import {
   type AcpPromptResult,
   type AcpSessionUpdate,
 } from "./acp-client.js";
-import { AgyNotFoundError, getLastSeenAgyQuota, isKnownAcpAuthMethod, resolveAgyBinaryDiagnostic, resolveAuthMethodDetailed, scrubSecrets, type AgyBinaryDiagnostic, type AgyQuotaBucket } from "./binary.js";
+import { AgyNotFoundError, getLastSeenAgyQuota, hasEnvGeminiApiKey, isKnownAcpAuthMethod, resolveAgyBinaryDiagnostic, resolveAuthMethodDetailed, scrubSecrets, type AgyBinaryDiagnostic, type AgyQuotaBucket } from "./binary.js";
 import { buildForwardedMcpServers, normalizeCodeModeOptions, type AcpMcpServer, type CodeModeOptions, type McpForwardOptions } from "./code-mode-config.js";
 import { CodeModeHost } from "./code-mode-host.js";
 import { isPathInsideRoot, isSensitiveRelativePath, isSensitiveResource } from "./security.mjs";
@@ -82,7 +82,7 @@ import {
   type QuotaErrorKind,
 } from "./prompt-guard.js";
 
-export interface BridgeStorage {
+interface BridgeStorage {
   get(key: string): Promise<any>;
   set(key: string, value: any): Promise<void>;
   remove(key: string): Promise<void>;
@@ -178,7 +178,7 @@ export interface BridgeContext {
 }
 
 /** Resolved auth for the ACP bridge, from an OpenCode connection or fallback sources. */
-export interface ResolvedBridgeAuth {
+interface ResolvedBridgeAuth {
   readonly method?: string;
   readonly source: "connection" | "option" | "environment" | "cached-login";
   readonly apiKey?: string;
@@ -189,14 +189,14 @@ export interface ResolvedBridgeAuth {
 }
 
 /** Model and version metadata returned by an ACP catalog/health probe. */
-export interface AgyProbeResult {
+interface AgyProbeResult {
   readonly agentVersion?: string;
   readonly models?: unknown;
   readonly configOptions?: unknown;
 }
 
 /** Inputs passed to the ACP catalog/health probe runner. */
-export interface AgyProbeInput {
+interface AgyProbeInput {
   readonly cwd: string;
   readonly auth: ResolvedBridgeAuth;
   readonly binaryPath: string;
@@ -204,15 +204,15 @@ export interface AgyProbeInput {
 }
 
 /** Injectable runner for probing `agy acp` catalog and auth health. */
-export type AgyProbeRunner = (input: AgyProbeInput) => Promise<AgyProbeResult | undefined>;
+type AgyProbeRunner = (input: AgyProbeInput) => Promise<AgyProbeResult | undefined>;
 
 /** Outcome reported by a serialized catalog/health probe attempt. */
-export interface AgyProbeOutcome {
+interface AgyProbeOutcome {
   readonly status: "ok" | "skipped" | "error";
   readonly reason?: string;
 }
 
-export interface AgyBridgeOptions {
+interface AgyBridgeOptions {
   readonly authMethod?: string;
   readonly codeMode?: CodeModeOptions;
   readonly mcpForward?: McpForwardOptions;
@@ -232,7 +232,7 @@ export interface AgyBridgeOptions {
 }
 
 /** Status snapshot of the loopback quota bridge, without credentials. */
-export interface QuotaBridgeStatusInfo {
+interface QuotaBridgeStatusInfo {
   readonly enabled: boolean;
   readonly active: boolean;
   readonly port?: number;
@@ -247,7 +247,7 @@ interface PermissionWaitLogEntry {
   readonly outcome: "allowed" | "denied" | "cancelled";
 }
 
-export interface ResolvedQuestionItem {
+interface ResolvedQuestionItem {
   readonly question: string;
   readonly answers: readonly string[];
 }
@@ -451,7 +451,7 @@ const ANTIGRAVITY_DOCS_URL = "https://antigravity.google/docs/faq";
 const ANTIGRAVITY_TERMS_URL = "https://antigravity.google/terms";
 const GEMINI_API_KEY_URL = "https://aistudio.google.com/apikey";
 
-export const RELOAD_HANDOVER_MS = 10_000;
+const RELOAD_HANDOVER_MS = 10_000;
 
 interface ParkedProcessEntry {
   readonly sessionID: string;
@@ -533,7 +533,7 @@ export async function clearReloadHandoverRegistry(): Promise<void> {
   await Promise.allSettled(entries.map((entry) => entry.dispose()));
 }
 
-export interface PersistedHistoryCheckpoints {
+interface PersistedHistoryCheckpoints {
   readonly checkpoints: readonly HistoryCheckpoint[];
   readonly interrupted: boolean;
 }
@@ -565,7 +565,7 @@ export function parseHistoryCheckpoints(raw: unknown): PersistedHistoryCheckpoin
   return { checkpoints: [], interrupted: false };
 }
 
-export type UnifiedFinishReason = "stop" | "length" | "content-filter" | "error" | "other";
+type UnifiedFinishReason = "stop" | "length" | "content-filter" | "error" | "other";
 
 const OPEN_CODE_INSTRUCTIONS_MAX_CHARS = 32_000;
 const SKIPPED_CORE_INSTRUCTIONS = new Set([
@@ -769,13 +769,13 @@ export function extractOpenCodeDate(system: unknown): string | undefined {
  * @param dateText - Extracted `core/date` text.
  * @returns Rollover notice line.
  */
-export function formatDateRolloverNotice(dateText: string): string {
+function formatDateRolloverNotice(dateText: string): string {
   return `[Current date updated: ${dateText}]`;
 }
 
-export const ACP_API_ERROR_URL = "acp://agy";
+const ACP_API_ERROR_URL = "acp://agy";
 
-export interface AcpApiCallErrorOptions {
+interface AcpApiCallErrorOptions {
   readonly message: string;
   readonly statusCode: number;
   readonly retryAfterSeconds?: number;
@@ -968,7 +968,7 @@ const SESSION_IDLE_TIMEOUT_MS = 15 * 60_000;
 
 const asNum = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
 
-export function buildUsage(raw?: AcpPromptResult["usage"], activeContextUsed?: number) {
+function buildUsage(raw?: AcpPromptResult["usage"], activeContextUsed?: number) {
   const r = raw as Record<string, unknown> | undefined;
   const rawInput = asNum(r?.inputTokens) ?? asNum(r?.input_tokens);
   const rawOutput = asNum(r?.outputTokens) ?? asNum(r?.output_tokens);
@@ -1034,7 +1034,7 @@ const SUBAGENT_BG_RESULT_RE = /<background-result\b([^>]*)>[\s\S]*?<\/background
 const BG_RESULT_ATTR_RE = /\b([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
 const DEFAULT_SESSION_TITLE_RE =
   /^(?:\(?untitled\)?|(?:new|child)\s+session(?:\s*-\s*\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)?)$/i;
-export const isDefaultSessionTitle = (title: string): boolean => DEFAULT_SESSION_TITLE_RE.test(title.trim());
+const isDefaultSessionTitle = (title: string): boolean => DEFAULT_SESSION_TITLE_RE.test(title.trim());
 
 function parseBackgroundResultAttrs(attrText: string): { readonly kind?: string; readonly sessionID?: string; readonly state?: string } {
   let kind: string | undefined;
@@ -1233,7 +1233,7 @@ const PLUGIN_MCP_HASH_SUFFIX_RE =
   /^((?:mcp_)?(?:code|opencode[-_]code[-_]mode|opencode[-_]skill|opencode[-_]worktree|opencode[-_]subagent|opencode[-_]delegate))_[0-9a-f]{8}(?=$|[_:/])/i;
 
 /** Strips Antigravity's `_<8-hex>` disambiguation suffix from plugin-owned MCP server/tool names. */
-export function canonicalizePluginMcpToolName(name: string): string {
+function canonicalizePluginMcpToolName(name: string): string {
   const trimmed = name.trim();
   return trimmed ? trimmed.replace(PLUGIN_MCP_HASH_SUFFIX_RE, "$1") : "";
 }
@@ -1616,9 +1616,9 @@ export function normalizeToolDisplayName(rawName: string, kind?: string): string
   return toWords(trimmed) || "tool";
 }
 
-export type NormalizedStepStatus = "pending" | "in_progress" | "done" | "skipped" | "failed";
+type NormalizedStepStatus = "pending" | "in_progress" | "done" | "skipped" | "failed";
 
-export interface NormalizedStep {
+interface NormalizedStep {
   readonly title: string;
   readonly status: NormalizedStepStatus;
 }
@@ -1660,7 +1660,7 @@ function normalizeStepStatus(raw: unknown): NormalizedStepStatus {
   }
 }
 
-export function extractStepsFromPayload(raw: unknown): NormalizedStep[] | undefined {
+function extractStepsFromPayload(raw: unknown): NormalizedStep[] | undefined {
   let rawList: readonly unknown[] | undefined;
   if (Array.isArray(raw)) {
     rawList = raw;
@@ -1683,11 +1683,11 @@ export function extractStepsFromPayload(raw: unknown): NormalizedStep[] | undefi
   return steps;
 }
 
-export function stepsSignature(steps: readonly NormalizedStep[]): string {
+function stepsSignature(steps: readonly NormalizedStep[]): string {
   return JSON.stringify(steps);
 }
 
-export function formatStepsTitle(steps: readonly NormalizedStep[]): string {
+function formatStepsTitle(steps: readonly NormalizedStep[]): string {
   if (steps.length === 0) return "Steps";
   const total = steps.length;
   const active = steps.map((step, index) => ({ step, num: index + 1 })).filter((x) => x.step.status === "in_progress");
@@ -1710,7 +1710,7 @@ export function formatStepsTitle(steps: readonly NormalizedStep[]): string {
   return scrubSecrets(raw).slice(0, 120);
 }
 
-export function formatStepsChecklist(steps: readonly NormalizedStep[]): string {
+function formatStepsChecklist(steps: readonly NormalizedStep[]): string {
   return steps.map((s) => `${STEP_STATUS_GLYPH[s.status]} ${s.title}`).join("\n");
 }
 
@@ -1785,7 +1785,7 @@ export function deriveToolTitle(update: AcpSessionUpdate, fallbackName: string, 
   return typeof firstLoc === "string" && firstLoc.trim() ? scrubSecrets(firstLoc.trim()).slice(0, 120) : fallbackName;
 }
 
-export function normalizeToolInput(raw: unknown, displayName?: string): unknown {
+function normalizeToolInput(raw: unknown, displayName?: string): unknown {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
   const obj = raw as Record<string, unknown>;
   const out: Record<string, unknown> = { ...obj };
@@ -1882,7 +1882,7 @@ const DEFAULT_TOOL_INPUT_MAX_CHARS = 8_192;
 const TOOL_OUTPUT_MAX_CHARS = 65_536;
 
 /** Caps terminal tool output and appends a visible truncation marker when it exceeds the cap. */
-export function truncateToolOutput(text: string): string {
+function truncateToolOutput(text: string): string {
   if (text.length <= TOOL_OUTPUT_MAX_CHARS) return text;
   const suffix = `\n...[truncated by agy-client at ${TOOL_OUTPUT_MAX_CHARS} chars]`;
   return `${text.slice(0, TOOL_OUTPUT_MAX_CHARS - suffix.length)}${suffix}`;
@@ -1937,7 +1937,7 @@ function truncateStringFields(value: unknown, perFieldCap: number): unknown {
   return value;
 }
 
-export function serializeCappedToolInput(
+function serializeCappedToolInput(
   normalized: unknown,
   options?: { readonly scrub?: boolean; readonly maxChars?: number },
 ): string {
@@ -1982,7 +1982,7 @@ function readExitCodeFromValue(value: unknown): number | undefined {
   return undefined;
 }
 
-export function extractToolExitCode(update: AcpSessionUpdate, unwrapped?: unknown): number | undefined {
+function extractToolExitCode(update: AcpSessionUpdate, unwrapped?: unknown): number | undefined {
   const fromRawOutput = readExitCodeFromValue(update.rawOutput);
   if (fromRawOutput !== undefined) return fromRawOutput;
   if (Array.isArray(update.content)) {
@@ -2063,7 +2063,7 @@ function extractToolContentText(update: AcpSessionUpdate): unknown {
 
 const FORM_ALLOWED_STRING_FORMATS = new Set(["email", "uri", "date", "date-time"]);
 
-export interface FoldedOtherMeta {
+interface FoldedOtherMeta {
   readonly otherKey: string;
   readonly optionValues: ReadonlySet<string>;
   readonly multi: boolean;
@@ -2092,7 +2092,7 @@ function extractSchemaOptions(schema: Record<string, unknown> | undefined): Arra
 }
 
 /** Maps an ACP `elicitation/create` request into OpenCode `Form.CreatePayload` fields and companion `_other` folding metadata. */
-export function mapElicitationToOpenCodeForm(params: AcpElicitationRequestParams): {
+function mapElicitationToOpenCodeForm(params: AcpElicitationRequestParams): {
   readonly title: string;
   readonly fields: any[];
   readonly foldedOtherKeys: Map<string, FoldedOtherMeta>;
@@ -2189,7 +2189,7 @@ export function mapElicitationToOpenCodeForm(params: AcpElicitationRequestParams
 }
 
 /** Maps an OpenCode form answer back into ACP elicitation schema keys (splitting custom values into `*_other`). */
-export function mapFormAnswerToElicitationContent(
+function mapFormAnswerToElicitationContent(
   answer: Record<string, unknown>,
   foldedOtherKeys: ReadonlyMap<string, FoldedOtherMeta>,
 ): Record<string, unknown> {
@@ -2233,7 +2233,7 @@ function extractRawQuestionTexts(raw: unknown): string[] | undefined {
 }
 
 /** Extracts displayable question/answer entries from OpenCode form fields and raw form answers. */
-export function extractQuestionAnswersFromForm(fields: readonly any[], answer: Record<string, unknown>): ResolvedQuestionItem[] {
+function extractQuestionAnswersFromForm(fields: readonly any[], answer: Record<string, unknown>): ResolvedQuestionItem[] {
   const items: ResolvedQuestionItem[] = [];
   for (const field of fields) {
     if (!field || typeof field !== "object") continue;
@@ -2269,7 +2269,7 @@ export function extractQuestionAnswersFromForm(fields: readonly any[], answer: R
 }
 
 /** Formats answered questions into OpenCode's canonical question tool output string. */
-export function formatQuestionToolOutput(items: readonly ResolvedQuestionItem[]): string {
+function formatQuestionToolOutput(items: readonly ResolvedQuestionItem[]): string {
   const pairs = items.map((item) => {
     const q = scrubSecrets(item.question).replace(/\s+/g, " ").trim();
     const a = item.answers.length > 0 ? scrubSecrets(item.answers.join(", ")).replace(/\s+/g, " ").trim() : "Unanswered";
@@ -2279,7 +2279,7 @@ export function formatQuestionToolOutput(items: readonly ResolvedQuestionItem[])
 }
 
 /** Formats answered questions as a Markdown blockquote displayed below the completed question tool row. */
-export function formatQuestionAnswersMarkdown(items: readonly ResolvedQuestionItem[]): string {
+function formatQuestionAnswersMarkdown(items: readonly ResolvedQuestionItem[]): string {
   if (items.length === 0) return "";
   const clean = (s: string) => scrubSecrets(s).replace(/\r?\n+/g, " ").trim();
   return items
@@ -2323,7 +2323,7 @@ function createSessionFormViaCli(
 }
 
 /** ACP session bridge for Antigravity without outer system prompt injection. */
-export function isInteractionPermissionRequest(params: AcpPermissionRequestParams): boolean {
+function isInteractionPermissionRequest(params: AcpPermissionRequestParams): boolean {
   const opts = params.options ?? [];
   if (opts.length === 0) return false;
   if (/^interaction_/i.test(String(params.toolCall?.toolCallId ?? ""))) return true;
@@ -2331,7 +2331,7 @@ export function isInteractionPermissionRequest(params: AcpPermissionRequestParam
 }
 
 /** Merges live discovered models with previously saved models, retaining vanished models as deprecated. */
-export function mergeDiscoveredCatalog(
+function mergeDiscoveredCatalog(
   live: readonly AcpDiscoveredModel[],
   saved: readonly AcpDiscoveredModel[],
   contextLimits?: ReadonlyMap<string, number>,
@@ -2370,7 +2370,7 @@ export function mergeDiscoveredCatalog(
 }
 
 /** Safely parses a stored catalog payload into validated models, probed thought levels, and context limits. */
-export function parseStoredCatalog(raw: unknown): {
+function parseStoredCatalog(raw: unknown): {
   models: AcpDiscoveredModel[];
   probed: Map<string, readonly string[]>;
   contextLimits: Map<string, number>;
@@ -2436,7 +2436,7 @@ export function parseStoredCatalog(raw: unknown): {
 }
 
 /** Returns true only when session data carries a real live model list. */
-export function hasLiveModelSource(source: { readonly models?: unknown; readonly configOptions?: unknown } | undefined): boolean {
+function hasLiveModelSource(source: { readonly models?: unknown; readonly configOptions?: unknown } | undefined): boolean {
   const models = source?.models as { availableModels?: unknown } | undefined;
   if (Array.isArray(models?.availableModels) && models.availableModels.length > 0) return true;
   return (
@@ -2618,8 +2618,6 @@ export class AgySessionBridge {
   }
 
   async migrateLegacyIntegrationConnection(): Promise<{ readonly fallbackEnabled: boolean }> {
-    const hasEnvGeminiKey = (): boolean =>
-      Object.entries(process.env).some(([k, v]) => (process.platform === "win32" ? k.toLowerCase() === "gemini_api_key" : k === "GEMINI_API_KEY") && !!v?.trim());
     const existingConn = await this.ctx.integration?.connection?.active?.(ACP_PROVIDER_ID).catch(() => undefined);
     const migrated = Boolean(await this.ctx.storage.get(INTEGRATION_MIGRATED_STORAGE_KEY).catch(() => undefined));
     if (existingConn) {
@@ -2627,7 +2625,7 @@ export class AgySessionBridge {
       return { fallbackEnabled: false };
     }
     const explicitAuth = resolveAuthMethodDetailed(this.bridgeOptions.authMethod);
-    if (explicitAuth.method === "gemini-api-key" && hasEnvGeminiKey()) {
+    if (explicitAuth.method === "gemini-api-key" && hasEnvGeminiApiKey()) {
       this.addStartupWarning("auth", 'Using legacy authMethod "gemini-api-key" with GEMINI_API_KEY env var. Run /connect -> Antigravity Client (ACP) -> Gemini API key to migrate to OpenCode credentials.');
       return { fallbackEnabled: true };
     }
@@ -2754,8 +2752,7 @@ export class AgySessionBridge {
     }
     const auth = await this.resolveAuth();
     if (auth.method === "gemini-api-key" && !auth.apiKey) {
-      const hasEnvKey = Object.entries(process.env).some(([k, v]) => (process.platform === "win32" ? k.toLowerCase() === "gemini_api_key" : k === "GEMINI_API_KEY") && !!v?.trim());
-      if (!hasEnvKey) {
+      if (!hasEnvGeminiApiKey()) {
         await this.publishConnectionStatus({ message: "Gemini API key is missing. Connect a Gemini API key via /connect or set GEMINI_API_KEY.", url: GEMINI_API_KEY_URL });
         return;
       }
@@ -2920,10 +2917,7 @@ export class AgySessionBridge {
       return { status: "skipped", reason: this.disposed ? "disposed" : "aborted" };
     }
     if (auth.method === "gemini-api-key" && !auth.apiKey) {
-      const hasEnvKey = Object.entries(process.env).some(
-        ([k, v]) => (process.platform === "win32" ? k.toLowerCase() === "gemini_api_key" : k === "GEMINI_API_KEY") && !!v?.trim(),
-      );
-      if (!hasEnvKey) {
+      if (!hasEnvGeminiApiKey()) {
         const message = "Gemini API key is missing. Connect a Gemini API key via /connect or set GEMINI_API_KEY.";
         await this.publishConnectionStatus({ message, url: GEMINI_API_KEY_URL });
         return { status: "error", reason: message };
@@ -3169,7 +3163,7 @@ export class AgySessionBridge {
     }
   }
 
-  /** Acquires a per-account turn slot up to `MAX_CONCURRENT_ACP_TURNS`. */
+  /** Acquires a bridge-wide turn slot up to `MAX_CONCURRENT_ACP_TURNS`. */
   acquireTurnSlot(abortSignal?: AbortSignal): Promise<() => void> {
     if (this.disposed) return Promise.reject(new Error("opencode-agy-client plugin was disposed"));
     if (abortSignal?.aborted) return Promise.reject(new Error("Aborted"));
@@ -3998,68 +3992,19 @@ export class AgySessionBridge {
           void this.publishConnectionStatus(undefined);
           s.acpSessionId = String(res.sessionId);
           s.hasConfigModelOption = Array.isArray(res?.configOptions) && res.configOptions.some((c: any) => c?.id === "model");
-          if (sessionState === "resumed" && s.injectedAgentInstructions === undefined) {
-            const storedAgent = await this.ctx.storage.get(`${AGENT_STORAGE_KEY_PREFIX}${s.sessionID}`).catch(() => undefined);
-            if (typeof storedAgent === "string" && storedAgent.trim()) {
-              s.injectedAgentInstructions = storedAgent.trim();
-            } else if (forkedFromParentId) {
-              const inheritedRaw =
-                this.sessions.get(forkedFromParentId)?.injectedAgentInstructions ??
-                (await this.ctx.storage.get(`${AGENT_STORAGE_KEY_PREFIX}${forkedFromParentId}`).catch(() => undefined));
-              if (typeof inheritedRaw === "string" && inheritedRaw.trim()) {
-                const inherited = inheritedRaw.trim();
-                s.injectedAgentInstructions = inherited;
-                void this.ctx.storage.set(`${AGENT_STORAGE_KEY_PREFIX}${s.sessionID}`, inherited).catch(() => {});
-              }
+          if (sessionState === "resumed") {
+            const stringFields = [
+              ["injectedAgentInstructions", AGENT_STORAGE_KEY_PREFIX],
+              ["injectedOpenCodeInstructionsHash", INSTRUCTIONS_STORAGE_KEY_PREFIX],
+              ["lastOpenCodeDate", DATE_STORAGE_KEY_PREFIX],
+            ] as const;
+            for (const [field, prefix] of stringFields) {
+              if (s[field] !== undefined) continue;
+              const stored = await this.resolveStoredSessionString(s.sessionID, prefix);
+              if (stored) s[field] = stored;
             }
-          }
-          if (sessionState === "resumed" && s.injectedOpenCodeInstructionsHash === undefined) {
-            const storedHash = await this.ctx.storage.get(`${INSTRUCTIONS_STORAGE_KEY_PREFIX}${s.sessionID}`).catch(() => undefined);
-            if (typeof storedHash === "string" && storedHash.trim()) {
-              s.injectedOpenCodeInstructionsHash = storedHash.trim();
-            } else if (forkedFromParentId) {
-              const inheritedRaw =
-                this.sessions.get(forkedFromParentId)?.injectedOpenCodeInstructionsHash ??
-                (await this.ctx.storage.get(`${INSTRUCTIONS_STORAGE_KEY_PREFIX}${forkedFromParentId}`).catch(() => undefined));
-              if (typeof inheritedRaw === "string" && inheritedRaw.trim()) {
-                const inherited = inheritedRaw.trim();
-                s.injectedOpenCodeInstructionsHash = inherited;
-                void this.ctx.storage.set(`${INSTRUCTIONS_STORAGE_KEY_PREFIX}${s.sessionID}`, inherited).catch(() => {});
-              }
-            }
-          }
-          if (sessionState === "resumed" && s.lastOpenCodeDate === undefined) {
-            const storedDate = await this.ctx.storage.get(`${DATE_STORAGE_KEY_PREFIX}${s.sessionID}`).catch(() => undefined);
-            if (typeof storedDate === "string" && storedDate.trim()) {
-              s.lastOpenCodeDate = storedDate.trim();
-            } else if (forkedFromParentId) {
-              const inheritedRaw =
-                this.sessions.get(forkedFromParentId)?.lastOpenCodeDate ??
-                (await this.ctx.storage.get(`${DATE_STORAGE_KEY_PREFIX}${forkedFromParentId}`).catch(() => undefined));
-              if (typeof inheritedRaw === "string" && inheritedRaw.trim()) {
-                const inherited = inheritedRaw.trim();
-                s.lastOpenCodeDate = inherited;
-                void this.ctx.storage.set(`${DATE_STORAGE_KEY_PREFIX}${s.sessionID}`, inherited).catch(() => {});
-              }
-            }
-          }
-          if (sessionState === "resumed" && forkedFromParentId) {
-            const parentSession = this.sessions.get(forkedFromParentId);
-            const inheritedHistory =
-              parentSession?.historyCheckpoints && parentSession.historyCheckpoints.length > 0
-                ? { checkpoints: parentSession.historyCheckpoints, interrupted: parentSession.historyInterrupted === true }
-                : parseHistoryCheckpoints(
-                    await this.ctx.storage.get(`${HISTORY_STORAGE_KEY_PREFIX}${forkedFromParentId}`).catch(() => undefined),
-                  );
-            if (inheritedHistory.checkpoints.length > 0) {
-              s.historyCheckpoints = inheritedHistory.checkpoints;
-              s.historyInterrupted = inheritedHistory.interrupted;
-              await this.ctx.storage
-                .set(`${HISTORY_STORAGE_KEY_PREFIX}${s.sessionID}`, {
-                  checkpoints: inheritedHistory.checkpoints,
-                  interrupted: inheritedHistory.interrupted,
-                })
-                .catch(() => {});
+            if (forkedFromParentId) {
+              await this.inheritForkedSessionState(s.sessionID, forkedFromParentId, s);
             }
           }
           s.subagentAttached = includeSubagents;
@@ -5008,38 +4953,7 @@ export class AgySessionBridge {
         if (typeof forked?.sessionId === "string" && forked.sessionId) {
           if (!this.disposed && !this.sessions.get(sessionID)?.acpSessionId && !this.sessions.get(sessionID)?.deleted) {
             await this.ctx.storage.set(`${STORAGE_KEY_PREFIX}${sessionID}`, forked.sessionId).catch(() => {});
-            const inheritedAgent =
-              parent.injectedAgentInstructions ??
-              (await this.ctx.storage.get(`${AGENT_STORAGE_KEY_PREFIX}${parentID}`).catch(() => undefined));
-            if (typeof inheritedAgent === "string" && inheritedAgent.trim()) {
-              await this.ctx.storage.set(`${AGENT_STORAGE_KEY_PREFIX}${sessionID}`, inheritedAgent.trim()).catch(() => {});
-            }
-            const inheritedInstructionsHash =
-              parent.injectedOpenCodeInstructionsHash ??
-              (await this.ctx.storage.get(`${INSTRUCTIONS_STORAGE_KEY_PREFIX}${parentID}`).catch(() => undefined));
-            if (typeof inheritedInstructionsHash === "string" && inheritedInstructionsHash.trim()) {
-              await this.ctx.storage.set(`${INSTRUCTIONS_STORAGE_KEY_PREFIX}${sessionID}`, inheritedInstructionsHash.trim()).catch(() => {});
-            }
-            const inheritedDate =
-              parent.lastOpenCodeDate ??
-              (await this.ctx.storage.get(`${DATE_STORAGE_KEY_PREFIX}${parentID}`).catch(() => undefined));
-            if (typeof inheritedDate === "string" && inheritedDate.trim()) {
-              await this.ctx.storage.set(`${DATE_STORAGE_KEY_PREFIX}${sessionID}`, inheritedDate.trim()).catch(() => {});
-            }
-            const inheritedHistory =
-              parent.historyCheckpoints && parent.historyCheckpoints.length > 0
-                ? { checkpoints: parent.historyCheckpoints, interrupted: parent.historyInterrupted === true }
-                : parseHistoryCheckpoints(
-                    await this.ctx.storage.get(`${HISTORY_STORAGE_KEY_PREFIX}${parentID}`).catch(() => undefined),
-                  );
-            if (inheritedHistory.checkpoints.length > 0) {
-              await this.ctx.storage
-                .set(`${HISTORY_STORAGE_KEY_PREFIX}${sessionID}`, {
-                  checkpoints: inheritedHistory.checkpoints,
-                  interrupted: inheritedHistory.interrupted,
-                })
-                .catch(() => {});
-            }
+            await this.inheritForkedSessionState(sessionID, parentID);
           }
           if (parent.proc.supportsCloseSession()) await parent.proc.closeSession(forked.sessionId);
         }
@@ -5063,19 +4977,62 @@ export class AgySessionBridge {
     if (this.pendingForks.has(sessionID)) await this.pendingForks.get(sessionID)?.catch(() => {});
   }
 
+  private async resolveStoredSessionString(
+    sessionID: string,
+    prefix: string,
+    inMemoryValue?: string,
+  ): Promise<string | undefined> {
+    const raw = inMemoryValue ?? (await this.ctx.storage.get(`${prefix}${sessionID}`).catch(() => undefined));
+    return typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
+  }
+
+  private async inheritForkedSessionState(
+    childSessionID: string,
+    parentID: string,
+    targetSession?: BridgeSession,
+  ): Promise<void> {
+    const parent = this.sessions.get(parentID);
+    const stringFields = [
+      ["injectedAgentInstructions", AGENT_STORAGE_KEY_PREFIX],
+      ["injectedOpenCodeInstructionsHash", INSTRUCTIONS_STORAGE_KEY_PREFIX],
+      ["lastOpenCodeDate", DATE_STORAGE_KEY_PREFIX],
+    ] as const;
+    for (const [field, prefix] of stringFields) {
+      if (targetSession && targetSession[field] !== undefined) continue;
+      const inherited = await this.resolveStoredSessionString(parentID, prefix, parent?.[field]);
+      if (!inherited) continue;
+      if (targetSession) {
+        targetSession[field] = inherited;
+        void this.ctx.storage.set(`${prefix}${childSessionID}`, inherited).catch(() => {});
+      } else {
+        await this.ctx.storage.set(`${prefix}${childSessionID}`, inherited).catch(() => {});
+      }
+    }
+    const inheritedHistory =
+      parent?.historyCheckpoints && parent.historyCheckpoints.length > 0
+        ? { checkpoints: parent.historyCheckpoints, interrupted: parent.historyInterrupted === true }
+        : parseHistoryCheckpoints(
+            await this.ctx.storage.get(`${HISTORY_STORAGE_KEY_PREFIX}${parentID}`).catch(() => undefined),
+          );
+    if (inheritedHistory.checkpoints.length > 0) {
+      if (targetSession) {
+        targetSession.historyCheckpoints = inheritedHistory.checkpoints;
+        targetSession.historyInterrupted = inheritedHistory.interrupted;
+      }
+      await this.ctx.storage
+        .set(`${HISTORY_STORAGE_KEY_PREFIX}${childSessionID}`, {
+          checkpoints: inheritedHistory.checkpoints,
+          interrupted: inheritedHistory.interrupted,
+        })
+        .catch(() => {});
+    }
+  }
+
   setPendingCommandReply(sessionID: string, commandName: string, reply: string): void {
     if (!sessionID) return;
     const normalized = commandName.trim().replace(/^\/+/, "");
     if (!normalized) return;
     this.pendingCommandReplies.set(sessionID, { commandText: `/${normalized}`, reply });
-  }
-
-  createLocalCommandStream(text: string, sessionID?: string): ReadableStream<any> {
-    return this.immediateStream(
-      "local_command",
-      text,
-      sessionID ? this.sessions.get(sessionID)?.lastContextUsed : undefined,
-    );
   }
 
   consumePendingCommandReply(sessionID: string, prompt?: readonly any[]): string | undefined {
@@ -6125,7 +6082,7 @@ export class AgySessionBridge {
 
         const prevCtx = bridge.sessions.get(sessionID)?.lastContextUsed;
         const pendingReply = bridge.consumePendingCommandReply(sessionID, options?.prompt);
-        if (pendingReply !== undefined) return { stream: bridge.createLocalCommandStream(pendingReply, sessionID) };
+        if (pendingReply !== undefined) return { stream: bridge.immediateStream("local_command", pendingReply, prevCtx) };
 
         const broker = bridge.bridgeOptions.subagentBroker;
         const bgFilter = filterSettledBackgroundPrompt(options?.prompt ?? [], broker);
@@ -6297,50 +6254,27 @@ export class AgySessionBridge {
                   await raceAbort(proc.setConfigOption(acpSessionId, "thought_level", target.thoughtLevel));
                 }
               };
-              if (s.hasConfigModelOption) {
+              const applyLegacyModel = () => raceAbort(proc.setModel(acpSessionId, target.acpModelId));
+              const [primaryApply, fallbackApply] = s.hasConfigModelOption
+                ? [applyConfigModel, applyLegacyModel]
+                : [applyLegacyModel, applyConfigModel];
+              const failModelSelect = (err: unknown) => {
+                const msg = err instanceof Error ? err.message : String(err);
+                s.lastError = msg;
+                return { stream: bridge.immediateStream("model_select_failed", `Failed to select Antigravity model "${target.acpModelId}": ${msg}`) };
+              };
+              try {
+                await primaryApply();
+                s.lastModelId = target.acpModelId;
+              } catch (primaryErr) {
+                if (abortSignal?.aborted) throw new Error("Aborted");
+                if (!isUnsupportedErr(primaryErr)) return failModelSelect(primaryErr);
                 try {
-                  await applyConfigModel();
+                  await fallbackApply();
                   s.lastModelId = target.acpModelId;
-                } catch (cfgErr) {
+                } catch (fallbackErr) {
                   if (abortSignal?.aborted) throw new Error("Aborted");
-                  if (isUnsupportedErr(cfgErr)) {
-                    try {
-                      await raceAbort(proc.setModel(acpSessionId, target.acpModelId));
-                      s.lastModelId = target.acpModelId;
-                    } catch (setErr) {
-                      if (abortSignal?.aborted) throw new Error("Aborted");
-                      const msg = setErr instanceof Error ? setErr.message : String(setErr);
-                      s.lastError = msg;
-                      return { stream: bridge.immediateStream("model_select_failed", `Failed to select Antigravity model "${target.acpModelId}": ${msg}`) };
-                    }
-                  } else {
-                    const msg = cfgErr instanceof Error ? cfgErr.message : String(cfgErr);
-                    s.lastError = msg;
-                    return { stream: bridge.immediateStream("model_select_failed", `Failed to select Antigravity model "${target.acpModelId}": ${msg}`) };
-                  }
-                }
-              } else {
-                try {
-                  await raceAbort(proc.setModel(acpSessionId, target.acpModelId));
-                  s.lastModelId = target.acpModelId;
-                } catch (setErr) {
-                  if (abortSignal?.aborted) throw new Error("Aborted");
-                  if (isUnsupportedErr(setErr)) {
-                    try {
-                      await applyConfigModel();
-                      s.lastModelId = target.acpModelId;
-                    } catch (cfgErr) {
-                      if (abortSignal?.aborted) throw new Error("Aborted");
-                      const err = cfgErr ?? setErr;
-                      const msg = err instanceof Error ? err.message : String(err);
-                      s.lastError = msg;
-                      return { stream: bridge.immediateStream("model_select_failed", `Failed to select Antigravity model "${target.acpModelId}": ${msg}`) };
-                    }
-                  } else {
-                    const msg = setErr instanceof Error ? setErr.message : String(setErr);
-                    s.lastError = msg;
-                    return { stream: bridge.immediateStream("model_select_failed", `Failed to select Antigravity model "${target.acpModelId}": ${msg}`) };
-                  }
+                  return failModelSelect(fallbackErr ?? primaryErr);
                 }
               }
             } finally {
@@ -6566,7 +6500,7 @@ export class AgySessionBridge {
   }
 }
 
-export interface AgyStatusFormatOptions {
+interface AgyStatusFormatOptions {
   readonly verbose?: boolean;
 }
 

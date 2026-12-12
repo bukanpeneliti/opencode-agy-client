@@ -6,10 +6,10 @@ import { isSensitiveRelativePath, isSensitiveResource } from "./security.mjs";
 
 export const CODE_MODE_SERVER_NAME = "code";
 export const CODE_MODE_TOOL_NAME = "execute";
-export const DEFAULT_CODE_MODE_MCP_ALLOW = [] as const;
-export const DEFAULT_MCP_FORWARD_ALLOW = [] as const;
+const DEFAULT_CODE_MODE_MCP_ALLOW = [] as const;
+const DEFAULT_MCP_FORWARD_ALLOW = [] as const;
 
-export interface AcpStdioMcpServer {
+interface AcpStdioMcpServer {
   readonly type?: "stdio";
   readonly name: string;
   readonly command: string;

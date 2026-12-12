@@ -31,10 +31,11 @@ import {
 } from "./mcp-http.js";
 import { buildSanitizedEnv, isPathInsideRoot, scrubSecrets } from "./security.mjs";
 import { ACP_PROVIDER_ID } from "./prompt-guard.js";
+import { normalizeRecordedWorktrees } from "./worktree-bridge.js";
 
 const WORKER_PATH = fileURLToPath(new URL("./code-mode-mcp.mjs", import.meta.url));
 const HOST_VERSION = "0.6.1";
-export const OPENCODE_NAMESPACE = "opencode";
+const OPENCODE_NAMESPACE = "opencode";
 const MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_CONCURRENT_EXECUTIONS = 4;
 const MAX_SEARCH_RESULTS = 50;
@@ -42,7 +43,7 @@ const MCP_IDLE_TIMEOUT_MS = 5 * 60_000;
 const REAPER_INTERVAL_MS = 60_000;
 const ALLOWED_MODEL_TYPES = new Set(["chat", "image", "video", "decision"]);
 
-export interface CodeModeOpenCodeContext {
+interface CodeModeOpenCodeContext {
   readonly projectID?: string;
   readonly model?: {
     list?(input?: { readonly location?: { readonly directory?: string }; readonly types?: ReadonlyArray<string> }): Promise<{ readonly data: ReadonlyArray<any> }>;
@@ -94,14 +95,14 @@ interface McpToolRecord {
   readonly inputSchema: Record<string, unknown>;
 }
 
-export interface CodeModeDiagnostic {
+interface CodeModeDiagnostic {
   readonly kind: string;
   readonly message: string;
   readonly location?: { readonly line: number; readonly column: number };
   readonly suggestions?: readonly string[];
 }
 
-export class CodeModeDiagnosticError extends Error {
+class CodeModeDiagnosticError extends Error {
   readonly diagnostic: CodeModeDiagnostic;
   readonly logs?: readonly string[];
   readonly logsTruncated?: boolean;
@@ -153,7 +154,7 @@ function summarizeInputSchema(schema: Record<string, unknown>): Record<string, s
 }
 
 /** Determines whether an upstream MCP tool descriptor is safe for read-only Code Mode exposure. */
-export function isReadOnlyMcpTool(tool: {
+function isReadOnlyMcpTool(tool: {
   readonly name?: unknown;
   readonly annotations?: { readonly readOnlyHint?: unknown; readonly destructiveHint?: unknown };
 }): boolean {
@@ -1223,17 +1224,7 @@ export class CodeModeHost {
       throw new TypeError("worktree_list does not accept arguments");
     }
     const raw = await this.openCodeCtx.worktree.list({ projectID });
-    const entries = Array.isArray(raw) ? raw : Array.isArray(raw?.data) ? raw.data : [];
-    const worktrees: Array<{ directory: string; strategy?: string }> = [];
-    for (const entry of entries) {
-      if (entry && typeof entry === "object" && typeof entry.directory === "string" && entry.directory.trim()) {
-        worktrees.push({
-          directory: entry.directory,
-          ...(typeof entry.strategy === "string" && entry.strategy.trim() ? { strategy: entry.strategy.trim() } : {}),
-        });
-      }
-    }
-    return { worktrees };
+    return { worktrees: normalizeRecordedWorktrees(raw) };
   }
 
   private async executeOpenCodeWebsearch(

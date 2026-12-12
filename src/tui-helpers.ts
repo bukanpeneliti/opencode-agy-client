@@ -242,7 +242,7 @@ export function shouldShowQuotaIndicator(mode: "auto" | boolean, quotaPluginActi
   return mode;
 }
 
-function formatBadgeReset(entry: QuotaEntryLike, roundedPct: number, nowMs: number): string {
+export function formatBadgeReset(entry: QuotaEntryLike, roundedPct: number, nowMs: number): string {
   if (roundedPct >= 100) return "";
   const iso = entry.resetTimeIso;
   if (typeof iso !== "string" || iso.trim() === "") return "";
@@ -273,7 +273,7 @@ const SIDEBAR_BAR_CELLS = 24;
 const DIALOG_BAR_CELLS = 10;
 const SIDEBAR_ALERT_MAX_CHARS = 160;
 
-function quotaLevel(pct: number): QuotaBadgeLevel {
+export function quotaLevel(pct: number): QuotaBadgeLevel {
   return pct <= 15 ? "low" : pct <= 35 ? "warn" : "ok";
 }
 

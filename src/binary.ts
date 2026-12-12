@@ -180,7 +180,7 @@ export function isKnownAcpAuthMethod(value: string): boolean {
 }
 
 /** Detailed result of ACP auth method resolution, including source and unknown-value warnings. */
-export interface ResolvedAuthMethodDetailed {
+interface ResolvedAuthMethodDetailed {
   readonly method?: string;
   readonly source: "connection" | "option" | "environment" | "cached-login";
   readonly warning?: string;
@@ -237,6 +237,16 @@ export function resolveExplicitAcpAuthMethod(
   platform: NodeJS.Platform = process.platform,
 ): string | undefined {
   return resolveAuthMethodDetailed(configuredMethod, env, platform).method;
+}
+
+/** Returns true when `GEMINI_API_KEY` is set to a non-empty value in `env`. */
+export function hasEnvGeminiApiKey(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  return Object.entries(env).some(
+    ([k, v]) => (platform === "win32" ? k.toLowerCase() === "gemini_api_key" : k === "GEMINI_API_KEY") && !!v?.trim(),
+  );
 }
 
 const CHILD_SCRUBBED_ENV_KEYS = ["OPENCODE_AGY_QUOTA_BRIDGE_TOKEN"];
@@ -331,7 +341,7 @@ export function terminateProcessTree(proc: ChildProcess, graceMs = 1500): Promis
 }
 
 export const MIN_AGY_ACP_VERSION = [1, 5, 1] as const;
-export const MIN_AGY_JSON_QUOTA_VERSION = [1, 5, 22] as const;
+const MIN_AGY_JSON_QUOTA_VERSION = [1, 5, 22] as const;
 
 /** Parses leading major.minor.patch from a CLI or ACP agent version string. */
 export function parseSemver(raw: string | undefined): readonly [number, number, number] | undefined {
@@ -373,7 +383,7 @@ export interface AgyQuotaBucket {
   readonly resetTimeIso?: string;
 }
 
-export interface AgyQuotaSnapshot {
+interface AgyQuotaSnapshot {
   readonly buckets: readonly AgyQuotaBucket[];
 }
 
@@ -394,7 +404,7 @@ function parsePercentRemaining(pctText: string): number | undefined {
 }
 
 /** Parses tab-separated `agy usage` output into structured quota buckets. */
-export function parseAgyUsageTsv(rawOutput: string): AgyQuotaBucket[] {
+function parseAgyUsageTsv(rawOutput: string): AgyQuotaBucket[] {
   const trimmed = rawOutput.trim();
   if (!trimmed) return [];
   const buckets: AgyQuotaBucket[] = [];
@@ -416,7 +426,7 @@ export function parseAgyUsageTsv(rawOutput: string): AgyQuotaBucket[] {
 }
 
 /** Parses structured `agy usage --json` output into quota buckets, or returns undefined if unrecognized. */
-export function parseAgyUsageJson(rawJson: string): AgyQuotaBucket[] | undefined {
+function parseAgyUsageJson(rawJson: string): AgyQuotaBucket[] | undefined {
   let parsed: any;
   try {
     parsed = JSON.parse(rawJson);
@@ -562,26 +572,13 @@ function runAgyUsage(
   });
 }
 
-/** Fetches `agy usage` via the shared 60-second cache and in-flight coalescing, returning a formatted Markdown quota summary. */
-export async function fetchAgyQuota(options?: {
-  readonly authMethod?: string;
-  readonly apiKey?: string;
-  readonly cwd?: string;
-  readonly timeoutMs?: number;
-  readonly agyVersion?: string;
-  readonly cacheTtlMs?: number;
-}): Promise<string> {
-  const snapshot = await fetchAgyQuotaStructured(options);
-  return formatAgyQuotaBuckets(snapshot.buckets);
-}
-
 const DEFAULT_AGY_QUOTA_CACHE_TTL_MS = 60_000;
 const DEFAULT_AGY_QUOTA_LAST_SEEN_MAX_AGE_MS = 10 * 60_000;
 const agyQuotaCache = new Map<string, { expiresAtMs: number; snapshot: AgyQuotaSnapshot }>();
 const agyQuotaLastSeen = new Map<string, { fetchedAtMs: number; snapshot: AgyQuotaSnapshot }>();
 const agyQuotaInFlight = new Map<string, Promise<AgyQuotaSnapshot>>();
 
-export interface CachedAgyQuota {
+interface CachedAgyQuota {
   readonly snapshot: AgyQuotaSnapshot;
   readonly fetchedAtMs: number;
   readonly ageMs: number;

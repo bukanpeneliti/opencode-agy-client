@@ -24,10 +24,10 @@
     "test:tear": "tear test --runs 200"
   },
   "dependencies": {
+    "@ai-sdk/provider": "^3.0.19",
     "psychoscript": "^0.16.0"
   },
   "devDependencies": {
-    "@ai-sdk/provider": "^3.0.19",
     "@anomaly/tear": "^0.3.0",
     "@opencode/plugin": "^2.5.1",
     "@types/node": "^22.0.0",

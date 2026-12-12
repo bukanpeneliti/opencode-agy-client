@@ -898,15 +898,53 @@ export function sanitizeForNonAcpModel(messages: any[]): void {
   }
 }
 
-/** Derives a short session title locally from the first user message without calling `agy`. */
+/** Extracts a concise candidate string from an OpenCode `<conversation>` title-regeneration block. */
+function extractConversationTitleSource(body: string): string {
+  const normalized = body.replace(/\r\n?/g, "\n").trim();
+  if (!normalized) return "";
+  const origMatch = /(?:^|\n)\s*Original request:\s*([\s\S]*?)(?=\n\s*Recent conversation:|$)/i.exec(normalized);
+  if (origMatch) {
+    const orig = origMatch[1].replace(/\s+/g, " ").trim();
+    if (orig) return orig;
+  }
+  const recentMatch = /(?:^|\n)\s*Recent conversation:\s*([\s\S]*)$/i.exec(normalized);
+  const recentBody = recentMatch ? recentMatch[1] : normalized;
+  const userTurnMatch = /(?:^|\n)\s*User:\s*([^\n]+)/i.exec(recentBody);
+  if (userTurnMatch) {
+    const firstUser = userTurnMatch[1].replace(/\s+/g, " ").trim();
+    if (firstUser) return firstUser;
+  }
+  return recentBody.replace(/^(?:User|Assistant):\s*/i, "").replace(/\s+/g, " ").trim();
+}
+
+/** Derives a short session title locally from the first user message or `<conversation>` prompt without calling `agy`. */
 export function summarizeTitleFromMessages(messages: readonly any[]): string | undefined {
   for (const msg of messages) {
-    if (msg?.role !== "user" || !Array.isArray(msg.content)) continue;
-    let text = msg.content.filter((p: any) => p?.type === "text" && typeof p.text === "string").map((p: any) => p.text).join(" ");
-    const wrapped = /<message>([\s\S]*?)<\/message>/i.exec(text);
-    text = wrapped
-      ? wrapped[1]
-      : text.replace(/^\s*Here is the first message of the conversation:\s*(?:<message>\s*)?/i, "").replace(/<\/message>\s*$/i, "");
+    if (msg?.role !== "user") continue;
+    let text =
+      typeof msg.content === "string"
+        ? msg.content
+        : Array.isArray(msg.content)
+          ? msg.content.filter((p: any) => p?.type === "text" && typeof p.text === "string").map((p: any) => p.text).join(" ")
+          : "";
+    if (!text) continue;
+    const msgIdx = text.search(/<message>/i);
+    const convIdx = text.search(/<conversation>/i);
+    const isConversationPrompt =
+      /^\s*Here is the conversation so far:/i.test(text) ||
+      (convIdx !== -1 && !/^\s*Here is the first message of the conversation:/i.test(text) && (msgIdx === -1 || convIdx < msgIdx));
+    if (isConversationPrompt) {
+      const wrappedConv = /<conversation>([\s\S]*?)<\/conversation>/i.exec(text);
+      const convBody = wrappedConv
+        ? wrappedConv[1]
+        : text.replace(/^\s*Here is the conversation so far:\s*(?:<conversation>\s*)?/i, "").replace(/<\/conversation>\s*$/i, "");
+      text = extractConversationTitleSource(convBody);
+    } else {
+      const wrapped = /<message>([\s\S]*?)<\/message>/i.exec(text);
+      text = wrapped
+        ? wrapped[1]
+        : text.replace(/^\s*Here is the first message of the conversation:\s*(?:<message>\s*)?/i, "").replace(/<\/message>\s*$/i, "");
+    }
     text = text.replace(/\s+/g, " ").trim();
     if (text) {
       if (text.length <= 60) return text;

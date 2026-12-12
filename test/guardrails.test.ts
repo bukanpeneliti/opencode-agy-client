@@ -2,6 +2,7 @@ import { describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { APICallError } from "@ai-sdk/provider";
 import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
 import { Model } from "@opencode/plugin";
@@ -16,16 +17,19 @@ import {
   buildCodeModeInstructionBlock,
   clearReloadHandoverRegistry,
   collectAntigravityNativeRulePaths,
+  createAcpApiCallError,
   deriveToolTitle,
   extractOpenCodeInstructions,
   formatStatusMarkdown,
   formatStatusPlain,
+  mapAcpStopReason,
   normalizeToolDisplayName,
   parseHistoryCheckpoints,
+  toUpstreamApiCallError,
   unwrapLazyMcpToolCall,
   type AgyStatusSnapshot,
 } from "../src/session-bridge.js";
-import { fingerprintPromptGroups } from "../src/prompt-guard.js";
+import { fingerprintPromptGroups, summarizeTitleFromMessages } from "../src/prompt-guard.js";
 import { isOpenCodeSkillToolName } from "../src/skill-bridge.js";
 import { hasSensitiveShellToken, isAgyCommand, isBlockedSubagentName } from "../src/subagent-broker.js";
 import { isOpenCodeWorktreeToolName } from "../src/worktree-bridge.js";
@@ -1485,8 +1489,19 @@ describe("ToS fail-stop hardening", () => {
           if (next.done) break;
           chunks.push(next.value);
         }
-        expect(chunks.some((c) => c.type === "text-delta" && String(c.delta).includes("Terms of Service"))).toBe(true);
-        expect(chunks.some((c) => c.type === "finish" && c.finishReason?.raw === "tos_disabled")).toBe(true);
+        expect(chunks.some((c) => c.type === "text-delta")).toBe(false);
+        const errorChunk = chunks.find((c) => c.type === "error");
+        expect(errorChunk).toBeDefined();
+        expect(APICallError.isInstance(errorChunk.error)).toBe(true);
+        expect(errorChunk.error.statusCode).toBe(403);
+        expect(errorChunk.error.isRetryable).toBe(false);
+        expect(errorChunk.error.message).toContain("Terms of Service");
+        expect(errorChunk.error.responseHeaders?.["retry-after"]).toBeUndefined();
+        expect(
+          chunks.some(
+            (c) => c.type === "finish" && c.finishReason?.unified === "error" && c.finishReason?.raw === "tos_disabled",
+          ),
+        ).toBe(true);
 
         // Switching credentials clears both the ToS latch and the global block.
         activeMethod = "agent-platform";
@@ -2475,20 +2490,31 @@ describe("Provider model limits and pricing lookup", () => {
   });
 });
 
-async function drainStream(stream: ReadableStream<any>): Promise<{ readonly text: string; readonly rawFinish?: string }> {
+async function drainStream(
+  stream: ReadableStream<any>,
+): Promise<{ readonly text: string; readonly rawFinish?: string; readonly unifiedFinish?: string; readonly error?: unknown }> {
   const chunks: string[] = [];
   let rawFinish: string | undefined;
+  let unifiedFinish: string | undefined;
+  let error: unknown;
   const reader = stream.getReader();
   while (true) {
     const next = await reader.read();
     if (next.done) break;
     if (next.value?.type === "text-delta" && typeof next.value.delta === "string") chunks.push(next.value.delta);
-    if (next.value?.type === "finish") rawFinish = next.value.finishReason?.raw;
+    if (next.value?.type === "error") error = next.value.error;
+    if (next.value?.type === "finish") {
+      rawFinish = next.value.finishReason?.raw;
+      unifiedFinish = next.value.finishReason?.unified;
+    }
   }
-  return { text: chunks.join(""), rawFinish };
+  return { text: chunks.join(""), rawFinish, unifiedFinish, error };
 }
 
-function makeFakeTurn(modelID: string, captured: { text: string; rawFinish?: string }): any {
+function makeFakeTurn(
+  modelID: string,
+  captured: { text: string; rawFinish?: string; unifiedFinish?: string; error?: unknown },
+): any {
   return {
     modelID,
     partSeq: 0,
@@ -2501,7 +2527,11 @@ function makeFakeTurn(modelID: string, captured: { text: string; rawFinish?: str
     controller: {
       enqueue(part: any) {
         if (part?.type === "text-delta" && typeof part.delta === "string") captured.text += part.delta;
-        if (part?.type === "finish") captured.rawFinish = part.finishReason?.raw;
+        if (part?.type === "error") captured.error = part.error;
+        if (part?.type === "finish") {
+          captured.rawFinish = part.finishReason?.raw;
+          captured.unifiedFinish = part.finishReason?.unified;
+        }
       },
       close() {},
     },
@@ -2521,7 +2551,7 @@ describe("quota error classification and bucket cooldown policy", () => {
         const session = (bridge as any).getOrCreateSession("ses_floor");
 
         // Short burst retry (15s) must still observe the 60s minimum floor.
-        const burstCaptured = { text: "", rawFinish: undefined as string | undefined };
+        const burstCaptured = { text: "", rawFinish: undefined as string | undefined, unifiedFinish: undefined as string | undefined, error: undefined as unknown };
         const burstTurn = makeFakeTurn("gemini-4-hydrogen-low", burstCaptured);
         session.activeTurn = burstTurn;
         const beforeBurst = Date.now();
@@ -2539,13 +2569,20 @@ describe("quota error classification and bucket cooldown policy", () => {
         expect(burstCooldown?.retrySeconds).toBe(15);
         expect(burstCooldown.until - beforeBurst).toBeGreaterThanOrEqual(COOLDOWN_MIN_MS - 250);
         expect(burstCooldown.until - beforeBurst).toBeLessThanOrEqual(COOLDOWN_MIN_MS + 2_000);
+        expect(burstCaptured.text).toBe("");
+        expect(burstCaptured.unifiedFinish).toBe("error");
         expect(burstCaptured.rawFinish).toBe("quota_cooldown");
-        expect(burstCaptured.text).toContain("60s cooldown");
-        expect(burstCaptured.text).toContain("15s");
+        expect(APICallError.isInstance(burstCaptured.error)).toBe(true);
+        const burstErr = burstCaptured.error as APICallError;
+        expect(burstErr.statusCode).toBe(429);
+        expect(burstErr.isRetryable).toBe(false);
+        expect(Number(burstErr.responseHeaders?.["retry-after"])).toBeGreaterThanOrEqual(59);
+        expect(burstErr.message).toContain("60s cooldown");
+        expect(burstErr.message).toContain("15s");
 
         // Unavailable / zero-quota model stays at 60s floor and suggests switching model or API key.
         (bridge as any).cooldownsByBucket.clear();
-        const unavailCaptured = { text: "", rawFinish: undefined as string | undefined };
+        const unavailCaptured = { text: "", rawFinish: undefined as string | undefined, unifiedFinish: undefined as string | undefined, error: undefined as unknown };
         const unavailTurn = makeFakeTurn("claude-sonnet-4-6", unavailCaptured);
         session.activeTurn = unavailTurn;
         const beforeUnavail = Date.now();
@@ -2562,9 +2599,16 @@ describe("quota error classification and bucket cooldown policy", () => {
         expect(unavailCooldown?.kind).toBe("unavailable");
         expect(unavailCooldown.until - beforeUnavail).toBeGreaterThanOrEqual(COOLDOWN_MIN_MS - 250);
         expect(unavailCooldown.until - beforeUnavail).toBeLessThanOrEqual(COOLDOWN_MIN_MS + 2_000);
+        expect(unavailCaptured.text).toBe("");
+        expect(unavailCaptured.unifiedFinish).toBe("error");
         expect(unavailCaptured.rawFinish).toBe("quota_cooldown");
-        expect(unavailCaptured.text).toContain("model unavailable or zero quota");
-        expect(unavailCaptured.text).toContain("/connect");
+        expect(APICallError.isInstance(unavailCaptured.error)).toBe(true);
+        const unavailErr = unavailCaptured.error as APICallError;
+        expect(unavailErr.statusCode).toBe(429);
+        expect(unavailErr.isRetryable).toBe(false);
+        expect(unavailErr.responseBody).toContain("insufficient_quota");
+        expect(unavailErr.message).toContain("model unavailable or zero quota");
+        expect(unavailErr.message).toContain("/connect");
 
         const blocked = await drainStream(
           (
@@ -2574,9 +2618,16 @@ describe("quota error classification and bucket cooldown policy", () => {
             } as any)
           ).stream,
         );
+        expect(blocked.text).toBe("");
+        expect(blocked.unifiedFinish).toBe("error");
         expect(blocked.rawFinish).toBe("circuit_open");
-        expect(blocked.text).toContain("model unavailable or zero quota");
-        expect(blocked.text).toContain("/connect");
+        expect(APICallError.isInstance(blocked.error)).toBe(true);
+        const blockedErr = blocked.error as APICallError;
+        expect(blockedErr.statusCode).toBe(429);
+        expect(blockedErr.isRetryable).toBe(false);
+        expect(Number(blockedErr.responseHeaders?.["retry-after"])).toBeGreaterThanOrEqual(1);
+        expect(blockedErr.message).toContain("model unavailable or zero quota");
+        expect(blockedErr.message).toContain("/connect");
       } finally {
         await bridge.disposeAll({ allowHandover: false });
       }
@@ -2640,7 +2691,7 @@ describe("quota error classification and bucket cooldown policy", () => {
       try {
         await bridge.resolveAuth();
         const session = (bridge as any).getOrCreateSession("ses_ext");
-        const captured = { text: "", rawFinish: undefined as string | undefined };
+        const captured = { text: "", rawFinish: undefined as string | undefined, unifiedFinish: undefined as string | undefined, error: undefined as unknown };
         const turn = makeFakeTurn("gemini-4-hydrogen-low", captured);
         session.activeTurn = turn;
 
@@ -2661,8 +2712,15 @@ describe("quota error classification and bucket cooldown policy", () => {
         expect(geminiCooldown?.retrySeconds).toBe(19_104);
         expect(geminiCooldown.until - before).toBeGreaterThanOrEqual(19_104_000 - 2_000);
         expect(geminiCooldown.until - before).toBeLessThanOrEqual(19_104_000 + 2_000);
+        expect(captured.text).toBe("");
+        expect(captured.unifiedFinish).toBe("error");
         expect(captured.rawFinish).toBe("quota_cooldown");
-        expect(captured.text).toContain("resets in 5h 18m");
+        expect(APICallError.isInstance(captured.error)).toBe(true);
+        const capAllowanceErr = captured.error as APICallError;
+        expect(capAllowanceErr.statusCode).toBe(429);
+        expect(capAllowanceErr.isRetryable).toBe(false);
+        expect(Number(capAllowanceErr.responseHeaders?.["retry-after"])).toBeGreaterThanOrEqual(19_100);
+        expect(capAllowanceErr.message).toContain("resets in 5h 18m");
 
         // Status surfaces human-readable remaining duration and kind.
         expect(bridge.getStatusMarkdown("ses_ext")).toContain("Cooldown (`gemini`, allowance): 5h 18m remaining");
@@ -2677,8 +2735,15 @@ describe("quota error classification and bucket cooldown policy", () => {
             } as any)
           ).stream,
         );
+        expect(blocked.text).toBe("");
+        expect(blocked.unifiedFinish).toBe("error");
         expect(blocked.rawFinish).toBe("circuit_open");
-        expect(blocked.text).toContain("5h 18m remaining");
+        expect(APICallError.isInstance(blocked.error)).toBe(true);
+        const blockedExtErr = blocked.error as APICallError;
+        expect(blockedExtErr.statusCode).toBe(429);
+        expect(blockedExtErr.isRetryable).toBe(false);
+        expect(Number(blockedExtErr.responseHeaders?.["retry-after"])).toBeGreaterThanOrEqual(19_000);
+        expect(blockedExtErr.message).toContain("5h 18m remaining");
 
         // Sibling claude-gpt bucket remains usable without tripping circuit_open.
         expect((bridge as any).cooldownForModel("claude-sonnet-4-6")).toBeUndefined();
@@ -2690,13 +2755,15 @@ describe("quota error classification and bucket cooldown policy", () => {
             } as any)
           ).stream,
         );
+        expect(sibling.error).toBeUndefined();
+        expect(sibling.unifiedFinish).toBe("stop");
         expect(sibling.rawFinish).toBe("end_turn");
         expect(sibling.text).toContain("sibling ok");
         expect(procSpawns).toHaveLength(1);
 
         // Huge/malformed reset window is capped at 24h (COOLDOWN_MAX_MS).
         (bridge as any).cooldownsByBucket.clear();
-        const capCaptured = { text: "", rawFinish: undefined as string | undefined };
+        const capCaptured = { text: "", rawFinish: undefined as string | undefined, unifiedFinish: undefined as string | undefined, error: undefined as unknown };
         const capTurn = makeFakeTurn("gemini-4-hydrogen-low", capCaptured);
         session.activeTurn = capTurn;
         const beforeCap = Date.now();
@@ -2712,7 +2779,8 @@ describe("quota error classification and bucket cooldown policy", () => {
         const cappedCooldown = (bridge as any).cooldownForModel("gemini-4-hydrogen-low");
         expect(cappedCooldown.until - beforeCap).toBeGreaterThanOrEqual(COOLDOWN_MAX_MS - 2_000);
         expect(cappedCooldown.until - beforeCap).toBeLessThanOrEqual(COOLDOWN_MAX_MS + 2_000);
-        expect(capCaptured.text).toContain("1d cooldown");
+        expect(APICallError.isInstance(capCaptured.error)).toBe(true);
+        expect((capCaptured.error as APICallError).message).toContain("1d cooldown");
 
         const cappedBlocked = await drainStream(
           (
@@ -2722,9 +2790,15 @@ describe("quota error classification and bucket cooldown policy", () => {
             } as any)
           ).stream,
         );
+        expect(cappedBlocked.text).toBe("");
+        expect(cappedBlocked.unifiedFinish).toBe("error");
         expect(cappedBlocked.rawFinish).toBe("circuit_open");
-        expect(cappedBlocked.text).toContain("1d remaining");
-        expect(cappedBlocked.text).toContain("upstream reset");
+        expect(APICallError.isInstance(cappedBlocked.error)).toBe(true);
+        const cappedBlockedErr = cappedBlocked.error as APICallError;
+        expect(cappedBlockedErr.statusCode).toBe(429);
+        expect(cappedBlockedErr.isRetryable).toBe(false);
+        expect(cappedBlockedErr.message).toContain("1d remaining");
+        expect(cappedBlockedErr.message).toContain("upstream reset");
 
         // Switching credentials to a new auth identity clears bucket cooldowns.
         activeMethod = "agent-platform";
@@ -2732,7 +2806,7 @@ describe("quota error classification and bucket cooldown policy", () => {
         expect((bridge as any).cooldownForModel("gemini-4-hydrogen-low")).toBeUndefined();
 
         // Global 403 / PERMISSION_DENIED stays at 60s even when text mentions a longer duration.
-        const globalCaptured = { text: "", rawFinish: undefined as string | undefined };
+        const globalCaptured = { text: "", rawFinish: undefined as string | undefined, unifiedFinish: undefined as string | undefined, error: undefined as unknown };
         const globalTurn = makeFakeTurn("gemini-4-hydrogen-low", globalCaptured);
         session.activeTurn = globalTurn;
         const beforeGlobal = Date.now();
@@ -2749,6 +2823,14 @@ describe("quota error classification and bucket cooldown policy", () => {
         expect(globalCooldown?.bucket).toBe("global");
         expect(globalCooldown.until - beforeGlobal).toBeGreaterThanOrEqual(COOLDOWN_MIN_MS - 250);
         expect(globalCooldown.until - beforeGlobal).toBeLessThanOrEqual(COOLDOWN_MIN_MS + 2_000);
+        expect(globalCaptured.text).toBe("");
+        expect(globalCaptured.unifiedFinish).toBe("error");
+        expect(globalCaptured.rawFinish).toBe("api_error_halted");
+        expect(APICallError.isInstance(globalCaptured.error)).toBe(true);
+        const globalErr = globalCaptured.error as APICallError;
+        expect(globalErr.statusCode).toBe(403);
+        expect(globalErr.isRetryable).toBe(false);
+        expect(Number(globalErr.responseHeaders?.["retry-after"])).toBeGreaterThanOrEqual(59);
       } finally {
         await bridge.disposeAll({ allowHandover: false });
       }
@@ -3890,5 +3972,323 @@ describe("TUI options and sidebar formatting", () => {
     expect(formatRpcError({ message: "direct error" })).toBe("direct error");
     expect(formatRpcError("raw text")).toBe("raw text");
     expect(formatRpcError(null)).toBe("Antigravity request failed.");
+  });
+});
+
+describe("mapAcpStopReason finish-reason mapping", () => {
+  test("maps known stop reasons, treats max_turn_requests and unrecognized values as stop, and preserves refusal/error", () => {
+    expect(mapAcpStopReason(undefined)).toEqual({ unified: "stop", raw: "end_turn" });
+    expect(mapAcpStopReason("   ")).toEqual({ unified: "stop", raw: "end_turn" });
+    expect(mapAcpStopReason("end_turn")).toEqual({ unified: "stop", raw: "end_turn" });
+    expect(mapAcpStopReason("cancelled")).toEqual({ unified: "stop", raw: "cancelled" });
+    expect(mapAcpStopReason("max_turn_requests")).toEqual({ unified: "stop", raw: "max_turn_requests" });
+    expect(mapAcpStopReason("max_tokens")).toEqual({ unified: "length", raw: "max_tokens" });
+    expect(mapAcpStopReason("refusal")).toEqual({ unified: "content-filter", raw: "refusal" });
+    expect(mapAcpStopReason("error")).toEqual({ unified: "error", raw: "error" });
+    expect(mapAcpStopReason("pause_turn")).toEqual({ unified: "stop", raw: "pause_turn" });
+    expect(mapAcpStopReason("  future_acp_reason  ")).toEqual({ unified: "stop", raw: "future_acp_reason" });
+  });
+});
+
+describe("summarizeTitleFromMessages local title extraction", () => {
+  test("parses standard <message> prompts and OpenCode v2 <conversation> regeneration prompts cleanly", () => {
+    expect(
+      summarizeTitleFromMessages([
+        {
+          role: "user",
+          content: [{ type: "text", text: "Here is the first message of the conversation:\n<message>\nFix OAuth redirect loop\n</message>" }],
+        },
+      ]),
+    ).toBe("Fix OAuth redirect loop");
+
+    expect(
+      summarizeTitleFromMessages([
+        {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text:
+                "Here is the conversation so far:\n<conversation>\nOriginal request:\nRefactor session bridge error handling\n\nRecent conversation:\nUser: Refactor session bridge error handling\nAssistant: Sure, updating session-bridge.ts now.\n</conversation>",
+            },
+          ],
+        },
+      ]),
+    ).toBe("Refactor session bridge error handling");
+
+    expect(
+      summarizeTitleFromMessages([
+        {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text:
+                "<conversation>\nOriginal request:\nFix line 1\nand line 2\n\nRecent conversation:\nUser: Follow-up detail\n</conversation>",
+            },
+          ],
+        },
+      ]),
+    ).toBe("Fix line 1 and line 2");
+
+    expect(
+      summarizeTitleFromMessages([
+        {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text:
+                "Here is the conversation so far:\n<conversation>\nOriginal request:\nUnclosed conversation prompt for title refresh\n\nRecent conversation:\nUser: More context",
+            },
+          ],
+        },
+      ]),
+    ).toBe("Unclosed conversation prompt for title refresh");
+
+    expect(
+      summarizeTitleFromMessages([
+        {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text:
+                "Here is the conversation so far:\n<conversation>\nRecent conversation:\nUser: Investigate flaky tear model tests\nAssistant: Looking at the seed now.\n</conversation>",
+            },
+          ],
+        },
+      ]),
+    ).toBe("Investigate flaky tear model tests");
+
+    // Nested tags inside content must not confuse outer prompt detection.
+    expect(
+      summarizeTitleFromMessages([
+        {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text:
+                "Here is the conversation so far:\n<conversation>\nOriginal request:\nParse <message> wrapper cleanly\n\nRecent conversation:\nUser: Done\n</conversation>",
+            },
+          ],
+        },
+      ]),
+    ).toBe("Parse <message> wrapper cleanly");
+
+    expect(
+      summarizeTitleFromMessages([
+        {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: "Here is the first message of the conversation:\n<message>\nHandle <conversation> tag in parser\n</message>",
+            },
+          ],
+        },
+      ]),
+    ).toBe("Handle <conversation> tag in parser");
+
+    // Long original request is truncated at a word boundary within 60 chars.
+    const longTitle = summarizeTitleFromMessages([
+      {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text:
+              "Here is the conversation so far:\n<conversation>\nOriginal request:\nImplement typed APICallError classification across all hard upstream failure paths in session bridge\n\nRecent conversation:\nUser: Thanks\n</conversation>",
+          },
+        ],
+      },
+    ]);
+    expect(longTitle).toBeDefined();
+    expect(longTitle!.length).toBeLessThanOrEqual(60);
+    expect(longTitle!.endsWith("...")).toBe(true);
+    expect(longTitle).not.toContain("Here is the conversation so far");
+    expect(longTitle).not.toContain("<conversation>");
+  });
+});
+
+describe("typed APICallError emission for hard upstream failures", () => {
+  test("toUpstreamApiCallError classifies overflow, auth, ToS, quota, overload, and generic failures as non-retryable APICallError", () => {
+    const overflow = toUpstreamApiCallError(new Error("INVALID_ARGUMENT: input token count exceeds the maximum allowed context length"));
+    expect(APICallError.isInstance(overflow)).toBe(true);
+    expect(overflow.statusCode).toBe(400);
+    expect(overflow.isRetryable).toBe(false);
+    expect(overflow.responseBody).toContain("context_length_exceeded");
+
+    const payload = toUpstreamApiCallError(new Error("HTTP 413 Payload Too Large"));
+    expect(payload.statusCode).toBe(413);
+    expect(payload.isRetryable).toBe(false);
+
+    const auth = toUpstreamApiCallError(new Error("401 UNAUTHENTICATED: invalid api key"));
+    expect(auth.statusCode).toBe(401);
+    expect(auth.isRetryable).toBe(false);
+    expect(auth.responseBody).toContain("authentication_error");
+
+    const tos = toUpstreamApiCallError(new Error("Antigravity is disabled in this account for violation of Terms of Service."));
+    expect(tos.statusCode).toBe(403);
+    expect(tos.isRetryable).toBe(false);
+    expect(tos.responseHeaders?.["retry-after"]).toBeUndefined();
+
+    const overloaded = toUpstreamApiCallError(new Error("503 UNAVAILABLE: model overloaded, please retry in 45s"));
+    expect(overloaded.statusCode).toBe(503);
+    expect(overloaded.isRetryable).toBe(false);
+    expect(overloaded.responseHeaders?.["retry-after"]).toBe("45");
+
+    const crash = toUpstreamApiCallError(new Error("agy acp exited (code=1, signal=null): crashed in 5s"));
+    expect(crash.statusCode).toBe(500);
+    expect(crash.isRetryable).toBe(false);
+    expect(crash.responseHeaders?.["retry-after"]).toBeUndefined();
+
+    // Retryable APICallError inputs are coerced to non-retryable to preserve zero-retry compliance.
+    const coerced = toUpstreamApiCallError(
+      new APICallError({
+        message: "upstream 429",
+        url: "acp://agy",
+        requestBodyValues: {},
+        statusCode: 429,
+        isRetryable: true,
+      }),
+    );
+    expect(coerced.statusCode).toBe(429);
+    expect(coerced.isRetryable).toBe(false);
+
+    // Secrets are scrubbed from APICallError message and responseBody.
+    const scrubbed = createAcpApiCallError({
+      message: "Authorization: Bearer sk-secret-token-1234567890 failed",
+      statusCode: 401,
+      errorCode: "authentication_error",
+    });
+    expect(scrubbed.message).not.toContain("sk-secret-token-1234567890");
+    expect(scrubbed.responseBody).not.toContain("sk-secret-token-1234567890");
+  });
+
+  test("doStream emits typed APICallError on prompt overflow failure and doGenerate throws APICallError on circuit_open", async () => {
+    await withTempDir("agy-api-call-err-", async (root) => {
+      const storage = createReloadTestStorage();
+      const ctx: any = {
+        location: { directory: root, project: { id: "proj_err" } },
+        storage,
+        permission: { assert: async () => {} },
+        provider: { reload: async () => {} },
+        session: { get: async ({ sessionID }: any) => ({ data: { id: sessionID, location: { directory: root } } }) },
+      };
+      const bridge = new AgySessionBridge(ctx, root, {
+        disableHandover: true,
+        codeMode: { enabled: false },
+        skills: false,
+        worktrees: false,
+        createProc: (options: any): any => {
+          const handlers = { onUpdate: options?.onUpdate, onExit: options?.onExit };
+          return {
+            isClosed: false,
+            agentVersion: "1.6.0",
+            supportsEmbeddedContext: () => true,
+            supportsImage: () => true,
+            supportsResumeSession: () => true,
+            supportsForkSession: () => true,
+            supportsCloseSession: () => true,
+            initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
+            authenticateIfConfigured: async () => false,
+            withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
+            newSession: async () => ({ sessionId: "acp-err-1", models: { currentModelId: "gemini-4-neon" } }),
+            setConfigOption: async () => ({ configOptions: [] }),
+            setModel: async () => ({}),
+            prompt: async () => {
+              throw new Error("prompt is too long: input token count 2000000 exceeds the maximum context window");
+            },
+            notifyCancel: () => {},
+            closeSession: async () => {},
+            rebindHandlers: (next: any) => Object.assign(handlers, next),
+            setMcpServers: () => {},
+            dispose: async () => {},
+          };
+        },
+      });
+      try {
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const streamRes = await model.doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "huge prompt" }] }],
+          headers: { "x-opencode-session-id": "ses_overflow", "x-opencode-request-kind": "primary" },
+        } as any);
+        const drained = await drainStream(streamRes.stream);
+        expect(drained.text).toBe("");
+        expect(drained.unifiedFinish).toBe("error");
+        expect(drained.rawFinish).toBe("error");
+        expect(APICallError.isInstance(drained.error)).toBe(true);
+        const overflowErr = drained.error as APICallError;
+        expect(overflowErr.statusCode).toBe(400);
+        expect(overflowErr.isRetryable).toBe(false);
+        expect(overflowErr.responseBody).toContain("context_length_exceeded");
+
+        // Trip a cooldown and verify doGenerate throws the typed APICallError with retry-after.
+        (bridge as any).tripCircuitBreaker("5-hour usage limit reached. Please retry in 2h.", "gemini", {
+          kind: "allowance",
+          retrySeconds: 7200,
+        });
+        let caught: unknown;
+        try {
+          await model.doGenerate({
+            prompt: [{ role: "user", content: [{ type: "text", text: "blocked generate" }] }],
+            headers: { "x-opencode-session-id": "ses_overflow", "x-opencode-request-kind": "primary" },
+          } as any);
+        } catch (err) {
+          caught = err;
+        }
+        expect(APICallError.isInstance(caught)).toBe(true);
+        const genErr = caught as APICallError;
+        expect(genErr.statusCode).toBe(429);
+        expect(genErr.isRetryable).toBe(false);
+        expect(Number(genErr.responseHeaders?.["retry-after"])).toBeGreaterThanOrEqual(7100);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("plugin retry hook keeps { retry: false } even for typed APICallError failures", async () => {
+    await withTempDir("agy-retry-hook-", async (root) => {
+      const storage = createReloadTestStorage();
+      let retryHook: ((input: any) => void) | undefined;
+      const ctx: any = {
+        location: { directory: root, project: { id: "proj_retry" } },
+        options: {
+          quotaBridge: { enabled: false },
+          codeMode: { enabled: false },
+          skills: false,
+          worktrees: false,
+        },
+        storage,
+        provider: {
+          transform: async (fn: (editor: any) => void) => {
+            fn({ get: () => undefined, remove: () => {}, add: () => {} });
+          },
+          reload: async () => {},
+        },
+        aisdk: { hook: async () => {} },
+        session: {
+          get: async () => ({}),
+          hook: async (name: string, fn: any) => {
+            if (name === "retry") retryHook = fn;
+          },
+        },
+      };
+      const cleanup = (await plugin.setup(ctx)) as (() => Promise<void>) | undefined;
+      try {
+        expect(typeof retryHook).toBe("function");
+        const retryInput: any = {
+          error: createAcpApiCallError({ message: "429 rate limited", statusCode: 429, retryAfterSeconds: 60 }),
+          decision: { retry: true },
+        };
+        retryHook!(retryInput);
+        expect(retryInput.decision).toEqual({ retry: false });
+      } finally {
+        await cleanup?.();
+      }
+    });
   });
 });

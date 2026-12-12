@@ -3,12 +3,13 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type {
-  LanguageModelV3,
-  LanguageModelV3CallOptions,
-  LanguageModelV3FinishReason,
-  LanguageModelV3GenerateResult,
-  LanguageModelV3StreamResult,
+import {
+  APICallError,
+  type LanguageModelV3,
+  type LanguageModelV3CallOptions,
+  type LanguageModelV3FinishReason,
+  type LanguageModelV3GenerateResult,
+  type LanguageModelV3StreamResult,
 } from "@ai-sdk/provider";
 import {
   AcpProcess,
@@ -69,6 +70,7 @@ import {
   isGlobalBreakerError,
   isOrchestratorModel,
   isTosDisabledError,
+  parseQuotaRetrySeconds,
   PLUGIN_VERSION,
   quotaBucketForModel,
   sliceDeltaMessages,
@@ -767,6 +769,171 @@ export function formatDateRolloverNotice(dateText: string): string {
   return `[Current date updated: ${dateText}]`;
 }
 
+export const ACP_API_ERROR_URL = "acp://agy";
+
+export interface AcpApiCallErrorOptions {
+  readonly message: string;
+  readonly statusCode: number;
+  readonly retryAfterSeconds?: number;
+  readonly errorCode?: string;
+  readonly cause?: unknown;
+}
+
+/** Builds a typed non-retryable `@ai-sdk/provider` `APICallError` for hard upstream ACP failures. */
+export function createAcpApiCallError(options: AcpApiCallErrorOptions): APICallError {
+  const message = scrubSecrets(options.message).trim() || "Antigravity upstream API error";
+  const retryAfterSec =
+    typeof options.retryAfterSeconds === "number" && Number.isFinite(options.retryAfterSeconds) && options.retryAfterSeconds > 0
+      ? Math.ceil(options.retryAfterSeconds)
+      : undefined;
+  const responseHeaders: Record<string, string> = {
+    "content-type": "application/json",
+    ...(retryAfterSec !== undefined ? { "retry-after": String(retryAfterSec) } : {}),
+  };
+  const errorPayload: Record<string, unknown> = {
+    message,
+    ...(options.errorCode ? { code: options.errorCode } : {}),
+  };
+  return new APICallError({
+    message,
+    url: ACP_API_ERROR_URL,
+    requestBodyValues: {},
+    statusCode: options.statusCode,
+    responseHeaders,
+    responseBody: JSON.stringify({ error: errorPayload }),
+    isRetryable: false,
+    ...(options.cause !== undefined ? { cause: options.cause } : {}),
+  });
+}
+
+const CONTEXT_OVERFLOW_ERROR_PATTERN =
+  /(?:prompt|input)\s+is\s+too\s+long|context[_\s-]?length[_\s-]?exceeded|context\s+window\s+exceeded|exceeds\s+(?:the\s+)?(?:model'?s?\s+)?(?:maximum\s+)?context\s+(?:length|window)|input\s+token\s+count.*exceeds|maximum\s+(?:prompt|context)\s+length|token\s+limit\s+exceeded|model_context_window_exceeded|too\s+many\s+tokens(?!\s*(?:per\s+day)?,\s*please\s+wait)/i;
+const PAYLOAD_TOO_LARGE_ERROR_PATTERN =
+  /\b413\b|payload\s+too\s+large|request\s+entity\s+too\s+large|request\s+(?:body\s+)?(?:is\s+)?too\s+large/i;
+const CONTENT_POLICY_ERROR_PATTERN =
+  /content[_\s-]?policy|content[_\s-]?filter|prohibited_content|moderation_blocked|violating our usage policy|blocked by content filtering/i;
+const AUTH_ERROR_PATTERN =
+  /\b401\b|\bunauthenticated\b|\bunauthorized\b|invalid\s+api\s+key|api_key_invalid|authentication\s+(?:failed|error|required)|invalid\s+credentials|not\s+logged\s+in|login\s+required/i;
+const QUOTA_OR_RATE_LIMIT_ERROR_PATTERN =
+  /\b429\b|RESOURCE_EXHAUSTED|too\s+many\s+requests|rate[_\s-]?limit|quota\s+(?:exceeded|exhausted|reached)|usage\s+limit\s+reached/i;
+const OVERLOADED_ERROR_PATTERN =
+  /\b503\b|\b529\b|\bUNAVAILABLE\b|overloaded|at\s+capacity|service\s+unavailable|temporarily\s+unavailable/i;
+const TIMEOUT_ERROR_PATTERN =
+  /\b504\b|\b408\b|DEADLINE_EXCEEDED|gateway\s+timeout|request\s+timed?\s*out/i;
+const INVALID_REQUEST_ERROR_PATTERN =
+  /\b400\b|\b404\b|INVALID_ARGUMENT|invalid[_\s-]?request|model[_\s-]?not[_\s-]?found|unknown\s+model\s+key/i;
+
+/** Converts a raw upstream/ACP error into a typed non-retryable `APICallError` with HTTP status classification. */
+export function toUpstreamApiCallError(error: unknown): APICallError {
+  if (APICallError.isInstance(error)) {
+    if (error.isRetryable === false && typeof error.statusCode === "number" && error.statusCode >= 400) {
+      return error;
+    }
+    return new APICallError({
+      message: error.message,
+      url: error.url || ACP_API_ERROR_URL,
+      requestBodyValues: error.requestBodyValues ?? {},
+      statusCode: typeof error.statusCode === "number" && error.statusCode >= 400 ? error.statusCode : 500,
+      responseHeaders: error.responseHeaders,
+      responseBody: error.responseBody,
+      isRetryable: false,
+      cause: error,
+      data: error.data,
+    });
+  }
+  const rawMessage = error instanceof Error ? error.message : String(error ?? "Antigravity upstream API error");
+  const cause = error instanceof Error ? error : undefined;
+  const retryAfterSeconds = parseQuotaRetrySeconds(rawMessage);
+
+  if (
+    CONTEXT_OVERFLOW_ERROR_PATTERN.test(rawMessage) &&
+    !/rate[_\s-]?limit|too\s+many\s+requests|throttling\s+error/i.test(rawMessage)
+  ) {
+    return createAcpApiCallError({
+      message: rawMessage,
+      statusCode: 400,
+      errorCode: "context_length_exceeded",
+      cause,
+    });
+  }
+  if (PAYLOAD_TOO_LARGE_ERROR_PATTERN.test(rawMessage)) {
+    return createAcpApiCallError({
+      message: rawMessage,
+      statusCode: 413,
+      errorCode: "request_too_large",
+      cause,
+    });
+  }
+  if (CONTENT_POLICY_ERROR_PATTERN.test(rawMessage)) {
+    return createAcpApiCallError({
+      message: rawMessage,
+      statusCode: 400,
+      errorCode: "content_policy_violation",
+      cause,
+    });
+  }
+  if (isGlobalBreakerError(rawMessage) || /\b403\b|\bforbidden\b/i.test(rawMessage)) {
+    return createAcpApiCallError({
+      message: rawMessage,
+      statusCode: 403,
+      errorCode: "permission_denied",
+      ...(isTosDisabledError(rawMessage) ? {} : { retryAfterSeconds }),
+      cause,
+    });
+  }
+  if (AUTH_ERROR_PATTERN.test(rawMessage)) {
+    return createAcpApiCallError({
+      message: rawMessage,
+      statusCode: 401,
+      errorCode: "authentication_error",
+      cause,
+    });
+  }
+  if (QUOTA_OR_RATE_LIMIT_ERROR_PATTERN.test(rawMessage)) {
+    const classification = classifyQuotaError(rawMessage);
+    return createAcpApiCallError({
+      message: rawMessage,
+      statusCode: 429,
+      retryAfterSeconds,
+      errorCode: classification.kind === "burst" ? "rate_limit_exceeded" : "insufficient_quota",
+      cause,
+    });
+  }
+  if (OVERLOADED_ERROR_PATTERN.test(rawMessage)) {
+    return createAcpApiCallError({
+      message: rawMessage,
+      statusCode: /\b529\b/.test(rawMessage) ? 529 : 503,
+      retryAfterSeconds,
+      errorCode: "overloaded_error",
+      cause,
+    });
+  }
+  if (TIMEOUT_ERROR_PATTERN.test(rawMessage)) {
+    return createAcpApiCallError({
+      message: rawMessage,
+      statusCode: /\b408\b/.test(rawMessage) ? 408 : 504,
+      errorCode: "server_error",
+      cause,
+    });
+  }
+  if (INVALID_REQUEST_ERROR_PATTERN.test(rawMessage)) {
+    const isNotFound = /\b404\b|model[_\s-]?not[_\s-]?found|unknown\s+model\s+key/i.test(rawMessage);
+    return createAcpApiCallError({
+      message: rawMessage,
+      statusCode: isNotFound ? 404 : 400,
+      errorCode: isNotFound ? "model_not_found" : "invalid_request_error",
+      cause,
+    });
+  }
+  const status5xx = /\b(50[0-9])\b/.exec(rawMessage);
+  return createAcpApiCallError({
+    message: rawMessage,
+    statusCode: status5xx ? Number(status5xx[1]) : 500,
+    errorCode: "server_error",
+    cause,
+  });
+}
+
 /** Maps an ACP stopReason into an AI SDK v3 unified finish reason while preserving the raw string. */
 export function mapAcpStopReason(raw?: string): { readonly unified: UnifiedFinishReason; readonly raw: string } {
   const trimmed = typeof raw === "string" ? raw.trim() : "";
@@ -774,16 +941,16 @@ export function mapAcpStopReason(raw?: string): { readonly unified: UnifiedFinis
   switch (trimmed) {
     case "end_turn":
     case "cancelled":
+    case "max_turn_requests":
       return { unified: "stop", raw: trimmed };
     case "max_tokens":
-    case "max_turn_requests":
       return { unified: "length", raw: trimmed };
     case "refusal":
       return { unified: "content-filter", raw: trimmed };
     case "error":
       return { unified: "error", raw: trimmed };
     default:
-      return { unified: "other", raw: trimmed };
+      return { unified: "stop", raw: trimmed };
   }
 }
 
@@ -4987,7 +5154,12 @@ export class AgySessionBridge {
     }
   }
 
-  private finishControllerWithError(turn: ActiveTurn, error: Error): void {
+  private finishControllerWithError(
+    turn: ActiveTurn,
+    error: Error,
+    options?: { readonly rawFinish?: string; readonly local?: boolean; readonly contextUsed?: number },
+  ): void {
+    const apiError = toUpstreamApiCallError(error);
     this.clearToolHeartbeatTimer(turn);
     this.closeOpenBlocks(turn);
     for (const [toolCallId, state] of turn.activeNativeTools) {
@@ -4995,7 +5167,7 @@ export class AgySessionBridge {
         type: "tool-result",
         toolCallId,
         toolName: state.displayName,
-        result: { status: "error", message: error.message },
+        result: { status: "error", message: apiError.message },
         isError: true,
         dynamic: true,
         providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
@@ -5006,13 +5178,15 @@ export class AgySessionBridge {
     turn.releaseTurnSlot = undefined;
     const ctrl = this.detachController(turn);
     if (!ctrl) return;
+    const rawFinish = options?.rawFinish ?? "error";
+    const meta = { providerMetadata: { [ACP_PROVIDER_ID]: options?.local ? { localStatus: true } : { acp: true } } };
     try {
-      ctrl.enqueue({ type: "error", error });
+      ctrl.enqueue({ type: "error", error: apiError });
       ctrl.enqueue({
         type: "finish",
-        finishReason: { unified: "error", raw: "error" },
-        usage: buildUsage(turn.promptResult?.usage, turn.contextUsed),
-        providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+        finishReason: { unified: "error", raw: rawFinish },
+        usage: buildUsage(turn.promptResult?.usage, turn.contextUsed ?? options?.contextUsed),
+        ...meta,
       });
       ctrl.close();
     } catch {}
@@ -5074,7 +5248,8 @@ export class AgySessionBridge {
   ): void {
     turn.abortedOnApiError = true;
     if (isGlobalBreakerError(errorText)) {
-      s.lastError = this.tripCircuitBreaker(errorText, "global").reason;
+      const entry = this.tripCircuitBreaker(errorText, "global");
+      s.lastError = entry.reason;
       const tosDisabled = isTosDisabledError(errorText);
       if (tosDisabled) {
         this.latchTosDisabled(s.authIdentity ?? this.lastAuthIdentity, errorText);
@@ -5089,7 +5264,20 @@ export class AgySessionBridge {
         : fromStreamNotice
           ? "Antigravity halted immediately after upstream error to avoid retry loops:"
           : "Antigravity halted after upstream error:";
-      this.emitFinishTurn(s, turn, "api_error_halted", "stop", true, `${prefix}\n${errorText.trim()}`);
+      const message = `${prefix}\n${errorText.trim()}`;
+      const cooldownSec = Math.max(1, Math.ceil((entry.until - Date.now()) / 1000));
+      const apiError = createAcpApiCallError({
+        message,
+        statusCode: 403,
+        errorCode: "permission_denied",
+        ...(tosDisabled ? {} : { retryAfterSeconds: cooldownSec }),
+      });
+      this.finishControllerWithError(turn, apiError, {
+        rawFinish: "api_error_halted",
+        local: true,
+        contextUsed: s.lastContextUsed,
+      });
+      if (s.activeTurn === turn) s.activeTurn = undefined;
       return;
     }
     const bucket = quotaBucketForModel(turn.modelID || s.lastModelId || fallbackModelID);
@@ -5099,7 +5287,19 @@ export class AgySessionBridge {
     if (proc && !proc.isClosed && acpSessionId) proc.notifyCancel(acpSessionId);
     const cooldownSec = Math.max(1, Math.ceil((entry.until - Date.now()) / 1000));
     const prefix = formatQuotaHaltedPrefix({ bucket, fromStreamNotice, classification, cooldownSec });
-    this.emitFinishTurn(s, turn, "quota_cooldown", "stop", true, `${prefix}\n${errorText.trim()}`);
+    const message = `${prefix}\n${errorText.trim()}`;
+    const apiError = createAcpApiCallError({
+      message,
+      statusCode: 429,
+      retryAfterSeconds: cooldownSec,
+      errorCode: classification.kind === "burst" ? "rate_limit_exceeded" : "insufficient_quota",
+    });
+    this.finishControllerWithError(turn, apiError, {
+      rawFinish: "quota_cooldown",
+      local: true,
+      contextUsed: s.lastContextUsed,
+    });
+    if (s.activeTurn === turn) s.activeTurn = undefined;
   }
 
   private emitStepsUpdate(
@@ -5415,6 +5615,22 @@ export class AgySessionBridge {
     });
   }
 
+  private immediateErrorStream(error: Error, rawFinish = "error", contextUsed?: number): ReadableStream<any> {
+    return new ReadableStream({
+      start: (controller) => {
+        controller.enqueue({ type: "stream-start", warnings: [] });
+        controller.enqueue({ type: "error", error });
+        controller.enqueue({
+          type: "finish",
+          finishReason: { unified: "error", raw: rawFinish },
+          usage: buildUsage(undefined, contextUsed),
+          providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } },
+        });
+        controller.close();
+      },
+    });
+  }
+
   private async inspectExternalHistory(
     sessionID: string,
     prompt: readonly any[],
@@ -5584,34 +5800,44 @@ export class AgySessionBridge {
         await bridge.loadPersistedCooldown();
         const tosDisabled = bridge.getTosDisabledState(s.authIdentity ?? bridge.getLastAuthIdentity());
         if (tosDisabled) {
+          const message = `Antigravity access is disabled on this account for a Terms of Service violation (${tosDisabled.reason}). Switch credentials via /connect (such as Gemini API key or Vertex AI / Agent Platform) or reload after appeal.`;
           return {
-            stream: bridge.immediateStream(
+            stream: bridge.immediateErrorStream(
+              createAcpApiCallError({
+                message,
+                statusCode: 403,
+                errorCode: "permission_denied",
+              }),
               "tos_disabled",
-              `Antigravity access is disabled on this account for a Terms of Service violation (${tosDisabled.reason}). Switch credentials via /connect (such as Gemini API key or Vertex AI / Agent Platform) or reload after appeal.`,
               prevCtx,
             ),
           };
         }
         const cooldown = bridge.cooldownForModel(modelID);
         if (cooldown) {
-          return { stream: bridge.immediateStream("circuit_open", formatCircuitOpenMessage(cooldown), prevCtx) };
+          const remainingSec = Math.max(1, Math.ceil((cooldown.until - Date.now()) / 1000));
+          const isGlobal = cooldown.bucket === "global";
+          const errorCode = isGlobal
+            ? "permission_denied"
+            : cooldown.kind === "allowance" || cooldown.kind === "unavailable"
+              ? "insufficient_quota"
+              : "rate_limit_exceeded";
+          return {
+            stream: bridge.immediateErrorStream(
+              createAcpApiCallError({
+                message: formatCircuitOpenMessage(cooldown),
+                statusCode: isGlobal ? 403 : 429,
+                retryAfterSeconds: remainingSec,
+                errorCode,
+              }),
+              "circuit_open",
+              prevCtx,
+            ),
+          };
         }
 
         const abortSignal: AbortSignal | undefined = options?.abortSignal;
-        const errorStream = (error: Error) =>
-          new ReadableStream<any>({
-            start: (c) => {
-              c.enqueue({ type: "stream-start", warnings: [] });
-              c.enqueue({ type: "error", error });
-              c.enqueue({
-                type: "finish",
-                finishReason: { unified: "error", raw: "error" },
-                usage: buildUsage(undefined, prevCtx),
-                providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } },
-              });
-              c.close();
-            },
-          });
+        const errorStream = (error: Error) => bridge.immediateErrorStream(error, "error", prevCtx);
         if (abortSignal?.aborted) return { stream: errorStream(new Error("Aborted")) };
 
         if (s.activeTurn) {

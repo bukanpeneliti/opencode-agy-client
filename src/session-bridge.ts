@@ -1453,7 +1453,7 @@ export function deriveSafeShellSavePattern(command: string, cwd?: string): strin
           continue;
         }
       }
-      if (ch === "$" && (trimmed[i + 1] === "(" || trimmed[i + 1] === "{")) return undefined;
+      if (ch === "$" && /[({A-Za-z_@*#!?$0-9-]/.test(trimmed[i + 1] ?? "")) return undefined;
       if (ch === '"') quote = undefined;
       else current += ch;
       continue;

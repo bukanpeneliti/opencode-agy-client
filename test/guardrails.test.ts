@@ -5109,6 +5109,8 @@ describe("scoped permission save patterns", () => {
     expect(deriveSafeShellSavePattern("go test ./...", cwd)).toBe("go test *");
     expect(deriveSafeShellSavePattern("tsc --noEmit", cwd)).toBe("tsc *");
     expect(deriveSafeShellSavePattern('rg "handlePermissionRequest" src', cwd)).toBe("rg *");
+    expect(deriveSafeShellSavePattern('rg "foo$" src', cwd)).toBe("rg *");
+    expect(deriveSafeShellSavePattern('rg "foo\\$bar" src', cwd)).toBe("rg *");
     expect(deriveSafeShellSavePattern("Get-ChildItem src", cwd)).toBe("Get-ChildItem *");
 
     // Compound, piped, chained, redirected, subshell, expansion, multiline, and malformed commands
@@ -5123,6 +5125,8 @@ describe("scoped permission save patterns", () => {
       'git commit -m "`whoami`"',
       "echo $HOME",
       'echo "${SECRET}"',
+      'cat "$HOME/notes.txt"',
+      'Get-Content "$env:APPDATA/file"',
       "echo %APPDATA%",
       "git status\ngit diff",
       "(git status)",

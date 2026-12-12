@@ -28,7 +28,7 @@ import {
 import { AgyNotFoundError, getLastSeenAgyQuota, isKnownAcpAuthMethod, resolveAgyBinaryDiagnostic, resolveAuthMethodDetailed, scrubSecrets, type AgyBinaryDiagnostic, type AgyQuotaBucket } from "./binary.js";
 import { buildForwardedMcpServers, normalizeCodeModeOptions, type AcpMcpServer, type CodeModeOptions, type McpForwardOptions } from "./code-mode-config.js";
 import { CodeModeHost } from "./code-mode-host.js";
-import { isPathInsideRoot } from "./security.mjs";
+import { isPathInsideRoot, isSensitiveRelativePath, isSensitiveResource } from "./security.mjs";
 import {
   WorktreeBridgeHost,
   WORKTREE_TOOL_CREATE,
@@ -120,6 +120,7 @@ export interface BridgeContext {
       readonly agent?: string;
       readonly action: string;
       readonly resources: readonly string[];
+      readonly save?: readonly string[];
       readonly metadata?: Record<string, unknown>;
     }): Promise<void>;
     list?(input: { readonly sessionID: string }): Promise<ReadonlyArray<any>>;
@@ -1255,6 +1256,267 @@ function resolvePermissionDirectory(raw: string, cwd: string): string {
   if (raw === "~") return os.homedir();
   if (raw.startsWith("~/") || raw.startsWith("~\\")) return path.join(os.homedir(), raw.slice(2));
   return path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(cwd, raw);
+}
+
+const SHELL_COMMAND_ARITY: Readonly<Record<string, number>> = {
+  // 3-token command prefixes (mirrors OpenCode BashArity)
+  "npm run": 3,
+  "pnpm run": 3,
+  "yarn run": 3,
+  "bun run": 3,
+  "docker compose": 3,
+  "podman compose": 3,
+  "git worktree": 3,
+  "git stash": 3,
+  "git submodule": 3,
+  "git remote": 3,
+  "cargo nextest": 3,
+  "go tool": 3,
+  "uv pip": 3,
+  "uv tool": 3,
+  "gh pr": 3,
+  "gh issue": 3,
+  "gh run": 3,
+  "gh workflow": 3,
+  "gh repo": 3,
+  "gh release": 3,
+  "kubectl config": 3,
+  "terraform state": 3,
+  "terraform workspace": 3,
+  "aws s3": 3,
+  "gcloud config": 3,
+  // 2-token command prefixes
+  git: 2,
+  npm: 2,
+  pnpm: 2,
+  yarn: 2,
+  bun: 2,
+  cargo: 2,
+  rustup: 2,
+  go: 2,
+  deno: 2,
+  uv: 2,
+  pip: 2,
+  pip3: 2,
+  poetry: 2,
+  pdm: 2,
+  rye: 2,
+  conda: 2,
+  docker: 2,
+  podman: 2,
+  kubectl: 2,
+  helm: 2,
+  gh: 2,
+  glab: 2,
+  dotnet: 2,
+  terraform: 2,
+  tofu: 2,
+  aws: 2,
+  gcloud: 2,
+  az: 2,
+  fly: 2,
+  flyctl: 2,
+  wrangler: 2,
+  supabase: 2,
+  vercel: 2,
+  prisma: 2,
+  nx: 2,
+  turbo: 2,
+  brew: 2,
+  winget: 2,
+  scoop: 2,
+  choco: 2,
+  composer: 2,
+  bundle: 2,
+  mix: 2,
+  swift: 2,
+  gradle: 2,
+  mvn: 2,
+  opencode: 2,
+  tear: 2,
+};
+
+const UNSAFE_SHELL_SAVE_COMMANDS = new Set([
+  // Shells, command wrappers, privilege escalators, arbitrary exec
+  "sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "ash",
+  "cmd", "powershell", "pwsh", "wsl",
+  "env", "sudo", "su", "doas", "runas", "exec", "eval", "source",
+  "xargs", "nohup", "timeout", "watch", "time", "nice", "ionice", "chroot", "strace", "ltrace",
+  // Direct script interpreters and arbitrary remote-package runners
+  "node", "python", "python3", "py", "ruby", "perl", "php", "lua", "awk", "gawk", "sed",
+  "npx", "pnpx", "bunx", "uvx", "pipx", "agy", "antigravity",
+  // Destructive, permission-mutating, archive-exec, process/system-admin commands
+  "rm", "rmdir", "rd", "del", "erase", "mv", "move", "dd", "mkfs", "fdisk", "parted",
+  "mount", "umount", "chmod", "chown", "chgrp", "icacls", "takeown", "attrib",
+  "kill", "pkill", "killall", "taskkill", "shutdown", "reboot", "halt", "poweroff",
+  "reg", "regedit", "setx", "net", "netsh", "sc", "schtasks", "crontab", "at",
+  "systemctl", "service", "launchctl", "diskpart", "format", "cipher",
+  "find", "tar", "zip", "unzip", "7z",
+  // PowerShell destructive / arbitrary-exec / network cmdlets & aliases
+  "remove-item", "ri", "move-item", "mi", "invoke-expression", "iex",
+  "invoke-command", "icm", "invoke-webrequest", "iwr", "invoke-restmethod", "irm",
+  "start-process", "saps", "stop-process", "spps", "set-content", "clear-content", "clc",
+  "set-executionpolicy", "new-service", "remove-service",
+  // Network / remote execution / credential tooling
+  "curl", "wget", "ssh", "scp", "sftp", "rsync", "nc", "ncat", "netcat",
+  "telnet", "ftp", "socat", "openssl", "gpg", "ssh-keygen", "ssh-add",
+]);
+
+const UNSAFE_SHELL_SAVE_SUBCOMMANDS = new Set([
+  "git push", "git reset", "git clean", "git config", "git rm",
+  "git filter-branch", "git filter-repo",
+  "git worktree remove", "git worktree prune",
+  "git remote add", "git remote set-url", "git remote remove",
+  "npm exec", "npm publish", "npm unpublish", "npm login", "npm adduser", "npm token", "npm config",
+  "pnpm dlx", "pnpm exec", "pnpm publish", "pnpm config",
+  "yarn dlx", "yarn exec", "yarn publish", "yarn config",
+  "bun x", "bun exec", "bun eval", "bun publish",
+  "deno eval", "deno run",
+  "uv run", "uv tool run",
+  "docker run", "docker exec", "docker rm", "docker rmi", "docker system", "docker login", "docker push",
+  "podman run", "podman exec", "podman rm", "podman rmi", "podman system", "podman login", "podman push",
+  "kubectl exec", "kubectl delete", "kubectl apply", "kubectl edit", "kubectl patch", "kubectl cp", "kubectl auth",
+  "terraform apply", "terraform destroy", "tofu apply", "tofu destroy",
+  "gh auth", "gh secret", "gh api", "gh repo delete",
+  "cargo publish", "cargo login",
+]);
+
+const SHELL_COMMAND_NAME_RE = /^[A-Za-z][A-Za-z0-9._-]*$/;
+const SHELL_SUBCOMMAND_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
+const SHELL_DANGEROUS_FLAG_RE =
+  /^(?:--exec(?:=|$)|--upload-pack(?:=|$)|--receive-pack(?:=|$)|--pre(?:=|$)|--checkpoint-action(?:=|$)|--config(?:=|$))/i;
+const PARENT_TRAVERSAL_RE = /(?:^|[\\/])\.\.(?:$|[\\/])/;
+const WIN_ENV_EXPANSION_RE = /%[A-Za-z_][A-Za-z0-9_]+%/;
+const UNIX_ABS_ROOT_RE = /^\/(?:etc|tmp|var|usr|home|root|proc|sys|opt|dev|users|library|system)(?:\/|$)/i;
+
+function isUnsafeWorkspacePath(rawPath: string, resolvedSessionCwd: string): boolean {
+  const resolved = resolvePermissionDirectory(rawPath, resolvedSessionCwd);
+  if (!isPathInsideRoot(resolvedSessionCwd, resolved)) return true;
+  const rel = path.relative(resolvedSessionCwd, resolved);
+  return Boolean(rel) && isSensitiveRelativePath(rel, { blockGitDir: true });
+}
+
+function isExternalOrUnsafeShellPathToken(raw: string, cwd?: string): boolean {
+  const cleaned = raw.replace(/^["']+|[",;']+$/g, "");
+  if (!cleaned) return false;
+  if (PARENT_TRAVERSAL_RE.test(cleaned)) return true;
+  if (cleaned === "~" || cleaned.startsWith("~/") || cleaned.startsWith("~\\")) return true;
+  if (/^\\\\/.test(cleaned)) return true;
+  const isWinDrive = /^[A-Za-z]:[\\/]/.test(cleaned);
+  const isPosixAbs =
+    cleaned.startsWith("/") &&
+    (process.platform !== "win32" || cleaned.indexOf("/", 1) !== -1 || UNIX_ABS_ROOT_RE.test(cleaned));
+  if (isWinDrive || isPosixAbs) {
+    if (!cwd) return true;
+    const resolvedRoot = path.resolve(cwd);
+    const resolvedCandidate = isWinDrive ? path.win32.resolve(cleaned) : path.resolve(cleaned);
+    if (!isPathInsideRoot(resolvedRoot, resolvedCandidate)) return true;
+    const rel = path.relative(resolvedRoot, resolvedCandidate);
+    return Boolean(rel) && isSensitiveRelativePath(rel, { blockGitDir: true });
+  }
+  return isSensitiveResource(cleaned);
+}
+
+/**
+ * Derives an OpenCode `save` command-prefix pattern (e.g. `"git status *"`, `"npm run typecheck *"`)
+ * for a single, clean ACP `shell` command.
+ *
+ * Returns `undefined` (failing closed to exact-command saving) for compound, piped, chained,
+ * redirected, multiline, or unquoted-expansion commands, sensitive/external paths, or unsafe/ambiguous
+ * executables and subcommands.
+ */
+export function deriveSafeShellSavePattern(command: string, cwd?: string): string | undefined {
+  const trimmed = command.trim();
+  if (!trimmed || trimmed.length > 4096) return undefined;
+  if (/[\x00-\x08\x0b-\x1f\x7f]/.test(trimmed)) return undefined;
+  if (scrubSecrets(trimmed) !== trimmed) return undefined;
+
+  const tokens: string[] = [];
+  let current = "";
+  let inToken = false;
+  let quote: '"' | "'" | undefined;
+
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (ch === "`") return undefined;
+    if (quote === "'") {
+      if (ch === "'") quote = undefined;
+      else current += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\" && i + 1 < trimmed.length) {
+        const next = trimmed[i + 1];
+        if (next === '"' || next === "\\" || next === "$" || next === "`") {
+          current += next;
+          i += 1;
+          continue;
+        }
+      }
+      if (ch === "$" && (trimmed[i + 1] === "(" || trimmed[i + 1] === "{")) return undefined;
+      if (ch === '"') quote = undefined;
+      else current += ch;
+      continue;
+    }
+    if (/[;&|<>(){}$]/.test(ch)) return undefined;
+    if (ch === "#" && !inToken) return undefined;
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      inToken = true;
+    } else if (ch === " " || ch === "\t") {
+      if (inToken) {
+        tokens.push(current);
+        current = "";
+        inToken = false;
+      }
+    } else {
+      current += ch;
+      inToken = true;
+    }
+  }
+  if (quote !== undefined) return undefined;
+  if (inToken) tokens.push(current);
+  if (tokens.length === 0) return undefined;
+  if (WIN_ENV_EXPANSION_RE.test(trimmed)) return undefined;
+
+  for (const token of tokens) {
+    if (SHELL_DANGEROUS_FLAG_RE.test(token)) return undefined;
+    if (isExternalOrUnsafeShellPathToken(token, cwd)) return undefined;
+    const eqIdx = token.indexOf("=");
+    if (eqIdx > 0 && eqIdx < token.length - 1) {
+      if (isExternalOrUnsafeShellPathToken(token.slice(eqIdx + 1), cwd)) return undefined;
+    }
+  }
+
+  const cmd0 = tokens[0];
+  if (!SHELL_COMMAND_NAME_RE.test(cmd0)) return undefined;
+  const cmd0Key = cmd0.toLowerCase().replace(/\.(?:exe|cmd|bat)$/i, "");
+  if (UNSAFE_SHELL_SAVE_COMMANDS.has(cmd0Key)) return undefined;
+
+  const lowerTokens = [cmd0Key, ...tokens.slice(1).map((t) => t.toLowerCase())];
+  let arity = 1;
+  for (let keyLen = Math.min(2, lowerTokens.length); keyLen >= 1; keyLen -= 1) {
+    const key = lowerTokens.slice(0, keyLen).join(" ");
+    const configured = SHELL_COMMAND_ARITY[key];
+    if (configured !== undefined) {
+      arity = configured;
+      break;
+    }
+  }
+
+  if (tokens.length < arity) return undefined;
+  for (let i = 1; i < arity; i += 1) {
+    if (!SHELL_SUBCOMMAND_TOKEN_RE.test(tokens[i])) return undefined;
+  }
+
+  for (let len = 2; len <= Math.min(3, tokens.length); len += 1) {
+    const subKey = lowerTokens.slice(0, len).join(" ");
+    if (UNSAFE_SHELL_SAVE_SUBCOMMANDS.has(subKey)) return undefined;
+  }
+
+  const prefix = tokens.slice(0, arity).join(" ");
+  if (!prefix || /[*?[\]]/.test(prefix)) return undefined;
+  return `${prefix} *`;
 }
 
 const GENERIC_CALL_MCP_TITLE_RE = /^(?:run\s+)?call[_\s-]?mcp[_\s-]?tool$/i;
@@ -3826,8 +4088,12 @@ export class AgySessionBridge {
                 : kindMap[rawKind] ?? `antigravity.${params.toolCall?.kind ?? effectiveName}`;
 
     const securityWarnings: string[] = [];
+    let hasSecurityWarning = false;
     for (const opt of opts) {
       const w = opt._meta?.["agy.security.warning"];
+      if (w !== undefined && w !== null && w !== false && w !== "") {
+        hasSecurityWarning = true;
+      }
       if (typeof w === "string") {
         const trimmedWarning = w.trim();
         if (trimmedWarning && !securityWarnings.includes(trimmedWarning)) {
@@ -3872,8 +4138,13 @@ export class AgySessionBridge {
       return { outcome: "cancelled" };
     }
     const resources: string[] = [];
+    let save: string[] | undefined;
     if (codeMode) {
       resources.push(s.cwd);
+      if (!hasSecurityWarning) {
+        const scrubbedCwd = scrubSecrets(s.cwd);
+        if (scrubbedCwd) save = [scrubbedCwd];
+      }
     } else if (skillTool) {
       const requestedId = typeof effectiveInputObj?.id === "string" ? effectiveInputObj.id.trim() : "";
       if (requestedId) {
@@ -3884,9 +4155,27 @@ export class AgySessionBridge {
               normalizeSkillId(skill.id) === targetNorm ||
               (skill.name !== undefined && normalizeSkillId(skill.name) === targetNorm),
           ) ?? s.openCodeSkills?.find((skill) => normalizeSkillId(skill.id) === targetNorm);
-        resources.push(matched ? matched.id : requestedId);
+        const resolvedSkillId = matched ? matched.id : requestedId;
+        resources.push(resolvedSkillId);
+        if (!hasSecurityWarning) {
+          const requestedFile = typeof effectiveInputObj?.file === "string" ? effectiveInputObj.file.trim() : "";
+          const unsafeSkillFile =
+            Boolean(requestedFile) && (PARENT_TRAVERSAL_RE.test(requestedFile) || isSensitiveResource(requestedFile));
+          const safeSkillId =
+            resolvedSkillId.length > 0 &&
+            !/[*?[\]\x00-\x1f\x7f]/.test(resolvedSkillId) &&
+            !PARENT_TRAVERSAL_RE.test(resolvedSkillId) &&
+            !isSensitiveResource(resolvedSkillId) &&
+            scrubSecrets(resolvedSkillId) === resolvedSkillId;
+          if (safeSkillId && !unsafeSkillFile) {
+            save = [resolvedSkillId];
+          }
+        }
       } else if (/list$/i.test(effectiveName.trim())) {
         resources.push("list");
+        if (!hasSecurityWarning) {
+          save = ["list"];
+        }
       }
     } else if (worktreeTool) {
       if (worktreeTool === "list") {
@@ -3900,11 +4189,32 @@ export class AgySessionBridge {
         resources.push(directory ? resolvePermissionDirectory(directory, s.cwd) : s.cwd);
       }
     } else {
+      const locationPaths: string[] = [];
       for (const loc of Array.isArray(params.toolCall?.locations) ? params.toolCall.locations : []) {
-        if (loc?.path) resources.push(loc.path);
+        if (loc?.path) {
+          resources.push(loc.path);
+          locationPaths.push(loc.path);
+        }
       }
       const cmd = rawKind === "execute" ? effectiveInputObj?.CommandLine ?? effectiveInputObj?.command : undefined;
-      if (typeof cmd === "string" && cmd.trim()) resources.push(cmd.trim());
+      if (typeof cmd === "string" && cmd.trim()) {
+        resources.push(cmd.trim());
+        if (!hasSecurityWarning && mappedAction === "shell") {
+          const rawCmdCwd =
+            typeof effectiveInputObj?.Cwd === "string"
+              ? effectiveInputObj.Cwd.trim()
+              : typeof effectiveInputObj?.cwd === "string"
+                ? effectiveInputObj.cwd.trim()
+                : "";
+          const resolvedSessionCwd = path.resolve(s.cwd);
+          const unsafeCmdCwd = Boolean(rawCmdCwd) && isUnsafeWorkspacePath(rawCmdCwd, resolvedSessionCwd);
+          const unsafeLocation = locationPaths.some((locPath) => isUnsafeWorkspacePath(locPath, resolvedSessionCwd));
+          if (!unsafeCmdCwd && !unsafeLocation) {
+            const shellSave = deriveSafeShellSavePattern(cmd, resolvedSessionCwd);
+            if (shellSave) save = [shellSave];
+          }
+        }
+      }
     }
     if (resources.length === 0) resources.push(baseTitle);
 
@@ -3920,6 +4230,7 @@ export class AgySessionBridge {
       agent: s.agent,
       action: mappedAction,
       resources: resources.map((r) => scrubSecrets(r)),
+      ...(save && save.length > 0 ? { save } : {}),
       metadata: {
         tool: effectiveName,
         title: scrubSecrets(title),

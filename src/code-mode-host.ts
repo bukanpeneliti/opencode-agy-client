@@ -67,6 +67,7 @@ export interface CodeModeOpenCodeContext {
       readonly agent?: string;
       readonly action: string;
       readonly resources: readonly string[];
+      readonly save?: readonly string[];
       readonly metadata?: Record<string, unknown>;
     }): Promise<void>;
   };
@@ -1285,6 +1286,7 @@ export class CodeModeHost {
       ...(agent ? { agent } : {}),
       action: "websearch",
       resources: [query],
+      save: ["*"],
       metadata: { query, ...(providerID ? { providerID } : {}) },
     });
 

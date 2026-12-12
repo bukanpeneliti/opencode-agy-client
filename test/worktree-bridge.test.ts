@@ -788,6 +788,9 @@ describe("session-bridge worktree integration", () => {
         expect(asserted[4].resources).toEqual([path.resolve(root, "sub")]);
         expect(asserted[5].resources).toEqual([root]);
         expect(asserted[0].agent).toBe("build");
+        for (const request of asserted) {
+          expect("save" in request).toBe(false);
+        }
       } finally {
         await bridge.disposeAll({ allowHandover: false });
       }

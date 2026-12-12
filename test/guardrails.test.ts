@@ -24,6 +24,7 @@ import {
   clearReloadHandoverRegistry,
   collectAntigravityNativeRulePaths,
   createAcpApiCallError,
+  deriveSafeShellSavePattern,
   deriveToolTitle,
   extractOpenCodeInstructions,
   formatStatusMarkdown,
@@ -416,6 +417,7 @@ describe("Code Mode tools.opencode.websearch", () => {
           agent: "build",
           action: "websearch",
           resources: ["bun release notes"],
+          save: ["*"],
         });
         expect(queried[0]).toMatchObject({ query: "bun release notes", providerID: "exa" });
 
@@ -895,12 +897,15 @@ describe("ACP MCP server hash-suffix normalization and reload handover", () => {
         });
 
         expect(asserted[0].action).toBe("antigravity.opencode_execute");
+        expect(asserted[0].save).toEqual([directory]);
         expect(asserted[0].metadata.rawInput).toBeUndefined();
         expect(asserted[0].metadata.readOnly).toBe(true);
         expect(asserted[1].action).toBe("skill");
         expect(asserted[1].resources).toEqual(["commit"]);
+        expect(asserted[1].save).toEqual(["commit"]);
         expect(asserted[2].action).toBe("antigravity.opencode_worktree");
         expect(asserted[2].resources).toEqual(["feat-hash"]);
+        expect(asserted[2].save).toBeUndefined();
       } finally {
         await bridge.disposeAll({ allowHandover: false });
       }
@@ -5076,5 +5081,331 @@ describe('SubagentBroker mode: "all" and session.agent.selected drift', () => {
         await broker.dispose();
       }
     });
+  });
+});
+
+describe("scoped permission save patterns", () => {
+  test("deriveSafeShellSavePattern scopes clean single commands and fails closed on unsafe, compound, or sensitive commands", () => {
+    const cwd = process.cwd();
+    const insideFile = path.join(cwd, "test", "guardrails.test.ts");
+    const outsideFile = path.resolve(cwd, "..", "outside.txt");
+
+    // Clean 1-, 2-, and 3-token commands
+    expect(deriveSafeShellSavePattern("git status", cwd)).toBe("git status *");
+    expect(deriveSafeShellSavePattern("git status --short", cwd)).toBe("git status *");
+    expect(deriveSafeShellSavePattern("git diff HEAD~1..HEAD", cwd)).toBe("git diff *");
+    expect(deriveSafeShellSavePattern('git commit -m "fix: handle scoped save"', cwd)).toBe("git commit *");
+    expect(deriveSafeShellSavePattern('git log --format="%H%n%s" -n 5', cwd)).toBe("git log *");
+    expect(deriveSafeShellSavePattern("git worktree list", cwd)).toBe("git worktree list *");
+    expect(deriveSafeShellSavePattern("npm test", cwd)).toBe("npm test *");
+    expect(deriveSafeShellSavePattern("npm run typecheck", cwd)).toBe("npm run typecheck *");
+    expect(deriveSafeShellSavePattern("npm run build -- --watch", cwd)).toBe("npm run build *");
+    expect(deriveSafeShellSavePattern("bun test test/guardrails.test.ts", cwd)).toBe("bun test *");
+    expect(deriveSafeShellSavePattern(`bun test "${insideFile}"`, cwd)).toBe("bun test *");
+    expect(deriveSafeShellSavePattern("bun run typecheck", cwd)).toBe("bun run typecheck *");
+    expect(deriveSafeShellSavePattern("pnpm run lint", cwd)).toBe("pnpm run lint *");
+    expect(deriveSafeShellSavePattern("docker compose ps", cwd)).toBe("docker compose ps *");
+    expect(deriveSafeShellSavePattern("cargo nextest run", cwd)).toBe("cargo nextest run *");
+    expect(deriveSafeShellSavePattern("go test ./...", cwd)).toBe("go test *");
+    expect(deriveSafeShellSavePattern("tsc --noEmit", cwd)).toBe("tsc *");
+    expect(deriveSafeShellSavePattern('rg "handlePermissionRequest" src', cwd)).toBe("rg *");
+    expect(deriveSafeShellSavePattern("Get-ChildItem src", cwd)).toBe("Get-ChildItem *");
+
+    // Compound, piped, chained, redirected, subshell, expansion, multiline, and malformed commands
+    for (const compound of [
+      "git status && git diff",
+      "git status || true",
+      "git status; ls",
+      "git log | head -n 5",
+      "git status > status.txt",
+      "cat < README.md",
+      'git commit -m "$(whoami)"',
+      'git commit -m "`whoami`"',
+      "echo $HOME",
+      'echo "${SECRET}"',
+      "echo %APPDATA%",
+      "git status\ngit diff",
+      "(git status)",
+      "git status # trailing comment",
+      'git commit -m "unclosed',
+      "",
+      "   ",
+    ]) {
+      expect(deriveSafeShellSavePattern(compound, cwd)).toBeUndefined();
+    }
+
+    // Sensitive paths, parent traversal, external paths, and embedded secrets
+    for (const sensitive of [
+      "cat .env",
+      "rg token ~/.ssh/id_rsa",
+      "ls /etc/passwd",
+      "cat /etc/hosts",
+      "rg foo ../other-repo",
+      `bun test "${outsideFile}"`,
+      "bun test --config=/etc/hosts",
+      "git log --author=sk-ant-api03-1234567890abcdef1234",
+    ]) {
+      expect(deriveSafeShellSavePattern(sensitive, cwd)).toBeUndefined();
+    }
+
+    // Unsafe executables, destructive/exec subcommands, ambiguous flags, and incomplete arity
+    for (const unsafe of [
+      "rm -rf tmp",
+      "Remove-Item -Recurse tmp",
+      'bash -c "git status"',
+      'sh -c "ls"',
+      'pwsh -Command "git status"',
+      "powershell -EncodedCommand AAA",
+      "cmd /c dir",
+      "sudo git status",
+      "env FOO=1 git status",
+      "FOO=1 git status",
+      'node -e "process.exit(0)"',
+      'python -c "print(1)"',
+      "curl https://example.com",
+      "npx some-tool",
+      "agy usage",
+      "./scripts/run.sh",
+      "git push origin main",
+      "git reset --hard HEAD",
+      "git clean -fd",
+      "git config user.name test",
+      "git worktree remove wt-1",
+      "git -C sub status",
+      "git --no-pager status",
+      "git",
+      "npm run",
+      "npm exec foo",
+      'bun -e "1+1"',
+      'bun eval "1+1"',
+      "bun x cowsay hi",
+      "docker exec -it app sh",
+      "rg --pre evil foo",
+    ]) {
+      expect(deriveSafeShellSavePattern(unsafe, cwd)).toBeUndefined();
+    }
+  });
+
+  test("handlePermissionRequest passes scoped save, omits save on security warnings/destructive/unsafe ops, and always replies allow_once", async () => {
+    const asserted: any[] = [];
+    const directory = process.cwd();
+    const bridge = new AgySessionBridge(
+      {
+        location: { directory, project: { id: "proj_save" } },
+        storage: createReloadTestStorage(),
+        permission: {
+          assert: async (req: any) => {
+            asserted.push(req);
+          },
+        },
+        provider: { reload: async () => {} },
+        session: { get: async () => ({ data: { id: "ses_save" } }) },
+      } as any,
+      directory,
+      { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false },
+    );
+
+    try {
+      const s = (bridge as any).getOrCreateSession("ses_save");
+      s.cwd = directory;
+      s.agent = "build";
+      s.resolvedOpenCodeSkills = [{ id: "commit", name: "Git Commit", description: "Commit helper", content: "body" }];
+
+      // Note allow_always listed BEFORE allow_once to verify allow_once is always preferred
+      const allowBothOpts = [
+        { optionId: "allow_always", kind: "allow_always", name: "Allow always" },
+        { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
+        { optionId: "reject_once", kind: "reject_once", name: "Reject" },
+      ];
+      const warningOpts = [
+        {
+          optionId: "allow_once",
+          kind: "allow_once",
+          name: "Allow once",
+          _meta: { "agy.security.warning": "Suspicious command flagged by Antigravity" },
+        },
+      ];
+      const boolWarningOpts = [
+        {
+          optionId: "allow_once",
+          kind: "allow_once",
+          name: "Allow once",
+          _meta: { "agy.security.warning": true },
+        },
+      ];
+
+      // 1. Clean ACP shell command (CommandLine + in-workspace Cwd) -> safe command-prefix save + allow_once outcome
+      const shellOutcome = await (bridge as any).handlePermissionRequest(s, {
+        sessionId: "acp-1",
+        options: allowBothOpts,
+        toolCall: {
+          toolCallId: "sh-1",
+          kind: "execute",
+          name: "run_command",
+          title: "Run git status",
+          rawInput: { CommandLine: "git status --short", Cwd: directory },
+        },
+      });
+      expect(shellOutcome).toEqual({ outcome: "selected", optionId: "allow_once" });
+      expect(asserted.at(-1)).toMatchObject({
+        action: "shell",
+        resources: ["git status --short"],
+        save: ["git status *"],
+      });
+
+      // 2. Clean ACP shell command using `command` property (arity 3)
+      await (bridge as any).handlePermissionRequest(s, {
+        sessionId: "acp-1",
+        options: allowBothOpts,
+        toolCall: {
+          toolCallId: "sh-2",
+          kind: "execute",
+          name: "run_command",
+          rawInput: { command: "npm run typecheck" },
+        },
+      });
+      expect(asserted.at(-1).save).toEqual(["npm run typecheck *"]);
+
+      // 3. Compound shell command -> save omitted
+      await (bridge as any).handlePermissionRequest(s, {
+        sessionId: "acp-1",
+        options: allowBothOpts,
+        toolCall: {
+          toolCallId: "sh-3",
+          kind: "execute",
+          name: "run_command",
+          rawInput: { CommandLine: "git status && rm -rf tmp" },
+        },
+      });
+      expect("save" in asserted.at(-1)).toBe(false);
+
+      // 4. Clean shell command with agy.security.warning -> save omitted
+      await (bridge as any).handlePermissionRequest(s, {
+        sessionId: "acp-1",
+        options: warningOpts,
+        toolCall: {
+          toolCallId: "sh-4",
+          kind: "execute",
+          name: "run_command",
+          rawInput: { CommandLine: "git status" },
+        },
+      });
+      expect("save" in asserted.at(-1)).toBe(false);
+      expect(asserted.at(-1).metadata.securityWarning).toContain("Suspicious command");
+
+      // 5. Clean shell command with outside-workspace Cwd -> save omitted
+      await (bridge as any).handlePermissionRequest(s, {
+        sessionId: "acp-1",
+        options: allowBothOpts,
+        toolCall: {
+          toolCallId: "sh-5",
+          kind: "execute",
+          name: "run_command",
+          rawInput: { CommandLine: "git status", Cwd: path.resolve(directory, "..") },
+        },
+      });
+      expect("save" in asserted.at(-1)).toBe(false);
+
+      // 6. Clean shell command with sensitive location -> save omitted
+      await (bridge as any).handlePermissionRequest(s, {
+        sessionId: "acp-1",
+        options: allowBothOpts,
+        toolCall: {
+          toolCallId: "sh-6",
+          kind: "execute",
+          name: "run_command",
+          locations: [{ path: path.join(directory, ".env") }],
+          rawInput: { CommandLine: "git status" },
+        },
+      });
+      expect("save" in asserted.at(-1)).toBe(false);
+
+      // 7. Code Mode execute without warning -> workspace-scoped save; with warning -> save omitted
+      const cmOutcome = await (bridge as any).handlePermissionRequest(s, {
+        sessionId: "acp-1",
+        options: allowBothOpts,
+        toolCall: {
+          toolCallId: "cm-1",
+          name: "call_mcp_tool",
+          rawInput: { ServerName: "code", ToolName: "execute", Arguments: { code: "return 1;" } },
+        },
+      });
+      expect(cmOutcome).toEqual({ outcome: "selected", optionId: "allow_once" });
+      expect(asserted.at(-1).action).toBe("antigravity.opencode_execute");
+      expect(asserted.at(-1).save).toEqual([directory]);
+
+      await (bridge as any).handlePermissionRequest(s, {
+        sessionId: "acp-1",
+        options: boolWarningOpts,
+        toolCall: {
+          toolCallId: "cm-2",
+          name: "call_mcp_tool",
+          rawInput: { ServerName: "code", ToolName: "execute", Arguments: { code: "return 1;" } },
+        },
+      });
+      expect("save" in asserted.at(-1)).toBe(false);
+
+      // 8. Skill load -> canonical skill ID save; wildcard/sensitive skill or warning -> save omitted
+      await (bridge as any).handlePermissionRequest(s, {
+        sessionId: "acp-1",
+        options: allowBothOpts,
+        toolCall: {
+          toolCallId: "sk-1",
+          name: "call_mcp_tool",
+          rawInput: { ServerName: "opencode-skill", ToolName: "load", Arguments: { id: "Git Commit" } },
+        },
+      });
+      expect(asserted.at(-1).action).toBe("skill");
+      expect(asserted.at(-1).resources).toEqual(["commit"]);
+      expect(asserted.at(-1).save).toEqual(["commit"]);
+
+      await (bridge as any).handlePermissionRequest(s, {
+        sessionId: "acp-1",
+        options: allowBothOpts,
+        toolCall: {
+          toolCallId: "sk-2",
+          name: "call_mcp_tool",
+          rawInput: { ServerName: "opencode-skill", ToolName: "load", Arguments: { id: "*" } },
+        },
+      });
+      expect("save" in asserted.at(-1)).toBe(false);
+
+      await (bridge as any).handlePermissionRequest(s, {
+        sessionId: "acp-1",
+        options: allowBothOpts,
+        toolCall: {
+          toolCallId: "sk-3",
+          name: "call_mcp_tool",
+          rawInput: { ServerName: "opencode-skill", ToolName: "load", Arguments: { id: "commit", file: "../.env" } },
+        },
+      });
+      expect("save" in asserted.at(-1)).toBe(false);
+
+      await (bridge as any).handlePermissionRequest(s, {
+        sessionId: "acp-1",
+        options: warningOpts,
+        toolCall: {
+          toolCallId: "sk-4",
+          name: "call_mcp_tool",
+          rawInput: { ServerName: "opencode-skill", ToolName: "load", Arguments: { id: "commit" } },
+        },
+      });
+      expect("save" in asserted.at(-1)).toBe(false);
+
+      // 9. Destructive worktree_remove -> save omitted
+      await (bridge as any).handlePermissionRequest(s, {
+        sessionId: "acp-1",
+        options: allowBothOpts,
+        toolCall: {
+          toolCallId: "wt-1",
+          name: "mcp_opencode-worktree_worktree_remove",
+          rawInput: { directory: path.resolve(directory, "..", "wt-old") },
+        },
+      });
+      expect(asserted.at(-1).action).toBe("edit");
+      expect("save" in asserted.at(-1)).toBe(false);
+    } finally {
+      await bridge.disposeAll({ allowHandover: false });
+    }
   });
 });

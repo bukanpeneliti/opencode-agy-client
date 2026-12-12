@@ -655,15 +655,43 @@ describe("session-bridge lazy MCP unwrap, permissions, and status", () => {
         expect(asserted.length).toBe(3);
         expect(asserted[0].action).toBe("antigravity.opencode_execute");
         expect(asserted[0].resources).toEqual([root]);
+        expect(asserted[0].save).toEqual([root]);
         expect(asserted[0].metadata.readOnly).toBe(true);
         expect(asserted[0].metadata.rawInput).toBeUndefined();
 
         expect(asserted[1].action).toBe("skill");
         expect(asserted[1].resources).toEqual(["onedrive-share"]);
+        expect(asserted[1].save).toEqual(["onedrive-share"]);
         expect(asserted[1].metadata.rawInput).toEqual({ id: "OneDrive share link" });
 
         expect(asserted[2].action).toBe("skill");
         expect(asserted[2].resources).toEqual(["list"]);
+        expect(asserted[2].save).toEqual(["list"]);
+
+        await (bridge as any).handlePermissionRequest(session, {
+          sessionId: "acp_1",
+          toolCall: {
+            toolCallId: "p4",
+            name: "call_mcp_tool",
+            title: "Run call_mcp_tool",
+            rawInput: {
+              ServerName: "opencode-skill",
+              ToolName: "load",
+              Arguments: { id: "OneDrive share link" },
+            },
+          },
+          options: [
+            {
+              optionId: "allow_once",
+              kind: "allow_once",
+              name: "Allow once",
+              _meta: { "agy.security.warning": "Security warning" },
+            },
+          ],
+        });
+        expect(asserted[3].action).toBe("skill");
+        expect(asserted[3].resources).toEqual(["onedrive-share"]);
+        expect("save" in asserted[3]).toBe(false);
 
         // handleAcpUpdate unwraps lazy MCP tool names and inputs
         const emitted: any[] = [];

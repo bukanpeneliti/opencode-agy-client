@@ -600,7 +600,13 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
       const refreshCalls: Array<{ projectID: string }> = [];
       const permissionCalls: any[] = [];
       const removeCalls: any[] = [];
-      let removeErrorMode: "none" | "forceRequiredDirect" | "forceRequiredWrapped" | "genericWorktree" = "none";
+      let removeErrorMode:
+        | "none"
+        | "forceRequiredDirect"
+        | "forceRequiredWrapped"
+        | "forceRequiredFlat"
+        | "forceRequiredGitMessage"
+        | "genericWorktree" = "none";
 
       const host = new WorktreeBridgeHost(
         {
@@ -637,6 +643,15 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
                   },
                 };
                 throw wrapped;
+              }
+              if (removeErrorMode === "forceRequiredFlat") {
+                throw Object.assign(new Error("Worktree contains modified files"), {
+                  _tag: "RemoveError",
+                  forceRequired: true,
+                });
+              }
+              if (removeErrorMode === "forceRequiredGitMessage") {
+                throw new Error("fatal: 'wt-dirty' contains modified or untracked files, use --force to delete it");
               }
               if (removeErrorMode === "genericWorktree") {
                 throw {
@@ -689,6 +704,20 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
         expect(forceWrapped.isError).toBe(true);
         expect(forceWrapped.content[0].text).toContain("forceRequired: true");
         expect(forceWrapped.content[0].text).toContain("untracked files");
+
+        // Flat Core error with top-level forceRequired: true
+        removeErrorMode = "forceRequiredFlat";
+        const forceFlat = await callTool(server!, "worktree_remove", { directory: dirtyWt });
+        expect(forceFlat.isError).toBe(true);
+        expect(forceFlat.content[0].text).toContain("forceRequired: true");
+        expect(forceFlat.content[0].text).toContain("force: true");
+
+        // Raw git dirty-worktree Error from SDK host.worktree.remove
+        removeErrorMode = "forceRequiredGitMessage";
+        const forceGitMsg = await callTool(server!, "worktree_remove", { directory: dirtyWt });
+        expect(forceGitMsg.isError).toBe(true);
+        expect(forceGitMsg.content[0].text).toContain("forceRequired: true");
+        expect(forceGitMsg.content[0].text).toContain("contains modified or untracked files");
 
         // Generic WorktreeError without forceRequired
         removeErrorMode = "genericWorktree";

@@ -4588,7 +4588,7 @@ describe("Code Mode MCP lifecycle, transforms, and LocalConfig options", () => {
     };
   }
 
-  test("registers single persistent mcp and websearch transforms, disposes them on unload, and reacts to events without leaking", async () => {
+  test("registers single persistent mcp transform, probes websearch transform lazily after setup, and reacts to config.updated without leaking", async () => {
     await withTempDir("agy-transforms-", async (root) => {
       const storage = createReloadTestStorage();
       const eventQueue = createPluginEventQueue();
@@ -4597,9 +4597,11 @@ describe("Code Mode MCP lifecycle, transforms, and LocalConfig options", () => {
       let mcpTransformCallback: ((editor: any) => void) | undefined;
       let websearchTransformCalls = 0;
       let websearchTransformDisposed = 0;
-      let websearchTransformCallback: ((editor: any) => void) | undefined;
-      let websearchDefault: string | false | undefined = false;
+      // Simulate real OpenCode plugin load order: opencode-agy-client setup() runs
+      // BEFORE builtin opencode.config.websearch sets default=false.
+      let websearchDefault: string | false | undefined = undefined;
       let websearchProvidersCalls = 0;
+      let registeredStatusHandler: ((input: any) => Promise<any>) | undefined;
       let currentMcpEntries: Array<readonly [string, any]> = [
         ["alpha", { type: "local", command: [process.execPath, "-e", ""] }],
       ];
@@ -4628,7 +4630,6 @@ describe("Code Mode MCP lifecycle, transforms, and LocalConfig options", () => {
         websearch: {
           transform: async (fn: (editor: any) => void) => {
             websearchTransformCalls += 1;
-            websearchTransformCallback = fn;
             fn({ default: { get: () => websearchDefault } });
             return {
               dispose: async () => {
@@ -4641,6 +4642,12 @@ describe("Code Mode MCP lifecycle, transforms, and LocalConfig options", () => {
             return { data: [{ id: "tavily", name: "Tavily" }] };
           },
           query: async () => ({ data: { providerID: "tavily", results: [] } }),
+        },
+        rpc: {
+          register: async (_def: any, handlers: any) => {
+            registeredStatusHandler = handlers.status;
+            return { dispose: async () => {}, events: { emit: async () => {} } };
+          },
         },
         permission: {
           assert: async () => {},
@@ -4663,8 +4670,15 @@ describe("Code Mode MCP lifecycle, transforms, and LocalConfig options", () => {
       try {
         expect(mcpTransformCalls).toBe(1);
         expect(websearchTransformCalls).toBe(1);
-        // Because websearch default started as false, websearch.providers was skipped at startup.
-        expect(websearchProvidersCalls).toBe(0);
+        expect(websearchTransformDisposed).toBe(1);
+
+        // Builtin opencode.config.websearch now loads AFTER setup() and sets default=false.
+        websearchDefault = false;
+        const providersBeforeStatus = websearchProvidersCalls;
+        const statusRes = await registeredStatusHandler!({ verbose: true });
+        expect(statusRes.summary).not.toContain("websearch");
+        expect(websearchProvidersCalls).toBe(providersBeforeStatus);
+        expect(websearchTransformDisposed).toBe(websearchTransformCalls);
 
         // Multiple mcp.status.changed events must NOT register additional ctx.mcp.transform callbacks.
         eventQueue.push({ type: "mcp.status.changed", data: { server: "alpha" } });
@@ -4672,27 +4686,25 @@ describe("Code Mode MCP lifecycle, transforms, and LocalConfig options", () => {
         await new Promise((r) => setTimeout(r, 25));
         expect(mcpTransformCalls).toBe(1);
 
-        // Re-running the persistent websearch transform to enable websearch triggers refreshWebsearchState.
+        // Enabling websearch in config.updated re-probes after config plugin and restores websearch.
         websearchDefault = "tavily";
-        websearchTransformCallback?.({ default: { get: () => websearchDefault } });
-        await new Promise((r) => setTimeout(r, 25));
-        expect(websearchProvidersCalls).toBeGreaterThanOrEqual(1);
-
-        // config.updated and websearch.updated keep refreshing state reactively.
-        const beforeEvents = websearchProvidersCalls;
-        eventQueue.push({ type: "websearch.updated", data: {} });
+        const beforeEnable = websearchProvidersCalls;
         eventQueue.push({ type: "config.updated", data: {} });
         await new Promise((r) => setTimeout(r, 30));
-        expect(websearchProvidersCalls).toBeGreaterThanOrEqual(beforeEvents + 2);
+        expect(websearchProvidersCalls).toBeGreaterThanOrEqual(beforeEnable + 1);
+        expect(websearchTransformDisposed).toBe(websearchTransformCalls);
+        const statusEnabled = await registeredStatusHandler!({ verbose: true });
+        expect(statusEnabled.summary).toContain("websearch");
 
-        // Disabling websearch via the persistent transform stops providers lookups on subsequent config.updated.
+        // Disabling websearch again via config.updated hides websearch and skips providers lookup.
         websearchDefault = false;
-        websearchTransformCallback?.({ default: { get: () => websearchDefault } });
-        await new Promise((r) => setTimeout(r, 25));
-        const afterDisable = websearchProvidersCalls;
+        const beforeDisable = websearchProvidersCalls;
         eventQueue.push({ type: "config.updated", data: {} });
-        await new Promise((r) => setTimeout(r, 25));
-        expect(websearchProvidersCalls).toBe(afterDisable);
+        await new Promise((r) => setTimeout(r, 30));
+        expect(websearchProvidersCalls).toBe(beforeDisable);
+        expect(websearchTransformDisposed).toBe(websearchTransformCalls);
+        const statusDisabledAgain = await registeredStatusHandler!({ verbose: true });
+        expect(statusDisabledAgain.summary).not.toContain("websearch");
 
         // Re-running persistent mcp transform updates snapshot without leaking registrations.
         currentMcpEntries = [];
@@ -4704,7 +4716,7 @@ describe("Code Mode MCP lifecycle, transforms, and LocalConfig options", () => {
       }
 
       expect(mcpTransformDisposed).toBe(1);
-      expect(websearchTransformDisposed).toBe(1);
+      expect(websearchTransformDisposed).toBe(websearchTransformCalls);
     });
   });
 

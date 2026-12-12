@@ -52,7 +52,7 @@ export default Plugin.define({
     const opts = resolveGuiOptions(ctx.options);
     if (!opts.enabled) return;
 
-    const [guiState, updateGuiState] = ctx.storage.memory<GuiQuotaMemoryState>("agy-quota-state", {
+    const [guiState, updateGuiState] = ctx.storage.memory<GuiQuotaMemoryState>("agy-quota-state-v2", {
       initial: {
         refreshTick: 0,
         manualQuotas: {},
@@ -80,6 +80,10 @@ export default Plugin.define({
     ): void {
       lastQuotaFetchByServer.set(serverId, updatedAt);
       updateGuiState((draft) => {
+        draft.manualQuotas ??= {};
+        draft.pushedQuotas ??= {};
+        draft.blocks ??= {};
+        draft.alerts ??= {};
         const snapshot: GuiQuotaSnapshot = {
           serverId,
           entries: entries.map((entry) => ({ ...entry })),
@@ -97,6 +101,8 @@ export default Plugin.define({
 
     function applyServerBlock(serverId: string, block: AgyBlockState): void {
       updateGuiState((draft) => {
+        draft.blocks ??= {};
+        draft.alerts ??= {};
         if (block.kind === "none") {
           delete draft.blocks[serverId];
           delete draft.alerts[serverId];
@@ -110,6 +116,8 @@ export default Plugin.define({
     function applyServerError(serverId: string, err: unknown): void {
       const block = extractBlockStateFromRpcError(err);
       updateGuiState((draft) => {
+        draft.blocks ??= {};
+        draft.alerts ??= {};
         if (block.kind === "cooldown" || block.kind === "tos_disabled") {
           draft.blocks[serverId] = block;
           draft.alerts[serverId] = block.message;
@@ -363,7 +371,7 @@ export default Plugin.define({
           const session = activeAgySession();
           const conn = resolveGuiServerConnection(session, ctx.servers, ctx.client);
           if (!session || !conn) return undefined;
-          if (isBlockActive(guiState.blocks[conn.serverId], Date.now())) return undefined;
+          if (isBlockActive(guiState.blocks?.[conn.serverId], Date.now())) return undefined;
           const tick = typeof guiState.refreshTick === "number" ? guiState.refreshTick : 0;
           return buildQuotaRequestKey(
             GUI_PROVIDER_ID,
@@ -392,6 +400,8 @@ export default Plugin.define({
             const now = Date.now();
             lastQuotaFetchByServer.set(parsed.serverId, now);
             updateGuiState((draft) => {
+              draft.blocks ??= {};
+              draft.alerts ??= {};
               delete draft.blocks[parsed.serverId];
               delete draft.alerts[parsed.serverId];
             });
@@ -452,7 +462,7 @@ export default Plugin.define({
             },
             onStateChanged: (block) => {
               if (subController.signal.aborted) return;
-              const wasBlocked = isBlockActive(guiState.blocks[conn.serverId], Date.now());
+              const wasBlocked = isBlockActive(guiState.blocks?.[conn.serverId], Date.now());
               applyServerBlock(conn.serverId, block);
               if (block.kind === "none" && wasBlocked) {
                 bumpRefreshTick();
@@ -468,7 +478,7 @@ export default Plugin.define({
             if (subController.signal.aborted) return;
             const live = ctx.servers.get(conn.serverId);
             if (live && live.connected !== true) return;
-            if (isBlockActive(guiState.blocks[conn.serverId], Date.now())) return;
+            if (isBlockActive(guiState.blocks?.[conn.serverId], Date.now())) return;
             bumpRefreshTick();
           }, QUOTA_REFRESH_MS);
 
@@ -495,14 +505,14 @@ export default Plugin.define({
           if (model?.providerID !== GUI_PROVIDER_ID) return undefined;
           const session = input.session;
           const serverId = session.server.id;
-          const manual = guiState.manualQuotas[serverId];
-          const pushed = guiState.pushedQuotas[serverId];
+          const manual = guiState.manualQuotas?.[serverId];
+          const pushed = guiState.pushedQuotas?.[serverId];
           const entries = selectServerQuotaEntries(serverId, quotaFetch.latest, manual, pushed);
           const isActiveServer = activeAgySession()?.server.id === serverId;
           const now = Date.now();
-          const block = guiState.blocks[serverId];
+          const block = guiState.blocks?.[serverId];
           const cooldownExpired = block?.kind === "cooldown" && !isBlockActive(block, now);
-          const storedAlert = cooldownExpired ? undefined : guiState.alerts[serverId];
+          const storedAlert = cooldownExpired ? undefined : guiState.alerts?.[serverId];
           const liveError = isActiveServer && quotaFetch.error !== undefined ? formatRpcError(quotaFetch.error) : undefined;
           const alert = storedAlert ?? liveError;
           return buildComposerPillView({

@@ -54,6 +54,8 @@ export interface CodeModeOpenCodeContext {
     list?(input: { readonly projectID: string }): Promise<any>;
   };
   readonly isWebsearchDisabled?: () => boolean;
+  readonly refreshWebsearchDisabled?: () => Promise<boolean>;
+  readonly needsWebsearchRefresh?: () => boolean;
   readonly websearch?: {
     providers?(input?: { readonly location?: { readonly directory?: string } }): Promise<any>;
     query?(
@@ -568,6 +570,9 @@ export class CodeModeHost {
   /** Refreshes whether OpenCode websearch is enabled and has at least one available provider. */
   async refreshWebsearchState(directory = this.defaultCwd): Promise<boolean> {
     this.websearchStateInitialized = true;
+    if (typeof this.openCodeCtx?.refreshWebsearchDisabled === "function") {
+      await this.openCodeCtx.refreshWebsearchDisabled().catch(() => {});
+    }
     const ws = this.openCodeCtx?.websearch;
     const perm = this.openCodeCtx?.permission;
     if (
@@ -724,7 +729,7 @@ export class CodeModeHost {
     if (!this.lastResolvedNodeBinary) {
       this.lastResolvedNodeBinary = resolveNodeBinary();
     }
-    if (!this.websearchStateInitialized) {
+    if (!this.websearchStateInitialized || this.openCodeCtx?.needsWebsearchRefresh?.() === true) {
       await this.refreshWebsearchState(resolvedCwd);
     }
     await this.server.ensureStarted();

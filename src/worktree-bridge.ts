@@ -101,7 +101,17 @@ interface ExtractedWorktreeError {
   readonly forceRequired: boolean;
 }
 
+const FORCE_REQUIRED_MESSAGE_RE =
+  /\buse --force\b|contains modified or untracked files|\bforceRequired\b/i;
+
 function extractWorktreeError(error: unknown, seen = new Set<unknown>()): ExtractedWorktreeError | undefined {
+  if (typeof error === "string") {
+    const trimmed = error.trim();
+    if (trimmed && FORCE_REQUIRED_MESSAGE_RE.test(trimmed)) {
+      return { message: trimmed, forceRequired: true };
+    }
+    return undefined;
+  }
   if (!error || typeof error !== "object" || seen.has(error)) return undefined;
   seen.add(error);
   const record = error as Record<string, unknown>;
@@ -109,17 +119,26 @@ function extractWorktreeError(error: unknown, seen = new Set<unknown>()): Extrac
     record.data && typeof record.data === "object" && !Array.isArray(record.data)
       ? (record.data as Record<string, unknown>)
       : undefined;
-  const isWorktreeError = record._tag === "WorktreeError" || record.name === "WorktreeError";
+  const tag = typeof record._tag === "string" ? record._tag : "";
+  const name = typeof record.name === "string" ? record.name : "";
+  const isWorktreeError =
+    tag === "WorktreeError" ||
+    name === "WorktreeError" ||
+    /worktree/i.test(tag) ||
+    /worktree/i.test(name);
+  const ownMessage = typeof record.message === "string" ? record.message.trim() : "";
   if (data && (isWorktreeError || typeof data.forceRequired === "boolean")) {
     const rawMessage =
-      typeof data.message === "string" && data.message.trim()
-        ? data.message.trim()
-        : typeof record.message === "string" && record.message.trim()
-          ? record.message.trim()
-          : "";
+      typeof data.message === "string" && data.message.trim() ? data.message.trim() : ownMessage;
     return {
       message: rawMessage || "Worktree operation failed.",
-      forceRequired: data.forceRequired === true,
+      forceRequired: data.forceRequired === true || FORCE_REQUIRED_MESSAGE_RE.test(rawMessage),
+    };
+  }
+  if (typeof record.forceRequired === "boolean" || isWorktreeError) {
+    return {
+      message: ownMessage || "Worktree operation failed.",
+      forceRequired: record.forceRequired === true || FORCE_REQUIRED_MESSAGE_RE.test(ownMessage),
     };
   }
   for (const key of ["cause", "error", "failure", "reason"] as const) {
@@ -137,6 +156,9 @@ function extractWorktreeError(error: unknown, seen = new Set<unknown>()): Extrac
   for (const sym of Object.getOwnPropertySymbols(error)) {
     const nested = extractWorktreeError((record as Record<symbol, unknown>)[sym], seen);
     if (nested) return nested;
+  }
+  if (ownMessage && FORCE_REQUIRED_MESSAGE_RE.test(ownMessage)) {
+    return { message: ownMessage, forceRequired: true };
   }
   return undefined;
 }
@@ -594,7 +616,7 @@ export class WorktreeBridgeHost {
       await worktree.remove.call(worktree, { projectID, directory: match.directory, force });
     } catch (error) {
       const worktreeError = extractWorktreeError(error);
-      if (worktreeError?.forceRequired) {
+      if (!force && worktreeError?.forceRequired) {
         return fail(
           `Cannot remove worktree "${scrubSecrets(matchedDirectory)}" without force (forceRequired: true): ${worktreeError.message} Ask the user before retrying ${WORKTREE_TOOL_REMOVE} with force: true.`,
         );
@@ -602,7 +624,8 @@ export class WorktreeBridgeHost {
       if (worktreeError) {
         return fail(`Failed to remove worktree "${scrubSecrets(matchedDirectory)}": ${worktreeError.message}`);
       }
-      throw error;
+      const message = error instanceof Error && error.message.trim() ? error.message.trim() : String(error);
+      return fail(`Failed to remove worktree "${scrubSecrets(matchedDirectory)}": ${message}`);
     }
     return ok({ removed: true, directory: scrubSecrets(matchedDirectory), force });
   }

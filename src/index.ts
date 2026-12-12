@@ -176,20 +176,42 @@ export default Plugin.define({
         }),
       ).catch(() => undefined);
     }
+    let setupComplete = false;
     let websearchDisabled = false;
-    let websearchTransformRegistration: { readonly dispose?: () => Promise<void> } | undefined;
-    if (typeof ctx.websearch?.transform === "function") {
-      websearchTransformRegistration = await Promise.resolve(
-        ctx.websearch.transform((editor: any) => {
-          const disabled = editor?.default?.get?.() === false;
-          const changed = disabled !== websearchDisabled;
-          websearchDisabled = disabled;
-          if (changed && bridgeRef && !stopped) {
-            void bridgeRef.refreshCodeModeWebsearchState().catch(() => {});
+    let websearchProbedAfterSetup = false;
+    let websearchProbePromise: Promise<boolean> | undefined;
+    let ignoreWebsearchEventsUntil = 0;
+    const probeWebsearchDisabled = async (): Promise<boolean> => {
+      if (stopped || typeof ctx.websearch?.transform !== "function") return websearchDisabled;
+      if (websearchProbePromise) return websearchProbePromise;
+      websearchProbePromise = (async () => {
+        let observed = false;
+        let sawCallback = false;
+        let reg: { readonly dispose?: () => Promise<void> } | undefined;
+        ignoreWebsearchEventsUntil = Date.now() + 1_000;
+        try {
+          reg = await Promise.resolve(
+            ctx.websearch.transform((editor: any) => {
+              sawCallback = true;
+              observed = editor?.default?.get?.() === false;
+            }),
+          ).catch(() => undefined);
+        } finally {
+          if (typeof reg?.dispose === "function") {
+            await reg.dispose().catch(() => {});
           }
-        }),
-      ).catch(() => undefined);
-    }
+          ignoreWebsearchEventsUntil = Date.now() + 500;
+        }
+        if (sawCallback) {
+          websearchDisabled = observed;
+          if (setupComplete) websearchProbedAfterSetup = true;
+        }
+        return websearchDisabled;
+      })().finally(() => {
+        websearchProbePromise = undefined;
+      });
+      return websearchProbePromise;
+    };
     const mcpForward: McpForwardOptions | undefined =
       rawOpts.mcpForward && typeof rawOpts.mcpForward === "object" ? (rawOpts.mcpForward as McpForwardOptions) : undefined;
     const extractProviderID = (model: unknown): string | undefined => {
@@ -285,6 +307,8 @@ export default Plugin.define({
       mcpForward,
       getOpenCodeMcpServers: () => openCodeMcpServers,
       isWebsearchDisabled: () => websearchDisabled,
+      refreshWebsearchDisabled: probeWebsearchDisabled,
+      needsWebsearchRefresh: () => setupComplete && !websearchProbedAfterSetup,
       subagentBroker,
       subagentWarning,
       resolveSessionProviderID,
@@ -641,6 +665,9 @@ export default Plugin.define({
                     ? input.arguments
                     : "";
             const verbose = /(?:^|\s)(?:--verbose|-v|verbose)(?:\s|$)/i.test(rawArgs.trim());
+            if (!websearchProbedAfterSetup) {
+              await bridge.refreshCodeModeWebsearchState().catch(() => {});
+            }
             await emitCommandOutput(input?.sessionID, "agy-status", bridge.getStatusMarkdown(input?.sessionID, { verbose }));
           },
         });
@@ -696,6 +723,9 @@ export default Plugin.define({
           status: async (input: any) => {
             const sessionID = typeof input?.sessionID === "string" && input.sessionID ? input.sessionID : undefined;
             const verbose = input?.verbose === true;
+            if (!websearchProbedAfterSetup) {
+              await bridge.refreshCodeModeWebsearchState().catch(() => {});
+            }
             const auth = await bridge.resolveAuth().catch(() => undefined);
             const block = await bridge.checkGlobalBlockState(auth?.identity).catch(() => ({ kind: "none" as const }));
             const agyVersion = bridge.getAgyVersion();
@@ -776,7 +806,6 @@ export default Plugin.define({
       lifecycleAbort.abort();
       disposePromise = (async () => {
         await mcpTransformRegistration?.dispose?.().catch(() => {});
-        await websearchTransformRegistration?.dispose?.().catch(() => {});
         await rpcRegistration?.dispose().catch(() => {});
         await subagentBroker?.dispose().catch(() => {});
         await bridge.disposeAll({ allowHandover });
@@ -833,7 +862,9 @@ export default Plugin.define({
               }
               if (evt.type === "websearch.updated") {
                 received = true;
-                await bridge.refreshCodeModeWebsearchState().catch(() => {});
+                if (Date.now() >= ignoreWebsearchEventsUntil) {
+                  await bridge.refreshCodeModeWebsearchState().catch(() => {});
+                }
                 continue;
               }
               if (evt.type === "agent.updated" || evt.type === "model.updated" || evt.type === "provider.updated" || evt.type === "config.updated") {
@@ -920,6 +951,7 @@ export default Plugin.define({
       });
     }
 
+    setupComplete = true;
     return () => disposePlugin({ allowHandover: !isTempDirectory(ctx.location?.directory) });
   },
 });

@@ -218,6 +218,8 @@ export interface AgyBridgeOptions {
   readonly mcpForward?: McpForwardOptions;
   readonly getOpenCodeMcpServers?: () => ReadonlyArray<readonly [string, any]>;
   readonly isWebsearchDisabled?: () => boolean;
+  readonly refreshWebsearchDisabled?: () => Promise<boolean>;
+  readonly needsWebsearchRefresh?: () => boolean;
   readonly subagentBroker?: SubagentBroker;
   readonly subagentWarning?: string;
   readonly skills?: boolean;
@@ -2533,6 +2535,8 @@ export class AgySessionBridge {
           provider: ctx.provider,
           worktree: ctx.worktree,
           isWebsearchDisabled: options?.isWebsearchDisabled,
+          refreshWebsearchDisabled: options?.refreshWebsearchDisabled,
+          needsWebsearchRefresh: options?.needsWebsearchRefresh,
           websearch: ctx.websearch,
           permission: ctx.permission,
         },

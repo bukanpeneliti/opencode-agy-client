@@ -58,11 +58,13 @@ import {
   buildPlainTextHandoffBlock,
   buildThinPromptBlocks,
   capSubagentBackgroundResults,
+  classifyQuotaError,
   defaultContextLimitForModel,
   decideHistorySync,
   extractPriorPromptMessages,
   extractTrailingUserMessages,
   fingerprintPromptGroups,
+  formatCooldownDuration,
   hasNonAcpAssistantHistory,
   isGlobalBreakerError,
   isOrchestratorModel,
@@ -72,6 +74,8 @@ import {
   sliceDeltaMessages,
   type HistoryCheckpoint,
   type QuotaBucket,
+  type QuotaErrorClassification,
+  type QuotaErrorKind,
 } from "./prompt-guard.js";
 
 export interface BridgeStorage {
@@ -314,6 +318,75 @@ interface BridgeSession {
 }
 
 type CooldownBucket = QuotaBucket | "global";
+
+interface CooldownEntry {
+  readonly until: number;
+  readonly reason: string;
+  readonly kind?: QuotaErrorKind;
+  readonly retrySeconds?: number;
+}
+
+export const COOLDOWN_MIN_MS = 60_000;
+export const COOLDOWN_MAX_MS = 24 * 60 * 60 * 1000;
+
+function isQuotaErrorKind(value: unknown): value is QuotaErrorKind {
+  return value === "unavailable" || value === "allowance" || value === "burst";
+}
+
+function formatQuotaHaltedPrefix(options: {
+  readonly bucket: QuotaBucket;
+  readonly fromStreamNotice: boolean;
+  readonly classification: QuotaErrorClassification;
+  readonly cooldownSec: number;
+}): string {
+  const { bucket, fromStreamNotice, classification, cooldownSec } = options;
+  const cooldownText = formatCooldownDuration(cooldownSec);
+  const verb = fromStreamNotice ? "Antigravity halted this turn" : "Antigravity halted";
+  if (classification.kind === "unavailable") {
+    return `${verb}: model unavailable or zero quota on the ${bucket} bucket (${cooldownText} cooldown). Switch to another model or configure an API key via /connect:`;
+  }
+  if (classification.kind === "allowance") {
+    if (classification.retrySeconds !== undefined) {
+      const resetText = formatCooldownDuration(classification.retrySeconds);
+      const timing =
+        resetText === cooldownText
+          ? `resets in ${resetText}`
+          : `resets in ${resetText}; ${cooldownText} cooldown`;
+      return `${verb} on a ${bucket} quota limit (${timing}). Switch to a model in another quota bucket or switch credentials via /connect:`;
+    }
+    return `${verb} on a ${bucket} quota limit (${cooldownText} cooldown). Switch to a model in another quota bucket or wait for the quota window to reset:`;
+  }
+  if (classification.retrySeconds !== undefined) {
+    const retryText = formatCooldownDuration(classification.retrySeconds);
+    const timing =
+      retryText === cooldownText
+        ? `${cooldownText} cooldown`
+        : `${cooldownText} cooldown; upstream retry in ${retryText}`;
+    return `${verb} on a ${bucket} rate limit (${timing}):`;
+  }
+  return `${verb} on a ${bucket} rate limit (${cooldownText} cooldown):`;
+}
+
+function formatCircuitOpenMessage(
+  cooldown: CooldownEntry & { readonly bucket: CooldownBucket },
+  nowMs = Date.now(),
+): string {
+  const remainingText = formatCooldownDuration(Math.max(1, Math.ceil((cooldown.until - nowMs) / 1000)));
+  if (cooldown.bucket === "global") {
+    return `Antigravity global cooldown active (${remainingText} remaining) after upstream API error (${cooldown.reason}).`;
+  }
+  if (cooldown.kind === "unavailable") {
+    return `Antigravity ${cooldown.bucket} cooldown active (${remainingText} remaining): model unavailable or zero quota (${cooldown.reason}). Switch to another model or configure an API key via /connect.`;
+  }
+  if (cooldown.kind === "allowance") {
+    const cappedSuffix =
+      cooldown.retrySeconds !== undefined && cooldown.retrySeconds > COOLDOWN_MAX_MS / 1000
+        ? `; upstream reset ${formatCooldownDuration(cooldown.retrySeconds)}`
+        : "";
+    return `Antigravity ${cooldown.bucket} quota cooldown active (${remainingText} remaining${cappedSuffix}) after upstream error (${cooldown.reason}). Switch to a model in another quota bucket or switch credentials via /connect.`;
+  }
+  return `Antigravity ${cooldown.bucket} cooldown active (${remainingText} remaining) after upstream API error (${cooldown.reason}).`;
+}
 
 const STORAGE_KEY_PREFIX = "opencode-agy-client:session:";
 const TITLE_STORAGE_KEY_PREFIX = "opencode-agy-client:title:";
@@ -1903,7 +1976,7 @@ function connectionKey(conn: unknown): string {
 export class AgySessionBridge {
   private sessions = new Map<string, BridgeSession>();
   private catalog: readonly AcpDiscoveredModel[] = FALLBACK_MODELS;
-  private cooldownsByBucket = new Map<CooldownBucket, { until: number; reason: string }>();
+  private cooldownsByBucket = new Map<CooldownBucket, CooldownEntry>();
   private tosDisabledState?: { readonly identity: string; readonly reason: string };
   private lastAuthIdentity?: string;
   private cooldownLoadPromise?: Promise<void>;
@@ -2202,9 +2275,14 @@ export class AgySessionBridge {
     if (integrationID && integrationID !== ACP_PROVIDER_ID) return false;
     const prevKey = connectionKey(this.activeSourceConnection);
     const prevPricingProvider = this.getPricingProviderId();
+    const prevIdentity = this.lastAuthIdentity;
     const auth = await this.resolveAuth();
     this.tosDisabledState = undefined;
-    this.clearGlobalBreaker();
+    if (prevIdentity !== undefined && auth.identity !== prevIdentity) {
+      this.clearAllBreakers();
+    } else {
+      this.clearGlobalBreaker();
+    }
     await this.syncConnectionHealth().catch(() => {});
     for (const [sid, s] of [...this.sessions.entries()]) {
       if (s.proc && !s.activeTurn && s.authIdentity !== auth.identity) {
@@ -2776,11 +2854,21 @@ export class AgySessionBridge {
       };
     }
 
-    const cooldowns: Array<{ readonly bucket: CooldownBucket; readonly remainingSec: number; readonly reason: string }> = [];
+    const cooldowns: Array<{
+      readonly bucket: CooldownBucket;
+      readonly remainingSec: number;
+      readonly reason: string;
+      readonly kind?: QuotaErrorKind;
+    }> = [];
     for (const bucket of COOLDOWN_BUCKETS) {
       const c = this.cooldownsByBucket.get(bucket);
       if (c && c.until > now) {
-        cooldowns.push({ bucket, remainingSec: Math.ceil((c.until - now) / 1000), reason: scrubSecrets(c.reason) });
+        cooldowns.push({
+          bucket,
+          remainingSec: Math.ceil((c.until - now) / 1000),
+          reason: scrubSecrets(c.reason),
+          ...(c.kind ? { kind: c.kind } : {}),
+        });
       }
     }
 
@@ -2842,7 +2930,9 @@ export class AgySessionBridge {
     if (!this.cooldownLoadPromise) {
       this.cooldownLoadPromise = (async () => {
         try {
-          const raw = (await this.ctx.storage.get(COOLDOWN_STORAGE_KEY)) as Record<string, { until?: unknown; reason?: unknown }> | undefined;
+          const raw = (await this.ctx.storage.get(COOLDOWN_STORAGE_KEY)) as
+            | Record<string, { until?: unknown; reason?: unknown; kind?: unknown; retrySeconds?: unknown }>
+            | undefined;
           if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
           const now = Date.now();
           for (const bucket of COOLDOWN_BUCKETS) {
@@ -2850,7 +2940,14 @@ export class AgySessionBridge {
             if (val && typeof val.until === "number" && val.until > now) {
               const existing = this.cooldownsByBucket.get(bucket);
               if (!existing || val.until > existing.until) {
-                this.cooldownsByBucket.set(bucket, { until: val.until, reason: typeof val.reason === "string" ? val.reason : "upstream error" });
+                this.cooldownsByBucket.set(bucket, {
+                  until: val.until,
+                  reason: typeof val.reason === "string" ? val.reason : "upstream error",
+                  ...(isQuotaErrorKind(val.kind) ? { kind: val.kind } : {}),
+                  ...(typeof val.retrySeconds === "number" && Number.isFinite(val.retrySeconds) && val.retrySeconds > 0
+                    ? { retrySeconds: val.retrySeconds }
+                    : {}),
+                });
               }
             }
           }
@@ -2860,18 +2957,42 @@ export class AgySessionBridge {
     return this.cooldownLoadPromise;
   }
 
-  private tripCircuitBreaker(reason: string, bucket: CooldownBucket): { until: number; reason: string } {
-    const now = Date.now();
-    const until = now + 60_000;
-    const trimmed = reason.trim().slice(0, 180);
-    this.cooldownsByBucket.set(bucket, { until, reason: trimmed });
-    const snapshot: Partial<Record<CooldownBucket, { until: number; reason: string }>> = {};
+  private persistCooldowns(now = Date.now()): void {
+    const snapshot: Partial<Record<CooldownBucket, CooldownEntry>> = {};
     for (const [k, v] of this.cooldownsByBucket) {
       if (v.until > now) snapshot[k] = v;
       else this.cooldownsByBucket.delete(k);
     }
     void this.ctx.storage.set(COOLDOWN_STORAGE_KEY, snapshot).catch(() => {});
-    return { until, reason: trimmed };
+  }
+
+  private tripCircuitBreaker(
+    reason: string,
+    bucket: CooldownBucket,
+    classification?: QuotaErrorClassification,
+  ): CooldownEntry {
+    const now = Date.now();
+    const parsedMs =
+      bucket !== "global" &&
+      classification?.kind !== "unavailable" &&
+      typeof classification?.retrySeconds === "number" &&
+      Number.isFinite(classification.retrySeconds) &&
+      classification.retrySeconds > 0
+        ? Math.round(classification.retrySeconds * 1000)
+        : 0;
+    const durationMs = Math.min(COOLDOWN_MAX_MS, Math.max(COOLDOWN_MIN_MS, parsedMs));
+    const existing = this.cooldownsByBucket.get(bucket);
+    const until = existing && existing.until > now ? Math.max(existing.until, now + durationMs) : now + durationMs;
+    const trimmed = reason.trim().slice(0, 180);
+    const entry: CooldownEntry = {
+      until,
+      reason: trimmed,
+      ...(classification ? { kind: classification.kind } : {}),
+      ...(classification?.retrySeconds !== undefined ? { retrySeconds: classification.retrySeconds } : {}),
+    };
+    this.cooldownsByBucket.set(bucket, entry);
+    this.persistCooldowns(now);
+    return entry;
   }
 
   private latchTosDisabled(identity: string | undefined, reason: string): string {
@@ -2883,13 +3004,13 @@ export class AgySessionBridge {
   private clearGlobalBreaker(): void {
     const hadGlobal = this.cooldownsByBucket.delete("global");
     if (!hadGlobal) return;
-    const now = Date.now();
-    const snapshot: Partial<Record<CooldownBucket, { until: number; reason: string }>> = {};
-    for (const [k, v] of this.cooldownsByBucket) {
-      if (v.until > now) snapshot[k] = v;
-      else this.cooldownsByBucket.delete(k);
-    }
-    void this.ctx.storage.set(COOLDOWN_STORAGE_KEY, snapshot).catch(() => {});
+    this.persistCooldowns();
+  }
+
+  private clearAllBreakers(): void {
+    if (this.cooldownsByBucket.size === 0) return;
+    this.cooldownsByBucket.clear();
+    this.persistCooldowns();
   }
 
   getLastAuthIdentity(): string | undefined {
@@ -2913,7 +3034,7 @@ export class AgySessionBridge {
     const now = Date.now();
     const g = this.cooldownsByBucket.get("global");
     if (g && g.until > now) {
-      return `Antigravity global cooldown active (${Math.ceil((g.until - now) / 1000)}s remaining) after upstream API error (${g.reason}).`;
+      return `Antigravity global cooldown active (${formatCooldownDuration(Math.ceil((g.until - now) / 1000))} remaining) after upstream API error (${g.reason}).`;
     }
     return undefined;
   }
@@ -2923,12 +3044,13 @@ export class AgySessionBridge {
     return this.getGlobalBlockReason(identity);
   }
 
-  private cooldownForModel(modelID: string): { until: number; reason: string } | undefined {
+  private cooldownForModel(modelID: string): (CooldownEntry & { readonly bucket: CooldownBucket }) | undefined {
     const now = Date.now();
     const g = this.cooldownsByBucket.get("global");
-    if (g && g.until > now) return g;
-    const b = this.cooldownsByBucket.get(quotaBucketForModel(modelID));
-    return b && b.until > now ? b : undefined;
+    if (g && g.until > now) return { ...g, bucket: "global" };
+    const bucket = quotaBucketForModel(modelID);
+    const b = this.cooldownsByBucket.get(bucket);
+    return b && b.until > now ? { ...b, bucket } : undefined;
   }
 
   private async ensureAcpSession(
@@ -4623,9 +4745,12 @@ export class AgySessionBridge {
       return;
     }
     const bucket = quotaBucketForModel(turn.modelID || s.lastModelId || fallbackModelID);
-    s.lastError = this.tripCircuitBreaker(errorText, bucket).reason;
+    const classification = classifyQuotaError(errorText);
+    const entry = this.tripCircuitBreaker(errorText, bucket, classification);
+    s.lastError = entry.reason;
     if (proc && !proc.isClosed && acpSessionId) proc.notifyCancel(acpSessionId);
-    const prefix = fromStreamNotice ? `Antigravity halted this turn on a ${bucket} quota error (60s cooldown):` : "Antigravity halted on quota error (60s cooldown):";
+    const cooldownSec = Math.max(1, Math.ceil((entry.until - Date.now()) / 1000));
+    const prefix = formatQuotaHaltedPrefix({ bucket, fromStreamNotice, classification, cooldownSec });
     this.emitFinishTurn(s, turn, "quota_cooldown", "stop", true, `${prefix}\n${errorText.trim()}`);
   }
 
@@ -5121,7 +5246,7 @@ export class AgySessionBridge {
         }
         const cooldown = bridge.cooldownForModel(modelID);
         if (cooldown) {
-          return { stream: bridge.immediateStream("circuit_open", `Antigravity cooldown active (${Math.ceil((cooldown.until - Date.now()) / 1000)}s remaining) after upstream API error (${cooldown.reason}).`, prevCtx) };
+          return { stream: bridge.immediateStream("circuit_open", formatCircuitOpenMessage(cooldown), prevCtx) };
         }
 
         const abortSignal: AbortSignal | undefined = options?.abortSignal;
@@ -5564,7 +5689,12 @@ export interface AgyStatusSnapshot {
   };
   readonly tosDisabled?: { readonly reason: string };
   readonly warnings: readonly { readonly category: string; readonly message: string }[];
-  readonly cooldowns: readonly { readonly bucket: CooldownBucket; readonly remainingSec: number; readonly reason: string }[];
+  readonly cooldowns: readonly {
+    readonly bucket: CooldownBucket;
+    readonly remainingSec: number;
+    readonly reason: string;
+    readonly kind?: QuotaErrorKind;
+  }[];
 }
 
 function pluralize(count: number, singular: string, plural = `${singular}s`): string {
@@ -5696,7 +5826,8 @@ export function formatStatusMarkdown(snapshot: AgyStatusSnapshot, options?: AgyS
     );
   }
   for (const c of snapshot.cooldowns) {
-    alertItems.push(`> - Cooldown (\`${c.bucket}\`): ${c.remainingSec}s remaining (${c.reason})`);
+    const kindTag = c.kind ? `, ${c.kind}` : "";
+    alertItems.push(`> - Cooldown (\`${c.bucket}\`${kindTag}): ${formatCooldownDuration(c.remainingSec)} remaining (${c.reason})`);
   }
   if (snapshot.auth.warning) {
     alertItems.push(`> - Warning (\`auth\`): ${snapshot.auth.warning}`);
@@ -5810,7 +5941,8 @@ export function formatStatusPlain(snapshot: AgyStatusSnapshot, options?: AgyStat
     );
   }
   for (const c of snapshot.cooldowns) {
-    alertLines.push(`Cooldown [${c.bucket}]: ${c.remainingSec}s remaining (${c.reason})`);
+    const kindTag = c.kind ? ` ${c.kind}` : "";
+    alertLines.push(`Cooldown [${c.bucket}${kindTag}]: ${formatCooldownDuration(c.remainingSec)} remaining (${c.reason})`);
   }
   if (snapshot.auth.warning) {
     alertLines.push(`Warning [auth]: ${snapshot.auth.warning}`);

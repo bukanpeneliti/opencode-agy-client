@@ -11,6 +11,8 @@ import { CodeModeHost } from "../src/code-mode-host.js";
 import { htmlToMarkdown, htmlToText, isPrivateAddress, isPrivateIpv4, isPrivateIpv6, normalizeGlobPattern } from "../src/code-mode-mcp.mjs";
 import {
   AgySessionBridge,
+  COOLDOWN_MAX_MS,
+  COOLDOWN_MIN_MS,
   buildCodeModeInstructionBlock,
   clearReloadHandoverRegistry,
   collectAntigravityNativeRulePaths,
@@ -2161,5 +2163,286 @@ describe("Provider model limits and pricing lookup", () => {
       if (prevEnvAuth === undefined) delete process.env.AGY_AUTH_METHOD;
       else process.env.AGY_AUTH_METHOD = prevEnvAuth;
     }
+  });
+});
+
+async function drainStream(stream: ReadableStream<any>): Promise<{ readonly text: string; readonly rawFinish?: string }> {
+  const chunks: string[] = [];
+  let rawFinish: string | undefined;
+  const reader = stream.getReader();
+  while (true) {
+    const next = await reader.read();
+    if (next.done) break;
+    if (next.value?.type === "text-delta" && typeof next.value.delta === "string") chunks.push(next.value.delta);
+    if (next.value?.type === "finish") rawFinish = next.value.finishReason?.raw;
+  }
+  return { text: chunks.join(""), rawFinish };
+}
+
+function makeFakeTurn(modelID: string, captured: { text: string; rawFinish?: string }): any {
+  return {
+    modelID,
+    partSeq: 0,
+    activeNativeTools: new Map(),
+    emittedStepCallIds: new Set(),
+    pendingStepCallIds: new Set(),
+    resolvedQuestionsByCallId: new Map(),
+    resolvedQuestionQueue: [],
+    hasStreamedContent: false,
+    controller: {
+      enqueue(part: any) {
+        if (part?.type === "text-delta" && typeof part.delta === "string") captured.text += part.delta;
+        if (part?.type === "finish") captured.rawFinish = part.finishReason?.raw;
+      },
+      close() {},
+    },
+  };
+}
+
+describe("quota error classification and bucket cooldown policy", () => {
+  test("enforces 60s minimum floor for short burst and unavailable errors and surfaces model/API-key guidance", async () => {
+    await withTempDir("agy-quota-floor-", async (root) => {
+      const storage = createReloadTestStorage();
+      const bridge = createReloadTestBridge({
+        directory: root,
+        storage,
+        session: { get: async () => ({}) },
+      });
+      try {
+        const session = (bridge as any).getOrCreateSession("ses_floor");
+
+        // Short burst retry (15s) must still observe the 60s minimum floor.
+        const burstCaptured = { text: "", rawFinish: undefined as string | undefined };
+        const burstTurn = makeFakeTurn("gemini-4-hydrogen-low", burstCaptured);
+        session.activeTurn = burstTurn;
+        const beforeBurst = Date.now();
+        (bridge as any).handleUpstreamApiError(
+          session,
+          burstTurn,
+          "RESOURCE_EXHAUSTED (code 429): Too many requests per minute. Please retry in 15s.",
+          undefined,
+          undefined,
+          "gemini-4-hydrogen-low",
+          true,
+        );
+        const burstCooldown = (bridge as any).cooldownForModel("gemini-4-hydrogen-low");
+        expect(burstCooldown?.kind).toBe("burst");
+        expect(burstCooldown?.retrySeconds).toBe(15);
+        expect(burstCooldown.until - beforeBurst).toBeGreaterThanOrEqual(COOLDOWN_MIN_MS - 250);
+        expect(burstCooldown.until - beforeBurst).toBeLessThanOrEqual(COOLDOWN_MIN_MS + 2_000);
+        expect(burstCaptured.rawFinish).toBe("quota_cooldown");
+        expect(burstCaptured.text).toContain("60s cooldown");
+        expect(burstCaptured.text).toContain("15s");
+
+        // Unavailable / zero-quota model stays at 60s floor and suggests switching model or API key.
+        (bridge as any).cooldownsByBucket.clear();
+        const unavailCaptured = { text: "", rawFinish: undefined as string | undefined };
+        const unavailTurn = makeFakeTurn("claude-sonnet-4-6", unavailCaptured);
+        session.activeTurn = unavailTurn;
+        const beforeUnavail = Date.now();
+        (bridge as any).handleUpstreamApiError(
+          session,
+          unavailTurn,
+          "RESOURCE_EXHAUSTED (code 429): Quota exceeded for metric generate_content_free_tier_requests, limit: 0. Retry in 5h.",
+          undefined,
+          undefined,
+          "claude-sonnet-4-6",
+          false,
+        );
+        const unavailCooldown = (bridge as any).cooldownForModel("claude-sonnet-4-6");
+        expect(unavailCooldown?.kind).toBe("unavailable");
+        expect(unavailCooldown.until - beforeUnavail).toBeGreaterThanOrEqual(COOLDOWN_MIN_MS - 250);
+        expect(unavailCooldown.until - beforeUnavail).toBeLessThanOrEqual(COOLDOWN_MIN_MS + 2_000);
+        expect(unavailCaptured.rawFinish).toBe("quota_cooldown");
+        expect(unavailCaptured.text).toContain("model unavailable or zero quota");
+        expect(unavailCaptured.text).toContain("/connect");
+
+        const blocked = await drainStream(
+          (
+            await bridge.createLanguageModel("claude-sonnet-4-6").doStream({
+              prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+              headers: { "x-opencode-session-id": "ses_floor", "x-opencode-request-kind": "primary" },
+            } as any)
+          ).stream,
+        );
+        expect(blocked.rawFinish).toBe("circuit_open");
+        expect(blocked.text).toContain("model unavailable or zero quota");
+        expect(blocked.text).toContain("/connect");
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("extends allowance bucket cooldown to parsed reset duration, caps at 24h, leaves sibling buckets usable, and formats status", async () => {
+    await withTempDir("agy-quota-extend-", async (root) => {
+      const storage = createReloadTestStorage();
+      let activeMethod: "oauth-personal" | "agent-platform" = "oauth-personal";
+      const procSpawns: string[] = [];
+      const ctx: any = {
+        location: { directory: root, project: { id: "proj_quota" } },
+        storage,
+        permission: { assert: async () => {} },
+        provider: { reload: async () => {} },
+        integration: {
+          connection: {
+            active: async () => ({ id: `conn_${activeMethod}`, label: activeMethod }),
+            resolve: async () => ({ credential: { type: "external", methodID: activeMethod } }),
+            status: async () => {},
+          },
+        },
+        session: { get: async ({ sessionID }: any) => ({ data: { id: sessionID, location: { directory: root } } }) },
+      };
+      const bridge = new AgySessionBridge(ctx, root, {
+        disableHandover: true,
+        codeMode: { enabled: false },
+        skills: false,
+        worktrees: false,
+        createProc: (options: any): any => {
+          procSpawns.push(options?.env?.OPENCODE_SESSION_ID ?? "unknown");
+          const handlers = { onUpdate: options?.onUpdate, onExit: options?.onExit };
+          return {
+            isClosed: false,
+            agentVersion: "1.6.0",
+            supportsEmbeddedContext: () => true,
+            supportsImage: () => true,
+            supportsResumeSession: () => true,
+            supportsForkSession: () => true,
+            supportsCloseSession: () => true,
+            initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
+            authenticateIfConfigured: async () => false,
+            withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
+            newSession: async () => ({ sessionId: "acp-sib-1", models: { currentModelId: "claude-sonnet-4-6" } }),
+            setConfigOption: async () => ({ configOptions: [] }),
+            setModel: async () => ({}),
+            prompt: async () => {
+              handlers.onUpdate?.("acp-sib-1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "sibling ok" } });
+              return { stopReason: "end_turn" };
+            },
+            notifyCancel: () => {},
+            closeSession: async () => {},
+            rebindHandlers: (next: any) => Object.assign(handlers, next),
+            setMcpServers: () => {},
+            dispose: async () => {},
+          };
+        },
+      });
+
+      try {
+        await bridge.resolveAuth();
+        const session = (bridge as any).getOrCreateSession("ses_ext");
+        const captured = { text: "", rawFinish: undefined as string | undefined };
+        const turn = makeFakeTurn("gemini-4-hydrogen-low", captured);
+        session.activeTurn = turn;
+
+        const before = Date.now();
+        (bridge as any).handleUpstreamApiError(
+          session,
+          turn,
+          "5-hour usage limit reached. Please retry in 5h18m24s.",
+          undefined,
+          undefined,
+          "gemini-4-hydrogen-low",
+          true,
+        );
+
+        const geminiCooldown = (bridge as any).cooldownForModel("gemini-4-hydrogen-low");
+        expect(geminiCooldown?.bucket).toBe("gemini");
+        expect(geminiCooldown?.kind).toBe("allowance");
+        expect(geminiCooldown?.retrySeconds).toBe(19_104);
+        expect(geminiCooldown.until - before).toBeGreaterThanOrEqual(19_104_000 - 2_000);
+        expect(geminiCooldown.until - before).toBeLessThanOrEqual(19_104_000 + 2_000);
+        expect(captured.rawFinish).toBe("quota_cooldown");
+        expect(captured.text).toContain("resets in 5h 18m");
+
+        // Status surfaces human-readable remaining duration and kind.
+        expect(bridge.getStatusMarkdown("ses_ext")).toContain("Cooldown (`gemini`, allowance): 5h 18m remaining");
+        expect(bridge.getStatusSummary("ses_ext")).toContain("Cooldown [gemini allowance]: 5h 18m remaining");
+
+        // Covered gemini model is blocked by circuit_open with human-readable duration.
+        const blocked = await drainStream(
+          (
+            await bridge.createLanguageModel("gemini-4-neon").doStream({
+              prompt: [{ role: "user", content: [{ type: "text", text: "blocked?" }] }],
+              headers: { "x-opencode-session-id": "ses_ext", "x-opencode-request-kind": "primary" },
+            } as any)
+          ).stream,
+        );
+        expect(blocked.rawFinish).toBe("circuit_open");
+        expect(blocked.text).toContain("5h 18m remaining");
+
+        // Sibling claude-gpt bucket remains usable without tripping circuit_open.
+        expect((bridge as any).cooldownForModel("claude-sonnet-4-6")).toBeUndefined();
+        const sibling = await drainStream(
+          (
+            await bridge.createLanguageModel("claude-sonnet-4-6").doStream({
+              prompt: [{ role: "user", content: [{ type: "text", text: "sibling works" }] }],
+              headers: { "x-opencode-session-id": "ses_sib", "x-opencode-request-kind": "primary" },
+            } as any)
+          ).stream,
+        );
+        expect(sibling.rawFinish).toBe("end_turn");
+        expect(sibling.text).toContain("sibling ok");
+        expect(procSpawns).toHaveLength(1);
+
+        // Huge/malformed reset window is capped at 24h (COOLDOWN_MAX_MS).
+        (bridge as any).cooldownsByBucket.clear();
+        const capCaptured = { text: "", rawFinish: undefined as string | undefined };
+        const capTurn = makeFakeTurn("gemini-4-hydrogen-low", capCaptured);
+        session.activeTurn = capTurn;
+        const beforeCap = Date.now();
+        (bridge as any).handleUpstreamApiError(
+          session,
+          capTurn,
+          "Individual quota reached. Quota resets in 999h.",
+          undefined,
+          undefined,
+          "gemini-4-hydrogen-low",
+          false,
+        );
+        const cappedCooldown = (bridge as any).cooldownForModel("gemini-4-hydrogen-low");
+        expect(cappedCooldown.until - beforeCap).toBeGreaterThanOrEqual(COOLDOWN_MAX_MS - 2_000);
+        expect(cappedCooldown.until - beforeCap).toBeLessThanOrEqual(COOLDOWN_MAX_MS + 2_000);
+        expect(capCaptured.text).toContain("1d cooldown");
+
+        const cappedBlocked = await drainStream(
+          (
+            await bridge.createLanguageModel("gemini-4-hydrogen-low").doStream({
+              prompt: [{ role: "user", content: [{ type: "text", text: "still capped?" }] }],
+              headers: { "x-opencode-session-id": "ses_ext", "x-opencode-request-kind": "primary" },
+            } as any)
+          ).stream,
+        );
+        expect(cappedBlocked.rawFinish).toBe("circuit_open");
+        expect(cappedBlocked.text).toContain("1d remaining");
+        expect(cappedBlocked.text).toContain("upstream reset");
+
+        // Switching credentials to a new auth identity clears bucket cooldowns.
+        activeMethod = "agent-platform";
+        await bridge.handleCredentialChanged("agy-client");
+        expect((bridge as any).cooldownForModel("gemini-4-hydrogen-low")).toBeUndefined();
+
+        // Global 403 / PERMISSION_DENIED stays at 60s even when text mentions a longer duration.
+        const globalCaptured = { text: "", rawFinish: undefined as string | undefined };
+        const globalTurn = makeFakeTurn("gemini-4-hydrogen-low", globalCaptured);
+        session.activeTurn = globalTurn;
+        const beforeGlobal = Date.now();
+        (bridge as any).handleUpstreamApiError(
+          session,
+          globalTurn,
+          "PERMISSION_DENIED (code 403): access denied; retry in 5h.",
+          undefined,
+          undefined,
+          "gemini-4-hydrogen-low",
+          false,
+        );
+        const globalCooldown = (bridge as any).cooldownForModel("claude-sonnet-4-6");
+        expect(globalCooldown?.bucket).toBe("global");
+        expect(globalCooldown.until - beforeGlobal).toBeGreaterThanOrEqual(COOLDOWN_MIN_MS - 250);
+        expect(globalCooldown.until - beforeGlobal).toBeLessThanOrEqual(COOLDOWN_MIN_MS + 2_000);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
   });
 });

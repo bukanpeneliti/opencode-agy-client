@@ -62,6 +62,173 @@ export function quotaBucketForModel(modelID: string): QuotaBucket {
   return "other";
 }
 
+export type QuotaErrorKind = "unavailable" | "allowance" | "burst";
+
+export interface QuotaErrorClassification {
+  readonly kind: QuotaErrorKind;
+  readonly retrySeconds?: number;
+}
+
+const DURATION_UNIT_SECONDS: Readonly<Record<string, { readonly scale: number; readonly group: string }>> = {
+  d: { scale: 86_400, group: "d" },
+  day: { scale: 86_400, group: "d" },
+  days: { scale: 86_400, group: "d" },
+  h: { scale: 3_600, group: "h" },
+  hr: { scale: 3_600, group: "h" },
+  hrs: { scale: 3_600, group: "h" },
+  hour: { scale: 3_600, group: "h" },
+  hours: { scale: 3_600, group: "h" },
+  m: { scale: 60, group: "m" },
+  min: { scale: 60, group: "m" },
+  mins: { scale: 60, group: "m" },
+  minute: { scale: 60, group: "m" },
+  minutes: { scale: 60, group: "m" },
+  s: { scale: 1, group: "s" },
+  sec: { scale: 1, group: "s" },
+  secs: { scale: 1, group: "s" },
+  second: { scale: 1, group: "s" },
+  seconds: { scale: 1, group: "s" },
+  ms: { scale: 0.001, group: "ms" },
+  msec: { scale: 0.001, group: "ms" },
+  msecs: { scale: 0.001, group: "ms" },
+  millisecond: { scale: 0.001, group: "ms" },
+  milliseconds: { scale: 0.001, group: "ms" },
+};
+
+const DURATION_TOKEN_SOURCE =
+  "\\d+(?:\\.\\d+)?\\s*(?:milliseconds?|msecs?|ms|days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-zA-Z])";
+const COMPOUND_DURATION_SOURCE = `${DURATION_TOKEN_SOURCE}(?:(?:\\s*,\\s*|\\s+and\\s+|\\s*)${DURATION_TOKEN_SOURCE}){0,4}`;
+const DURATION_TOKEN_RE =
+  /(\d+(?:\.\d+)?)\s*(milliseconds?|msecs?|ms|days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-zA-Z])/gi;
+
+const STRUCTURED_RETRY_DELAY_RE = new RegExp(
+  `["']?\\bretry[-_ ]?(?:delay|after)["']?\\s*[:=]\\s*["']?(${COMPOUND_DURATION_SOURCE}|\\d+(?:\\.\\d+)?(?![a-zA-Z0-9-]))["']?`,
+  "gi",
+);
+const EXPLICIT_RETRY_PHRASE_RE = new RegExp(
+  `\\b(?:please\\s+)?(?:retry|try\\s+again|resets?|resetting|available|cooldown|wait(?:ing)?)\\s*(?:in|after|for|:)?\\s*(${COMPOUND_DURATION_SOURCE})`,
+  "gi",
+);
+const PREPOSITION_DURATION_RE = new RegExp(`\\b(?:in|after)\\s+(${COMPOUND_DURATION_SOURCE})`, "gi");
+const ISO_TIMESTAMP_SOURCE = "\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:?\\d{2})";
+const CONTEXTUAL_ISO_TIMESTAMP_RE = new RegExp(
+  `(?:reset(?:s|ting|Time(?:Stamp)?)?|quotaResetTimeStamp|retry(?:At|[-_ ]?at|[-_ ]?after)?|available(?:\\s+at)?|until)["']?\\s*(?:at|[:=])?\\s*["']?(${ISO_TIMESTAMP_SOURCE})`,
+  "gi",
+);
+const ANY_ISO_TIMESTAMP_RE = new RegExp(`(${ISO_TIMESTAMP_SOURCE})`, "g");
+
+const QUOTA_UNAVAILABLE_PATTERN =
+  /\blimit\s*:\s*0\b|\bzero[- ]quota\b|\bquota\s+(?:is\s+)?0\b|\bno\s+(?:remaining\s+)?quota\s+(?:available|allocated|granted)\b|\bmodel_not_available\b|\bmodel\b[^\n.]{0,80}\b(?:not\s+available|unavailable|not\s+supported|not\s+enabled|restricted)\b|\b(?:not\s+available|unavailable)\s+(?:on|for|in)\s+(?:your|this)\s+(?:plan|tier|account|region|subscription)\b|\b(?:tier\s+upgrade|upgrade\s+(?:to|your)\s+(?:a\s+)?(?:paid|pro|ultra|higher|plan|tier)|requires?\s+(?:a\s+)?(?:paid|pro|ultra|billing|upgrade)|enable\s+billing|billing\s+(?:account\s+)?required)\b|\bfree\s+tier\b[^\n.]{0,80}\b(?:not\s+available|unavailable|restricted|unsupported)\b/i;
+
+const QUOTA_LONG_ALLOWANCE_PATTERN =
+  /(?:5-hour\s+(?:third-party\s+)?)?usage\s+limit\s+reached|individual\s+quota\s+reached|\b(?:daily|weekly|hourly|monthly|plan|account|model)\s+(?:quota|limit|allowance)\s+(?:reached|exceeded|exhausted)\b|\b(?:allowance|credits?)\s+(?:exhausted|exceeded|reached)\b|\bout\s+of\s+(?:quota|credits?|allowance)\b|\bQUOTA_EXHAUSTED\b/i;
+
+const QUOTA_BURST_PATTERN =
+  /\b(?:per\s+(?:minute|second)|requests?\s+per\s+min(?:ute)?|tokens?\s+per\s+min(?:ute)?|RPM|TPM|QPM|QPS|RequestsPerMinute|TokensPerMinute|too\s+many\s+requests|rate\s+limit(?:ed)?|burst)\b/i;
+
+const QUOTA_GENERIC_ALLOWANCE_PATTERN =
+  /\bquota\s+(?:exhausted|depleted|exceeded|reached|will\s+reset|resets?)\b|\b(?:resets?\s+(?:in|at)|will\s+reset)\b/i;
+
+const LONG_RETRY_ALLOWANCE_THRESHOLD_SEC = 300;
+
+function parseDurationFragment(raw: string): number | undefined {
+  let total = 0;
+  let matched = false;
+  const seenGroups = new Set<string>();
+  DURATION_TOKEN_RE.lastIndex = 0;
+  for (const match of raw.matchAll(DURATION_TOKEN_RE)) {
+    const value = Number(match[1]);
+    const unitInfo = DURATION_UNIT_SECONDS[match[2].toLowerCase()];
+    if (!Number.isFinite(value) || !unitInfo) continue;
+    if (seenGroups.has(unitInfo.group)) break;
+    seenGroups.add(unitInfo.group);
+    total += value * unitInfo.scale;
+    matched = true;
+  }
+  if (!matched || !Number.isFinite(total) || total <= 0) return undefined;
+  return Math.ceil(total);
+}
+
+/**
+ * Parses an explicit retry or quota reset duration (in seconds) from an upstream Google/ACP error message.
+ *
+ * Supports structured fields (`retryDelay`, `Retry-After`), natural-language compound durations
+ * (`retry in 5h18m24s`, `resets in 2h 15m`, `try again in 120s`, `in 45m`), and future ISO-8601 timestamps.
+ */
+export function parseQuotaRetrySeconds(text: string, nowMs = Date.now()): number | undefined {
+  if (typeof text !== "string" || !text.trim()) return undefined;
+
+  STRUCTURED_RETRY_DELAY_RE.lastIndex = 0;
+  for (const match of text.matchAll(STRUCTURED_RETRY_DELAY_RE)) {
+    const raw = match[1]?.trim() ?? "";
+    if (!raw) continue;
+    const parsed = /[a-zA-Z]/.test(raw) ? parseDurationFragment(raw) : Math.ceil(Number(raw));
+    if (typeof parsed === "number" && Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+
+  EXPLICIT_RETRY_PHRASE_RE.lastIndex = 0;
+  for (const match of text.matchAll(EXPLICIT_RETRY_PHRASE_RE)) {
+    const parsed = parseDurationFragment(match[1] ?? "");
+    if (parsed !== undefined) return parsed;
+  }
+
+  PREPOSITION_DURATION_RE.lastIndex = 0;
+  for (const match of text.matchAll(PREPOSITION_DURATION_RE)) {
+    const parsed = parseDurationFragment(match[1] ?? "");
+    if (parsed !== undefined) return parsed;
+  }
+
+  for (const re of [CONTEXTUAL_ISO_TIMESTAMP_RE, ANY_ISO_TIMESTAMP_RE]) {
+    re.lastIndex = 0;
+    for (const match of text.matchAll(re)) {
+      const ts = Date.parse(match[1] ?? "");
+      if (!Number.isFinite(ts) || ts <= nowMs) continue;
+      const deltaSec = Math.ceil((ts - nowMs) / 1000);
+      if (deltaSec > 0) return deltaSec;
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * Classifies a Google/ACP 429 or quota error into `unavailable` (zero-quota/tier-restricted model),
+ * `allowance` (quota/usage-limit exhaustion or long reset window), or `burst` (short rate limit).
+ */
+export function classifyQuotaError(text: string, nowMs = Date.now()): QuotaErrorClassification {
+  const normalized = typeof text === "string" ? text : "";
+  const retrySeconds = parseQuotaRetrySeconds(normalized, nowMs);
+  const withRetry = (kind: QuotaErrorKind): QuotaErrorClassification =>
+    retrySeconds !== undefined ? { kind, retrySeconds } : { kind };
+
+  if (QUOTA_UNAVAILABLE_PATTERN.test(normalized)) return withRetry("unavailable");
+  if (retrySeconds !== undefined && retrySeconds >= LONG_RETRY_ALLOWANCE_THRESHOLD_SEC) return withRetry("allowance");
+  if (QUOTA_LONG_ALLOWANCE_PATTERN.test(normalized)) return withRetry("allowance");
+  if (QUOTA_BURST_PATTERN.test(normalized)) return withRetry("burst");
+  if (QUOTA_GENERIC_ALLOWANCE_PATTERN.test(normalized)) return withRetry("allowance");
+  return withRetry("burst");
+}
+
+/** Formats a cooldown or quota reset duration in seconds into a concise human-readable string (e.g. `60s`, `45m`, `5h 18m`, `1d 2h`). */
+export function formatCooldownDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return "0s";
+  const total = Math.ceil(seconds);
+  if (total <= 60) return `${total}s`;
+  if (total < 3_600) {
+    const mins = Math.floor(total / 60);
+    const secs = total % 60;
+    return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+  }
+  if (total < 86_400) {
+    const hours = Math.floor(total / 3_600);
+    const mins = Math.floor((total % 3_600) / 60);
+    return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+  }
+  const days = Math.floor(total / 86_400);
+  const hours = Math.floor((total % 86_400) / 3_600);
+  return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+}
+
 const MAX_EMBEDDED_TEXT_BYTES = 64 * 1024;
 const MAX_EMBEDDED_PDF_BASE64_CHARS = 14_000_000;
 const BASE64_PATTERN = /^[A-Za-z0-9+/]*={0,2}$/;

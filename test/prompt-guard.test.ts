@@ -1,4 +1,4 @@
-import { expect } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
 import { createNdjsonLineParser } from "../src/mcp-http.js";
@@ -6,8 +6,11 @@ import {
   buildPlainTextHandoffBlock,
   canonicalJson,
   capSubagentBackgroundResults,
+  classifyQuotaError,
   decideHistorySync,
   fingerprintPromptGroups,
+  formatCooldownDuration,
+  parseQuotaRetrySeconds,
 } from "../src/prompt-guard.js";
 import { isSensitiveRelativePath } from "../src/security.mjs";
 
@@ -253,3 +256,96 @@ propTest(
     expect(isSensitiveRelativePath(relativePath)).toBe(true);
   }),
 );
+
+describe("quota error parsing, classification, and cooldown duration formatting", () => {
+  test("parseQuotaRetrySeconds parses Google/ACP durations, RetryDelay fields, and ISO timestamps", () => {
+    const fixedNow = Date.parse("2026-12-12T03:00:00.000Z");
+
+    expect(parseQuotaRetrySeconds("RESOURCE_EXHAUSTED (code 429): Please retry in 5h18m24s.", fixedNow)).toBe(19_104);
+    expect(parseQuotaRetrySeconds('{"retryDelay": "19104s"}', fixedNow)).toBe(19_104);
+    expect(parseQuotaRetrySeconds("RetryDelay: 19104s", fixedNow)).toBe(19_104);
+    expect(parseQuotaRetrySeconds('{"retryDelay": "19104.2s"}', fixedNow)).toBe(19_105);
+    expect(parseQuotaRetrySeconds("Retry-After: 120", fixedNow)).toBe(120);
+    expect(parseQuotaRetrySeconds("Quota resets in 2h 15m.", fixedNow)).toBe(8_100);
+    expect(parseQuotaRetrySeconds("Too many requests, try again in 120s", fixedNow)).toBe(120);
+    expect(parseQuotaRetrySeconds("Rate limit reached (in 45m)", fixedNow)).toBe(2_700);
+    expect(parseQuotaRetrySeconds("Quota resets in 1d 2h 30m 15s", fixedNow)).toBe(95_415);
+    expect(parseQuotaRetrySeconds("Please wait 1 hour, 30 minutes and 10 seconds", fixedNow)).toBe(5_410);
+    expect(parseQuotaRetrySeconds("Your quota will reset after 5h 18m 24s.", fixedNow)).toBe(19_104);
+    expect(parseQuotaRetrySeconds("Quota resets at 2026-12-12T08:18:24Z", fixedNow)).toBe(19_104);
+    expect(parseQuotaRetrySeconds('"quotaResetTimeStamp": "2026-12-12T04:30:00.000Z"', fixedNow)).toBe(5_400);
+    expect(parseQuotaRetrySeconds("Retry-After: 2026-12-12T03:05:00Z", fixedNow)).toBe(300);
+
+    // Non-duration or past/zero strings return undefined instead of fabricating a duration.
+    expect(parseQuotaRetrySeconds("5-hour usage limit reached", fixedNow)).toBeUndefined();
+    expect(parseQuotaRetrySeconds("API error (attempt 2): RESOURCE_EXHAUSTED (code 429)", fixedNow)).toBeUndefined();
+    expect(parseQuotaRetrySeconds("RetryDelay: 0s", fixedNow)).toBeUndefined();
+    expect(parseQuotaRetrySeconds("Quota resets at 2026-12-12T02:00:00Z", fixedNow)).toBeUndefined();
+    expect(parseQuotaRetrySeconds("[2026-12-12T03:00:00Z] Error: rate limited in 3 attempts", fixedNow)).toBeUndefined();
+    // Falls through zero retryDelay to a valid subsequent reset timestamp.
+    expect(
+      parseQuotaRetrySeconds('"retryDelay": "0s", "quotaResetTimeStamp": "2026-12-12T04:00:00Z"', fixedNow),
+    ).toBe(3_600);
+  });
+
+  test("classifyQuotaError distinguishes unavailable/zero-quota, allowance, and burst errors", () => {
+    const fixedNow = Date.parse("2026-12-12T03:00:00.000Z");
+
+    expect(
+      classifyQuotaError(
+        "Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 0, model: gemini-2.5-pro. Please retry in 10s.",
+        fixedNow,
+      ),
+    ).toEqual({ kind: "unavailable", retrySeconds: 10 });
+
+    expect(
+      classifyQuotaError("This model is not available on your current plan. Upgrade to a paid tier.", fixedNow),
+    ).toEqual({ kind: "unavailable" });
+
+    expect(classifyQuotaError("5-hour usage limit reached. Please retry in 5h18m24s.", fixedNow)).toEqual({
+      kind: "allowance",
+      retrySeconds: 19_104,
+    });
+
+    expect(classifyQuotaError("5-hour usage limit reached", fixedNow)).toEqual({
+      kind: "allowance",
+    });
+
+    expect(classifyQuotaError("Individual quota reached", fixedNow)).toEqual({
+      kind: "allowance",
+    });
+
+    expect(classifyQuotaError("RESOURCE_EXHAUSTED (code 429): RetryDelay: 19104s", fixedNow)).toEqual({
+      kind: "allowance",
+      retrySeconds: 19_104,
+    });
+
+    expect(
+      classifyQuotaError("Quota exceeded for quota metric 'Generate Content API requests per minute'. Retry in 15s.", fixedNow),
+    ).toEqual({ kind: "burst", retrySeconds: 15 });
+
+    expect(classifyQuotaError("Too many requests (code 429), try again in 120s", fixedNow)).toEqual({
+      kind: "burst",
+      retrySeconds: 120,
+    });
+
+    expect(classifyQuotaError("API error (attempt 1): RESOURCE_EXHAUSTED (code 429)", fixedNow)).toEqual({
+      kind: "burst",
+    });
+  });
+
+  test("formatCooldownDuration produces readable compact durations", () => {
+    expect(formatCooldownDuration(0)).toBe("0s");
+    expect(formatCooldownDuration(-10)).toBe("0s");
+    expect(formatCooldownDuration(42)).toBe("42s");
+    expect(formatCooldownDuration(60)).toBe("60s");
+    expect(formatCooldownDuration(90)).toBe("1m 30s");
+    expect(formatCooldownDuration(120)).toBe("2m");
+    expect(formatCooldownDuration(2_700)).toBe("45m");
+    expect(formatCooldownDuration(3_600)).toBe("1h");
+    expect(formatCooldownDuration(8_100)).toBe("2h 15m");
+    expect(formatCooldownDuration(19_104)).toBe("5h 18m");
+    expect(formatCooldownDuration(86_400)).toBe("1d");
+    expect(formatCooldownDuration(93_600)).toBe("1d 2h");
+  });
+});

@@ -12,7 +12,7 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."
 const USAGE = `Usage: node scripts/sync-live.mjs [--target <path>] [--working-tree] [--no-restart] [--dry-run]
 
 Options:
-  --target <path>   Target live worktree path (default: $OPENCODE_AGY_LIVE_DIR or ../opencode-agy-client-live)
+  --target <path>   Target live worktree path (default: $OPENCODE_AGY_LIVE_DIR, registered opencode-agy-client-live worktree, or ../opencode-agy-client-live)
   --working-tree    Copy uncommitted working-tree src/ and package.json into the live worktree
   --no-restart      Skip running opencode service restart
   --dry-run         Print planned actions without modifying the live worktree or running opencode service restart
@@ -136,6 +136,39 @@ function syncFileInPlace(sourceFile, targetFile) {
   writeFileWithRetry(targetFile, content);
 }
 
+const DEFAULT_LIVE_BASENAME = "opencode-agy-client-live";
+
+function sameBasename(entryPath, expected) {
+  const base = path.basename(entryPath);
+  return process.platform === "win32" ? base.toLowerCase() === expected.toLowerCase() : base === expected;
+}
+
+export function resolveLiveTarget({ targetArg, envLiveDir, repoRoot: currentRepoRoot, registeredWorktrees }) {
+  if (targetArg) {
+    return path.resolve(targetArg);
+  }
+  if (envLiveDir) {
+    return path.resolve(envLiveDir);
+  }
+  const canonicalCurrent = canonical(currentRepoRoot);
+  const siblingFallback = path.resolve(currentRepoRoot, "..", DEFAULT_LIVE_BASENAME);
+  const canonicalSibling = canonical(siblingFallback);
+  const matches = registeredWorktrees
+    .map((entry) => canonical(entry))
+    .filter((entry) => !samePath(entry, canonicalCurrent) && sameBasename(entry, DEFAULT_LIVE_BASENAME));
+  if (matches.length === 1) {
+    return matches[0];
+  }
+  if (matches.length > 1) {
+    const siblingMatch = matches.find((entry) => samePath(entry, canonicalSibling));
+    if (siblingMatch) return siblingMatch;
+    throw new Error(
+      `multiple registered ${DEFAULT_LIVE_BASENAME} worktrees found (${matches.join(", ")}); specify --target or OPENCODE_AGY_LIVE_DIR`,
+    );
+  }
+  return siblingFallback;
+}
+
 function main() {
 // --- Parse flags ---------------------------------------------------------------
 let targetArg;
@@ -169,8 +202,24 @@ for (let i = 0; i < argv.length; i += 1) {
   }
 }
 
-const targetDefault = process.env.OPENCODE_AGY_LIVE_DIR || path.resolve(repoRoot, "..", "opencode-agy-client-live");
-const target = path.resolve(targetArg ?? targetDefault);
+const worktreesResult = runCapture(gitCmd(), ["-C", repoRoot, "worktree", "list", "--porcelain"]);
+checkResult(worktreesResult, "git worktree list");
+const registered = (worktreesResult.stdout || "")
+  .split(/\r?\n/)
+  .filter((line) => line.startsWith("worktree "))
+  .map((line) => canonical(line.slice("worktree ".length).trim()));
+
+let target;
+try {
+  target = resolveLiveTarget({
+    targetArg,
+    envLiveDir: process.env.OPENCODE_AGY_LIVE_DIR,
+    repoRoot,
+    registeredWorktrees: registered,
+  });
+} catch (err) {
+  fail(err instanceof Error ? err.message : String(err));
+}
 
 // --- Safety validation (before any write) ---------------------------------------
 if (!existsSync(target)) {
@@ -182,12 +231,6 @@ if (samePath(canonicalTarget, canonicalRepo)) {
   fail(`refusing to sync the main repository onto itself: ${target}`);
 }
 
-const worktreesResult = runCapture(gitCmd(), ["-C", repoRoot, "worktree", "list", "--porcelain"]);
-checkResult(worktreesResult, "git worktree list");
-const registered = (worktreesResult.stdout || "")
-  .split(/\r?\n/)
-  .filter((line) => line.startsWith("worktree "))
-  .map((line) => canonical(line.slice("worktree ".length).trim()));
 if (!registered.some((entry) => samePath(entry, canonicalTarget))) {
   fail(`target is not a registered git worktree of this repository: ${target}`);
 }

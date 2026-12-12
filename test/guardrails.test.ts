@@ -1612,7 +1612,7 @@ describe("provider model registration", () => {
           generations.add(model.settings.opencodeAgyClientBridgeGeneration);
           expect(model.settings?.cache).toEqual({ warming: false });
           expect(model.settings?.cache?.warming).toBe(false);
-          expect(model.settings?.compaction).toEqual({ type: "native" });
+          expect(model.settings?.compaction).toBeUndefined();
           expect(() => Schema.decodeUnknownSync(Model.Info)(model)).not.toThrow();
         }
         expect(generations.size).toBe(1);
@@ -1622,7 +1622,7 @@ describe("provider model registration", () => {
     });
   });
 
-  test("native compaction setting preserves agy-client compaction hook fallback summary with native omitted", async () => {
+  test("omits settings.compaction on aisdk:agy-client models and preserves compaction hook fallback summary", async () => {
     await withTempDir("agy-model-compaction-", async (root) => {
       const storage = createReloadTestStorage();
       const addedProviders: any[] = [];
@@ -1663,7 +1663,7 @@ describe("provider model registration", () => {
       try {
         expect(addedProviders).toHaveLength(1);
         for (const model of addedProviders[0].models) {
-          expect(model.settings?.compaction).toEqual({ type: "native" });
+          expect(model.settings?.compaction).toBeUndefined();
         }
         expect(compactionHook).toBeDefined();
 
@@ -2429,7 +2429,7 @@ describe("Provider model limits and pricing lookup", () => {
 
       expect(vertexPro.time).toEqual({ released: 1_743_000_000_000 });
       expect(vertexPro.cost).toEqual(vertexExactCost);
-      expect(vertexPro.settings.compaction).toEqual({ type: "native" });
+      expect(vertexPro.settings.compaction).toBeUndefined();
       expect(vertexPro.variants).toEqual([
         { id: "low", settings: { effort: "low" } },
         { id: "high", settings: { effort: "high" } },

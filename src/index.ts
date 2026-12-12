@@ -114,7 +114,6 @@ function buildModelEntries(
       settings: {
         opencodeAgyClientBridgeGeneration: bridgeGeneration,
         cache: { warming: false },
-        compaction: { type: "native" },
       },
       capabilities: { tools: true, temperature: false, input: ["text", "image", "pdf"], output: ["text"] },
       variants: m.variants.map((v) => {

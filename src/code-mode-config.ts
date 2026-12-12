@@ -1,6 +1,8 @@
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { findExecutableInPath, isExecutableFile } from "./binary.js";
+import { isSensitiveRelativePath, isSensitiveResource } from "./security.mjs";
 
 export const CODE_MODE_SERVER_NAME = "code";
 export const CODE_MODE_TOOL_NAME = "execute";
@@ -49,7 +51,10 @@ export type CodeModeProxiedMcpTarget =
       readonly command: string;
       readonly args: readonly string[];
       readonly env: Readonly<Record<string, string>>;
+      readonly cwd?: string;
       readonly startupTimeoutMs?: number;
+      readonly catalogTimeoutMs?: number;
+      readonly executionTimeoutMs?: number;
     }
   | {
       readonly type: "http";
@@ -57,6 +62,8 @@ export type CodeModeProxiedMcpTarget =
       readonly url: string;
       readonly headers: Readonly<Record<string, string>>;
       readonly startupTimeoutMs?: number;
+      readonly catalogTimeoutMs?: number;
+      readonly executionTimeoutMs?: number;
     };
 
 export const CODE_MODE_TIMEOUT_MS = 120_000;
@@ -141,37 +148,90 @@ function recordFromConfigMap(raw: unknown): Record<string, string> {
   return out;
 }
 
+function parseClampedTimeoutMs(raw: unknown): number | undefined {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return undefined;
+  return Math.min(CODE_MODE_TIMEOUT_MS, Math.max(1_000, Math.floor(raw)));
+}
+
+/**
+ * Resolves and realpath-validates an explicit `cwd` for a proxied local stdio MCP server.
+ * Rejects null bytes, non-existent or non-directory targets, and sensitive paths both before
+ * and after symlink resolution.
+ */
+export function resolveValidatedProxiedMcpCwd(rawCwd: string, baseDir?: string): string {
+  const trimmed = typeof rawCwd === "string" ? rawCwd.trim() : "";
+  if (!trimmed) return os.tmpdir();
+  if (trimmed.includes("\0")) {
+    throw new Error("Refusing MCP server cwd containing null bytes");
+  }
+  const candidate = path.isAbsolute(trimmed)
+    ? path.resolve(trimmed)
+    : baseDir
+      ? path.resolve(baseDir, trimmed)
+      : (() => {
+          throw new Error(`MCP server cwd must be an absolute path: ${trimmed}`);
+        })();
+  const isSensitive = (targetPath: string): boolean =>
+    isSensitiveResource(targetPath) ||
+    isSensitiveRelativePath(targetPath, { blockGitDir: true, allowDrivePrefix: true, blockColonSegments: true });
+  if (isSensitive(candidate)) {
+    throw new Error(`Refusing sensitive MCP server cwd: ${trimmed}`);
+  }
+  let realPath: string;
+  try {
+    realPath = fs.realpathSync(candidate);
+  } catch {
+    throw new Error(`MCP server cwd does not exist or is inaccessible: ${trimmed}`);
+  }
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(realPath);
+  } catch {
+    throw new Error(`MCP server cwd is inaccessible: ${trimmed}`);
+  }
+  if (!stat.isDirectory()) {
+    throw new Error(`MCP server cwd is not a directory: ${trimmed}`);
+  }
+  if (isSensitive(realPath)) {
+    throw new Error(`Refusing sensitive MCP server cwd: ${trimmed}`);
+  }
+  return realPath;
+}
+
 function collectEligibleMcpEntries(
   entries: ReadonlyArray<readonly [string, any]>,
   allowSet: ReadonlySet<string> | undefined,
   denySet: ReadonlySet<string>,
-  includeRemote: boolean,
+  options: { readonly includeRemote: boolean; readonly respectCodeModeFlag: boolean },
 ): CodeModeProxiedMcpTarget[] {
   const targets: CodeModeProxiedMcpTarget[] = [];
   for (const [name, config] of entries) {
     if (typeof name !== "string" || !name || RESERVED_MCP_NAMES.has(name.toLowerCase()) || denySet.has(name)) continue;
     if (allowSet && !allowSet.has(name)) continue;
     if (!config || typeof config !== "object" || config.disabled === true) continue;
+    if (options.respectCodeModeFlag && config.codemode === false) continue;
 
-    const rawStartup = config.timeout?.startup;
-    const startupTimeoutMs =
-      typeof rawStartup === "number" && Number.isFinite(rawStartup) && rawStartup > 0
-        ? Math.min(120_000, Math.max(1_000, Math.floor(rawStartup)))
-        : undefined;
+    const startupTimeoutMs = parseClampedTimeoutMs(config.timeout?.startup);
+    const catalogTimeoutMs = parseClampedTimeoutMs(config.timeout?.catalog);
+    const executionTimeoutMs = parseClampedTimeoutMs(config.timeout?.execution);
 
     if (config.type === "local") {
       if (!Array.isArray(config.command) || config.command.length === 0 || !config.command.every((a: unknown) => typeof a === "string" && a.length > 0)) {
         continue;
       }
+      const cwd = typeof config.cwd === "string" && config.cwd.trim() ? config.cwd.trim() : undefined;
       targets.push({
         type: "stdio",
         name,
         command: config.command[0],
         args: config.command.slice(1),
         env: recordFromConfigMap(config.environment),
+        ...(cwd !== undefined ? { cwd } : {}),
         ...(startupTimeoutMs !== undefined ? { startupTimeoutMs } : {}),
+        ...(catalogTimeoutMs !== undefined ? { catalogTimeoutMs } : {}),
+        ...(executionTimeoutMs !== undefined ? { executionTimeoutMs } : {}),
       });
-    } else if (includeRemote && config.type === "remote") {
+    } else if (options.includeRemote && config.type === "remote") {
       if ((config.oauth && config.oauth !== false) || typeof config.url !== "string" || !config.url.trim()) continue;
       let parsedUrl: URL;
       try {
@@ -186,6 +246,8 @@ function collectEligibleMcpEntries(
         url: config.url.trim(),
         headers: recordFromConfigMap(config.headers),
         ...(startupTimeoutMs !== undefined ? { startupTimeoutMs } : {}),
+        ...(catalogTimeoutMs !== undefined ? { catalogTimeoutMs } : {}),
+        ...(executionTimeoutMs !== undefined ? { executionTimeoutMs } : {}),
       });
     }
   }
@@ -199,7 +261,10 @@ export function resolveCodeModeMcpTargets(
 ): CodeModeProxiedMcpTarget[] {
   const normalized = normalizeCodeModeOptions(options);
   if (!normalized.enabled || normalized.mcpAllow.length === 0) return [];
-  return collectEligibleMcpEntries(entries, new Set(normalized.mcpAllow), new Set(normalized.mcpDeny), false);
+  return collectEligibleMcpEntries(entries, new Set(normalized.mcpAllow), new Set(normalized.mcpDeny), {
+    includeRemote: false,
+    respectCodeModeFlag: true,
+  });
 }
 
 /** Converts opt-in OpenCode MCP server configurations into ACP stdio or HTTP server entries. */
@@ -218,7 +283,10 @@ export function buildForwardedMcpServers(
     allowSet = new Set(DEFAULT_MCP_FORWARD_ALLOW);
   }
 
-  const targets = collectEligibleMcpEntries(entries, allowSet, new Set(filterNonEmptyStrings(options?.deny)), true);
+  const targets = collectEligibleMcpEntries(entries, allowSet, new Set(filterNonEmptyStrings(options?.deny)), {
+    includeRemote: true,
+    respectCodeModeFlag: false,
+  });
   const toPairs = (rec: Readonly<Record<string, string>>) => Object.entries(rec).map(([name, value]) => ({ name, value }));
   return {
     servers: targets.map((t) =>

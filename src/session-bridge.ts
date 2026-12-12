@@ -164,9 +164,6 @@ export interface BridgeContext {
   readonly agent?: {
     get?(input: { readonly agentID: string; readonly location?: { readonly directory: string } }): Promise<any>;
   };
-  readonly config?: {
-    get?(input?: { readonly location?: { readonly directory?: string } }): Promise<any>;
-  };
   readonly websearch?: {
     providers?(input?: { readonly location?: { readonly directory?: string } }): Promise<any>;
     query?(
@@ -217,6 +214,7 @@ export interface AgyBridgeOptions {
   readonly codeMode?: CodeModeOptions;
   readonly mcpForward?: McpForwardOptions;
   readonly getOpenCodeMcpServers?: () => ReadonlyArray<readonly [string, any]>;
+  readonly isWebsearchDisabled?: () => boolean;
   readonly subagentBroker?: SubagentBroker;
   readonly subagentWarning?: string;
   readonly skills?: boolean;
@@ -2268,7 +2266,7 @@ export class AgySessionBridge {
           model: ctx.model,
           provider: ctx.provider,
           worktree: ctx.worktree,
-          config: ctx.config,
+          isWebsearchDisabled: options?.isWebsearchDisabled,
           websearch: ctx.websearch,
           permission: ctx.permission,
         },
@@ -2301,6 +2299,15 @@ export class AgySessionBridge {
   async refreshCodeModeWebsearchState(directory?: string): Promise<boolean> {
     if (!this.codeModeHost) return false;
     return this.codeModeHost.refreshWebsearchState(directory ?? this.defaultCwd);
+  }
+
+  async reconcileCodeModeMcpClients(): Promise<void> {
+    if (!this.codeModeHost) return;
+    await this.codeModeHost.reconcileProxiedClients();
+  }
+
+  invalidateCodeModeMcpTools(serverName?: string): void {
+    this.codeModeHost?.invalidateProxiedToolList(serverName);
   }
 
   private adoptHandoverProcesses(): void {

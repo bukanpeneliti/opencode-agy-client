@@ -154,16 +154,43 @@ export default Plugin.define({
           : rawOpts.codeMode && typeof rawOpts.codeMode === "object"
             ? rawOpts.codeMode
             : undefined;
+    let stopped = false;
+    let bridgeRef: AgySessionBridge | undefined;
     let openCodeMcpServers: ReadonlyArray<readonly [string, any]> = [];
-    const refreshOpenCodeMcpServers = async () => {
-      if (typeof ctx.mcp?.transform !== "function") return;
-      await ctx.mcp
-        .transform((editor: any) => {
-          openCodeMcpServers = editor.list();
-        })
-        .catch(() => {});
-    };
-    await refreshOpenCodeMcpServers();
+    let mcpTransformRegistration: { readonly dispose?: () => Promise<void> } | undefined;
+    if (typeof ctx.mcp?.transform === "function") {
+      mcpTransformRegistration = await Promise.resolve(
+        ctx.mcp.transform((editor: any) => {
+          const rawList = typeof editor?.list === "function" ? editor.list() : [];
+          openCodeMcpServers = Array.isArray(rawList)
+            ? rawList.map(([name, cfg]: readonly [string, any]) => {
+                try {
+                  return [name, structuredClone(cfg)] as const;
+                } catch {
+                  return [name, cfg] as const;
+                }
+              })
+            : [];
+          if (bridgeRef && !stopped) {
+            void bridgeRef.reconcileCodeModeMcpClients().catch(() => {});
+          }
+        }),
+      ).catch(() => undefined);
+    }
+    let websearchDisabled = false;
+    let websearchTransformRegistration: { readonly dispose?: () => Promise<void> } | undefined;
+    if (typeof ctx.websearch?.transform === "function") {
+      websearchTransformRegistration = await Promise.resolve(
+        ctx.websearch.transform((editor: any) => {
+          const disabled = editor?.default?.get?.() === false;
+          const changed = disabled !== websearchDisabled;
+          websearchDisabled = disabled;
+          if (changed && bridgeRef && !stopped) {
+            void bridgeRef.refreshCodeModeWebsearchState().catch(() => {});
+          }
+        }),
+      ).catch(() => undefined);
+    }
     const mcpForward: McpForwardOptions | undefined =
       rawOpts.mcpForward && typeof rawOpts.mcpForward === "object" ? (rawOpts.mcpForward as McpForwardOptions) : undefined;
     const extractProviderID = (model: unknown): string | undefined => {
@@ -226,12 +253,14 @@ export default Plugin.define({
       codeMode,
       mcpForward,
       getOpenCodeMcpServers: () => openCodeMcpServers,
+      isWebsearchDisabled: () => websearchDisabled,
       subagentBroker,
       subagentWarning,
       resolveSessionProviderID,
       ...(rawOpts.skills === false ? { skills: false } : {}),
       ...(rawOpts.worktrees === false ? { worktrees: false } : {}),
     });
+    bridgeRef = bridge;
     await bridge.hydrateCatalog().catch((err) => {
       bridge.addStartupWarning("model catalog", scrubSecrets(err instanceof Error ? err.message : String(err)));
     });
@@ -684,7 +713,6 @@ export default Plugin.define({
     }
 
     const lifecycleAbort = new AbortController();
-    let stopped = false;
     let resumeTimer: ReturnType<typeof setTimeout> | undefined;
     let disposePromise: Promise<void> | undefined;
     const reconnectDelays = [250, 1_000, 3_000, 5_000] as const;
@@ -700,6 +728,8 @@ export default Plugin.define({
       if (resumeTimer) clearTimeout(resumeTimer);
       lifecycleAbort.abort();
       disposePromise = (async () => {
+        await mcpTransformRegistration?.dispose?.().catch(() => {});
+        await websearchTransformRegistration?.dispose?.().catch(() => {});
         await rpcRegistration?.dispose().catch(() => {});
         await subagentBroker?.dispose().catch(() => {});
         await bridge.disposeAll({ allowHandover });
@@ -769,7 +799,9 @@ export default Plugin.define({
               }
               if (evt.type === "mcp.status.changed") {
                 received = true;
-                await refreshOpenCodeMcpServers();
+                await bridge.reconcileCodeModeMcpClients().catch(() => {});
+                const serverName = typeof evt?.data?.server === "string" ? evt.data.server.trim() : "";
+                bridge.invalidateCodeModeMcpTools(serverName || undefined);
                 continue;
               }
               if (evt.type === "form.replied" || evt.type === "form.cancelled") {

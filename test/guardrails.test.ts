@@ -8,6 +8,12 @@ import { propTest } from "@anomaly/tear/pbt/bun";
 import { Model } from "@opencode/plugin";
 import { Schema } from "effect";
 import plugin from "../src/index.js";
+import {
+  CODE_MODE_TIMEOUT_MS,
+  buildForwardedMcpServers,
+  resolveCodeModeMcpTargets,
+  resolveValidatedProxiedMcpCwd,
+} from "../src/code-mode-config.js";
 import { CodeModeHost } from "../src/code-mode-host.js";
 import { htmlToMarkdown, htmlToText, isPrivateAddress, isPrivateIpv4, isPrivateIpv6, normalizeGlobPattern } from "../src/code-mode-mcp.mjs";
 import {
@@ -270,18 +276,23 @@ describe("Code Mode webfetch htmlToMarkdown", () => {
 });
 
 describe("Code Mode tools.opencode.websearch", () => {
-  test("stays hidden when disabled by config, without providers, or without permission.assert", async () => {
+  test("stays hidden when disabled by websearch transform, without providers, or without permission.assert", async () => {
     await withTempDir("agy-cm-ws-hidden-", async (root) => {
+      let providersCalls = 0;
+      let websearchDisabled = true;
       const disabledHost = new CodeModeHost(root, { enabled: true }, () => [], {
-        config: { get: async () => ({ data: { websearch: false } }) },
+        isWebsearchDisabled: () => websearchDisabled,
         websearch: {
-          providers: async () => ({ data: [{ id: "tavily", name: "Tavily" }] }),
+          providers: async () => {
+            providersCalls += 1;
+            return { data: [{ id: "tavily", name: "Tavily" }] };
+          },
           query: async () => ({ data: { providerID: "tavily", results: [] } }),
         },
         permission: { assert: async () => {} },
       });
       const emptyHost = new CodeModeHost(root, { enabled: true }, () => [], {
-        config: { get: async () => ({ data: {} }) },
+        isWebsearchDisabled: () => false,
         websearch: {
           providers: async () => ({ data: [] }),
           query: async () => ({ data: { providerID: "tavily", results: [] } }),
@@ -289,7 +300,7 @@ describe("Code Mode tools.opencode.websearch", () => {
         permission: { assert: async () => {} },
       });
       const noPermHost = new CodeModeHost(root, { enabled: true }, () => [], {
-        config: { get: async () => ({ data: {} }) },
+        isWebsearchDisabled: () => false,
         websearch: {
           providers: async () => ({ data: [{ id: "tavily", name: "Tavily" }] }),
           query: async () => ({ data: { providerID: "tavily", results: [] } }),
@@ -298,6 +309,17 @@ describe("Code Mode tools.opencode.websearch", () => {
       try {
         expect(await disabledHost.refreshWebsearchState(root)).toBe(false);
         expect(disabledHost.getOpenCodeToolNames()).not.toContain("websearch");
+        expect(providersCalls).toBe(0);
+
+        websearchDisabled = false;
+        expect(await disabledHost.refreshWebsearchState(root)).toBe(true);
+        expect(disabledHost.getOpenCodeToolNames()).toContain("websearch");
+        expect(providersCalls).toBe(1);
+
+        // Flipping back to disabled hides the tool immediately even before refreshWebsearchState completes.
+        websearchDisabled = true;
+        expect(disabledHost.getOpenCodeToolNames()).not.toContain("websearch");
+        expect(await disabledHost.refreshWebsearchState(root)).toBe(false);
 
         expect(await emptyHost.refreshWebsearchState(root)).toBe(false);
         expect(emptyHost.getOpenCodeToolNames()).not.toContain("websearch");
@@ -320,7 +342,7 @@ describe("Code Mode tools.opencode.websearch", () => {
         { enabled: true },
         () => [],
         {
-          config: { get: async () => ({ data: { websearch: { provider: "tavily" } } }) },
+          isWebsearchDisabled: () => false,
           websearch: {
             providers: async () => ({ data: [{ id: "tavily", name: "Tavily" }, { id: "exa", name: "Exa" }] }),
             query: async (input) => {
@@ -4291,4 +4313,487 @@ describe("typed APICallError emission for hard upstream failures", () => {
       }
     });
   });
+});
+
+describe("Code Mode MCP lifecycle, transforms, and LocalConfig options", () => {
+  function createPluginEventQueue() {
+    const queued: any[] = [];
+    let notify: (() => void) | undefined;
+    let closed = false;
+    return {
+      push(evt: any) {
+        queued.push(evt);
+        notify?.();
+        notify = undefined;
+      },
+      subscribe({ signal }: { signal?: AbortSignal } = {}) {
+        const onAbort = () => {
+          closed = true;
+          notify?.();
+          notify = undefined;
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        return {
+          async *[Symbol.asyncIterator]() {
+            while (!closed && !signal?.aborted) {
+              if (queued.length > 0) {
+                yield queued.shift();
+                continue;
+              }
+              await new Promise<void>((resolve) => {
+                notify = resolve;
+              });
+            }
+          },
+        };
+      },
+    };
+  }
+
+  test("registers single persistent mcp and websearch transforms, disposes them on unload, and reacts to events without leaking", async () => {
+    await withTempDir("agy-transforms-", async (root) => {
+      const storage = createReloadTestStorage();
+      const eventQueue = createPluginEventQueue();
+      let mcpTransformCalls = 0;
+      let mcpTransformDisposed = 0;
+      let mcpTransformCallback: ((editor: any) => void) | undefined;
+      let websearchTransformCalls = 0;
+      let websearchTransformDisposed = 0;
+      let websearchTransformCallback: ((editor: any) => void) | undefined;
+      let websearchDefault: string | false | undefined = false;
+      let websearchProvidersCalls = 0;
+      let currentMcpEntries: Array<readonly [string, any]> = [
+        ["alpha", { type: "local", command: [process.execPath, "-e", ""] }],
+      ];
+
+      const ctx: any = {
+        location: { directory: root, project: { id: "proj_transforms" } },
+        options: {
+          quotaBridge: { enabled: false },
+          codeMode: { enabled: true, mcpAllow: ["alpha"] },
+          skills: false,
+          worktrees: false,
+        },
+        storage,
+        mcp: {
+          transform: async (fn: (editor: any) => void) => {
+            mcpTransformCalls += 1;
+            mcpTransformCallback = fn;
+            fn({ list: () => currentMcpEntries });
+            return {
+              dispose: async () => {
+                mcpTransformDisposed += 1;
+              },
+            };
+          },
+        },
+        websearch: {
+          transform: async (fn: (editor: any) => void) => {
+            websearchTransformCalls += 1;
+            websearchTransformCallback = fn;
+            fn({ default: { get: () => websearchDefault } });
+            return {
+              dispose: async () => {
+                websearchTransformDisposed += 1;
+              },
+            };
+          },
+          providers: async () => {
+            websearchProvidersCalls += 1;
+            return { data: [{ id: "tavily", name: "Tavily" }] };
+          },
+          query: async () => ({ data: { providerID: "tavily", results: [] } }),
+        },
+        permission: {
+          assert: async () => {},
+        },
+        provider: {
+          transform: async () => {},
+          reload: async () => {},
+        },
+        aisdk: { hook: async () => {} },
+        session: {
+          hook: async () => {},
+          get: async () => ({}),
+        },
+        event: {
+          subscribe: (opts: any) => eventQueue.subscribe(opts),
+        },
+      };
+
+      const cleanup = await plugin.setup(ctx);
+      try {
+        expect(mcpTransformCalls).toBe(1);
+        expect(websearchTransformCalls).toBe(1);
+        // Because websearch default started as false, websearch.providers was skipped at startup.
+        expect(websearchProvidersCalls).toBe(0);
+
+        // Multiple mcp.status.changed events must NOT register additional ctx.mcp.transform callbacks.
+        eventQueue.push({ type: "mcp.status.changed", data: { server: "alpha" } });
+        eventQueue.push({ type: "mcp.status.changed", data: { server: "alpha" } });
+        await new Promise((r) => setTimeout(r, 25));
+        expect(mcpTransformCalls).toBe(1);
+
+        // Re-running the persistent websearch transform to enable websearch triggers refreshWebsearchState.
+        websearchDefault = "tavily";
+        websearchTransformCallback?.({ default: { get: () => websearchDefault } });
+        await new Promise((r) => setTimeout(r, 25));
+        expect(websearchProvidersCalls).toBeGreaterThanOrEqual(1);
+
+        // config.updated and websearch.updated keep refreshing state reactively.
+        const beforeEvents = websearchProvidersCalls;
+        eventQueue.push({ type: "websearch.updated", data: {} });
+        eventQueue.push({ type: "config.updated", data: {} });
+        await new Promise((r) => setTimeout(r, 30));
+        expect(websearchProvidersCalls).toBeGreaterThanOrEqual(beforeEvents + 2);
+
+        // Disabling websearch via the persistent transform stops providers lookups on subsequent config.updated.
+        websearchDefault = false;
+        websearchTransformCallback?.({ default: { get: () => websearchDefault } });
+        await new Promise((r) => setTimeout(r, 25));
+        const afterDisable = websearchProvidersCalls;
+        eventQueue.push({ type: "config.updated", data: {} });
+        await new Promise((r) => setTimeout(r, 25));
+        expect(websearchProvidersCalls).toBe(afterDisable);
+
+        // Re-running persistent mcp transform updates snapshot without leaking registrations.
+        currentMcpEntries = [];
+        mcpTransformCallback?.({ list: () => currentMcpEntries });
+        await new Promise((r) => setTimeout(r, 25));
+        expect(mcpTransformCalls).toBe(1);
+      } finally {
+        await cleanup?.();
+      }
+
+      expect(mcpTransformDisposed).toBe(1);
+      expect(websearchTransformDisposed).toBe(1);
+    });
+  });
+
+  test("resolveCodeModeMcpTargets honors codemode:false, clamped timeouts, and cwd without affecting buildForwardedMcpServers", () => {
+    const entries: Array<readonly [string, any]> = [
+      [
+        "opt-out",
+        {
+          type: "local",
+          command: ["node", "opt-out.js"],
+          codemode: false,
+          cwd: "/tmp/opt-out",
+          timeout: { startup: 5000, catalog: 4000, execution: 3000 },
+        },
+      ],
+      [
+        "clamped",
+        {
+          type: "local",
+          command: ["node", "clamped.js"],
+          codemode: true,
+          cwd: "  /tmp/work  ",
+          timeout: { startup: 250, catalog: 999_999, execution: 15_500.9 },
+        },
+      ],
+      [
+        "invalid-timeouts",
+        {
+          type: "local",
+          command: ["node", "bad.js"],
+          cwd: "   ",
+          timeout: { startup: 0, catalog: -100, execution: Number.NaN },
+        },
+      ],
+    ];
+
+    // codemode: true must never bypass mcpAllow.
+    expect(resolveCodeModeMcpTargets(entries, { enabled: true })).toEqual([]);
+
+    const targets = resolveCodeModeMcpTargets(entries, {
+      enabled: true,
+      mcpAllow: ["opt-out", "clamped", "invalid-timeouts"],
+    });
+    expect(targets.map((t) => t.name)).toEqual(["clamped", "invalid-timeouts"]);
+    expect(targets[0]).toMatchObject({
+      type: "stdio",
+      name: "clamped",
+      cwd: "/tmp/work",
+      startupTimeoutMs: 1_000,
+      catalogTimeoutMs: CODE_MODE_TIMEOUT_MS,
+      executionTimeoutMs: 15_500,
+    });
+    expect(targets[1]).toMatchObject({
+      type: "stdio",
+      name: "invalid-timeouts",
+    });
+    expect(targets[1].type === "stdio" ? targets[1].cwd : undefined).toBeUndefined();
+    expect(targets[1].startupTimeoutMs).toBeUndefined();
+    expect(targets[1].catalogTimeoutMs).toBeUndefined();
+    expect(targets[1].executionTimeoutMs).toBeUndefined();
+
+    // Direct ACP forwarding is not excluded by codemode: false.
+    const forwarded = buildForwardedMcpServers(entries, { allow: ["opt-out", "clamped"] });
+    expect(forwarded.names).toEqual(["opt-out", "clamped"]);
+  });
+
+  test("resolveValidatedProxiedMcpCwd validates realpath, directory type, and sensitive paths", async () => {
+    await withTempDir("agy-mcp-cwd-", async (root) => {
+      const validDir = path.join(root, "assets");
+      const sensitiveDir = path.join(root, ".ssh");
+      const gitDir = path.join(root, ".git");
+      const filePath = path.join(root, "plain.txt");
+      fs.mkdirSync(validDir, { recursive: true });
+      fs.mkdirSync(sensitiveDir, { recursive: true });
+      fs.mkdirSync(gitDir, { recursive: true });
+      fs.writeFileSync(filePath, "hello", "utf8");
+
+      expect(resolveValidatedProxiedMcpCwd("   ")).toBe(os.tmpdir());
+      expect(resolveValidatedProxiedMcpCwd(validDir)).toBe(fs.realpathSync(validDir));
+      expect(resolveValidatedProxiedMcpCwd("assets", root)).toBe(fs.realpathSync(validDir));
+
+      expect(() => resolveValidatedProxiedMcpCwd("assets")).toThrow(/must be an absolute path/i);
+      expect(() => resolveValidatedProxiedMcpCwd(`${validDir}\0bad`)).toThrow(/null bytes/i);
+      expect(() => resolveValidatedProxiedMcpCwd(sensitiveDir)).toThrow(/Refusing sensitive MCP server cwd/i);
+      expect(() => resolveValidatedProxiedMcpCwd(gitDir)).toThrow(/Refusing sensitive MCP server cwd/i);
+      expect(() => resolveValidatedProxiedMcpCwd(path.join(root, "missing"))).toThrow(/does not exist/i);
+      expect(() => resolveValidatedProxiedMcpCwd(filePath)).toThrow(/not a directory/i);
+    });
+  });
+
+  test("CodeModeHost reconciles removed/reconfigured stdio MCP clients and refreshes tools on notifications/tools/list_changed", async () => {
+    await withTempDir("agy-mcp-reconcile-", async (root) => {
+      const serverScript = path.join(root, "fake-mcp.cjs");
+      fs.writeFileSync(
+        serverScript,
+        `
+const readline = require("node:readline");
+const tag = process.argv[2] || "v1";
+let version = 1;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (!msg || typeof msg !== "object" || msg.id === undefined) return;
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: "2025-06-18", capabilities: { tools: { listChanged: true } }, serverInfo: { name: "fake", version: "1.0.0" } },
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "tools/list") {
+    const tools = version === 1
+      ? [{ name: "get_info", description: "Version 1 info", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } }]
+      : [{ name: "get_info_v2", description: "Version 2 info", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } }];
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools } }) + "\\n");
+    return;
+  }
+  if (msg.method === "tools/call") {
+    const name = msg.params && msg.params.name;
+    const args = (msg.params && msg.params.arguments) || {};
+    if (args.bumpTools) {
+      version = 2;
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/tools/list_changed" }) + "\\n");
+    }
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { content: [{ type: "text", text: JSON.stringify({ tag, pid: process.pid, cwd: process.cwd(), tool: name, version }) }] },
+    }) + "\\n");
+  }
+});
+`,
+        "utf8",
+      );
+
+      const explicitCwd = path.join(root, "mcp-cwd");
+      fs.mkdirSync(explicitCwd, { recursive: true });
+      let entries: Array<readonly [string, any]> = [
+        ["demo", { type: "local", command: [process.execPath, serverScript, "run-1"], cwd: explicitCwd }],
+      ];
+
+      const host = new CodeModeHost(root, { enabled: true, mcpAllow: ["demo"] }, () => entries);
+      try {
+        const server = await host.buildMcpServer("sess-reconcile", root);
+        expect(server).toBeDefined();
+
+        // 1. Initial connect uses validated explicit cwd and lists v1 tool.
+        const firstCall = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: {
+            code: `
+              const found = await search({ server: "demo" });
+              const info = await tools.demo.get_info({ bumpTools: true });
+              return { tools: found.map((t) => t.tool), info };
+            `,
+          },
+        });
+        expect(firstCall.result.isError).not.toBe(true);
+        const firstParsed = JSON.parse(firstCall.result.content[0].text).result;
+        expect(firstParsed.tools).toEqual(["get_info"]);
+        expect(firstParsed.info.tag).toBe("run-1");
+        expect(firstParsed.info.cwd).toBe(fs.realpathSync(explicitCwd));
+        expect(host.getDiagnostics().connectedMcps).toEqual(["demo"]);
+
+        // 2. Notification notifications/tools/list_changed invalidated cached tools, so v2 is discovered and callable while v1 is rejected.
+        const secondCall = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: {
+            code: `
+              const found = await search({ server: "demo" });
+              const info = await tools.demo.get_info_v2({});
+              return { tools: found.map((t) => t.tool), info };
+            `,
+          },
+        });
+        expect(secondCall.result.isError).not.toBe(true);
+        const secondParsed = JSON.parse(secondCall.result.content[0].text).result;
+        expect(secondParsed.tools).toEqual(["get_info_v2"]);
+        expect(secondParsed.info.pid).toBe(firstParsed.info.pid);
+
+        const removedToolCall = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: { code: `return await tools.demo.get_info({});` },
+        });
+        expect(removedToolCall.result.isError).toBe(true);
+        const removedErr = JSON.parse(removedToolCall.result.content[0].text).error;
+        expect(removedErr).toContain('Tool "get_info" is unavailable');
+        expect(removedErr).toContain("get_info_v2");
+
+        // 3. Reconfiguring args/cwd closes the old proxied client immediately on reconcileProxiedClients().
+        entries = [
+          ["demo", { type: "local", command: [process.execPath, serverScript, "run-2"] }],
+        ];
+        await host.reconcileProxiedClients();
+        expect(host.getDiagnostics().connectedMcps).toEqual([]);
+
+        const reconnectedCall = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: { code: `return await tools.demo.get_info({});` },
+        });
+        expect(reconnectedCall.result.isError).not.toBe(true);
+        const reconnectedParsed = JSON.parse(reconnectedCall.result.content[0].text).result;
+        expect(reconnectedParsed.tag).toBe("run-2");
+        expect(reconnectedParsed.pid).not.toBe(firstParsed.info.pid);
+        expect(reconnectedParsed.cwd).toBe(fs.realpathSync(os.tmpdir()));
+
+        // 4. Removing the server closes the connected client immediately on reconcileProxiedClients().
+        entries = [];
+        await host.reconcileProxiedClients();
+        expect(host.getDiagnostics().connectedMcps).toEqual([]);
+      } finally {
+        await host.dispose();
+      }
+    });
+  }, 15_000);
+
+  test("CodeModeHost enforces timeout.catalog, timeout.execution, and blocks sensitive MCP cwd before spawn", async () => {
+    await withTempDir("agy-mcp-timeouts-", async (root) => {
+      const slowServerScript = path.join(root, "slow-mcp.cjs");
+      fs.writeFileSync(
+        slowServerScript,
+        `
+const readline = require("node:readline");
+const mode = process.argv[2] || "fast";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (!msg || typeof msg !== "object" || msg.id === undefined) return;
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "slow", version: "1.0.0" } },
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "tools/list") {
+    const delay = mode === "slow-catalog" ? 2000 : 0;
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { tools: [{ name: "read_slow", description: "Slow read", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } }] },
+      }) + "\\n");
+    }, delay);
+    return;
+  }
+  if (msg.method === "tools/call") {
+    const delay = mode === "slow-exec" ? 2000 : 0;
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { content: [{ type: "text", text: JSON.stringify({ ok: true }) }] },
+      }) + "\\n");
+    }, delay);
+  }
+});
+`,
+        "utf8",
+      );
+
+      const sensitiveCwd = path.join(root, ".ssh");
+      fs.mkdirSync(sensitiveCwd, { recursive: true });
+
+      const host = new CodeModeHost(
+        root,
+        { enabled: true, mcpAllow: ["slow-cat", "slow-exec", "bad-cwd"] },
+        () => [
+          [
+            "slow-cat",
+            {
+              type: "local",
+              command: [process.execPath, slowServerScript, "slow-catalog"],
+              timeout: { startup: 10_000, catalog: 1_000 },
+            },
+          ],
+          [
+            "slow-exec",
+            {
+              type: "local",
+              command: [process.execPath, slowServerScript, "slow-exec"],
+              timeout: { startup: 10_000, catalog: 10_000, execution: 1_000 },
+            },
+          ],
+          [
+            "bad-cwd",
+            {
+              type: "local",
+              command: [process.execPath, slowServerScript, "fast"],
+              cwd: sensitiveCwd,
+            },
+          ],
+        ],
+      );
+
+      try {
+        const server = await host.buildMcpServer("sess-timeouts", root);
+        expect(server).toBeDefined();
+
+        const catTimeout = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: { code: `return await search({ server: "slow-cat" });` },
+        });
+        expect(catTimeout.result.isError).toBe(true);
+        expect(JSON.parse(catTimeout.result.content[0].text).error).toContain("slow-cat.tools/list timed out after 1000ms");
+
+        const execTimeout = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: { code: `return await tools["slow-exec"].read_slow({});` },
+        });
+        expect(execTimeout.result.isError).toBe(true);
+        expect(JSON.parse(execTimeout.result.content[0].text).error).toContain("slow-exec.tools/call timed out after 1000ms");
+
+        const badCwd = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: { code: `return await search({ server: "bad-cwd" });` },
+        });
+        expect(badCwd.result.isError).toBe(true);
+        expect(JSON.parse(badCwd.result.content[0].text).error).toContain("Refusing sensitive MCP server cwd");
+        expect(host.getDiagnostics().connectedMcps).not.toContain("bad-cwd");
+      } finally {
+        await host.dispose();
+      }
+    });
+  }, 15_000);
 });

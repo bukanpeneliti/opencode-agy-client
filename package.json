@@ -10,13 +10,16 @@
   "exports": {
     ".": "./src/index.ts",
     "./rpc": "./src/rpc.ts",
-    "./tui": "./src/tui.tsx"
+    "./tui": "./src/tui.tsx",
+    "./gui-experimental": "./src/gui-experimental.cjs"
   },
   "scripts": {
     "bump-version": "node scripts/bump-version.mjs",
     "check-release": "node scripts/release-check.mjs",
     "release-notes": "node scripts/extract-release-notes.mjs",
+    "build:gui": "node scripts/build-gui.mjs",
     "typecheck": "tsc --noEmit",
+    "typecheck:gui": "tsc --noEmit --strict --skipLibCheck --target ES2023 --module NodeNext --moduleResolution NodeNext src/gui.ts src/gui-helpers.ts",
     "test": "bun test",
     "test:tear": "tear test --runs 200"
   },

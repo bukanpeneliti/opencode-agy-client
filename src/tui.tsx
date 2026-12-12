@@ -60,7 +60,7 @@ export default Plugin.define({
       if (refreshing) return;
       refreshing = true;
       try {
-        const res = await rpc.quota({}).catch(() => undefined);
+        const res = await rpc.quota({}, currentRpcOptions(currentSessionID())).catch(() => undefined);
         if (!res) return;
         lastRefreshedAt = Date.now();
         applyQuota(res.entries);
@@ -74,6 +74,12 @@ export default Plugin.define({
       return route?.type === "session" ? route.sessionID : undefined;
     }
 
+    function currentRpcOptions(sessionID?: string): { readonly location: { readonly directory: string } } | undefined {
+      const sessionLocation = sessionID ? context.data.session.get(sessionID)?.location : undefined;
+      const location = sessionLocation ?? context.location ?? context.data.location.default();
+      return location?.directory ? { location: { directory: location.directory } } : undefined;
+    }
+
     function quotaColor(level: QuotaBadgeLevel) {
       const text = context.theme.text;
       if (level === "low") return text.feedback?.error?.base ?? text.muted ?? text.base;
@@ -85,15 +91,116 @@ export default Plugin.define({
       return context.theme.text.muted ?? context.theme.text.base;
     }
 
+    function showStatusDialog(title: string, message: string, size: "large" | "xlarge"): void {
+      const close = () => context.ui.dialog.clear();
+      context.ui.dialog.show(() => {
+        const scrollRef: { current: any } = { current: undefined };
+        context.keymap.layer(() => ({
+          mode: "modal",
+          commands: [
+            { bind: "up", title: "Scroll up", group: "Dialog", run: () => scrollRef.current?.scrollBy?.(-1) },
+            { bind: "down", title: "Scroll down", group: "Dialog", run: () => scrollRef.current?.scrollBy?.(1) },
+            { bind: "k", title: "Scroll up", group: "Dialog", run: () => scrollRef.current?.scrollBy?.(-1) },
+            { bind: "j", title: "Scroll down", group: "Dialog", run: () => scrollRef.current?.scrollBy?.(1) },
+            { bind: "pageup", title: "Page up", group: "Dialog", run: () => scrollRef.current?.scrollBy?.(-12) },
+            { bind: "pagedown", title: "Page down", group: "Dialog", run: () => scrollRef.current?.scrollBy?.(12) },
+            { bind: "home", title: "Scroll to top", group: "Dialog", run: () => scrollRef.current?.scrollTo?.(0) },
+            {
+              bind: "end",
+              title: "Scroll to bottom",
+              group: "Dialog",
+              run: () => scrollRef.current?.scrollTo?.(scrollRef.current?.scrollHeight ?? 9999),
+            },
+            { bind: "return", title: "Close status", group: "Dialog", run: close },
+          ],
+        }));
+
+        const root = createElement("box");
+        setProp(root, "flexDirection", "column");
+        setProp(root, "paddingLeft", 3);
+        setProp(root, "paddingRight", 3);
+        setProp(root, "paddingBottom", 1);
+        setProp(root, "gap", 1);
+
+        const header = createElement("box");
+        setProp(header, "flexDirection", "row");
+        setProp(header, "justifyContent", "space-between");
+
+        const titleEl = createElement("text");
+        effect(() => setProp(titleEl, "fg", context.theme.text.base));
+        insert(titleEl, title);
+
+        const escEl = createElement("text");
+        setProp(escEl, "flexShrink", 0);
+        setProp(escEl, "onMouseUp", close);
+        effect(() => setProp(escEl, "fg", mutedColor()));
+        insert(escEl, "esc");
+
+        insert(header, titleEl);
+        insert(header, escEl);
+
+        const body = createElement("scrollbox");
+        scrollRef.current = body;
+        const maxHeight = Math.max(8, (context.renderer?.height ?? 32) - 8);
+        setProp(body, "maxHeight", maxHeight);
+        setProp(body, "contentOptions", { minHeight: 0 });
+        setProp(body, "scrollbarOptions", { visible: false });
+
+        const msgEl = createElement("text");
+        setProp(msgEl, "wrapMode", "word");
+        effect(() => setProp(msgEl, "fg", mutedColor()));
+        insert(msgEl, message);
+        insert(body, msgEl);
+
+        const footer = createElement("box");
+        setProp(footer, "flexDirection", "row");
+        setProp(footer, "justifyContent", "space-between");
+        setProp(footer, "alignItems", "center");
+
+        const hintEl = createElement("text");
+        effect(() => setProp(hintEl, "fg", mutedColor()));
+        insert(hintEl, "↑/↓ scroll · enter close");
+
+        const okBtn = createElement("box");
+        setProp(okBtn, "paddingLeft", 3);
+        setProp(okBtn, "paddingRight", 3);
+        setProp(okBtn, "onMouseUp", close);
+        effect(() =>
+          setProp(
+            okBtn,
+            "backgroundColor",
+            context.theme.background?.action?.primary?.focused ?? context.theme.text.feedback?.info?.base,
+          ),
+        );
+
+        const okText = createElement("text");
+        effect(() => setProp(okText, "fg", context.theme.text?.action?.primary?.focused ?? context.theme.text.base));
+        insert(okText, "ok");
+        insert(okBtn, okText);
+
+        insert(footer, hintEl);
+        insert(footer, okBtn);
+
+        insert(root, header);
+        insert(root, body);
+        insert(root, footer);
+        return root;
+      });
+      context.ui.dialog.set({ size, centered: true });
+    }
+
     async function runStatus(verbose = false): Promise<void> {
       const sessionID = currentSessionID();
       const title = verbose ? "Antigravity Status (Verbose)" : "Antigravity Status";
       try {
-        const res = await rpc.status({
-          ...(sessionID ? { sessionID } : {}),
-          ...(verbose ? { verbose: true } : {}),
-        });
-        await context.ui.dialog.alert({ title, message: res.summary });
+        const res = await rpc.status(
+          {
+            ...(sessionID ? { sessionID } : {}),
+            ...(verbose ? { verbose: true } : {}),
+          },
+          currentRpcOptions(sessionID),
+        );
+        showStatusDialog(title, res.summary, verbose ? "xlarge" : "large");
       } catch (err) {
         context.ui.toast.show({
           title,
@@ -105,7 +212,7 @@ export default Plugin.define({
 
     async function runQuota(): Promise<void> {
       try {
-        const res = await rpc.quota({});
+        const res = await rpc.quota({}, currentRpcOptions(currentSessionID()));
         lastRefreshedAt = Date.now();
         applyQuota(res.entries);
         await context.ui.dialog.alert({
@@ -131,7 +238,7 @@ export default Plugin.define({
         return;
       }
       try {
-        await rpc.reset({ sessionID });
+        await rpc.reset({ sessionID }, currentRpcOptions(sessionID));
         context.ui.toast.show({
           message: "Antigravity ACP session refreshed. Your OpenCode chat history is preserved; the next message will start a fresh ACP session with a handoff of recent turns (up to 64 KB).",
           variant: "success",

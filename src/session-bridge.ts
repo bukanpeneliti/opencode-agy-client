@@ -441,16 +441,153 @@ function parseHistoryCheckpoints(raw: unknown): HistoryCheckpoint[] {
 export type UnifiedFinishReason = "stop" | "length" | "content-filter" | "error" | "other";
 
 const OPEN_CODE_INSTRUCTIONS_MAX_CHARS = 32_000;
-const SKIPPED_CORE_INSTRUCTIONS = new Set(["core/date", "core/environment", "core/codemode", "core/mcp-guidance", "core/skill-guidance"]);
+const SKIPPED_CORE_INSTRUCTIONS = new Set([
+  "core/date",
+  "core/environment",
+  "core/codemode",
+  "core/codemode-agents",
+  "core/mcp-guidance",
+  "core/skill-guidance",
+  "core/secrets",
+]);
+const FILE_BACKED_CORE_INSTRUCTIONS = new Set(["core/instructions", "core/cwd-instructions"]);
+const INSTRUCTIONS_FROM_PREFIX = "Instructions from: ";
+const INSTRUCTIONS_FROM_SPLIT_RE = /\n\n(?=Instructions from: )/;
+const ALWAYS_ON_RULE_TRIGGER_RE = /^\s*trigger\s*:\s*["']?always_on["']?\s*$/im;
+
+function isAlwaysOnNativeRuleFile(filePath: string): boolean {
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile()) return false;
+    const fd = fs.openSync(filePath, "r");
+    try {
+      const buf = Buffer.alloc(Math.min(stat.size, 2048));
+      const read = fs.readSync(fd, buf, 0, buf.length, 0);
+      const head = buf.subarray(0, read).toString("utf8").replace(/^\uFEFF/, "");
+      const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(head);
+      if (!frontmatter) return true;
+      return ALWAYS_ON_RULE_TRIGGER_RE.test(frontmatter[1]);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+function collectAlwaysOnRuleDir(dirPath: string, out: Set<string>): void {
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dirPath, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (!entry.name.toLowerCase().endsWith(".md")) continue;
+    const full = path.join(dirPath, entry.name);
+    if (isAlwaysOnNativeRuleFile(full)) out.add(canonicalPathForCompare(full));
+  }
+}
+
+function addExistingRuleFile(filePath: string, out: Set<string>): void {
+  try {
+    if (fs.statSync(filePath).isFile()) out.add(canonicalPathForCompare(filePath));
+  } catch {}
+}
+
+function collectWorkspaceRuleDirs(cwd: string): string[] {
+  const start = path.resolve(cwd);
+  const visited: string[] = [];
+  let current = start;
+  for (;;) {
+    visited.push(current);
+    if (fs.existsSync(path.join(current, ".git"))) return visited;
+    const parent = path.dirname(current);
+    if (parent === current) return [start];
+    current = parent;
+  }
+}
+
+/** Collects canonical paths of always-on rule files Antigravity natively discovers for `cwd` and `homeDir`. */
+export function collectAntigravityNativeRulePaths(options?: { readonly cwd?: string; readonly homeDir?: string }): ReadonlySet<string> {
+  const out = new Set<string>();
+  const cwd = typeof options?.cwd === "string" && options.cwd.trim() ? options.cwd.trim() : undefined;
+  if (cwd) {
+    for (const dir of collectWorkspaceRuleDirs(cwd)) {
+      addExistingRuleFile(path.join(dir, "AGENTS.md"), out);
+      addExistingRuleFile(path.join(dir, "GEMINI.md"), out);
+      addExistingRuleFile(path.join(dir, ".agents", "AGENTS.md"), out);
+      addExistingRuleFile(path.join(dir, ".agents", "GEMINI.md"), out);
+      collectAlwaysOnRuleDir(path.join(dir, ".agents", "rules"), out);
+      collectAlwaysOnRuleDir(path.join(dir, ".agent", "rules"), out);
+    }
+  }
+  const homeDir = typeof options?.homeDir === "string" && options.homeDir.trim() ? options.homeDir.trim() : os.homedir();
+  if (homeDir) {
+    addExistingRuleFile(path.join(homeDir, ".gemini", "AGENTS.md"), out);
+    addExistingRuleFile(path.join(homeDir, ".gemini", "GEMINI.md"), out);
+    addExistingRuleFile(path.join(homeDir, ".gemini", "config", "AGENTS.md"), out);
+    addExistingRuleFile(path.join(homeDir, ".gemini", "config", "GEMINI.md"), out);
+    collectAlwaysOnRuleDir(path.join(homeDir, ".gemini", "config", "rules"), out);
+  }
+  return out;
+}
+
+function deduplicateFileBackedInstructions(
+  text: string,
+  nativeRulePaths: ReadonlySet<string>,
+  cwd: string | undefined,
+  homeDir: string,
+): string {
+  if (nativeRulePaths.size === 0 || !text.includes(INSTRUCTIONS_FROM_PREFIX)) return text;
+  const kept: string[] = [];
+  for (const chunk of text.split(INSTRUCTIONS_FROM_SPLIT_RE)) {
+    const trimmedChunk = chunk.trim();
+    if (!trimmedChunk) continue;
+    const nl = trimmedChunk.indexOf("\n");
+    const firstLine = nl === -1 ? trimmedChunk : trimmedChunk.slice(0, nl);
+    if (!firstLine.startsWith(INSTRUCTIONS_FROM_PREFIX)) {
+      kept.push(trimmedChunk);
+      continue;
+    }
+    const rawPath = firstLine.slice(INSTRUCTIONS_FROM_PREFIX.length).trim();
+    if (!rawPath) {
+      kept.push(trimmedChunk);
+      continue;
+    }
+    const resolved =
+      rawPath.startsWith("~/") || rawPath.startsWith("~\\")
+        ? path.join(homeDir, rawPath.slice(2))
+        : path.isAbsolute(rawPath)
+          ? path.resolve(rawPath)
+          : cwd
+            ? path.resolve(cwd, rawPath)
+            : path.resolve(rawPath);
+    if (nativeRulePaths.has(canonicalPathForCompare(resolved))) continue;
+    kept.push(trimmedChunk);
+  }
+  return kept.join("\n\n").trim();
+}
 
 /**
  * Extracts the non-core OpenCode system instructions that Antigravity must receive as prompt text.
  *
  * @param system - OpenCode `input.system` value, an array of `SystemPart` objects.
+ * @param options - Optional workspace `cwd` and `homeDir` used to deduplicate files Antigravity loads natively.
  * @returns Joined instruction text with dynamic entries before core entries, capped at 32,000 characters, or `undefined` when nothing remains.
  */
-export function extractOpenCodeInstructions(system: unknown): string | undefined {
+export function extractOpenCodeInstructions(
+  system: unknown,
+  options?: { readonly cwd?: string; readonly homeDir?: string },
+): string | undefined {
   if (!Array.isArray(system) || system.length <= 1) return undefined;
+  const cwd = typeof options?.cwd === "string" && options.cwd.trim() ? options.cwd.trim() : undefined;
+  const homeDir = typeof options?.homeDir === "string" && options.homeDir.trim() ? options.homeDir.trim() : os.homedir();
+  let nativeRulePaths: ReadonlySet<string> | undefined;
+  const getNativeRulePaths = (): ReadonlySet<string> => {
+    nativeRulePaths ??= collectAntigravityNativeRulePaths({ cwd, homeDir });
+    return nativeRulePaths;
+  };
   const priorityTexts: string[] = [];
   const coreTexts: string[] = [];
   for (const part of system.slice(1) as readonly any[]) {
@@ -463,7 +600,10 @@ export function extractOpenCodeInstructions(system: unknown): string | undefined
         if (!key.startsWith("core/")) {
           priorityTexts.push(text);
         } else if (!SKIPPED_CORE_INSTRUCTIONS.has(key)) {
-          coreTexts.push(text);
+          const filtered = FILE_BACKED_CORE_INSTRUCTIONS.has(key)
+            ? deduplicateFileBackedInstructions(text, getNativeRulePaths(), cwd, homeDir)
+            : text;
+          if (filtered) coreTexts.push(filtered);
         }
       }
     } else if (typeof part?.text === "string" && part.text.trim()) {
@@ -2272,6 +2412,10 @@ export class AgySessionBridge {
       s.agent = agent;
       s.agentExplicit = true;
     }
+  }
+
+  getSessionCwd(sessionID: string): string {
+    return this.sessions.get(sessionID)?.cwd ?? this.defaultCwd;
   }
 
   setSessionInstructions(sessionID: string, instructions: string | undefined): void {

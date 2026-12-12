@@ -10,7 +10,9 @@ import {
   AgySessionBridge,
   buildCodeModeInstructionBlock,
   clearReloadHandoverRegistry,
+  collectAntigravityNativeRulePaths,
   deriveToolTitle,
+  extractOpenCodeInstructions,
   normalizeToolDisplayName,
   unwrapLazyMcpToolCall,
 } from "../src/session-bridge.js";
@@ -1090,4 +1092,166 @@ describe("ACP MCP server hash-suffix normalization and reload handover", () => {
         await clearReloadHandoverRegistry();
       }
     });
+});
+
+describe("extractOpenCodeInstructions filtering and deduplication", () => {
+  test("skips core/codemode-agents and core/secrets while preserving non-core and allowed core entries", () => {
+    const system = [
+      { text: "base harness prompt" },
+      {
+        metadata: {
+          experimental: {
+            instructions: [
+              { key: "core/date", text: "Today is 2026-12-12" },
+              { key: "core/codemode", text: "Code Mode catalog" },
+              { key: "core/codemode-agents", text: "## llm() in Code Mode\nUse await llm(...)" },
+              { key: "core/secrets", text: "<env-secrets>\n  - MY_SECRET (project)\n</env-secrets>" },
+              { key: "core/reference-guidance", text: "Project reference: docs/arch.md" },
+              { key: "plugin/custom", text: "Custom plugin note" },
+            ],
+          },
+        },
+      },
+    ];
+
+    const extracted = extractOpenCodeInstructions(system);
+    expect(extracted).toBe("Custom plugin note\n\nProject reference: docs/arch.md");
+    expect(extracted).not.toContain("llm()");
+    expect(extracted).not.toContain("MY_SECRET");
+  });
+
+  test("deduplicates workspace, ancestor, always-on rules, global, and symlinked native Antigravity rules while keeping OpenCode-only files", async () => {
+    await withTempDir("agy-instr-dedup-", (root) => {
+      const repoRoot = path.join(root, "repo");
+      const subDir = path.join(repoRoot, "packages", "app");
+      const homeDir = path.join(root, "home");
+      fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
+      fs.mkdirSync(subDir, { recursive: true });
+      fs.mkdirSync(path.join(repoRoot, ".agents", "rules"), { recursive: true });
+      fs.mkdirSync(path.join(homeDir, ".gemini", "config", "rules"), { recursive: true });
+      fs.mkdirSync(path.join(homeDir, ".config", "opencode"), { recursive: true });
+
+      const rootAgents = path.join(repoRoot, "AGENTS.md");
+      const subAgents = path.join(subDir, "AGENTS.md");
+      const alwaysOnRule = path.join(repoRoot, ".agents", "rules", "always.md");
+      const manualRule = path.join(repoRoot, ".agents", "rules", "manual.md");
+      const globalAgents = path.join(homeDir, ".gemini", "AGENTS.md");
+      const claudeMd = path.join(repoRoot, "CLAUDE.md");
+      const customRule = path.join(subDir, "custom-opencode.md");
+      const linkedGeminiDir = path.join(homeDir, ".config", "opencode", "linked-gemini");
+
+      fs.writeFileSync(rootAgents, "root agents rule", "utf8");
+      fs.writeFileSync(subAgents, "sub agents rule", "utf8");
+      fs.writeFileSync(alwaysOnRule, "---\ntrigger: always_on\n---\nAlways active rule", "utf8");
+      fs.writeFileSync(manualRule, "---\ntrigger: manual\n---\nManual checklist rule", "utf8");
+      fs.writeFileSync(globalAgents, "global gemini rule", "utf8");
+      fs.writeFileSync(claudeMd, "claude-only rule", "utf8");
+      fs.writeFileSync(customRule, "custom opencode rule", "utf8");
+      fs.symlinkSync(path.join(homeDir, ".gemini"), linkedGeminiDir, process.platform === "win32" ? "junction" : "dir");
+      const linkedGlobalAgents = path.join(linkedGeminiDir, "AGENTS.md");
+
+      const nativePaths = collectAntigravityNativeRulePaths({ cwd: subDir, homeDir });
+      expect(nativePaths.size).toBeGreaterThanOrEqual(4);
+
+      const coreInstructionsText = [
+        `Instructions from: ${rootAgents.replace(/\\/g, "/")}\nroot agents rule`,
+        `Instructions from: ${alwaysOnRule}\nAlways active rule`,
+        `Instructions from: ${manualRule}\nManual checklist rule`,
+        `Instructions from: ${linkedGlobalAgents}\nglobal gemini rule`,
+        `Instructions from: ${claudeMd}\nclaude-only rule`,
+        `Instructions from: custom-opencode.md\ncustom opencode rule`,
+      ].join("\n\n");
+
+      const cwdInstructionsText = `Instructions from: AGENTS.md\nsub agents rule`;
+
+      const system = [
+        { text: "base" },
+        {
+          metadata: {
+            experimental: {
+              instructions: [
+                { key: "core/instructions", text: coreInstructionsText },
+                { key: "core/cwd-instructions", text: cwdInstructionsText },
+              ],
+            },
+          },
+        },
+      ];
+
+      const extracted = extractOpenCodeInstructions(system, { cwd: subDir, homeDir });
+      expect(extracted).toBeDefined();
+      expect(extracted).not.toContain("root agents rule");
+      expect(extracted).not.toContain("sub agents rule");
+      expect(extracted).not.toContain("Always active rule");
+      expect(extracted).not.toContain("global gemini rule");
+      expect(extracted).toContain("Manual checklist rule");
+      expect(extracted).toContain("claude-only rule");
+      expect(extracted).toContain("custom opencode rule");
+    });
+  });
+
+  test("returns undefined when every core/instructions file is natively loaded by Antigravity", async () => {
+    await withTempDir("agy-instr-empty-", (root) => {
+      const repoRoot = path.join(root, "repo");
+      const homeDir = path.join(root, "home");
+      fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
+      fs.mkdirSync(homeDir, { recursive: true });
+      const rootAgents = path.join(repoRoot, "AGENTS.md");
+      fs.writeFileSync(rootAgents, "only native rule", "utf8");
+
+      const system = [
+        { text: "base" },
+        {
+          metadata: {
+            experimental: {
+              instructions: [
+                { key: "core/instructions", text: `Instructions from: ${rootAgents}\nonly native rule` },
+                { key: "core/codemode-agents", text: "## llm() in Code Mode" },
+                { key: "core/secrets", text: "<env-secrets>\n  - TOKEN (global)\n</env-secrets>" },
+              ],
+            },
+          },
+        },
+      ];
+
+      expect(extractOpenCodeInstructions(system, { cwd: repoRoot, homeDir })).toBeUndefined();
+    });
+  });
+
+  test("does not walk above cwd when no .git repository ancestor exists", async () => {
+    await withTempDir("agy-instr-nogit-", (root) => {
+      const parentDir = path.join(root, "parent");
+      const childDir = path.join(parentDir, "child");
+      const homeDir = path.join(root, "home");
+      fs.mkdirSync(childDir, { recursive: true });
+      fs.mkdirSync(homeDir, { recursive: true });
+      const parentAgents = path.join(parentDir, "AGENTS.md");
+      const childAgents = path.join(childDir, "AGENTS.md");
+      fs.writeFileSync(parentAgents, "parent rule outside git", "utf8");
+      fs.writeFileSync(childAgents, "child rule", "utf8");
+
+      const system = [
+        { text: "base" },
+        {
+          metadata: {
+            experimental: {
+              instructions: [
+                {
+                  key: "core/instructions",
+                  text: [
+                    `Instructions from: ${parentAgents}\nparent rule outside git`,
+                    `Instructions from: ${childAgents}\nchild rule`,
+                  ].join("\n\n"),
+                },
+              ],
+            },
+          },
+        },
+      ];
+
+      const extracted = extractOpenCodeInstructions(system, { cwd: childDir, homeDir });
+      expect(extracted).toContain("parent rule outside git");
+      expect(extracted).not.toContain("child rule");
+    });
+  });
 });

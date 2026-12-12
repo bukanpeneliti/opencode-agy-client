@@ -324,7 +324,10 @@ export default Plugin.define({
       if (input.model?.providerID === ACP_PROVIDER_ID) {
         sanitizeForAcpModel(input.messages);
         bridge.setSessionAgent(input.sessionID, String(input.agent ?? "build"));
-        bridge.setSessionInstructions(input.sessionID, extractOpenCodeInstructions(input.system));
+        bridge.setSessionInstructions(
+          input.sessionID,
+          extractOpenCodeInstructions(input.system, { cwd: bridge.getSessionCwd(input.sessionID) }),
+        );
         bridge.setSessionSkills(input.sessionID, extractOpenCodeSkillEntries(input.system, input.messages));
         bridge.setSessionDate(input.sessionID, extractOpenCodeDate(input.system));
         input.system = [];

@@ -232,23 +232,23 @@ var EMPTY_QUOTA_MESSAGE = "No Antigravity quota data available.";
 function fallbackQuotaMessage(fallbackText) {
   return fallbackText.trim() || EMPTY_QUOTA_MESSAGE;
 }
-function formatResetCountdown(resetMs, nowMs) {
+function formatResetCountdown(resetMs, nowMs, prefix = "resets in") {
   const diffMin = Math.floor((resetMs - nowMs) / 60000);
   if (diffMin <= 0)
     return "resetting";
   if (diffMin >= 1440) {
-    return `resets in ${Math.floor(diffMin / 1440)}d ${Math.floor(diffMin % 1440 / 60)}h`;
+    return `${prefix} ${Math.floor(diffMin / 1440)}d ${Math.floor(diffMin % 1440 / 60)}h`;
   }
   if (diffMin >= 60)
-    return `resets in ${Math.floor(diffMin / 60)}h ${diffMin % 60}m`;
-  return `resets in ${diffMin}m`;
+    return `${prefix} ${Math.floor(diffMin / 60)}h ${diffMin % 60}m`;
+  return `${prefix} ${diffMin}m`;
 }
-function formatResetCell(entry, roundedPct, nowMs) {
+function formatResetCell(entry, roundedPct, nowMs, prefix = "resets in") {
   const iso = entry.resetTimeIso;
   if (typeof iso === "string" && iso.trim() !== "") {
     const resetMs = Date.parse(iso);
     if (Number.isFinite(resetMs))
-      return formatResetCountdown(resetMs, nowMs);
+      return formatResetCountdown(resetMs, nowMs, prefix);
     return iso.trim();
   }
   return roundedPct >= 100 ? "full" : "";

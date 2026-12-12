@@ -3527,7 +3527,7 @@ describe("TUI options and sidebar formatting", () => {
     expect(view?.rows).toHaveLength(4);
     expect(view?.rows[0]).toMatchObject({
       label: "Gemini 5h",
-      filled: "██████████",
+      filled: "████████████████████████",
       empty: "",
       pct: 100,
       pctText: "100%",
@@ -3536,20 +3536,20 @@ describe("TUI options and sidebar formatting", () => {
     });
     expect(view?.rows[1]).toMatchObject({
       label: "Gemini Weekly",
-      filled: "████",
-      empty: "░░░░░░",
+      filled: "████████",
+      empty: "░░░░░░░░░░░░░░░░",
       pct: 35,
       pctText: "35%",
-      resetText: "resets in 2d 2h",
+      resetText: "in 2d 2h",
       level: "warn",
     });
     expect(view?.rows[2]).toMatchObject({
       label: "Claude/GPT 5h",
-      filled: "██",
-      empty: "░░░░░░░░",
+      filled: "████",
+      empty: "░░░░░░░░░░░░░░░░░░░░",
       pct: 15,
       pctText: "15%",
-      resetText: "resets in 3h 15m",
+      resetText: "in 3h 15m",
       level: "low",
     });
     expect(view?.rows[3]).toMatchObject({

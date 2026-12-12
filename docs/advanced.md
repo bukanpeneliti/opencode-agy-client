@@ -30,7 +30,7 @@ Footer quota badge behavior:
 Sidebar quota and alert panel behavior:
 
 - Appends an `Antigravity Quota` section to `sidebar.content` while an `agy-client/*` model is active and quota rows or a pause/error alert exist.
-- Displays every quota bucket with a 10-cell bar, percentage, and reset countdown, plus any active cooldown, ToS, or RPC alert.
+- Displays every quota bucket with a 24-cell bar, percentage, and compact reset countdown (`in ...`), plus any active cooldown, ToS, or RPC alert.
 - Clicking the panel opens the quota dialog.
 - Remains active when `tui.quotaIndicator` yields to `opencode-quota`; disable it with `"tui": { "sidebar": false }`.
 

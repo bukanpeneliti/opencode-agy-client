@@ -354,10 +354,12 @@ export default Plugin.define({
               const wrapper = createElement("box");
               setProp(wrapper, "flexDirection", "row");
               setProp(wrapper, "alignItems", "center");
-              setProp(wrapper, "flexGrow", quotaPluginActive ? 100000 : 1);
-              setProp(wrapper, "justifyContent", "flex-end");
               if (quotaPluginActive) {
-                setProp(wrapper, "paddingLeft", 1);
+                setProp(wrapper, "flexShrink", 0);
+                setProp(wrapper, "paddingLeft", 2);
+              } else {
+                setProp(wrapper, "flexGrow", 1);
+                setProp(wrapper, "justifyContent", "flex-end");
               }
 
               const inner = createElement("box");

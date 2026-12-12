@@ -139,7 +139,7 @@ function selectModelEntries(entries: readonly QuotaEntryLike[], modelID?: string
 }
 
 const BAR_CELLS = 5;
-const SIDEBAR_BAR_CELLS = 10;
+const SIDEBAR_BAR_CELLS = 24;
 const DIALOG_BAR_CELLS = 10;
 const SIDEBAR_ALERT_MAX_CHARS = 160;
 
@@ -193,21 +193,21 @@ function fallbackQuotaMessage(fallbackText: string): string {
   return fallbackText.trim() || EMPTY_QUOTA_MESSAGE;
 }
 
-function formatResetCountdown(resetMs: number, nowMs: number): string {
+function formatResetCountdown(resetMs: number, nowMs: number, prefix = "resets in"): string {
   const diffMin = Math.floor((resetMs - nowMs) / 60_000);
   if (diffMin <= 0) return "resetting";
   if (diffMin >= 1440) {
-    return `resets in ${Math.floor(diffMin / 1440)}d ${Math.floor((diffMin % 1440) / 60)}h`;
+    return `${prefix} ${Math.floor(diffMin / 1440)}d ${Math.floor((diffMin % 1440) / 60)}h`;
   }
-  if (diffMin >= 60) return `resets in ${Math.floor(diffMin / 60)}h ${diffMin % 60}m`;
-  return `resets in ${diffMin}m`;
+  if (diffMin >= 60) return `${prefix} ${Math.floor(diffMin / 60)}h ${diffMin % 60}m`;
+  return `${prefix} ${diffMin}m`;
 }
 
-function formatResetCell(entry: QuotaEntryLike, roundedPct: number, nowMs: number): string {
+function formatResetCell(entry: QuotaEntryLike, roundedPct: number, nowMs: number, prefix = "resets in"): string {
   const iso = entry.resetTimeIso;
   if (typeof iso === "string" && iso.trim() !== "") {
     const resetMs = Date.parse(iso);
-    if (Number.isFinite(resetMs)) return formatResetCountdown(resetMs, nowMs);
+    if (Number.isFinite(resetMs)) return formatResetCountdown(resetMs, nowMs, prefix);
     return iso.trim();
   }
   return roundedPct >= 100 ? "full" : "";
@@ -297,7 +297,7 @@ export function formatQuotaSidebar(
         empty,
         pct,
         pctText: `${pct}%`,
-        resetText: formatResetCell(entry, pct, nowMs),
+        resetText: formatResetCell(entry, pct, nowMs, "in"),
         level: quotaLevel(pct),
       });
     }

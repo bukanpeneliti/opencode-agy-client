@@ -10,9 +10,9 @@ Run Antigravity models inside OpenCode through the unmodified Antigravity CLI (`
 
 - **Code Mode**: Gives `agy` a sandboxed read-only `execute` tool for workspace files (`read`, `glob`, `grep`), web fetches (`webfetch`), and OpenCode tools (`models`, `worktree_list`, and `websearch` when enabled). Proxies no external MCP servers until you add them to `codeMode.mcpAllow`.
 - **OpenCode subagents**: Lets `agy` delegate tasks to your configured non-`agy-client` OpenCode subagents automatically (omitted on Antigravity Orchestrator models).
-- **OpenCode skills and worktrees**: Exposes your session's OpenCode skills (`load`, `list`) and project worktree tools (`worktree_list`, `worktree_create`, `worktree_remove`, `session_move`).
-- **TUI commands, quota badge, and sidebar panel**: Adds Antigravity actions to the command palette, shows a clickable footer quota indicator (automatically hidden if `opencode-quota` is installed), and adds a reactive `sidebar.content` quota and alert panel while an `agy-client/*` model is active.
-- **Desktop GUI (`./gui-experimental`)**: Adds Antigravity command-palette actions and a clickable composer quota pill in OpenCode Desktop (Electron).
+- **OpenCode skills and worktrees**: Exposes your session's OpenCode skills (`load`, `list`, including explicit permission-gated loading of `autoinvoke: false` skills) and project worktree tools (`worktree_list`, `worktree_create`, `worktree_remove`, `session_move`).
+- **TUI commands, quota badge, and sidebar panel**: Adds Antigravity actions to the command palette, shows a clickable footer quota and alert indicator (automatically hidden if `opencode-quota` is installed), and adds a reactive `sidebar.content` quota and alert panel while an `agy-client/*` model is active.
+- **Desktop GUI (`./gui-experimental`)**: Adds Antigravity command-palette actions with scrollable status/quota dialogs and a clickable composer quota/alert pill with per-bucket rows in OpenCode Desktop (Electron).
 
 ## Requirements
 
@@ -141,7 +141,7 @@ Set up the optional bridges for opencode-agy-client in my opencode config.
 
 ### Subagents
 
-- **From `agy` to OpenCode**: Enabled automatically when eligible non-`agy-client` subagents exist (no plugin option needed). Child models follow OpenCode v2 resolution order (explicit `model` override, then the subagent's configured model, then OpenCode's default non-`agy-client` model). Each child session runs at depth one and requests `opencode_agy_client.subagent` permission unless your parent agent policy allows it.
+- **From `agy` to OpenCode**: Enabled automatically when eligible non-`agy-client` (`mode: "subagent"` or `mode: "all"`) subagents exist (no plugin option needed). Child models follow OpenCode v2 resolution order (explicit `model` override, then the subagent's configured model, then OpenCode's default non-`agy-client` model). Each child session runs at depth one and requests `opencode_agy_client.subagent` permission unless your parent agent policy allows it.
 
 ![Antigravity delegating a task to the OpenCode @explore subagent on a non-agy-client model](https://raw.githubusercontent.com/bukanpeneliti/opencode-agy-client/main/docs/assets/subagents.gif)
 
@@ -163,7 +163,7 @@ Use a new agent name for `agy-client/*` subagents so built-in `explore` and `gen
 
 ### OpenCode skills
 
-OpenCode skills advertised for the current session are exposed automatically through `opencode-skill` (`load`, `list`) and appear as native `Skill` tool calls in OpenCode. Set `"skills": false` to disable this bridge.
+OpenCode skills advertised for the current session are exposed automatically through `opencode-skill` (`load`, `list`) and appear as native `Skill` tool calls in OpenCode. Skills configured with `autoinvoke: false` stay hidden from instructions and `list`, and can still be loaded explicitly by ID behind an OpenCode `skill` permission check. Set `"skills": false` to disable this bridge.
 
 ![Antigravity loading an OpenCode skill via opencode-skill in OpenCode Web](https://raw.githubusercontent.com/bukanpeneliti/opencode-agy-client/main/docs/assets/skills.gif)
 
@@ -256,6 +256,8 @@ Bridge tools use dedicated permissions:
 - OpenCode skills -> `skill`
 - OpenCode worktrees -> `worktree_list` (`read`), `worktree_create` (`antigravity.opencode_worktree`), `worktree_remove` (`edit`), `session_move` (`antigravity.opencode_session_move`)
 - OpenCode subagents -> `opencode_agy_client.subagent`
+
+Scoped "Always Allow" (`save`) patterns are offered for safe targets (`websearch`, workspace-scoped `antigravity.opencode_execute`, `skill`, and clean workspace-contained single `shell` commands), and are automatically omitted on `agy.security.warning`, worktree tools, external/sensitive paths, or compound, redirected, and variable-expanded shell commands.
 
 </details>
 

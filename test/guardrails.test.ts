@@ -31,6 +31,14 @@ import { hasSensitiveShellToken, isAgyCommand, isBlockedSubagentName } from "../
 import { isOpenCodeWorktreeToolName } from "../src/worktree-bridge.js";
 import { getLastSeenAgyQuota, resolveAgyBinary, resolveAgyBinaryDiagnostic } from "../src/binary.js";
 import { startAgyQuotaBridge } from "../src/quota-bridge.js";
+import { AgyRpc } from "../src/rpc.js";
+import {
+  formatQuotaSidebar,
+  formatRpcError,
+  formatSidebarAlert,
+  resolveTuiOptions,
+  shouldShowQuotaIndicator,
+} from "../src/tui-helpers.js";
 import plugin from "../src/index.js";
 
 const octet = gen.int({ min: 0, max: 255 });
@@ -3436,5 +3444,158 @@ describe("catalog and health probe", () => {
     expect(abortedOutcome).toEqual({ status: "skipped", reason: "disposed" });
     expect(abortDisposeGrace).toBe(0);
     expect(abortHarness.publishedStatuses).toEqual([]);
+  });
+});
+
+describe("TUI options and sidebar formatting", () => {
+  test("resolveTuiOptions defaults sidebar to true when enabled and honors tui.sidebar: false", () => {
+    expect(resolveTuiOptions(undefined)).toEqual({
+      enabled: true,
+      commands: true,
+      quotaIndicator: "auto",
+      sidebar: true,
+    });
+    expect(resolveTuiOptions({ tui: false })).toEqual({
+      enabled: false,
+      commands: false,
+      quotaIndicator: false,
+      sidebar: false,
+    });
+    expect(resolveTuiOptions({ tui: { enabled: false, sidebar: true } })).toEqual({
+      enabled: false,
+      commands: false,
+      quotaIndicator: false,
+      sidebar: false,
+    });
+    expect(resolveTuiOptions({ tui: { sidebar: false } })).toEqual({
+      enabled: true,
+      commands: true,
+      quotaIndicator: "auto",
+      sidebar: false,
+    });
+    expect(resolveTuiOptions({ tui: { quotaIndicator: false } })).toEqual({
+      enabled: true,
+      commands: true,
+      quotaIndicator: false,
+      sidebar: true,
+    });
+    expect(shouldShowQuotaIndicator("auto", true)).toBe(false);
+    expect(shouldShowQuotaIndicator("auto", false)).toBe(true);
+  });
+
+  test("AgyRpc status schema includes tui.sidebar alongside existing TUI fields", () => {
+    const tuiProps = (AgyRpc as any).methods.status.output.properties.tui.properties;
+    expect(tuiProps.enabled).toEqual({ type: "boolean" });
+    expect(tuiProps.commands).toEqual({ type: "boolean" });
+    expect(tuiProps.sidebar).toEqual({ type: "boolean" });
+  });
+
+  test("formatQuotaSidebar formats multi-bucket rows with bars, levels, and reset countdowns", () => {
+    const nowMs = Date.parse("2026-12-12T10:00:00Z");
+    const view = formatQuotaSidebar(
+      [
+        { name: "Gemini 5h", label: "Gemini 5h", percentRemaining: 100 },
+        {
+          name: "Gemini Weekly",
+          label: "Gemini Weekly",
+          percentRemaining: 35,
+          resetTimeIso: "2026-12-14T12:00:00Z",
+        },
+        {
+          name: "Claude/GPT 5h",
+          label: "Claude/GPT 5h",
+          percentRemaining: 15,
+          resetTimeIso: "2026-12-12T13:15:00Z",
+        },
+        {
+          name: "Past Reset",
+          label: "Past Reset",
+          percentRemaining: 36,
+          resetTimeIso: "2026-12-12T09:59:00Z",
+        },
+        { name: "Invalid", label: "Invalid", percentRemaining: Number.NaN },
+      ],
+      { nowMs },
+    );
+
+    expect(view).toBeDefined();
+    expect(view?.title).toBe("Antigravity Quota");
+    expect(view?.alert).toBeUndefined();
+    expect(view?.rows).toHaveLength(4);
+    expect(view?.rows[0]).toMatchObject({
+      label: "Gemini 5h",
+      filled: "██████████",
+      empty: "",
+      pct: 100,
+      pctText: "100%",
+      resetText: "full",
+      level: "ok",
+    });
+    expect(view?.rows[1]).toMatchObject({
+      label: "Gemini Weekly",
+      filled: "████",
+      empty: "░░░░░░",
+      pct: 35,
+      pctText: "35%",
+      resetText: "resets in 2d 2h",
+      level: "warn",
+    });
+    expect(view?.rows[2]).toMatchObject({
+      label: "Claude/GPT 5h",
+      filled: "██",
+      empty: "░░░░░░░░",
+      pct: 15,
+      pctText: "15%",
+      resetText: "resets in 3h 15m",
+      level: "low",
+    });
+    expect(view?.rows[3]).toMatchObject({
+      label: "Past Reset",
+      pct: 36,
+      pctText: "36%",
+      resetText: "resetting",
+      level: "ok",
+    });
+  });
+
+  test("formatQuotaSidebar returns undefined when empty and supports alert-only and combined views", () => {
+    expect(formatQuotaSidebar([])).toBeUndefined();
+    expect(formatQuotaSidebar([], { alert: "   \n  " })).toBeUndefined();
+
+    const cooldownView = formatQuotaSidebar([], {
+      alert: "Antigravity global cooldown active (55s remaining) after upstream API error (PERMISSION_DENIED).",
+    });
+    expect(cooldownView).toEqual({
+      title: "Antigravity Quota",
+      rows: [],
+      alert: {
+        level: "warn",
+        text: "Antigravity global cooldown active (55s remaining) after upstream API error (PERMISSION_DENIED).",
+      },
+    });
+
+    const tosView = formatQuotaSidebar(
+      [{ name: "Gemini 5h", label: "Gemini 5h", percentRemaining: 82 }],
+      { alert: "Antigravity is disabled in this account for violation of Terms of Service." },
+    );
+    expect(tosView?.rows).toHaveLength(1);
+    expect(tosView?.alert).toEqual({
+      level: "low",
+      text: "Antigravity is disabled in this account for violation of Terms of Service.",
+    });
+
+    const longAlert = formatSidebarAlert(`line 1\n${"x".repeat(200)}`);
+    expect(longAlert?.level).toBe("low");
+    expect(longAlert?.text.length).toBeLessThanOrEqual(160);
+    expect(longAlert?.text.endsWith("…")).toBe(true);
+    expect(longAlert?.text).not.toContain("\n");
+  });
+
+  test("formatRpcError extracts Error, string, message, and nested data.message", () => {
+    expect(formatRpcError(new Error("first\nsecond"))).toBe("first second");
+    expect(formatRpcError({ data: { message: "quota paused" } })).toBe("quota paused");
+    expect(formatRpcError({ message: "direct error" })).toBe("direct error");
+    expect(formatRpcError("raw text")).toBe("raw text");
+    expect(formatRpcError(null)).toBe("Antigravity request failed.");
   });
 });

@@ -33,6 +33,7 @@ export const AgyRpc = Rpc.define({
               enabled: { type: "boolean" },
               commands: { type: "boolean" },
               quotaIndicator: { anyOf: [{ type: "boolean" }, { type: "string", enum: ["auto"] }] },
+              sidebar: { type: "boolean" },
             },
             required: ["enabled", "commands", "quotaIndicator"],
             additionalProperties: false,

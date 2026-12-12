@@ -1,11 +1,12 @@
 import { createComponent, createElement, effect, insert, setProp } from "@opentui/solid";
 import { Plugin } from "@opencode/plugin/tui";
-import { Show, createEffect, createRoot } from "solid-js";
+import { For, Show, createEffect, createRoot } from "solid-js";
 import { AgyRpc } from "./rpc.js";
 import {
   createQuotaSequenceGuard,
   formatQuotaBadge,
   formatQuotaDialogMessage,
+  formatQuotaSidebar,
   formatRpcError,
   hasOpencodeQuotaPlugin,
   resolveTuiOptions,
@@ -15,6 +16,9 @@ import {
   type QuotaBadgeLevel,
   type QuotaBadgeView,
   type QuotaEntryLike,
+  type QuotaSidebarAlert,
+  type QuotaSidebarRow,
+  type QuotaSidebarView,
 } from "./tui-helpers.js";
 
 const PROVIDER_ID = "agy-client";
@@ -45,12 +49,20 @@ export default Plugin.define({
     const QUOTA_EVENT_COOLDOWN_MS = 5_000;
 
     const [quotaState, updateQuotaState] = context.storage.memory("agy-quota-indicator", {
-      initial: { entries: [] as QuotaEntryLike[] },
+      initial: { entries: [] as QuotaEntryLike[], alert: undefined as string | undefined },
     });
 
     function applyQuota(entries: readonly QuotaEntryLike[]): void {
       updateQuotaState((draft) => {
-        draft.entries = entries.map((entry) => ({ ...entry }));
+        draft.entries = Array.isArray(entries) ? entries.map((entry) => ({ ...entry })) : [];
+        draft.alert = undefined;
+      });
+    }
+
+    function applyQuotaError(err: unknown): void {
+      const message = formatRpcError(err);
+      updateQuotaState((draft) => {
+        draft.alert = message;
       });
     }
 
@@ -60,15 +72,25 @@ export default Plugin.define({
       return formatQuotaBadge(quotaState.entries, model.modelID);
     }
 
+    function currentSidebar(): QuotaSidebarView | undefined {
+      const model = context.ui.model.current();
+      if (model?.providerID !== PROVIDER_ID) return undefined;
+      return formatQuotaSidebar(quotaState.entries, { alert: quotaState.alert });
+    }
+
     async function refreshQuota(options?: { readonly force?: boolean }): Promise<void> {
       if (!options?.force && refreshingCount > 0) return;
       const seq = quotaSeq.next();
       refreshingCount += 1;
       try {
-        const res = await rpc.quota({}, currentRpcOptions(currentSessionID())).catch(() => undefined);
+        const res = await rpc.quota({}, currentRpcOptions(currentSessionID()));
         if (!res || !quotaSeq.isLatest(seq)) return;
         lastRefreshedAt = Date.now();
         applyQuota(res.entries);
+      } catch (err) {
+        if (!quotaSeq.isLatest(seq)) return;
+        lastRefreshedAt = Date.now();
+        applyQuotaError(err);
       } finally {
         refreshingCount = Math.max(0, refreshingCount - 1);
       }
@@ -215,13 +237,17 @@ export default Plugin.define({
       }
     }
 
-    async function runQuota(): Promise<void> {
+    async function runQuota(sessionID?: string): Promise<void> {
       const seq = quotaSeq.next();
       interactiveCount += 1;
       let res: Awaited<ReturnType<typeof rpc.quota>>;
       try {
-        res = await rpc.quota({}, currentRpcOptions(currentSessionID()));
+        res = await rpc.quota({}, currentRpcOptions(sessionID ?? currentSessionID()));
       } catch (err) {
+        if (quotaSeq.isLatest(seq)) {
+          lastRefreshedAt = Date.now();
+          applyQuotaError(err);
+        }
         context.ui.toast.show({
           title: "Antigravity Quota",
           message: formatRpcError(err),
@@ -292,7 +318,7 @@ export default Plugin.define({
             title: "Antigravity: Show quota",
             group: "Antigravity",
             palette: true,
-            run: runQuota,
+            run: () => runQuota(),
           },
           {
             id: "agy-client.refresh",
@@ -312,6 +338,7 @@ export default Plugin.define({
       quotaPluginActive = hasOpencodeQuotaPlugin(listed);
     }
     const showIndicator = shouldShowQuotaIndicator(opts.quotaIndicator, quotaPluginActive);
+    const showSidebar = opts.sidebar;
 
     const cleanups: Array<() => void> = [() => quotaSeq.invalidate()];
 
@@ -371,7 +398,137 @@ export default Plugin.define({
           }),
       });
       if (typeof disposeSlot === "function") cleanups.push(disposeSlot);
+    }
 
+    if (showSidebar) {
+      const disposeSidebarSlot = context.ui.slot({
+        append: "sidebar.content",
+        render: (input) =>
+          createComponent(Show, {
+            get when() {
+              return currentSidebar();
+            },
+            children: (view: () => QuotaSidebarView) => {
+              const section = createElement("box");
+              setProp(section, "flexDirection", "column");
+              setProp(section, "onMouseUp", () => {
+                void runQuota(input?.sessionID);
+              });
+
+              const titleEl = createElement("text");
+              effect(() => setProp(titleEl, "fg", context.theme.text.base));
+              insert(titleEl, () => view().title);
+
+              const rowsWrap = createElement("box");
+              setProp(rowsWrap, "flexDirection", "column");
+              insert(
+                rowsWrap,
+                createComponent(Show, {
+                  get when() {
+                    return view().rows.length > 0;
+                  },
+                  children: () => {
+                    const list = createElement("box");
+                    setProp(list, "flexDirection", "column");
+                    insert(
+                      list,
+                      createComponent(For, {
+                        get each() {
+                          return view().rows;
+                        },
+                        children: (row: QuotaSidebarRow) => {
+                          const rowBox = createElement("box");
+                          setProp(rowBox, "flexDirection", "column");
+
+                          const topLine = createElement("box");
+                          setProp(topLine, "flexDirection", "row");
+                          setProp(topLine, "justifyContent", "space-between");
+
+                          const labelEl = createElement("text");
+                          effect(() => setProp(labelEl, "fg", mutedColor()));
+                          insert(labelEl, row.label);
+
+                          const pctEl = createElement("text");
+                          setProp(pctEl, "flexShrink", 0);
+                          effect(() => setProp(pctEl, "fg", quotaColor(row.level)));
+                          insert(pctEl, row.pctText);
+
+                          insert(topLine, labelEl);
+                          insert(topLine, pctEl);
+
+                          const bottomLine = createElement("box");
+                          setProp(bottomLine, "flexDirection", "row");
+                          setProp(bottomLine, "justifyContent", "space-between");
+
+                          const barBox = createElement("box");
+                          setProp(barBox, "flexDirection", "row");
+                          setProp(barBox, "flexShrink", 0);
+
+                          const filledEl = createElement("text");
+                          effect(() => setProp(filledEl, "fg", quotaColor(row.level)));
+                          insert(filledEl, row.filled);
+
+                          const emptyEl = createElement("text");
+                          effect(() => setProp(emptyEl, "fg", mutedColor()));
+                          insert(emptyEl, row.empty);
+
+                          insert(barBox, filledEl);
+                          insert(barBox, emptyEl);
+                          insert(bottomLine, barBox);
+
+                          if (row.resetText) {
+                            const resetEl = createElement("text");
+                            setProp(resetEl, "flexShrink", 0);
+                            effect(() => setProp(resetEl, "fg", mutedColor()));
+                            insert(resetEl, row.resetText);
+                            insert(bottomLine, resetEl);
+                          }
+
+                          insert(rowBox, topLine);
+                          insert(rowBox, bottomLine);
+                          return rowBox;
+                        },
+                      }),
+                    );
+                    return list;
+                  },
+                }),
+              );
+
+              const alertWrap = createElement("box");
+              setProp(alertWrap, "flexDirection", "column");
+              insert(
+                alertWrap,
+                createComponent(Show, {
+                  get when() {
+                    return view().alert;
+                  },
+                  children: (alert: () => QuotaSidebarAlert) => {
+                    const alertBox = createElement("box");
+                    effect(() => setProp(alertBox, "paddingTop", view().rows.length > 0 ? 1 : 0));
+
+                    const alertEl = createElement("text");
+                    setProp(alertEl, "wrapMode", "word");
+                    effect(() => setProp(alertEl, "fg", quotaColor(alert().level)));
+                    insert(alertEl, () => alert().text);
+
+                    insert(alertBox, alertEl);
+                    return alertBox;
+                  },
+                }),
+              );
+
+              insert(section, titleEl);
+              insert(section, rowsWrap);
+              insert(section, alertWrap);
+              return section;
+            },
+          }),
+      });
+      if (typeof disposeSidebarSlot === "function") cleanups.push(disposeSidebarSlot);
+    }
+
+    if (showIndicator || showSidebar) {
       cleanups.push(
         rpc.events.on("quota_updated", () => {
           if (

@@ -9,6 +9,7 @@ export interface AgyTuiOptions {
   readonly enabled: boolean;
   readonly commands: boolean;
   readonly quotaIndicator: "auto" | boolean;
+  readonly sidebar: boolean;
 }
 
 export type QuotaBadgeLevel = "ok" | "warn" | "low";
@@ -29,6 +30,28 @@ export interface QuotaBadgeView {
   readonly level: QuotaBadgeLevel;
 }
 
+export interface QuotaSidebarRow {
+  readonly key: string;
+  readonly label: string;
+  readonly filled: string;
+  readonly empty: string;
+  readonly pct: number;
+  readonly pctText: string;
+  readonly resetText: string;
+  readonly level: QuotaBadgeLevel;
+}
+
+export interface QuotaSidebarAlert {
+  readonly level: "warn" | "low";
+  readonly text: string;
+}
+
+export interface QuotaSidebarView {
+  readonly title: string;
+  readonly rows: readonly QuotaSidebarRow[];
+  readonly alert?: QuotaSidebarAlert;
+}
+
 const QUOTA_PLUGIN_PATTERN = /opencode-quota/i;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -39,7 +62,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export function resolveTuiOptions(rawOptions: unknown): AgyTuiOptions {
   const root = isRecord(rawOptions) ? rawOptions : {};
   const rawTui = root.tui;
-  if (rawTui === false) return { enabled: false, commands: false, quotaIndicator: false };
+  if (rawTui === false) return { enabled: false, commands: false, quotaIndicator: false, sidebar: false };
   const tui = isRecord(rawTui) ? rawTui : {};
   const enabled = tui.enabled !== false;
   const commands = enabled && tui.commands !== false;
@@ -48,7 +71,8 @@ export function resolveTuiOptions(rawOptions: unknown): AgyTuiOptions {
     : typeof tui.quotaIndicator === "boolean"
       ? tui.quotaIndicator
       : "auto";
-  return { enabled, commands, quotaIndicator };
+  const sidebar = enabled && tui.sidebar !== false;
+  return { enabled, commands, quotaIndicator, sidebar };
 }
 
 function pluginIdentity(plugin: Record<string, unknown>): string[] {
@@ -115,7 +139,13 @@ function selectModelEntries(entries: readonly QuotaEntryLike[], modelID?: string
 }
 
 const BAR_CELLS = 5;
+const SIDEBAR_BAR_CELLS = 10;
 const DIALOG_BAR_CELLS = 10;
+const SIDEBAR_ALERT_MAX_CHARS = 160;
+
+function quotaLevel(pct: number): QuotaBadgeLevel {
+  return pct <= 15 ? "low" : pct <= 35 ? "warn" : "ok";
+}
 
 function buildBarCells(pct: number, cells: number): { filled: string; empty: string } {
   const filledCount = Math.max(0, Math.min(cells, Math.round((pct / 100) * cells)));
@@ -149,7 +179,7 @@ export function formatQuotaBadge(
   }
   if (lowestPct === undefined || lowestEntry === undefined) return undefined;
   const pct = Math.round(lowestPct);
-  const level: QuotaBadgeLevel = pct <= 15 ? "low" : pct <= 35 ? "warn" : "ok";
+  const level = quotaLevel(pct);
   const { filled, empty } = buildBarCells(pct, BAR_CELLS);
   const prefix = "AGY ";
   const pctText = ` ${pct}%`;
@@ -219,15 +249,81 @@ export function formatQuotaDialogMessage(
     .join("\n");
 }
 
+/**
+ * Normalizes a quota pause/error string for compact sidebar display and classifies
+ * severity so ToS/disabled/errors stand out from temporary cooldown pauses.
+ */
+export function formatSidebarAlert(rawAlert?: string): QuotaSidebarAlert | undefined {
+  if (typeof rawAlert !== "string") return undefined;
+  const line = rawAlert
+    .split(/\r?\n/)
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .join(" ");
+  if (!line) return undefined;
+  const text =
+    line.length > SIDEBAR_ALERT_MAX_CHARS
+      ? `${line.slice(0, SIDEBAR_ALERT_MAX_CHARS - 1).trimEnd()}…`
+      : line;
+  const isTosOrDisabled = /terms of service|account disabled|\btos\b|violation/i.test(line);
+  const isCooldownOrPause = /cooldown|paused|rate.?limit|429|resource_exhausted/i.test(line);
+  const level: "warn" | "low" = isTosOrDisabled ? "low" : isCooldownOrPause ? "warn" : "low";
+  return { level, text };
+}
+
+/**
+ * Builds the reactive sidebar quota view showing all valid quota buckets and any
+ * active pause/error alert. Returns `undefined` when neither rows nor an alert exist.
+ */
+export function formatQuotaSidebar(
+  entries: readonly QuotaEntryLike[],
+  options?: { readonly alert?: string; readonly nowMs?: number },
+): QuotaSidebarView | undefined {
+  const nowMs = options?.nowMs ?? Date.now();
+  const rows: QuotaSidebarRow[] = [];
+  if (Array.isArray(entries)) {
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      if (!entry || typeof entry.percentRemaining !== "number") continue;
+      if (!Number.isFinite(entry.percentRemaining)) continue;
+      const clamped = Math.min(100, Math.max(0, entry.percentRemaining));
+      const pct = Math.round(clamped);
+      const label = (entry.label || entry.name || "Quota").trim() || "Quota";
+      const { filled, empty } = buildBarCells(pct, SIDEBAR_BAR_CELLS);
+      rows.push({
+        key: `${entry.name || label}#${i}`,
+        label,
+        filled,
+        empty,
+        pct,
+        pctText: `${pct}%`,
+        resetText: formatResetCell(entry, pct, nowMs),
+        level: quotaLevel(pct),
+      });
+    }
+  }
+  const alert = formatSidebarAlert(options?.alert);
+  if (rows.length === 0 && !alert) return undefined;
+  return {
+    title: "Antigravity Quota",
+    rows,
+    ...(alert ? { alert } : {}),
+  };
+}
+
 /** Extracts a single-line message from an RPC failure of any shape. */
 export function formatRpcError(err: unknown): string {
   let message = "";
-  if (err instanceof Error) {
+  if (err instanceof Error && err.message.trim()) {
     message = err.message;
   } else if (typeof err === "string") {
     message = err;
-  } else if (isRecord(err) && typeof err.message === "string") {
-    message = err.message;
+  } else if (isRecord(err)) {
+    if (typeof err.message === "string" && err.message.trim()) {
+      message = err.message;
+    } else if (isRecord(err.data) && typeof err.data.message === "string") {
+      message = err.data.message;
+    }
   }
   const line = message
     .split(/\r?\n/)

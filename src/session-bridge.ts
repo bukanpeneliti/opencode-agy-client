@@ -49,6 +49,7 @@ import {
   type OpenCodeSkillEntry,
   type ResolvedOpenCodeSkill,
 } from "./skill-bridge.js";
+import type { AgyBlockState } from "./rpc.js";
 import type { SubagentBroker } from "./subagent-broker.js";
 import {
   ACP_PROVIDER_ID,
@@ -225,6 +226,7 @@ export interface AgyBridgeOptions {
   readonly resolveSessionProviderID?: (sessionID: string) => Promise<string | undefined>;
   readonly probeRunner?: AgyProbeRunner;
   readonly resolveBinaryDiagnostic?: () => AgyBinaryDiagnostic;
+  readonly onBlockStateChanged?: (state: AgyBlockState) => void;
 }
 
 /** Status snapshot of the loopback quota bridge, without credentials. */
@@ -2453,6 +2455,7 @@ export class AgySessionBridge {
   private catalog: readonly AcpDiscoveredModel[] = FALLBACK_MODELS;
   private cooldownsByBucket = new Map<CooldownBucket, CooldownEntry>();
   private tosDisabledState?: { readonly identity: string; readonly reason: string };
+  private lastEmittedBlockKey = "none||";
   private lastAuthIdentity?: string;
   private cooldownLoadPromise?: Promise<void>;
   private disposed = false;
@@ -2773,6 +2776,7 @@ export class AgySessionBridge {
     const prevIdentity = this.lastAuthIdentity;
     const prevKey = connectionKey(this.activeSourceConnection);
     const prevPricingProvider = this.getPricingProviderId();
+    const hadBlock = this.getGlobalBlockState(prevIdentity).kind !== "none";
     const auth = await this.resolveAuth();
     this.tosDisabledState = undefined;
     if (prevIdentity !== undefined && auth.identity !== prevIdentity) {
@@ -2780,6 +2784,7 @@ export class AgySessionBridge {
     } else {
       this.clearGlobalBreaker();
     }
+    this.notifyBlockStateChanged({ force: hadBlock, identity: auth.identity });
     await this.syncConnectionHealth().catch(() => {});
     for (const [sid, s] of [...this.sessions.entries()]) {
       if (s.proc && !s.activeTurn && s.authIdentity !== auth.identity) {
@@ -3677,6 +3682,10 @@ export class AgySessionBridge {
               }
             }
           }
+          const loadedBlock = this.getGlobalBlockState();
+          if (loadedBlock.kind !== "none") {
+            this.lastEmittedBlockKey = `${loadedBlock.kind}|${loadedBlock.untilMs ?? ""}|${loadedBlock.message ?? ""}`;
+          }
         } catch {}
       })();
     }
@@ -3718,12 +3727,17 @@ export class AgySessionBridge {
     };
     this.cooldownsByBucket.set(bucket, entry);
     this.persistCooldowns(now);
+    if (bucket === "global") {
+      this.notifyBlockStateChanged();
+    }
     return entry;
   }
 
   private latchTosDisabled(identity: string | undefined, reason: string): string {
     const trimmed = scrubSecrets(reason.trim().slice(0, 180));
-    this.tosDisabledState = { identity: identity ?? this.lastAuthIdentity ?? "default", reason: trimmed };
+    const resolvedIdentity = identity ?? this.lastAuthIdentity ?? "default";
+    this.tosDisabledState = { identity: resolvedIdentity, reason: trimmed };
+    this.notifyBlockStateChanged({ identity: resolvedIdentity });
     return trimmed;
   }
 
@@ -3731,12 +3745,28 @@ export class AgySessionBridge {
     const hadGlobal = this.cooldownsByBucket.delete("global");
     if (!hadGlobal) return;
     this.persistCooldowns();
+    this.notifyBlockStateChanged();
   }
 
   private clearAllBreakers(): void {
     if (this.cooldownsByBucket.size === 0) return;
+    const hadGlobal = this.cooldownsByBucket.has("global");
     this.cooldownsByBucket.clear();
     this.persistCooldowns();
+    if (hadGlobal) this.notifyBlockStateChanged();
+  }
+
+  private notifyBlockStateChanged(options?: { readonly force?: boolean; readonly identity?: string }): void {
+    if (this.disposed) return;
+    const next = this.getGlobalBlockState(options?.identity);
+    const key = `${next.kind}|${next.untilMs ?? ""}|${next.message ?? ""}`;
+    if (!options?.force && key === this.lastEmittedBlockKey) return;
+    this.lastEmittedBlockKey = key;
+    try {
+      this.bridgeOptions.onBlockStateChanged?.(next);
+    } catch {
+      // Never let an RPC event listener error disrupt bridge operations.
+    }
   }
 
   getLastAuthIdentity(): string | undefined {
@@ -3752,22 +3782,38 @@ export class AgySessionBridge {
     return this.tosDisabledState;
   }
 
-  getGlobalBlockReason(identity?: string): string | undefined {
+  getGlobalBlockState(identity?: string): AgyBlockState {
     const tos = this.getTosDisabledState(identity);
     if (tos) {
-      return `Antigravity access is disabled on this account for a Terms of Service violation (${tos.reason}). Switch credentials via /connect (such as Gemini API key or Vertex AI / Agent Platform) or reload after appeal.`;
+      return {
+        kind: "tos_disabled",
+        message: `Antigravity access is disabled on this account for a Terms of Service violation (${tos.reason}). Switch credentials via /connect (such as Gemini API key or Vertex AI / Agent Platform) or reload after appeal.`,
+      };
     }
     const now = Date.now();
     const g = this.cooldownsByBucket.get("global");
     if (g && g.until > now) {
-      return `Antigravity global cooldown active (${formatCooldownDuration(Math.ceil((g.until - now) / 1000))} remaining) after upstream API error (${g.reason}).`;
+      return {
+        kind: "cooldown",
+        untilMs: g.until,
+        message: `Antigravity global cooldown active (${formatCooldownDuration(Math.ceil((g.until - now) / 1000))} remaining) after upstream API error (${g.reason}).`,
+      };
     }
-    return undefined;
+    return { kind: "none" };
+  }
+
+  async checkGlobalBlockState(identity?: string): Promise<AgyBlockState> {
+    await this.loadPersistedCooldown();
+    return this.getGlobalBlockState(identity);
+  }
+
+  getGlobalBlockReason(identity?: string): string | undefined {
+    return this.getGlobalBlockState(identity).message;
   }
 
   async checkGlobalBlockReason(identity?: string): Promise<string | undefined> {
-    await this.loadPersistedCooldown();
-    return this.getGlobalBlockReason(identity);
+    const state = await this.checkGlobalBlockState(identity);
+    return state.message;
   }
 
   private cooldownForModel(modelID: string): (CooldownEntry & { readonly bucket: CooldownBucket }) | undefined {
@@ -5580,11 +5626,13 @@ export class AgySessionBridge {
   ): void {
     turn.abortedOnApiError = true;
     if (isGlobalBreakerError(errorText)) {
-      const entry = this.tripCircuitBreaker(errorText, "global");
-      s.lastError = entry.reason;
       const tosDisabled = isTosDisabledError(errorText);
       if (tosDisabled) {
         this.latchTosDisabled(s.authIdentity ?? this.lastAuthIdentity, errorText);
+      }
+      const entry = this.tripCircuitBreaker(errorText, "global");
+      s.lastError = entry.reason;
+      if (tosDisabled) {
         void this.publishConnectionStatus({ message: s.lastError, url: ANTIGRAVITY_TERMS_URL });
       }
       void this.ctx.storage.remove(`${STORAGE_KEY_PREFIX}${s.sessionID}`).catch(() => {});

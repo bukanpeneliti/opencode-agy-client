@@ -4000,6 +4000,239 @@ describe("TUI options and sidebar formatting", () => {
     expect(formatRpcError("raw text")).toBe("raw text");
     expect(formatRpcError(null)).toBe("Antigravity request failed.");
   });
+
+  test("AgyRpc schema defines status markdown/block, quota_failed kind/untilMs, quota_updated snapshot, and state_changed", () => {
+    const rpcDef = AgyRpc as any;
+    expect(rpcDef.methods.status.output.properties.markdown).toEqual({ type: "string" });
+    expect(rpcDef.methods.status.output.properties.block.properties.kind).toEqual({
+      type: "string",
+      enum: ["cooldown", "tos_disabled", "none"],
+    });
+    expect(rpcDef.methods.status.output.properties.block.properties.untilMs).toEqual({ type: "number" });
+    expect(rpcDef.methods.status.output.properties.block.properties.message).toEqual({ type: "string" });
+
+    expect(rpcDef.methods.quota.errors.quota_failed.properties.kind).toEqual({
+      type: "string",
+      enum: ["cooldown", "tos_disabled", "none"],
+    });
+    expect(rpcDef.methods.quota.errors.quota_failed.properties.untilMs).toEqual({ type: "number" });
+
+    const quotaUpdatedProps = rpcDef.events.quota_updated.schema.properties;
+    expect(quotaUpdatedProps.entries.type).toBe("array");
+    expect(quotaUpdatedProps.text).toEqual({ type: "string" });
+    expect(quotaUpdatedProps.updatedAt).toEqual({ type: "number" });
+    expect(rpcDef.events.quota_updated.schema.required).toEqual(["count", "text", "entries", "updatedAt"]);
+
+    const stateChangedProps = rpcDef.events.state_changed.schema.properties;
+    expect(stateChangedProps.kind).toEqual({
+      type: "string",
+      enum: ["cooldown", "tos_disabled", "none"],
+    });
+    expect(stateChangedProps.untilMs).toEqual({ type: "number" });
+    expect(stateChangedProps.message).toEqual({ type: "string" });
+  });
+
+  test("AgySessionBridge emits structured state_changed on cooldown/ToS trip and credential.switched clear", async () => {
+    const store = new Map<string, any>();
+    const storage = {
+      get: async (k: string) => store.get(k),
+      set: async (k: string, v: any) => {
+        store.set(k, v);
+      },
+      remove: async (k: string) => {
+        store.delete(k);
+      },
+    };
+    const emitted: Array<{ kind: string; untilMs?: number; message?: string }> = [];
+    let activeConn: any = { id: "conn_1", label: "Google login", method: "oauth-personal" };
+    const ctx: any = {
+      storage,
+      location: { directory: process.cwd(), project: { id: "proj_state_changed" } },
+      provider: { reload: async () => {} },
+      integration: {
+        connection: {
+          active: async () => activeConn,
+          resolve: async () => undefined,
+          status: async () => {},
+        },
+      },
+      session: { get: async () => ({}) },
+    };
+
+    const bridge = new AgySessionBridge(ctx, process.cwd(), {
+      codeMode: { enabled: false },
+      skills: false,
+      worktrees: false,
+      disableHandover: true,
+      onBlockStateChanged: (state) => emitted.push(state),
+    });
+
+    try {
+      await bridge.resolveAuth();
+      expect(await bridge.checkGlobalBlockState()).toEqual({ kind: "none" });
+
+      // Trip global cooldown
+      (bridge as any).tripCircuitBreaker("PERMISSION_DENIED upstream error", "global");
+      const cooldownState = await bridge.checkGlobalBlockState();
+      expect(cooldownState.kind).toBe("cooldown");
+      expect(typeof cooldownState.untilMs).toBe("number");
+      expect(cooldownState.untilMs!).toBeGreaterThan(Date.now());
+      expect(emitted.at(-1)?.kind).toBe("cooldown");
+      expect(emitted.at(-1)?.untilMs).toBe(cooldownState.untilMs);
+
+      // Latch ToS disabled -> transitions to tos_disabled
+      (bridge as any).latchTosDisabled(
+        bridge.getLastAuthIdentity(),
+        "Antigravity is disabled in this account for violation of Terms of Service",
+      );
+      const tosState = await bridge.checkGlobalBlockState();
+      expect(tosState.kind).toBe("tos_disabled");
+      expect(tosState.message).toContain("Terms of Service");
+      expect(emitted.at(-1)?.kind).toBe("tos_disabled");
+
+      // Switching credentials clears ToS latch and global cooldown, emitting { kind: "none" }
+      activeConn = { id: "conn_2", label: "Gemini API key", method: "key" };
+      await bridge.handleCredentialChanged("agy-client");
+      expect(await bridge.checkGlobalBlockState()).toEqual({ kind: "none" });
+      expect(emitted.at(-1)).toEqual({ kind: "none" });
+    } finally {
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("plugin RPC status returns markdown and block, and quota returns structured quota_failed when blocked", async () => {
+    const store = new Map<string, any>();
+    const untilMs = Date.now() + 120_000;
+    store.set("opencode-agy-client:cooldowns:v1", {
+      global: { until: untilMs, reason: "PERMISSION_DENIED test" },
+    });
+    const storage = {
+      get: async (k: string) => store.get(k),
+      set: async (k: string, v: any) => {
+        store.set(k, v);
+      },
+      remove: async (k: string) => {
+        store.delete(k);
+      },
+    };
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-rpc-state-"));
+    let registeredHandlers: Record<string, any> | undefined;
+    const rpcEvents: Array<{ name: string; data: any }> = [];
+    let pushEvent!: (evt: any) => void;
+    let closeEvents!: () => void;
+    const eventQueue: any[] = [];
+    let eventResolver: ((val: IteratorResult<any>) => void) | undefined;
+    let eventsClosed = false;
+    pushEvent = (evt: any) => {
+      if (eventResolver) {
+        const resolve = eventResolver;
+        eventResolver = undefined;
+        resolve({ value: evt, done: false });
+      } else {
+        eventQueue.push(evt);
+      }
+    };
+    closeEvents = () => {
+      eventsClosed = true;
+      if (eventResolver) {
+        const resolve = eventResolver;
+        eventResolver = undefined;
+        resolve({ value: undefined, done: true });
+      }
+    };
+
+    const ctx: any = {
+      options: {
+        quotaBridge: { enabled: false },
+        codeMode: { enabled: false },
+        skills: false,
+        worktrees: false,
+      },
+      location: { directory: root, project: { id: "proj_rpc_state" } },
+      storage,
+      provider: {
+        reload: async () => {},
+        transform: async (fn: (editor: any) => void) => {
+          fn({ get: () => undefined, remove: () => {}, add: () => {} });
+        },
+      },
+      aisdk: { hook: async () => {} },
+      session: { hook: async () => {}, get: async () => ({}) },
+      event: {
+        subscribe: ({ signal }: { signal?: AbortSignal }) => {
+          signal?.addEventListener("abort", closeEvents, { once: true });
+          return {
+            [Symbol.asyncIterator]() {
+              return {
+                next: () => {
+                  if (eventQueue.length > 0) return Promise.resolve({ value: eventQueue.shift(), done: false });
+                  if (eventsClosed) return Promise.resolve({ value: undefined, done: true });
+                  return new Promise<IteratorResult<any>>((resolve) => {
+                    eventResolver = resolve;
+                  });
+                },
+              };
+            },
+          };
+        },
+      },
+      rpc: {
+        register: async (_def: any, handlers: Record<string, any>) => {
+          registeredHandlers = handlers;
+          return {
+            events: {
+              emit: async (name: string, data: any) => {
+                rpcEvents.push({ name, data });
+              },
+            },
+            dispose: async () => {},
+          };
+        },
+      },
+    };
+
+    const dispose = await (plugin as any).setup(ctx);
+    try {
+      expect(registeredHandlers).toBeDefined();
+
+      const statusRes = await registeredHandlers!.status({});
+      expect(typeof statusRes.summary).toBe("string");
+      expect(typeof statusRes.markdown).toBe("string");
+      expect(statusRes.markdown).toContain("Antigravity");
+      expect(statusRes.block?.kind).toBe("cooldown");
+      expect(statusRes.block?.untilMs).toBe(untilMs);
+
+      const errorCalls: Array<{ type: string; message: string; data: any }> = [];
+      const quotaErr = await registeredHandlers!.quota(
+        {},
+        {
+          error: (type: string, message: string, data: any) => {
+            const payload = { type, message, data };
+            errorCalls.push(payload);
+            return payload;
+          },
+        },
+      );
+      expect(errorCalls).toHaveLength(1);
+      expect(quotaErr.type).toBe("quota_failed");
+      expect(quotaErr.data.kind).toBe("cooldown");
+      expect(quotaErr.data.untilMs).toBe(untilMs);
+      expect(typeof quotaErr.data.message).toBe("string");
+
+      // credential.switched clears persisted cooldown and emits state_changed { kind: "none" }
+      pushEvent({ type: "credential.switched", data: { integrationID: "agy-client" } });
+      for (let i = 0; i < 40 && !rpcEvents.some((e) => e.name === "state_changed"); i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(rpcEvents).toContainEqual({ name: "state_changed", data: { kind: "none" } });
+      const clearedStatus = await registeredHandlers!.status({});
+      expect(clearedStatus.block).toEqual({ kind: "none" });
+    } finally {
+      closeEvents();
+      if (typeof dispose === "function") await dispose();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("mapAcpStopReason finish-reason mapping", () => {

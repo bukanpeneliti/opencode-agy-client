@@ -1,3 +1,4 @@
+/// <reference path="./solid-js.d.ts" />
 import {
   Command,
   ComposerPill,
@@ -6,29 +7,44 @@ import {
   createLatest,
   type MountedSession,
 } from "@opencode/plugin/gui";
-import { AgyRpc } from "./rpc.js";
+import { createComponent } from "solid-js";
+import { AgyRpc, type AgyBlockState } from "./rpc.js";
 import {
   GUI_PROVIDER_ID,
   buildComposerPillView,
   buildQuotaRequestKey,
   combineAbortSignals,
+  isSameGuiServerConnection,
   parseQuotaRequestKey,
   parseQuotaResponse,
   parseStatusResponse,
   resolveGuiOptions,
   resolveGuiRpcTarget,
+  resolveGuiServerConnection,
   resolveGuiSessionDirectory,
   selectServerQuotaEntries,
   type GuiQuotaSnapshot,
+  type GuiServerConnection,
 } from "./gui-helpers.js";
-import { formatQuotaDialogMessage, formatRpcError } from "./tui-helpers.js";
+import {
+  extractBlockStateFromRpcError,
+  formatQuotaDialogMessage,
+  formatRpcError,
+  isBlockActive,
+  parseBlockState,
+  subscribeAgyRpcEvents,
+  subscribeServerReconnect,
+} from "./tui-helpers.js";
 
 const QUOTA_REFRESH_MS = 5 * 60 * 1000;
-const QUOTA_EVENT_COOLDOWN_MS = 5_000;
+const RECONNECT_DEBOUNCE_MS = 2_000;
 
 interface GuiQuotaMemoryState {
   refreshTick: number;
-  manualQuota: GuiQuotaSnapshot | undefined;
+  manualQuotas: Record<string, GuiQuotaSnapshot | undefined>;
+  pushedQuotas: Record<string, GuiQuotaSnapshot | undefined>;
+  blocks: Record<string, AgyBlockState | undefined>;
+  alerts: Record<string, string | undefined>;
 }
 
 export default Plugin.define({
@@ -37,15 +53,70 @@ export default Plugin.define({
     if (!opts.enabled) return;
 
     const [guiState, updateGuiState] = ctx.storage.memory<GuiQuotaMemoryState>("agy-quota-state", {
-      initial: { refreshTick: 0, manualQuota: undefined },
+      initial: {
+        refreshTick: 0,
+        manualQuotas: {},
+        pushedQuotas: {},
+        blocks: {},
+        alerts: {},
+      },
     });
 
-    let lastQuotaFetchAt = 0;
+    const lastQuotaFetchByServer = new Map<string, number>();
+    const lastClientByServer = new Map<string, unknown>();
     let stopActiveSubscription: (() => void) | undefined;
 
     function bumpRefreshTick(): void {
       updateGuiState((draft) => {
         draft.refreshTick += 1;
+      });
+    }
+
+    function applyServerQuota(
+      serverId: string,
+      entries: readonly GuiQuotaSnapshot["entries"][number][],
+      updatedAt: number,
+      source: "manual" | "pushed",
+    ): void {
+      lastQuotaFetchByServer.set(serverId, updatedAt);
+      updateGuiState((draft) => {
+        const snapshot: GuiQuotaSnapshot = {
+          serverId,
+          entries: entries.map((entry) => ({ ...entry })),
+          updatedAt,
+        };
+        if (source === "manual") {
+          draft.manualQuotas[serverId] = snapshot;
+        } else {
+          draft.pushedQuotas[serverId] = snapshot;
+        }
+        delete draft.blocks[serverId];
+        delete draft.alerts[serverId];
+      });
+    }
+
+    function applyServerBlock(serverId: string, block: AgyBlockState): void {
+      updateGuiState((draft) => {
+        if (block.kind === "none") {
+          delete draft.blocks[serverId];
+          delete draft.alerts[serverId];
+        } else {
+          draft.blocks[serverId] = block;
+          draft.alerts[serverId] = block.message;
+        }
+      });
+    }
+
+    function applyServerError(serverId: string, err: unknown): void {
+      const block = extractBlockStateFromRpcError(err);
+      updateGuiState((draft) => {
+        if (block.kind === "cooldown" || block.kind === "tos_disabled") {
+          draft.blocks[serverId] = block;
+          draft.alerts[serverId] = block.message;
+        } else {
+          delete draft.blocks[serverId];
+          draft.alerts[serverId] = block.message;
+        }
       });
     }
 
@@ -71,6 +142,72 @@ export default Plugin.define({
       return session;
     }
 
+    async function copyToClipboard(text: string, title: string): Promise<void> {
+      if (typeof ctx.system?.copy !== "function") return;
+      try {
+        await ctx.system.copy(text);
+        if (ctx.signal.aborted) return;
+        ctx.toast.show({
+          title,
+          description: "Copied to clipboard.",
+          variant: "success",
+        });
+      } catch (err) {
+        if (ctx.signal.aborted) return;
+        ctx.toast.show({
+          title,
+          description: formatRpcError(err),
+          variant: "error",
+        });
+      }
+    }
+
+    function openScrollableModal(options: {
+      readonly title: string;
+      readonly size: "large" | "x-large";
+      readonly copyText: string;
+      readonly renderBody: () => unknown;
+    }): boolean {
+      const ui = ctx.ui;
+      if (typeof ctx.dialogs?.open !== "function" || !ui?.Dialog || !ui?.Button) {
+        return false;
+      }
+      ctx.dialogs.open((dialog) =>
+        createComponent(ui.Dialog, {
+          title: options.title,
+          size: options.size,
+          get children() {
+            return options.renderBody();
+          },
+          get footer() {
+            const buttons = [];
+            if (typeof ctx.system?.copy === "function") {
+              buttons.push(
+                createComponent(ui.Button, {
+                  variant: "neutral",
+                  icon: "copy",
+                  onClick: () => {
+                    void copyToClipboard(options.copyText, options.title);
+                  },
+                  children: "Copy",
+                }),
+              );
+            }
+            buttons.push(
+              createComponent(ui.Button, {
+                variant: "contrast",
+                autofocus: true,
+                onClick: () => dialog.close(),
+                children: "Close",
+              }),
+            );
+            return buttons;
+          },
+        }),
+      );
+      return true;
+    }
+
     async function runStatus(verbose = false, targetSession?: MountedSession): Promise<void> {
       const title = verbose ? "Antigravity Status (Verbose)" : "Antigravity Status";
       const target = resolveTarget(targetSession, ctx.signal);
@@ -84,10 +221,24 @@ export default Plugin.define({
         );
         if (ctx.signal.aborted) return;
         const res = parseStatusResponse(raw);
-        await ctx.dialogs.alert({
-          title,
-          description: res.summary,
-        });
+        if (res.block) {
+          applyServerBlock(target.serverId, res.block);
+        }
+        const markdown = res.markdown ?? res.summary;
+        const opened =
+          Boolean(ctx.ui?.Markdown) &&
+          openScrollableModal({
+            title,
+            size: verbose ? "x-large" : "large",
+            copyText: markdown,
+            renderBody: () => createComponent(ctx.ui.Markdown, { text: markdown }),
+          });
+        if (!opened) {
+          await ctx.dialogs.alert({
+            title,
+            description: res.summary,
+          });
+        }
       } catch (err) {
         if (ctx.signal.aborted) return;
         ctx.toast.show({
@@ -106,20 +257,25 @@ export default Plugin.define({
         if (ctx.signal.aborted) return;
         const res = parseQuotaResponse(raw);
         const now = Date.now();
-        lastQuotaFetchAt = now;
-        updateGuiState((draft) => {
-          draft.manualQuota = {
-            serverId: target.serverId,
-            entries: res.entries.map((entry) => ({ ...entry })),
-            updatedAt: now,
-          };
-        });
-        await ctx.dialogs.alert({
-          title,
-          description: formatQuotaDialogMessage(res.entries, res.text),
-        });
+        applyServerQuota(target.serverId, res.entries, now, "manual");
+        const formatted = formatQuotaDialogMessage(res.entries, res.text);
+        const opened =
+          Boolean(ctx.ui?.Code) &&
+          openScrollableModal({
+            title,
+            size: "large",
+            copyText: formatted,
+            renderBody: () => createComponent(ctx.ui.Code, { content: formatted, language: "text" }),
+          });
+        if (!opened) {
+          await ctx.dialogs.alert({
+            title,
+            description: formatted,
+          });
+        }
       } catch (err) {
         if (ctx.signal.aborted) return;
+        applyServerError(target.serverId, err);
         ctx.toast.show({
           title,
           description: formatRpcError(err),
@@ -205,11 +361,13 @@ export default Plugin.define({
       const quotaFetch = createLatest(
         () => {
           const session = activeAgySession();
-          if (!session) return undefined;
+          const conn = resolveGuiServerConnection(session, ctx.servers, ctx.client);
+          if (!session || !conn) return undefined;
+          if (isBlockActive(guiState.blocks[conn.serverId], Date.now())) return undefined;
           const tick = typeof guiState.refreshTick === "number" ? guiState.refreshTick : 0;
           return buildQuotaRequestKey(
             GUI_PROVIDER_ID,
-            session.server.id,
+            conn.serverId,
             resolveGuiSessionDirectory(session),
             tick,
           );
@@ -217,8 +375,9 @@ export default Plugin.define({
         async (key, signal) => {
           if (typeof key !== "string") return undefined;
           const parsed = parseQuotaRequestKey(key);
-          const serverClient =
-            ctx.servers.get(parsed.serverId)?.client ?? ctx.sessions.current()?.server.client ?? ctx.client;
+          const liveServer = ctx.servers.get(parsed.serverId);
+          if (liveServer && liveServer.connected !== true) return undefined;
+          const serverClient = liveServer?.client ?? ctx.sessions.current()?.server.client ?? ctx.client;
           const combinedSignal = combineAbortSignals(ctx.signal, signal);
           const options =
             parsed.directory || combinedSignal
@@ -227,45 +386,89 @@ export default Plugin.define({
                   ...(combinedSignal ? { signal: combinedSignal } : {}),
                 }
               : undefined;
-          const raw = await serverClient.rpc(AgyRpc).quota({}, options);
-          const res = parseQuotaResponse(raw);
-          const now = Date.now();
-          lastQuotaFetchAt = now;
-          return {
-            serverId: parsed.serverId,
-            entries: res.entries.map((entry) => ({ ...entry })),
-            updatedAt: now,
-          } satisfies GuiQuotaSnapshot;
+          try {
+            const raw = await serverClient.rpc(AgyRpc).quota({}, options);
+            const res = parseQuotaResponse(raw);
+            const now = Date.now();
+            lastQuotaFetchByServer.set(parsed.serverId, now);
+            updateGuiState((draft) => {
+              delete draft.blocks[parsed.serverId];
+              delete draft.alerts[parsed.serverId];
+            });
+            return {
+              serverId: parsed.serverId,
+              entries: res.entries.map((entry) => ({ ...entry })),
+              updatedAt: now,
+            } satisfies GuiQuotaSnapshot;
+          } catch (err) {
+            if (!combinedSignal?.aborted) {
+              applyServerError(parsed.serverId, err);
+            }
+            throw err;
+          }
         },
       );
 
       createKeyed(
-        () => activeAgySession()?.server.id,
-        (serverId) => {
+        () => resolveGuiServerConnection(activeAgySession(), ctx.servers, ctx.client),
+        (conn: GuiServerConnection) => {
           stopSubscription();
-          if (typeof serverId !== "string") return;
-
           const subController = new AbortController();
           const onPluginAbort = () => subController.abort();
           ctx.signal.addEventListener("abort", onPluginAbort, { once: true });
 
-          const client = ctx.servers.get(serverId)?.client ?? ctx.sessions.current()?.server.client ?? ctx.client;
-          let unsubscribe: (() => void) | undefined;
-          try {
-            unsubscribe = client.rpc(AgyRpc).events.on(
-              "quota_updated",
-              () => {
-                if (Date.now() - lastQuotaFetchAt > QUOTA_EVENT_COOLDOWN_MS) {
-                  bumpRefreshTick();
-                }
-              },
-              { signal: subController.signal },
-            );
-          } catch {
-            // Best-effort event subscription; periodic polling and manual refresh remain active.
+          const syncServerAfterReconnect = (skipDebounce = false) => {
+            if (subController.signal.aborted) return;
+            if (!skipDebounce) {
+              const lastFetch = lastQuotaFetchByServer.get(conn.serverId) ?? 0;
+              if (lastFetch > 0 && Date.now() - lastFetch < RECONNECT_DEBOUNCE_MS) return;
+            }
+            void (async () => {
+              const statusRaw = await conn.client
+                .rpc(AgyRpc)
+                .status({}, { signal: subController.signal })
+                .catch(() => undefined);
+              if (subController.signal.aborted) return;
+              const block = parseBlockState((statusRaw as Record<string, unknown> | undefined)?.block);
+              if (block) {
+                applyServerBlock(conn.serverId, block);
+                if (isBlockActive(block, Date.now())) return;
+              }
+              bumpRefreshTick();
+            })();
+          };
+
+          const previousClient = lastClientByServer.get(conn.serverId);
+          lastClientByServer.set(conn.serverId, conn.client);
+          if (previousClient !== undefined && previousClient !== conn.client) {
+            // Controller replaced on restart while `connected` stayed true: sync block state and refetch.
+            syncServerAfterReconnect(true);
           }
 
+          const unsubscribeRpc = subscribeAgyRpcEvents(conn.data, {
+            onQuotaUpdated: (payload) => {
+              if (subController.signal.aborted) return;
+              applyServerQuota(conn.serverId, payload.entries, payload.updatedAt, "pushed");
+            },
+            onStateChanged: (block) => {
+              if (subController.signal.aborted) return;
+              const wasBlocked = isBlockActive(guiState.blocks[conn.serverId], Date.now());
+              applyServerBlock(conn.serverId, block);
+              if (block.kind === "none" && wasBlocked) {
+                bumpRefreshTick();
+              }
+            },
+          });
+
+          const unsubscribeReconnect = subscribeServerReconnect(conn.data, () => {
+            syncServerAfterReconnect(false);
+          });
+
           const timer = setInterval(() => {
+            if (subController.signal.aborted) return;
+            const live = ctx.servers.get(conn.serverId);
+            if (live && live.connected !== true) return;
+            if (isBlockActive(guiState.blocks[conn.serverId], Date.now())) return;
             bumpRefreshTick();
           }, QUOTA_REFRESH_MS);
 
@@ -273,14 +476,12 @@ export default Plugin.define({
             clearInterval(timer);
             ctx.signal.removeEventListener("abort", onPluginAbort);
             subController.abort();
-            try {
-              unsubscribe?.();
-            } catch {
-              // Ignore teardown errors from an already-closed stream.
-            }
+            unsubscribeRpc();
+            unsubscribeReconnect();
           };
         },
         {
+          equals: isSameGuiServerConnection,
           otherwise: () => {
             stopSubscription();
           },
@@ -294,15 +495,25 @@ export default Plugin.define({
           if (model?.providerID !== GUI_PROVIDER_ID) return undefined;
           const session = input.session;
           const serverId = session.server.id;
-          const manual: GuiQuotaSnapshot | undefined = guiState.manualQuota;
-          const entries = selectServerQuotaEntries(serverId, quotaFetch.latest, manual);
+          const manual = guiState.manualQuotas[serverId];
+          const pushed = guiState.pushedQuotas[serverId];
+          const entries = selectServerQuotaEntries(serverId, quotaFetch.latest, manual, pushed);
           const isActiveServer = activeAgySession()?.server.id === serverId;
+          const now = Date.now();
+          const block = guiState.blocks[serverId];
+          const cooldownExpired = block?.kind === "cooldown" && !isBlockActive(block, now);
+          const storedAlert = cooldownExpired ? undefined : guiState.alerts[serverId];
+          const liveError = isActiveServer && quotaFetch.error !== undefined ? formatRpcError(quotaFetch.error) : undefined;
+          const alert = storedAlert ?? liveError;
           return buildComposerPillView({
             providerID: model.providerID,
             modelID: model.modelID,
             entries,
             loading: isActiveServer && quotaFetch.loading,
-            hasError: isActiveServer && quotaFetch.error !== undefined,
+            hasError: Boolean(alert) || (isActiveServer && quotaFetch.error !== undefined),
+            ...(block ? { block } : {}),
+            ...(alert ? { alert } : {}),
+            nowMs: now,
             actions: {
               showStatus: () => {
                 void runStatus(false, session);

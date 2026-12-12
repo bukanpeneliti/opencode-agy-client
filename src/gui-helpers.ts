@@ -2,16 +2,24 @@
  * Pure helpers behind the optional `./gui-experimental` OpenCode v2 GUI plugin entry.
  *
  * Kept free of Solid/DOM side effects so `tsc --noEmit` and `bun test` can cover
- * option parsing, RPC target resolution, and ComposerPill formatting directly.
+ * option parsing, RPC target resolution, reconnect keying, and ComposerPill formatting directly.
  */
 
 import type { OpenCodeClient, RpcCallOptions } from "@opencode/client/promise";
 import type { ComposerPillRow, ComposerPillTone, ComposerPillView, IconName } from "@opencode/plugin/gui";
 import {
+  formatCompactCooldown,
   formatQuotaBadge,
+  formatSidebarAlert,
+  parseBlockState,
+  parseQuotaEntries,
+  resolveActiveBlockForBadge,
+  type AgyBlockState,
   type QuotaBadgeLevel,
   type QuotaBadgeView,
   type QuotaEntryLike,
+  type RpcEventStreamSource,
+  type ServerConnectedSource,
 } from "./tui-helpers.js";
 
 export const GUI_PROVIDER_ID = "agy-client";
@@ -22,14 +30,31 @@ export interface AgyGuiOptions {
   readonly quotaPill: boolean;
 }
 
+export type GuiServerDataLike = RpcEventStreamSource & ServerConnectedSource;
+
+export interface GuiServerRefLike {
+  readonly id?: string;
+  readonly connected?: boolean;
+  readonly client?: OpenCodeClient;
+  readonly data?: GuiServerDataLike;
+}
+
+export interface GuiServersRegistryLike {
+  get(id: string): GuiServerRefLike | undefined;
+}
+
 export interface GuiSessionLike {
   readonly id?: string;
   readonly directory?: string;
   readonly location?: { readonly directory?: string };
-  readonly server?: {
-    readonly id?: string;
-    readonly client?: OpenCodeClient;
-  };
+  readonly server?: GuiServerRefLike;
+}
+
+export interface GuiServerConnection {
+  readonly serverId: string;
+  readonly connected: true;
+  readonly client: OpenCodeClient;
+  readonly data?: GuiServerDataLike;
 }
 
 export interface GuiRpcTarget {
@@ -59,12 +84,16 @@ export interface GuiComposerPillInput {
   readonly entries: readonly QuotaEntryLike[];
   readonly loading: boolean;
   readonly hasError: boolean;
+  readonly block?: AgyBlockState;
+  readonly alert?: string;
   readonly nowMs?: number;
   readonly actions: GuiComposerPillActions;
 }
 
 export interface GuiStatusResponse {
   readonly summary: string;
+  readonly markdown?: string;
+  readonly block?: AgyBlockState;
 }
 
 export interface GuiQuotaResponse {
@@ -76,29 +105,24 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** Extracts the summary string from an `AgyRpc.status` response payload. */
+/** Extracts summary, optional Markdown, and optional structured block state from an `AgyRpc.status` response. */
 export function parseStatusResponse(raw: unknown): GuiStatusResponse {
-  const summary = isRecord(raw) && typeof raw.summary === "string" ? raw.summary : "";
-  return { summary: summary.trim() || "No Antigravity status summary returned." };
+  const record = isRecord(raw) ? raw : {};
+  const summary = typeof record.summary === "string" ? record.summary.trim() : "";
+  const markdown = typeof record.markdown === "string" && record.markdown.trim() ? record.markdown : undefined;
+  const block = parseBlockState(record.block);
+  return {
+    summary: summary || "No Antigravity status summary returned.",
+    ...(markdown !== undefined ? { markdown } : {}),
+    ...(block !== undefined ? { block } : {}),
+  };
 }
 
 /** Extracts typed quota text and entries from an `AgyRpc.quota` response payload. */
 export function parseQuotaResponse(raw: unknown): GuiQuotaResponse {
   const record = isRecord(raw) ? raw : {};
   const text = typeof record.text === "string" ? record.text : "";
-  const rawEntries = Array.isArray(record.entries) ? record.entries : [];
-  const entries: QuotaEntryLike[] = [];
-  for (const item of rawEntries) {
-    if (!isRecord(item)) continue;
-    if (typeof item.name !== "string" || typeof item.label !== "string") continue;
-    if (typeof item.percentRemaining !== "number" || !Number.isFinite(item.percentRemaining)) continue;
-    entries.push({
-      name: item.name,
-      label: item.label,
-      percentRemaining: item.percentRemaining,
-      ...(typeof item.resetTimeIso === "string" ? { resetTimeIso: item.resetTimeIso } : {}),
-    });
-  }
+  const entries = parseQuotaEntries(record.entries);
   return { text, entries };
 }
 
@@ -125,6 +149,46 @@ export function resolveGuiSessionDirectory(session: GuiSessionLike | undefined):
     }
   }
   return undefined;
+}
+
+/**
+ * Resolves the active, connected server handle for a mounted GUI session.
+ * Returns `undefined` when no session is active or `server.connected !== true`,
+ * gating RPC fetches, subscriptions, and refresh timers on a live connection.
+ */
+export function resolveGuiServerConnection(
+  session: GuiSessionLike | undefined,
+  servers: GuiServersRegistryLike | undefined,
+  fallbackClient: OpenCodeClient,
+): GuiServerConnection | undefined {
+  if (!session) return undefined;
+  const sessionServer = session.server;
+  const rawId = typeof sessionServer?.id === "string" && sessionServer.id.trim() !== "" ? sessionServer.id.trim() : "";
+  const liveServer = (rawId ? servers?.get(rawId) : undefined) ?? sessionServer;
+  if (!liveServer || liveServer.connected !== true) return undefined;
+  const serverId =
+    typeof liveServer.id === "string" && liveServer.id.trim() !== "" ? liveServer.id.trim() : rawId || "default";
+  const client = liveServer.client ?? sessionServer?.client ?? fallbackClient;
+  const data = liveServer.data ?? sessionServer?.data;
+  return {
+    serverId,
+    connected: true,
+    client,
+    ...(data ? { data } : {}),
+  };
+}
+
+/** Equality comparator for reconnect-aware `createKeyed` server connections. */
+export function isSameGuiServerConnection(
+  previous: GuiServerConnection,
+  next: GuiServerConnection,
+): boolean {
+  return (
+    previous.serverId === next.serverId &&
+    previous.connected === next.connected &&
+    previous.client === next.client &&
+    previous.data === next.data
+  );
 }
 
 /** Combines multiple optional AbortSignals without leaking listeners. */
@@ -214,8 +278,9 @@ export function selectServerQuotaEntries(
   serverId: string,
   fetched: GuiQuotaSnapshot | undefined,
   manual: GuiQuotaSnapshot | undefined,
+  ...extra: ReadonlyArray<GuiQuotaSnapshot | undefined>
 ): readonly QuotaEntryLike[] {
-  const candidates = [fetched, manual].filter(
+  const candidates = [fetched, manual, ...extra].filter(
     (snapshot): snapshot is GuiQuotaSnapshot => snapshot !== undefined && snapshot.serverId === serverId,
   );
   if (candidates.length === 0) return [];
@@ -246,34 +311,115 @@ export function formatGuiQuotaRowDetail(badge: QuotaBadgeView): string {
   return `${badge.pctText.trim()}${badge.resetText}`;
 }
 
+function formatBucketDetail(entry: QuotaEntryLike, pct: number, nowMs: number): string {
+  if (pct >= 100) return "100%";
+  const iso = entry.resetTimeIso;
+  if (typeof iso !== "string" || iso.trim() === "") return `${pct}%`;
+  const resetMs = Date.parse(iso);
+  if (!Number.isFinite(resetMs)) return `${pct}%`;
+  const diffMin = Math.floor((resetMs - nowMs) / 60_000);
+  if (diffMin <= 0) return `${pct}% · now`;
+  if (diffMin >= 1440) return `${pct}% · ${Math.floor(diffMin / 1440)}d${Math.floor((diffMin % 1440) / 60)}h`;
+  if (diffMin >= 60) return `${pct}% · ${Math.floor(diffMin / 60)}h${diffMin % 60}m`;
+  return `${pct}% · ${diffMin}m`;
+}
+
 /**
  * Builds the `ComposerPillView` shown above the composer when an `agy-client/*` model
  * is selected, or `undefined` when another provider is active.
+ *
+ * Active cooldown/ToS alerts always take priority over stale cached quota on the capsule
+ * and appear as a read-only alert row alongside read-only per-bucket quota rows in the menu.
  */
 export function buildComposerPillView(input: GuiComposerPillInput): ComposerPillView | undefined {
   if (input.providerID !== GUI_PROVIDER_ID) return undefined;
 
-  const badge = formatQuotaBadge(input.entries, input.modelID, input.nowMs);
-  const tone: ComposerPillTone | undefined = badge
-    ? quotaLevelToPillTone(badge.level)
-    : input.hasError
-      ? "warning"
-      : undefined;
-  const icon: IconName = badge
-    ? quotaLevelToPillIcon(badge.level)
-    : input.hasError
-      ? "warning"
-      : "status";
-  const label = badge ? formatGuiPillLabel(badge) : input.loading ? "AGY …" : "AGY";
-  const quotaDetail = badge
-    ? formatGuiQuotaRowDetail(badge)
-    : input.loading
-      ? "loading…"
-      : input.hasError
-        ? "unavailable"
-        : undefined;
+  const nowMs = input.nowMs ?? Date.now();
+  const activeBlock = resolveActiveBlockForBadge(
+    { block: input.block, alert: input.alert },
+    nowMs,
+  );
+  const sidebarAlert = formatSidebarAlert(input.alert, input.block, nowMs);
+  const quotaBadge = formatQuotaBadge(input.entries, input.modelID, nowMs);
 
-  const rows: readonly ComposerPillRow[] = [
+  let label: string;
+  let icon: IconName;
+  let tone: ComposerPillTone | undefined;
+  let quotaDetail: string | undefined;
+
+  if (activeBlock?.kind === "tos_disabled") {
+    label = "AGY disabled";
+    icon = "circle-exclamation";
+    tone = "danger";
+    quotaDetail = "disabled";
+  } else if (activeBlock?.kind === "cooldown") {
+    const cooldownSuffix = formatCompactCooldown(activeBlock.untilMs, nowMs);
+    label = `AGY paused${cooldownSuffix}`;
+    icon = "warning";
+    tone = "warning";
+    quotaDetail = `paused${cooldownSuffix}`;
+  } else if (quotaBadge) {
+    label = formatGuiPillLabel(quotaBadge);
+    icon = quotaLevelToPillIcon(quotaBadge.level);
+    tone = quotaLevelToPillTone(quotaBadge.level);
+    quotaDetail = formatGuiQuotaRowDetail(quotaBadge);
+  } else if (sidebarAlert || input.hasError) {
+    label = "AGY";
+    icon = "warning";
+    tone = "warning";
+    quotaDetail = "unavailable";
+  } else if (input.loading) {
+    label = "AGY …";
+    icon = "status";
+    tone = undefined;
+    quotaDetail = "loading…";
+  } else {
+    label = "AGY";
+    icon = "status";
+    tone = undefined;
+    quotaDetail = undefined;
+  }
+
+  const rows: ComposerPillRow[] = [];
+
+  if (sidebarAlert) {
+    const alertTone: ComposerPillTone = sidebarAlert.level === "low" ? "danger" : "warning";
+    const alertIcon: IconName = sidebarAlert.level === "low" ? "circle-exclamation" : "warning";
+    const alertDetail =
+      activeBlock?.kind === "tos_disabled"
+        ? "ToS"
+        : activeBlock?.kind === "cooldown"
+          ? `paused${formatCompactCooldown(activeBlock.untilMs, nowMs)}`
+          : undefined;
+    rows.push({
+      id: "alert",
+      label: sidebarAlert.text,
+      icon: alertIcon,
+      tone: alertTone,
+      ...(alertDetail ? { detail: alertDetail } : {}),
+    });
+  }
+
+  if (Array.isArray(input.entries)) {
+    for (let i = 0; i < input.entries.length; i += 1) {
+      const entry = input.entries[i];
+      if (!entry || typeof entry.percentRemaining !== "number" || !Number.isFinite(entry.percentRemaining)) {
+        continue;
+      }
+      const pct = Math.round(Math.min(100, Math.max(0, entry.percentRemaining)));
+      const level: QuotaBadgeLevel = pct <= 15 ? "low" : pct <= 35 ? "warn" : "ok";
+      const bucketLabel = (entry.label || entry.name || "Quota").trim() || "Quota";
+      rows.push({
+        id: `bucket-${i}`,
+        label: bucketLabel,
+        icon: quotaLevelToPillIcon(level),
+        tone: quotaLevelToPillTone(level),
+        detail: formatBucketDetail(entry, pct, nowMs),
+      });
+    }
+  }
+
+  rows.push(
     {
       id: "status",
       label: "Show status",
@@ -300,7 +446,7 @@ export function buildComposerPillView(input: GuiComposerPillInput): ComposerPill
       icon: "refresh",
       run: input.actions.refreshSession,
     },
-  ];
+  );
 
   return {
     label,

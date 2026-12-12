@@ -1,9 +1,13 @@
 /**
- * Pure helpers behind the optional `./tui` plugin entry.
+ * Pure helpers behind the optional `./tui` plugin entry (and shared with `./gui-experimental`).
  *
- * Everything here is plain TypeScript so `tsc --noEmit` covers the TUI plugin's
- * logic and `src/tui.tsx` stays a thin JSX shell.
+ * Everything here is plain TypeScript so `tsc --noEmit` covers the UI logic and
+ * `src/tui.tsx` stays a thin JSX shell.
  */
+
+import { AGY_RPC_EVENT_TYPES, type AgyBlockKind, type AgyBlockState } from "./rpc.js";
+
+export type { AgyBlockKind, AgyBlockState };
 
 export interface AgyTuiOptions {
   readonly enabled: boolean;
@@ -19,6 +23,17 @@ export interface QuotaEntryLike {
   readonly percentRemaining: number;
   readonly label: string;
   readonly resetTimeIso?: string;
+}
+
+export interface QuotaUpdatedEventPayload {
+  readonly entries: readonly QuotaEntryLike[];
+  readonly text: string;
+  readonly updatedAt: number;
+}
+
+export interface QuotaBadgeAlertInput {
+  readonly block?: AgyBlockState;
+  readonly alert?: string;
 }
 
 export interface QuotaBadgeView {
@@ -53,9 +68,124 @@ export interface QuotaSidebarView {
 }
 
 const QUOTA_PLUGIN_PATTERN = /opencode-quota/i;
+const TOS_DISABLED_PATTERN = /terms of service|account disabled|\btos\b|violation/i;
+const COOLDOWN_PAUSE_PATTERN = /cooldown|paused|rate.?limit|429|resource_exhausted/i;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function normalizeSingleLine(text: string): string {
+  return text
+    .split(/\r?\n/)
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .join(" ");
+}
+
+function isBlockKind(value: unknown): value is AgyBlockKind {
+  return value === "cooldown" || value === "tos_disabled" || value === "none";
+}
+
+/** Parses and sanitizes an array of quota entry objects from an RPC response or event. */
+export function parseQuotaEntries(raw: unknown): QuotaEntryLike[] {
+  if (!Array.isArray(raw)) return [];
+  const entries: QuotaEntryLike[] = [];
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    if (typeof item.name !== "string" || typeof item.label !== "string") continue;
+    if (typeof item.percentRemaining !== "number" || !Number.isFinite(item.percentRemaining)) continue;
+    entries.push({
+      name: item.name,
+      label: item.label,
+      percentRemaining: item.percentRemaining,
+      ...(typeof item.resetTimeIso === "string" ? { resetTimeIso: item.resetTimeIso } : {}),
+    });
+  }
+  return entries;
+}
+
+/** Parses a server-pushed `quota_updated` RPC event payload, or returns `undefined` for legacy count-only payloads. */
+export function parseQuotaUpdatedEventData(raw: unknown, nowMs = Date.now()): QuotaUpdatedEventPayload | undefined {
+  if (!isRecord(raw)) return undefined;
+  const payload = isRecord(raw.data) ? raw.data : raw;
+  if (!Array.isArray(payload.entries)) return undefined;
+  const entries = parseQuotaEntries(payload.entries);
+  const text = typeof payload.text === "string" ? payload.text : "";
+  const updatedAt =
+    typeof payload.updatedAt === "number" && Number.isFinite(payload.updatedAt) && payload.updatedAt > 0
+      ? payload.updatedAt
+      : nowMs;
+  return { entries, text, updatedAt };
+}
+
+/** Parses a structured `{ kind, untilMs?, message? }` block state from RPC status or `state_changed` events. */
+export function parseBlockState(raw: unknown): AgyBlockState | undefined {
+  if (!isRecord(raw)) return undefined;
+  const payload = !isBlockKind(raw.kind) && isRecord(raw.data) ? raw.data : raw;
+  if (!isBlockKind(payload.kind)) return undefined;
+  const untilMs =
+    typeof payload.untilMs === "number" && Number.isFinite(payload.untilMs) && payload.untilMs > 0
+      ? payload.untilMs
+      : undefined;
+  const message =
+    typeof payload.message === "string" && payload.message.trim()
+      ? normalizeSingleLine(payload.message)
+      : undefined;
+  return {
+    kind: payload.kind,
+    ...(untilMs !== undefined ? { untilMs } : {}),
+    ...(message !== undefined ? { message } : {}),
+  };
+}
+
+/** Returns `true` while a cooldown or ToS disable block is actively pausing quota polling. */
+export function isBlockActive(block: AgyBlockState | undefined, nowMs = Date.now()): boolean {
+  if (!block || block.kind === "none") return false;
+  if (block.kind === "tos_disabled") return true;
+  if (typeof block.untilMs === "number" && Number.isFinite(block.untilMs)) {
+    return nowMs < block.untilMs;
+  }
+  return true;
+}
+
+/**
+ * Extracts structured cooldown/ToS block state from an RPC error payload (`quota_failed`
+ * data `{ kind, untilMs, message }`), falling back to message classification for older servers.
+ */
+export function extractBlockStateFromRpcError(err: unknown): AgyBlockState {
+  const message = formatRpcError(err);
+  if (isRecord(err) && isRecord(err.data) && isBlockKind(err.data.kind)) {
+    const untilMs =
+      typeof err.data.untilMs === "number" && Number.isFinite(err.data.untilMs) && err.data.untilMs > 0
+        ? err.data.untilMs
+        : undefined;
+    return {
+      kind: err.data.kind,
+      ...(untilMs !== undefined ? { untilMs } : {}),
+      message,
+    };
+  }
+  if (TOS_DISABLED_PATTERN.test(message)) {
+    return { kind: "tos_disabled", message };
+  }
+  if (COOLDOWN_PAUSE_PATTERN.test(message)) {
+    return { kind: "cooldown", message };
+  }
+  return { kind: "none", message };
+}
+
+/** Formats a compact remaining duration suffix for an active cooldown (` · 45s`, ` · 2m`, ` · 1h5m`). */
+export function formatCompactCooldown(untilMs: number | undefined, nowMs = Date.now()): string {
+  if (typeof untilMs !== "number" || !Number.isFinite(untilMs)) return "";
+  const remainingMs = untilMs - nowMs;
+  if (remainingMs <= 0) return "";
+  const totalSec = Math.ceil(remainingMs / 1000);
+  if (totalSec < 60) return ` · ${totalSec}s`;
+  const totalMin = Math.ceil(totalSec / 60);
+  if (totalMin >= 1440) return ` · ${Math.floor(totalMin / 1440)}d${Math.floor((totalMin % 1440) / 60)}h`;
+  if (totalMin >= 60) return ` · ${Math.floor(totalMin / 60)}h${totalMin % 60}m`;
+  return ` · ${totalMin}m`;
 }
 
 /** Normalizes the raw `tui` option object into the flags the TUI entry acts on. */
@@ -156,15 +286,65 @@ function buildBarCells(pct: number, cells: number): { filled: string; empty: str
 }
 
 /**
+ * Resolves an active cooldown or ToS block from structured block state (preferred)
+ * or fallback alert text so alerts are never masked by stale cached quota.
+ */
+export function resolveActiveBlockForBadge(
+  alertInput: QuotaBadgeAlertInput | undefined,
+  nowMs = Date.now(),
+): { readonly kind: "tos_disabled" | "cooldown"; readonly untilMs?: number } | undefined {
+  if (!alertInput) return undefined;
+  const block = alertInput.block;
+  if (block) {
+    if (block.kind === "tos_disabled") return { kind: "tos_disabled" };
+    if (block.kind === "cooldown" && isBlockActive(block, nowMs)) {
+      return { kind: "cooldown", ...(block.untilMs !== undefined ? { untilMs: block.untilMs } : {}) };
+    }
+    if (block.kind === "cooldown") {
+      // Explicit cooldown already expired; do not re-trigger it from stale alert text.
+      return undefined;
+    }
+  }
+  const raw = typeof alertInput.alert === "string" ? normalizeSingleLine(alertInput.alert) : "";
+  if (!raw) return undefined;
+  if (TOS_DISABLED_PATTERN.test(raw)) return { kind: "tos_disabled" };
+  if (COOLDOWN_PAUSE_PATTERN.test(raw)) return { kind: "cooldown" };
+  return undefined;
+}
+
+/**
  * Builds the compact footer badge from the lowest remaining quota bucket in the
  * active model's quota group: a 5-cell progress bar, percentage, and reset
- * countdown.
+ * countdown. Active cooldown or ToS blocks take priority over stale cached quota.
  */
 export function formatQuotaBadge(
   entries: readonly QuotaEntryLike[],
   modelID?: string,
   nowMs = Date.now(),
+  alertInput?: QuotaBadgeAlertInput,
 ): QuotaBadgeView | undefined {
+  const activeBlock = resolveActiveBlockForBadge(alertInput, nowMs);
+  if (activeBlock?.kind === "tos_disabled") {
+    return {
+      prefix: "AGY",
+      filled: "",
+      empty: "",
+      pctText: " disabled",
+      resetText: "",
+      level: "low",
+    };
+  }
+  if (activeBlock?.kind === "cooldown") {
+    return {
+      prefix: "AGY",
+      filled: "",
+      empty: "",
+      pctText: " paused",
+      resetText: formatCompactCooldown(activeBlock.untilMs, nowMs),
+      level: "warn",
+    };
+  }
+
   if (!Array.isArray(entries)) return undefined;
   let lowestPct: number | undefined;
   let lowestEntry: QuotaEntryLike | undefined;
@@ -249,24 +429,41 @@ export function formatQuotaDialogMessage(
     .join("\n");
 }
 
+function truncateAlert(line: string): string {
+  return line.length > SIDEBAR_ALERT_MAX_CHARS
+    ? `${line.slice(0, SIDEBAR_ALERT_MAX_CHARS - 1).trimEnd()}…`
+    : line;
+}
+
 /**
- * Normalizes a quota pause/error string for compact sidebar display and classifies
- * severity so ToS/disabled/errors stand out from temporary cooldown pauses.
+ * Normalizes a quota pause/error string (or structured `AgyBlockState`) for compact
+ * sidebar/menu display and classifies severity so ToS/disabled/errors stand out from
+ * temporary cooldown pauses.
  */
-export function formatSidebarAlert(rawAlert?: string): QuotaSidebarAlert | undefined {
+export function formatSidebarAlert(
+  rawAlert?: string,
+  block?: AgyBlockState,
+  nowMs = Date.now(),
+): QuotaSidebarAlert | undefined {
+  if (block) {
+    if (block.kind === "tos_disabled") {
+      const line = normalizeSingleLine(
+        block.message ?? rawAlert ?? "Antigravity access is disabled on this account for a Terms of Service violation.",
+      );
+      return line ? { level: "low", text: truncateAlert(line) } : undefined;
+    }
+    if (block.kind === "cooldown") {
+      if (!isBlockActive(block, nowMs)) return undefined;
+      const line = normalizeSingleLine(block.message ?? rawAlert ?? "Antigravity cooldown active.");
+      return line ? { level: "warn", text: truncateAlert(line) } : undefined;
+    }
+  }
   if (typeof rawAlert !== "string") return undefined;
-  const line = rawAlert
-    .split(/\r?\n/)
-    .map((part) => part.trim())
-    .filter(Boolean)
-    .join(" ");
+  const line = normalizeSingleLine(rawAlert);
   if (!line) return undefined;
-  const text =
-    line.length > SIDEBAR_ALERT_MAX_CHARS
-      ? `${line.slice(0, SIDEBAR_ALERT_MAX_CHARS - 1).trimEnd()}…`
-      : line;
-  const isTosOrDisabled = /terms of service|account disabled|\btos\b|violation/i.test(line);
-  const isCooldownOrPause = /cooldown|paused|rate.?limit|429|resource_exhausted/i.test(line);
+  const text = truncateAlert(line);
+  const isTosOrDisabled = TOS_DISABLED_PATTERN.test(line);
+  const isCooldownOrPause = COOLDOWN_PAUSE_PATTERN.test(line);
   const level: "warn" | "low" = isTosOrDisabled ? "low" : isCooldownOrPause ? "warn" : "low";
   return { level, text };
 }
@@ -277,7 +474,7 @@ export function formatSidebarAlert(rawAlert?: string): QuotaSidebarAlert | undef
  */
 export function formatQuotaSidebar(
   entries: readonly QuotaEntryLike[],
-  options?: { readonly alert?: string; readonly nowMs?: number },
+  options?: { readonly alert?: string; readonly block?: AgyBlockState; readonly nowMs?: number },
 ): QuotaSidebarView | undefined {
   const nowMs = options?.nowMs ?? Date.now();
   const rows: QuotaSidebarRow[] = [];
@@ -302,7 +499,7 @@ export function formatQuotaSidebar(
       });
     }
   }
-  const alert = formatSidebarAlert(options?.alert);
+  const alert = formatSidebarAlert(options?.alert, options?.block, nowMs);
   if (rows.length === 0 && !alert) return undefined;
   return {
     title: "Antigravity Quota",
@@ -325,11 +522,7 @@ export function formatRpcError(err: unknown): string {
       message = err.data.message;
     }
   }
-  const line = message
-    .split(/\r?\n/)
-    .map((part) => part.trim())
-    .filter(Boolean)
-    .join(" ");
+  const line = normalizeSingleLine(message);
   return line || "Antigravity request failed.";
 }
 
@@ -389,5 +582,76 @@ export function subscribeServerReconnect(
     if (!active) return;
     active = false;
     if (typeof dispose === "function") dispose();
+  };
+}
+
+export interface RpcEventStreamSource {
+  readonly on?: (type: any, handler: (event: any) => void) => (() => void) | void;
+  readonly listen?: (handler: (event: { readonly name?: string; readonly details?: any }) => void) => (() => void) | void;
+}
+
+export interface AgyRpcEventHandlers {
+  readonly onQuotaUpdated?: (payload: QuotaUpdatedEventPayload) => void;
+  readonly onStateChanged?: (state: AgyBlockState) => void;
+}
+
+/**
+ * Subscribes to `rpc.agy-client.*` events over the host's shared auto-reconnecting
+ * `data` stream (`context.data` in TUI or `server.data` in GUI), avoiding raw
+ * `rpc.events.on` SSE streams that permanently die on server restart.
+ */
+export function subscribeAgyRpcEvents(
+  data: RpcEventStreamSource | undefined,
+  handlers: AgyRpcEventHandlers,
+): () => void {
+  if (!data) return () => {};
+  let active = true;
+  const cleanups: Array<() => void> = [];
+
+  const handleQuotaEvent = (event: unknown) => {
+    if (!active || !handlers.onQuotaUpdated) return;
+    const payload = parseQuotaUpdatedEventData(event);
+    if (payload) handlers.onQuotaUpdated(payload);
+  };
+
+  const handleStateEvent = (event: unknown) => {
+    if (!active || !handlers.onStateChanged) return;
+    const state = parseBlockState(event);
+    if (state) handlers.onStateChanged(state);
+  };
+
+  if (typeof data.on === "function") {
+    if (handlers.onQuotaUpdated) {
+      const dispose = data.on(AGY_RPC_EVENT_TYPES.quotaUpdated, handleQuotaEvent);
+      if (typeof dispose === "function") cleanups.push(dispose);
+    }
+    if (handlers.onStateChanged) {
+      const dispose = data.on(AGY_RPC_EVENT_TYPES.stateChanged, handleStateEvent);
+      if (typeof dispose === "function") cleanups.push(dispose);
+    }
+  } else if (typeof data.listen === "function") {
+    const dispose = data.listen((entry) => {
+      if (!active) return;
+      const details = entry?.details;
+      const type = typeof details?.type === "string" ? details.type : entry?.name;
+      if (type === AGY_RPC_EVENT_TYPES.quotaUpdated) {
+        handleQuotaEvent(details);
+      } else if (type === AGY_RPC_EVENT_TYPES.stateChanged) {
+        handleStateEvent(details);
+      }
+    });
+    if (typeof dispose === "function") cleanups.push(dispose);
+  }
+
+  return () => {
+    if (!active) return;
+    active = false;
+    for (const cleanup of cleanups) {
+      try {
+        cleanup();
+      } catch {
+        // Ignore listener teardown errors.
+      }
+    }
   };
 }

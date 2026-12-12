@@ -1,7 +1,7 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 
-import { fetchAgyQuotaStructured, scrubSecrets, type AgyQuotaBucket } from "./binary.js";
+import { fetchAgyQuotaStructured, formatAgyQuotaBuckets, scrubSecrets, type AgyQuotaBucket } from "./binary.js";
 import { isAllowedLoopbackOrigin, isLoopbackHostHeader, sha256 } from "./mcp-http.js";
 
 export const DEFAULT_QUOTA_BRIDGE_PORT = 0;
@@ -27,6 +27,11 @@ export interface AgyQuotaBridgeOptions {
   readonly authMethod?: string;
   readonly resolveAuth?: () => Promise<{ readonly authMethod?: string; readonly apiKey?: string; readonly identity?: string }>;
   readonly getQuotaPauseReason?: (authIdentity?: string) => string | undefined | Promise<string | undefined>;
+  readonly onQuotaFetched?: (payload: {
+    readonly entries: readonly QuotaV1PercentRow[];
+    readonly text: string;
+    readonly updatedAt: number;
+  }) => void | Promise<void>;
   readonly cwd?: string;
   readonly port?: number;
   readonly token?: string;
@@ -198,7 +203,18 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
       if (snapshot.buckets.length === 0) {
         return writeJson(res, 503, { error: "No quota buckets returned by agy usage" });
       }
-      return writeJson(res, 200, toQuotaV1Payload(snapshot.buckets));
+      const payload = toQuotaV1Payload(snapshot.buckets);
+      if (typeof options.onQuotaFetched === "function") {
+        const text = formatAgyQuotaBuckets(snapshot.buckets);
+        void Promise.resolve(
+          options.onQuotaFetched({
+            entries: payload.entries,
+            text,
+            updatedAt: Date.now(),
+          }),
+        ).catch(() => {});
+      }
+      return writeJson(res, 200, payload);
     } catch (err) {
       return writeJson(res, 502, {
         error: scrubSecrets(err instanceof Error ? err.message : String(err), apiKey ? [apiKey] : undefined),

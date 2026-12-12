@@ -3,7 +3,7 @@ import { Plugin } from "@opencode/plugin";
 import type { AcpDiscoveredModel } from "./acp-client.js";
 import type { McpForwardOptions } from "./code-mode-config.js";
 import { SubagentBroker } from "./subagent-broker.js";
-import { fetchAgyQuota, fetchAgyQuotaStructured, formatAgyQuotaBuckets, scrubSecrets } from "./binary.js";
+import { fetchAgyQuotaStructured, formatAgyQuotaBuckets, scrubSecrets } from "./binary.js";
 import { startAgyQuotaBridge, toQuotaV1Payload, type AgyQuotaBridgeHandle } from "./quota-bridge.js";
 import {
   ACP_PROVIDER_ID,
@@ -21,7 +21,7 @@ import {
   isTempDirectory,
 } from "./session-bridge.js";
 import { extractOpenCodeSkillEntries } from "./skill-bridge.js";
-import { AgyRpc } from "./rpc.js";
+import { AgyRpc, type AgyBlockState } from "./rpc.js";
 import { resolveTuiOptions } from "./tui-helpers.js";
 
 const ACP_WORKFLOW_COMMANDS = [
@@ -248,6 +248,38 @@ export default Plugin.define({
       subagentWarning = error instanceof Error ? error.message : String(error);
     }
 
+    type AgyRpcRegistration = {
+      readonly events: { readonly emit: (...args: any[]) => Promise<void> };
+      readonly dispose: () => Promise<void>;
+    };
+    let rpcRegistration: AgyRpcRegistration | undefined;
+    const emitQuotaUpdated = (
+      entries: readonly {
+        readonly name: string;
+        readonly percentRemaining: number;
+        readonly label: string;
+        readonly resetTimeIso?: string;
+      }[],
+      text: string,
+      updatedAt = Date.now(),
+    ): Promise<void> =>
+      rpcRegistration?.events
+        .emit("quota_updated", {
+          count: entries.length,
+          text,
+          entries: entries.map((entry) => ({
+            name: entry.name,
+            percentRemaining: entry.percentRemaining,
+            label: entry.label,
+            ...(entry.resetTimeIso !== undefined ? { resetTimeIso: entry.resetTimeIso } : {}),
+          })),
+          updatedAt,
+        })
+        .catch(() => {}) ?? Promise.resolve();
+    const emitStateChanged = (state: AgyBlockState): void => {
+      void rpcRegistration?.events.emit("state_changed", state).catch(() => {});
+    };
+
     const bridge = new AgySessionBridge(ctx, ctx.location.directory, {
       authMethod: typeof rawOpts.authMethod === "string" ? rawOpts.authMethod : undefined,
       codeMode,
@@ -257,6 +289,7 @@ export default Plugin.define({
       subagentBroker,
       subagentWarning,
       resolveSessionProviderID,
+      onBlockStateChanged: emitStateChanged,
       ...(rawOpts.skills === false ? { skills: false } : {}),
       ...(rawOpts.worktrees === false ? { worktrees: false } : {}),
     });
@@ -303,6 +336,7 @@ export default Plugin.define({
             return { authMethod: auth.method, apiKey: auth.apiKey, identity: auth.identity };
           },
           getQuotaPauseReason: (identity) => bridge.checkGlobalBlockReason(identity),
+          onQuotaFetched: ({ entries, text, updatedAt }) => emitQuotaUpdated(entries, text, updatedAt),
           port: quotaBridgePort,
           token: quotaBridgeToken,
         });
@@ -616,14 +650,25 @@ export default Plugin.define({
           description: "Show formatted Antigravity model quota from agy usage.",
           execute: async (input: any) => {
             const auth = await bridge.resolveAuth().catch(() => undefined);
-            const paused = await bridge.checkGlobalBlockReason(auth?.identity).catch(() => undefined);
-            const output = paused
-              ? paused
-              : await fetchAgyQuota({
+            const block = await bridge.checkGlobalBlockState(auth?.identity).catch(() => ({ kind: "none" as const }));
+            let output: string;
+            if (block.kind !== "none") {
+              output = block.message ?? "Antigravity quota check is paused.";
+            } else {
+              try {
+                const snapshot = await fetchAgyQuotaStructured({
                   authMethod: auth?.method ?? (typeof rawOpts.authMethod === "string" ? rawOpts.authMethod : undefined),
                   apiKey: auth?.apiKey,
                   agyVersion: bridge.getAgyVersion(),
-                }).catch((err) => `Failed to fetch Antigravity quota: ${scrubSecrets(err instanceof Error ? err.message : String(err), auth?.apiKey ? [auth.apiKey] : undefined)}`);
+                });
+                const text = formatAgyQuotaBuckets(snapshot.buckets);
+                const entries = toQuotaV1Payload(snapshot.buckets).entries;
+                await emitQuotaUpdated(entries, text);
+                output = text;
+              } catch (err) {
+                output = `Failed to fetch Antigravity quota: ${scrubSecrets(err instanceof Error ? err.message : String(err), auth?.apiKey ? [auth.apiKey] : undefined)}`;
+              }
+            }
             await emitCommandOutput(input?.sessionID, "agy-quota", output);
           },
         });
@@ -646,33 +691,36 @@ export default Plugin.define({
       });
     }
 
-    type AgyRpcRegistration = {
-      readonly events: { readonly emit: (...args: any[]) => Promise<void> };
-      readonly dispose: () => Promise<void>;
-    };
-    let rpcRegistration: AgyRpcRegistration | undefined;
     if (typeof ctx.rpc?.register === "function") {
       try {
         rpcRegistration = await ctx.rpc.register(AgyRpc, {
           status: async (input: any) => {
             const sessionID = typeof input?.sessionID === "string" && input.sessionID ? input.sessionID : undefined;
             const verbose = input?.verbose === true;
-            await bridge.resolveAuth().catch(() => {});
+            const auth = await bridge.resolveAuth().catch(() => undefined);
+            const block = await bridge.checkGlobalBlockState(auth?.identity).catch(() => ({ kind: "none" as const }));
             const agyVersion = bridge.getAgyVersion();
             return {
               summary: bridge.getStatusSummary(sessionID, { verbose }),
+              markdown: bridge.getStatusMarkdown(sessionID, { verbose }),
               ...(agyVersion ? { agyVersion } : {}),
               modelCount: bridge.getModels().length,
               activeSessionCount: bridge.getActiveSessionCount(),
               apiKeyAuth: bridge.isApiKeyAuth(),
               tui: tuiOptions,
+              block,
             };
           },
           quota: async (_input: any, rpcContext: any) => {
             const auth = await bridge.resolveAuth().catch(() => undefined);
-            const paused = await bridge.checkGlobalBlockReason(auth?.identity).catch(() => undefined);
-            if (paused) {
-              return rpcContext.error("quota_failed", paused, { message: paused });
+            const block = await bridge.checkGlobalBlockState(auth?.identity).catch(() => ({ kind: "none" as const }));
+            if (block.kind !== "none") {
+              const message = block.message ?? "Antigravity quota check is paused.";
+              return rpcContext.error("quota_failed", message, {
+                message,
+                kind: block.kind,
+                ...(block.untilMs !== undefined ? { untilMs: block.untilMs } : {}),
+              });
             }
             const authMethod = auth?.method ?? (typeof rawOpts.authMethod === "string" ? rawOpts.authMethod : undefined);
             try {
@@ -689,14 +737,14 @@ export default Plugin.define({
                 label: entry.label,
                 ...(entry.resetTimeIso !== undefined ? { resetTimeIso: entry.resetTimeIso } : {}),
               }));
-              await rpcRegistration?.events.emit("quota_updated", { count: entries.length }).catch(() => {});
+              await emitQuotaUpdated(entries, text);
               return { text, entries };
             } catch (err) {
               const message = scrubSecrets(
                 err instanceof Error ? err.message : String(err),
                 auth?.apiKey ? [auth.apiKey] : undefined,
               );
-              return rpcContext.error("quota_failed", message, { message });
+              return rpcContext.error("quota_failed", message, { message, kind: "none" });
             }
           },
           reset: async (input: any) => {

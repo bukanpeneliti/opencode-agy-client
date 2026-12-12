@@ -1,16 +1,20 @@
 import { createComponent, createElement, effect, insert, setProp } from "@opentui/solid";
 import { Plugin } from "@opencode/plugin/tui";
 import { For, Show, createEffect, createRoot } from "solid-js";
-import { AgyRpc } from "./rpc.js";
+import { AgyRpc, type AgyBlockState } from "./rpc.js";
 import {
   createQuotaSequenceGuard,
+  extractBlockStateFromRpcError,
   formatQuotaBadge,
   formatQuotaDialogMessage,
   formatQuotaSidebar,
   formatRpcError,
   hasOpencodeQuotaPlugin,
+  isBlockActive,
+  parseBlockState,
   resolveTuiOptions,
   shouldShowQuotaIndicator,
+  subscribeAgyRpcEvents,
   subscribeServerReconnect,
   type AgyTuiOptions,
   type QuotaBadgeLevel,
@@ -34,52 +38,92 @@ export default Plugin.define({
       "tui" in context.options &&
       context.options.tui !== undefined;
     let opts: AgyTuiOptions;
+    let initialBlock: AgyBlockState | undefined;
     if (hasLocalTui) {
       opts = resolveTuiOptions(context.options);
     } else {
       const serverStatus: any = await rpc.status({}).catch(() => undefined);
       opts = serverStatus?.tui ? resolveTuiOptions({ tui: serverStatus.tui }) : resolveTuiOptions(undefined);
+      initialBlock = parseBlockState(serverStatus?.block);
     }
     if (!opts.enabled) return;
 
     let refreshingCount = 0;
-    let interactiveCount = 0;
     let lastRefreshedAt = 0;
     const quotaSeq = createQuotaSequenceGuard();
-    const QUOTA_EVENT_COOLDOWN_MS = 5_000;
 
     const [quotaState, updateQuotaState] = context.storage.memory("agy-quota-indicator", {
-      initial: { entries: [] as QuotaEntryLike[], alert: undefined as string | undefined },
+      initial: {
+        entries: [] as QuotaEntryLike[],
+        alert: undefined as string | undefined,
+        block: undefined as AgyBlockState | undefined,
+      },
     });
+
+    if (initialBlock && isBlockActive(initialBlock)) {
+      updateQuotaState((draft) => {
+        draft.block = initialBlock;
+        draft.alert = initialBlock.message;
+      });
+    }
 
     function applyQuota(entries: readonly QuotaEntryLike[]): void {
       updateQuotaState((draft) => {
         draft.entries = Array.isArray(entries) ? entries.map((entry) => ({ ...entry })) : [];
         draft.alert = undefined;
+        draft.block = undefined;
+      });
+    }
+
+    function applyBlockState(block: AgyBlockState): void {
+      updateQuotaState((draft) => {
+        if (block.kind === "none") {
+          draft.block = undefined;
+          draft.alert = undefined;
+        } else {
+          draft.block = block;
+          draft.alert = block.message;
+        }
       });
     }
 
     function applyQuotaError(err: unknown): void {
-      const message = formatRpcError(err);
+      const block = extractBlockStateFromRpcError(err);
       updateQuotaState((draft) => {
-        draft.alert = message;
+        if (block.kind === "cooldown" || block.kind === "tos_disabled") {
+          draft.block = block;
+          draft.alert = block.message;
+        } else {
+          draft.block = undefined;
+          draft.alert = block.message;
+        }
       });
+    }
+
+    function isQuotaPollingPaused(): boolean {
+      return isBlockActive(quotaState.block, Date.now());
     }
 
     function currentBadge(): QuotaBadgeView | undefined {
       const model = context.ui.model.current();
       if (model?.providerID !== PROVIDER_ID) return undefined;
-      return formatQuotaBadge(quotaState.entries, model.modelID);
+      return formatQuotaBadge(quotaState.entries, model.modelID, Date.now(), {
+        block: quotaState.block,
+        alert: quotaState.alert,
+      });
     }
 
     function currentSidebar(): QuotaSidebarView | undefined {
       const model = context.ui.model.current();
       if (model?.providerID !== PROVIDER_ID) return undefined;
-      return formatQuotaSidebar(quotaState.entries, { alert: quotaState.alert });
+      return formatQuotaSidebar(quotaState.entries, {
+        alert: quotaState.alert,
+        block: quotaState.block,
+      });
     }
 
     async function refreshQuota(options?: { readonly force?: boolean }): Promise<void> {
-      if (!options?.force && refreshingCount > 0) return;
+      if (!options?.force && (refreshingCount > 0 || isQuotaPollingPaused())) return;
       const seq = quotaSeq.next();
       refreshingCount += 1;
       try {
@@ -93,6 +137,20 @@ export default Plugin.define({
         applyQuotaError(err);
       } finally {
         refreshingCount = Math.max(0, refreshingCount - 1);
+      }
+    }
+
+    async function syncAfterReconnect(): Promise<void> {
+      lastRefreshedAt = 0;
+      const sessionID = currentSessionID();
+      const status: any = await rpc.status({}, currentRpcOptions(sessionID)).catch(() => undefined);
+      const block = parseBlockState(status?.block);
+      if (block) {
+        applyBlockState(block);
+        if (isBlockActive(block, Date.now())) return;
+      }
+      if (context.ui.model.current()?.providerID === PROVIDER_ID) {
+        await refreshQuota({ force: true });
       }
     }
 
@@ -220,13 +278,15 @@ export default Plugin.define({
       const sessionID = currentSessionID();
       const title = verbose ? "Antigravity Status (Verbose)" : "Antigravity Status";
       try {
-        const res = await rpc.status(
+        const res: any = await rpc.status(
           {
             ...(sessionID ? { sessionID } : {}),
             ...(verbose ? { verbose: true } : {}),
           },
           currentRpcOptions(sessionID),
         );
+        const block = parseBlockState(res?.block);
+        if (block) applyBlockState(block);
         showStatusDialog(title, res.summary, verbose ? "xlarge" : "large");
       } catch (err) {
         context.ui.toast.show({
@@ -239,7 +299,6 @@ export default Plugin.define({
 
     async function runQuota(sessionID?: string): Promise<void> {
       const seq = quotaSeq.next();
-      interactiveCount += 1;
       let res: Awaited<ReturnType<typeof rpc.quota>>;
       try {
         res = await rpc.quota({}, currentRpcOptions(sessionID ?? currentSessionID()));
@@ -254,8 +313,6 @@ export default Plugin.define({
           variant: "error",
         });
         return;
-      } finally {
-        interactiveCount = Math.max(0, interactiveCount - 1);
       }
       if (quotaSeq.isLatest(seq)) {
         lastRefreshedAt = Date.now();
@@ -532,23 +589,28 @@ export default Plugin.define({
 
     if (showIndicator || showSidebar) {
       cleanups.push(
-        rpc.events.on("quota_updated", () => {
-          if (
-            refreshingCount === 0 &&
-            interactiveCount === 0 &&
-            Date.now() - lastRefreshedAt > QUOTA_EVENT_COOLDOWN_MS
-          ) {
-            void refreshQuota();
-          }
+        subscribeAgyRpcEvents(context.data, {
+          onQuotaUpdated: (payload) => {
+            quotaSeq.next();
+            lastRefreshedAt = payload.updatedAt;
+            applyQuota(payload.entries);
+          },
+          onStateChanged: (block) => {
+            const wasBlocked = isBlockActive(quotaState.block, Date.now());
+            applyBlockState(block);
+            if (block.kind === "none" && wasBlocked) {
+              lastRefreshedAt = 0;
+              if (context.ui.model.current()?.providerID === PROVIDER_ID) {
+                void refreshQuota({ force: true });
+              }
+            }
+          },
         }),
       );
 
       cleanups.push(
         subscribeServerReconnect(context.data, () => {
-          lastRefreshedAt = 0;
-          if (context.ui.model.current()?.providerID === PROVIDER_ID) {
-            void refreshQuota({ force: true });
-          }
+          void syncAfterReconnect();
         }),
       );
 
@@ -556,6 +618,7 @@ export default Plugin.define({
         createEffect(() => {
           if (
             context.ui.model.current()?.providerID === PROVIDER_ID &&
+            !isQuotaPollingPaused() &&
             (lastRefreshedAt === 0 || Date.now() - lastRefreshedAt >= QUOTA_REFRESH_MS)
           ) {
             void refreshQuota();
@@ -566,7 +629,9 @@ export default Plugin.define({
       cleanups.push(disposeModelWatch);
 
       const timer = setInterval(() => {
-        if (context.ui.model.current()?.providerID === PROVIDER_ID) void refreshQuota();
+        if (context.ui.model.current()?.providerID === PROVIDER_ID && !isQuotaPollingPaused()) {
+          void refreshQuota();
+        }
       }, QUOTA_REFRESH_MS);
       timer.unref?.();
       cleanups.push(() => clearInterval(timer));

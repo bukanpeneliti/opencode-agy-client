@@ -1570,8 +1570,74 @@ describe("provider model registration", () => {
           generations.add(model.settings.opencodeAgyClientBridgeGeneration);
           expect(model.settings?.cache).toEqual({ warming: false });
           expect(model.settings?.cache?.warming).toBe(false);
+          expect(model.settings?.compaction).toEqual({ type: "native" });
+          expect(() => Schema.decodeUnknownSync(Model.Info)(model)).not.toThrow();
         }
         expect(generations.size).toBe(1);
+      } finally {
+        await cleanup?.();
+      }
+    });
+  });
+
+  test("native compaction setting preserves agy-client compaction hook fallback summary with native omitted", async () => {
+    await withTempDir("agy-model-compaction-", async (root) => {
+      const storage = createReloadTestStorage();
+      const addedProviders: any[] = [];
+      let compactionHook: ((input: any) => Promise<void> | void) | undefined;
+      const ctx: any = {
+        location: { directory: root, project: { id: "proj_compaction" } },
+        options: {
+          quotaBridge: { enabled: false },
+          codeMode: { enabled: false },
+          skills: false,
+          worktrees: false,
+        },
+        storage,
+        provider: {
+          transform: async (fn: (editor: any) => void) => {
+            fn({
+              get: () => undefined,
+              remove: () => {},
+              add: (entry: any) => {
+                addedProviders.push(entry);
+              },
+            });
+          },
+          reload: async () => {},
+        },
+        aisdk: { hook: async () => {} },
+        session: {
+          hook: async (name: string, fn: any, filter?: any) => {
+            if (name === "compaction" && filter?.providerID === "agy-client") {
+              compactionHook = fn;
+            }
+          },
+          get: async () => ({}),
+        },
+      };
+
+      const cleanup = await plugin.setup(ctx);
+      try {
+        expect(addedProviders).toHaveLength(1);
+        for (const model of addedProviders[0].models) {
+          expect(model.settings?.compaction).toEqual({ type: "native" });
+        }
+        expect(compactionHook).toBeDefined();
+
+        const skippedInput: any = { sessionID: "sess_uncompacted", result: undefined };
+        await compactionHook!(skippedInput);
+        expect(skippedInput.result).toEqual({
+          summary: "Antigravity manages conversation context natively inside its ACP session; OpenCode local compaction was skipped.",
+          metadata: { "agy-client": { localStatus: true, compactionSkipped: true } },
+        });
+        expect(skippedInput.result.native).toBeUndefined();
+        expect(Object.hasOwn(skippedInput.result, "native")).toBe(false);
+
+        const existingResult = { summary: "existing" };
+        const preservedInput: any = { sessionID: "sess_uncompacted", result: existingResult };
+        await compactionHook!(preservedInput);
+        expect(preservedInput.result).toBe(existingResult);
       } finally {
         await cleanup?.();
       }
@@ -2177,6 +2243,230 @@ describe("Provider model limits and pricing lookup", () => {
         for (const entry of oauthModels) {
           expect(() => Schema.decodeUnknownSync(Model.Info)(entry)).not.toThrow();
         }
+      }
+    } finally {
+      if (prevEnvAuth === undefined) delete process.env.AGY_AUTH_METHOD;
+      else process.env.AGY_AUTH_METHOD = prevEnvAuth;
+    }
+  });
+
+  test("provider.transform populates time.released, Vertex @default catalog lookup, and variant effort settings", async () => {
+    const prevEnvAuth = process.env.AGY_AUTH_METHOD;
+    delete process.env.AGY_AUTH_METHOD;
+    const vertexExactCost = [{ input: 1.5, output: 12, cache: { read: 0.375, write: 0 } }];
+    const vertexDefaultCost = [{ input: 3, output: 15, cache: { read: 0.3, write: 3.75 } }];
+    const googleDefaultOnlyCost = [{ input: 9, output: 9, cache: { read: 0, write: 0 } }];
+
+    const runTransform = async (
+      authCase: { readonly connection?: any; readonly credential?: any },
+      catalogByProvider: Record<string, { readonly models: unknown }>,
+    ): Promise<any[]> =>
+      withTempDir("agy-catalog-metadata-", async (root) => {
+        const storage = createReloadTestStorage();
+        await storage.set("opencode-agy-client:catalog:v1", {
+          version: 1,
+          models: [
+            {
+              id: "gemini-2.5-pro",
+              name: "Gemini 2.5 Pro",
+              variants: [
+                { id: "low", acpModelId: "gemini-2.5-pro-low", thoughtLevel: "low" },
+                { id: "high", acpModelId: "gemini-2.5-pro-high", thoughtLevel: " high " },
+                { id: "custom-no-effort", acpModelId: "gemini-2.5-pro-custom" },
+                { id: "blank-effort", acpModelId: "gemini-2.5-pro-blank", thoughtLevel: "   " },
+              ],
+              defaultAcpModelId: "gemini-2.5-pro",
+              contextLimit: 200_000,
+            },
+            {
+              id: "claude-sonnet-4-5",
+              name: "Claude Sonnet 4.5",
+              variants: [{ id: "xhigh", acpModelId: "claude-sonnet-4-5-xhigh", thoughtLevel: "xhigh" }],
+              defaultAcpModelId: "claude-sonnet-4-5",
+            },
+            {
+              id: "gemini-vertex-fallback-date",
+              name: "Gemini Vertex Fallback Date",
+              variants: [],
+              defaultAcpModelId: "gemini-vertex-fallback-date",
+            },
+            {
+              id: "gemini-uncataloged",
+              name: "Gemini Uncataloged",
+              variants: [],
+              defaultAcpModelId: "gemini-uncataloged",
+            },
+          ],
+          probed: {},
+          contextLimits: {},
+        });
+        await storage.set("opencode-agy-client:integration-migrated:v1", true);
+
+        let addedProvider: any;
+        const ctx: any = {
+          options: {
+            quotaBridge: { enabled: false },
+            codeMode: { enabled: false },
+            skills: false,
+            worktrees: false,
+          },
+          location: { directory: root, project: { id: "proj_catalog_meta" } },
+          storage,
+          integration: {
+            transform: async () => {},
+            connection: {
+              active: async () => authCase.connection,
+              resolve: async () => (authCase.credential ? { credential: authCase.credential } : undefined),
+              status: async () => {},
+            },
+          },
+          provider: {
+            reload: async () => {},
+            transform: async (fn: (editor: any) => void) => {
+              fn({
+                get: (id: string) => catalogByProvider[id],
+                remove: () => {},
+                add: (entry: any) => {
+                  addedProvider = entry;
+                },
+              });
+            },
+          },
+          aisdk: { hook: async () => {} },
+          session: {
+            hook: async () => {},
+            get: async () => ({}),
+          },
+        };
+
+        const dispose = await (plugin as any).setup(ctx);
+        try {
+          expect(addedProvider).toBeDefined();
+          return addedProvider.models as any[];
+        } finally {
+          if (typeof dispose === "function") await dispose();
+        }
+      });
+
+    const catalogsWithMaps = {
+      google: {
+        models: new Map<string, any>([
+          ["gemini-2.5-pro", { family: "gemini-pro-google", time: { released: 1_742_860_800_000 }, cost: vertexExactCost }],
+          // Deliberately keyed with @default under `google` to verify @default fallback is Vertex-only.
+          ["claude-sonnet-4-5@default", { family: "should-not-match-google", time: { released: 1_760_000_000_000 }, cost: googleDefaultOnlyCost }],
+          ["gemini-vertex-fallback-date", { family: "gemini-fallback", time: { released: 1_745_000_000_000 } }],
+          ["gemini-uncataloged", { time: { released: Number.NaN } }],
+        ]),
+      },
+      "google-vertex": {
+        models: new Map<string, any>([
+          // Exact match takes precedence over @default when both exist.
+          ["gemini-2.5-pro", { time: { released: 1_743_000_000_000 }, cost: vertexExactCost }],
+          ["gemini-2.5-pro@default", { time: { released: 1_700_000_000_000 }, cost: vertexDefaultCost }],
+          // Only @default exists on google-vertex.
+          ["claude-sonnet-4-5@default", { family: "claude-sonnet", time: { released: 1_759_104_000_000 }, cost: vertexDefaultCost }],
+          // Zero released timestamp in Vertex should fall back to google reference released timestamp.
+          ["gemini-vertex-fallback-date", { time: { released: 0 }, cost: vertexExactCost }],
+        ]),
+      },
+    };
+
+    try {
+      // 1. agent-platform (google-vertex): exact > @default, @default resolves cost/family/released, fallback to google released on 0
+      const vertexModels = await runTransform(
+        {
+          connection: { id: "conn_vertex_meta", label: "Vertex AI" },
+          credential: { type: "external", methodID: "agent-platform" },
+        },
+        catalogsWithMaps,
+      );
+      const vertexPro = vertexModels.find((m) => m.id === "gemini-2.5-pro");
+      const vertexClaude = vertexModels.find((m) => m.id === "claude-sonnet-4-5");
+      const vertexFallbackDate = vertexModels.find((m) => m.id === "gemini-vertex-fallback-date");
+      const vertexUncataloged = vertexModels.find((m) => m.id === "gemini-uncataloged");
+
+      expect(vertexPro.time).toEqual({ released: 1_743_000_000_000 });
+      expect(vertexPro.cost).toEqual(vertexExactCost);
+      expect(vertexPro.settings.compaction).toEqual({ type: "native" });
+      expect(vertexPro.variants).toEqual([
+        { id: "low", settings: { effort: "low" } },
+        { id: "high", settings: { effort: "high" } },
+        { id: "custom-no-effort" },
+        { id: "blank-effort" },
+      ]);
+      expect(Object.hasOwn(vertexPro.variants[2], "settings")).toBe(false);
+      expect(Object.hasOwn(vertexPro.variants[3], "settings")).toBe(false);
+
+      expect(vertexClaude.cost).toEqual(vertexDefaultCost);
+      expect(vertexClaude.family).toBe("claude-sonnet");
+      expect(vertexClaude.time).toEqual({ released: 1_759_104_000_000 });
+      expect(vertexClaude.variants).toEqual([{ id: "xhigh", settings: { effort: "xhigh" } }]);
+
+      expect(vertexFallbackDate.time).toEqual({ released: 1_745_000_000_000 });
+      expect(vertexFallbackDate.cost).toEqual(vertexExactCost);
+      expect(vertexUncataloged.time).toEqual({ released: 0 });
+      for (const entry of vertexModels) {
+        expect(() => Schema.decodeUnknownSync(Model.Info)(entry)).not.toThrow();
+      }
+
+      // 2. agent-platform with plain-object catalog records also supports @default lookup
+      const vertexRecordModels = await runTransform(
+        {
+          connection: { id: "conn_vertex_record", label: "Vertex AI" },
+          credential: { type: "external", methodID: "agent-platform" },
+        },
+        {
+          google: { models: {} },
+          "google-vertex": {
+            models: {
+              "claude-sonnet-4-5@default": {
+                family: "claude-sonnet-record",
+                time: { released: 1_759_104_000_000 },
+                cost: vertexDefaultCost,
+              },
+            },
+          },
+        },
+      );
+      const recordClaude = vertexRecordModels.find((m) => m.id === "claude-sonnet-4-5");
+      expect(recordClaude.cost).toEqual(vertexDefaultCost);
+      expect(recordClaude.family).toBe("claude-sonnet-record");
+      expect(recordClaude.time).toEqual({ released: 1_759_104_000_000 });
+
+      // 3. gemini-api-key (google): uses google time.released and does NOT use @default suffix fallback
+      const googleModels = await runTransform(
+        {
+          connection: { id: "conn_google_meta", label: "Gemini API key" },
+          credential: { type: "key", key: "test-gemini-key" },
+        },
+        catalogsWithMaps,
+      );
+      const googlePro = googleModels.find((m) => m.id === "gemini-2.5-pro");
+      const googleClaude = googleModels.find((m) => m.id === "claude-sonnet-4-5");
+      expect(googlePro.time).toEqual({ released: 1_742_860_800_000 });
+      expect(googleClaude.cost).toEqual([]);
+      expect(googleClaude.family).toBe("claude-sonnet-4-5");
+      expect(googleClaude.time).toEqual({ released: 0 });
+      for (const entry of googleModels) {
+        expect(() => Schema.decodeUnknownSync(Model.Info)(entry)).not.toThrow();
+      }
+
+      // 4. OAuth personal: inherits google reference time.released while keeping cost: [] and no @default lookup
+      const oauthModels = await runTransform(
+        {
+          connection: { id: "conn_oauth_meta", label: "Personal" },
+          credential: { type: "external", methodID: "oauth-personal" },
+        },
+        catalogsWithMaps,
+      );
+      const oauthPro = oauthModels.find((m) => m.id === "gemini-2.5-pro");
+      const oauthClaude = oauthModels.find((m) => m.id === "claude-sonnet-4-5");
+      expect(oauthPro.time).toEqual({ released: 1_742_860_800_000 });
+      expect(oauthPro.cost).toEqual([]);
+      expect(oauthClaude.time).toEqual({ released: 0 });
+      expect(oauthClaude.cost).toEqual([]);
+      for (const entry of oauthModels) {
+        expect(() => Schema.decodeUnknownSync(Model.Info)(entry)).not.toThrow();
       }
     } finally {
       if (prevEnvAuth === undefined) delete process.env.AGY_AUTH_METHOD;

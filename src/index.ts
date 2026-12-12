@@ -36,16 +36,39 @@ const ACP_WORKFLOW_COMMANDS = [
   { name: "swarm", acpCommand: "swarm", description: "Run a parallel Antigravity agent swarm (Preview & Quota Heavy, Antigravity ACP)." },
 ] as const;
 
-function lookupCatalogModel(
-  models: unknown,
-  modelId: string,
-): { readonly cost?: unknown; readonly family?: string } | undefined {
+interface CatalogModelReference {
+  readonly cost?: unknown;
+  readonly family?: string;
+  readonly time?: { readonly released?: unknown };
+}
+
+function readCatalogEntry(models: unknown, key: string): CatalogModelReference | undefined {
   if (!models || typeof models !== "object") return undefined;
   const candidate =
     typeof (models as { get?: unknown }).get === "function"
-      ? (models as { get(key: string): unknown }).get(modelId)
-      : (models as Record<string, unknown>)[modelId];
-  return candidate && typeof candidate === "object" ? (candidate as { readonly cost?: unknown; readonly family?: string }) : undefined;
+      ? (models as { get(key: string): unknown }).get(key)
+      : Object.hasOwn(models, key)
+        ? (models as Record<string, unknown>)[key]
+        : undefined;
+  return candidate && typeof candidate === "object" ? (candidate as CatalogModelReference) : undefined;
+}
+
+function lookupCatalogModel(
+  models: unknown,
+  modelId: string,
+  options?: { readonly allowVertexDefault?: boolean },
+): CatalogModelReference | undefined {
+  const exact = readCatalogEntry(models, modelId);
+  if (exact) return exact;
+  if (options?.allowVertexDefault && !modelId.includes("@")) {
+    return readCatalogEntry(models, `${modelId}@default`);
+  }
+  return undefined;
+}
+
+function readCatalogReleasedTime(ref?: CatalogModelReference): number | undefined {
+  const released = ref?.time?.released;
+  return typeof released === "number" && Number.isFinite(released) && released > 0 ? released : undefined;
 }
 
 function inferModelFamily(model: AcpDiscoveredModel, referenceFamily?: string): string {
@@ -59,21 +82,27 @@ function inferModelFamily(model: AcpDiscoveredModel, referenceFamily?: string): 
 function buildModelEntries(
   models: readonly AcpDiscoveredModel[],
   bridgeGeneration: string,
-  options?: { readonly pricingModels?: unknown; readonly referenceModels?: unknown },
+  options?: {
+    readonly pricingProviderId?: "google" | "google-vertex";
+    readonly pricingModels?: unknown;
+    readonly referenceModels?: unknown;
+  },
 ): any[] {
+  const allowVertexDefault = options?.pricingProviderId === "google-vertex";
   return models.map((m) => {
     const context =
       typeof m.contextLimit === "number" && Number.isFinite(m.contextLimit) && m.contextLimit > 0
         ? Math.trunc(m.contextLimit)
         : defaultContextLimitForModel(m.id);
-    const pricingRef = lookupCatalogModel(options?.pricingModels, m.id);
+    const pricingRef = lookupCatalogModel(options?.pricingModels, m.id, { allowVertexDefault });
     const referenceRef =
-      options?.referenceModels === options?.pricingModels
+      !allowVertexDefault && options?.referenceModels === options?.pricingModels
         ? pricingRef
         : lookupCatalogModel(options?.referenceModels, m.id);
     const referenceFamily =
       (typeof pricingRef?.family === "string" && pricingRef.family.trim() ? pricingRef.family : undefined) ??
       referenceRef?.family;
+    const released = readCatalogReleasedTime(pricingRef) ?? readCatalogReleasedTime(referenceRef) ?? 0;
     return {
       id: m.id,
       modelID: m.id,
@@ -85,10 +114,14 @@ function buildModelEntries(
       settings: {
         opencodeAgyClientBridgeGeneration: bridgeGeneration,
         cache: { warming: false },
+        compaction: { type: "native" },
       },
       capabilities: { tools: true, temperature: false, input: ["text", "image", "pdf"], output: ["text"] },
-      variants: m.variants.map((v) => ({ id: v.id })),
-      time: { released: 0 },
+      variants: m.variants.map((v) => {
+        const effort = typeof v.thoughtLevel === "string" && v.thoughtLevel.trim() ? v.thoughtLevel.trim() : undefined;
+        return effort ? { id: v.id, settings: { effort } } : { id: v.id };
+      }),
+      time: { released },
       cost: Array.isArray(pricingRef?.cost) ? pricingRef.cost : [],
       status: m.deprecated ? "deprecated" : "active",
       enabled: true,
@@ -305,6 +338,7 @@ export default Plugin.define({
           package: "aisdk:agy-client",
         },
         models: buildModelEntries(bridge.getModels(), bridgeGeneration, {
+          pricingProviderId: pricingProvider,
           pricingModels,
           referenceModels: googleModels,
         }),

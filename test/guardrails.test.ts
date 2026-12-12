@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -1556,6 +1556,362 @@ describe("provider model registration", () => {
         expect(generations.size).toBe(1);
       } finally {
         await cleanup?.();
+      }
+    });
+  });
+});
+
+describe("synchronous session fork hook", () => {
+  function createMockEventQueue() {
+    const queued: any[] = [];
+    let notify: (() => void) | undefined;
+    let closed = false;
+    return {
+      push(evt: any) {
+        queued.push(evt);
+        notify?.();
+        notify = undefined;
+      },
+      close() {
+        closed = true;
+        notify?.();
+        notify = undefined;
+      },
+      subscribe({ signal }: { signal?: AbortSignal } = {}) {
+        const onAbort = () => {
+          closed = true;
+          notify?.();
+          notify = undefined;
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        return {
+          async *[Symbol.asyncIterator]() {
+            while (!closed && !signal?.aborted) {
+              if (queued.length > 0) {
+                yield queued.shift();
+                continue;
+              }
+              await new Promise<void>((resolve) => {
+                notify = resolve;
+              });
+            }
+          },
+        };
+      },
+    };
+  }
+
+  function createFakeForkProc(options?: { readonly onFork?: (acpSessionId: string, cwd: string) => Promise<{ sessionId: string }> }) {
+    const forkCalls: Array<{ readonly acpSessionId: string; readonly cwd: string }> = [];
+    const closeCalls: string[] = [];
+    const proc: any = {
+      isClosed: false,
+      supportsForkSession: () => true,
+      supportsCloseSession: () => true,
+      forkSession: async (acpSessionId: string, cwd: string) => {
+        forkCalls.push({ acpSessionId, cwd });
+        if (options?.onFork) return await options.onFork(acpSessionId, cwd);
+        return { sessionId: `acp_fork_${forkCalls.length}` };
+      },
+      closeSession: async (sessionId: string) => {
+        closeCalls.push(sessionId);
+      },
+      dispose: async () => {
+        proc.isClosed = true;
+      },
+    };
+    return { proc, forkCalls, closeCalls };
+  }
+
+  function createPluginSetupFixture(options: {
+    readonly root: string;
+    readonly storage: ReloadTestStorage;
+    readonly sessionsById: Record<string, any>;
+    readonly eventQueue?: ReturnType<typeof createMockEventQueue>;
+    readonly onForkHookRegister?: () => void | Promise<void>;
+  }) {
+    const sessionHooks = new Map<string, Array<(input: any) => any>>();
+    const ctx: any = {
+      location: { directory: options.root, project: { id: "proj_fork_test" } },
+      options: { codeMode: false, skills: false, worktrees: false, quotaBridge: { enabled: false } },
+      storage: options.storage,
+      provider: {
+        transform: async (fn: any) => {
+          const map = new Map<string, any>();
+          fn({
+            get: (id: string) => map.get(id),
+            add: (entry: any) => map.set(entry?.info?.id, entry),
+            remove: (id: string) => map.delete(id),
+          });
+        },
+        reload: async () => {},
+      },
+      aisdk: {
+        hook: async () => ({ dispose: async () => {} }),
+      },
+      session: {
+        get: async ({ sessionID }: { sessionID: string }) => options.sessionsById[sessionID],
+        hook: async (name: string, cb: (input: any) => any) => {
+          if (name === "fork" && options.onForkHookRegister) {
+            await options.onForkHookRegister();
+          }
+          const list = sessionHooks.get(name) ?? [];
+          list.push(cb);
+          sessionHooks.set(name, list);
+          return { dispose: async () => {} };
+        },
+      },
+      ...(options.eventQueue
+        ? {
+            event: {
+              subscribe: (opts: any) => options.eventQueue!.subscribe(opts),
+            },
+          }
+        : {}),
+    };
+    return { ctx, sessionHooks };
+  }
+
+  test("session.hook('fork') immediately forks and persists state, and subsequent session.forked event is a no-op", async () => {
+    await withTempDir("agy-sync-fork-hook-", async (root) => {
+      const storage = createReloadTestStorage();
+      const forkCwd = path.join(root, "fork-worktree");
+      fs.mkdirSync(forkCwd, { recursive: true });
+      const eventQueue = createMockEventQueue();
+      const sessionsById: Record<string, any> = {
+        ses_fork_1: {
+          id: "ses_fork_1",
+          fork: {
+            sessionID: "ses_parent",
+            boundary: { type: "through", messageID: "msg_2" },
+          },
+          location: { directory: forkCwd },
+        },
+      };
+      const { ctx, sessionHooks } = createPluginSetupFixture({
+        root,
+        storage,
+        sessionsById,
+        eventQueue,
+      });
+
+      let capturedBridge: AgySessionBridge | undefined;
+      const hydrateSpy = spyOn(AgySessionBridge.prototype, "hydrateCatalog").mockImplementation(async function (this: AgySessionBridge) {
+        capturedBridge = this;
+      });
+      let dispose: (() => Promise<void>) | undefined;
+      try {
+        dispose = (await plugin.setup(ctx)) as () => Promise<void>;
+        expect(capturedBridge).toBeDefined();
+        const forkHooks = sessionHooks.get("fork") ?? [];
+        expect(forkHooks.length).toBe(1);
+
+        const { proc, forkCalls, closeCalls } = createFakeForkProc();
+        const parentHistory = [
+          { role: "user", hash: "u1" },
+          { role: "assistant", hash: "a1" },
+        ];
+        (capturedBridge as any).sessions.set("ses_parent", {
+          sessionID: "ses_parent",
+          cwd: root,
+          agent: "plan",
+          lastActivityAt: Date.now(),
+          lastError: null,
+          acpSessionId: "acp_parent_1",
+          proc,
+          injectedAgentInstructions: "plan",
+          injectedOpenCodeInstructionsHash: "instr_hash_123",
+          lastOpenCodeDate: "2026-12-12",
+          historyCheckpoints: parentHistory,
+        });
+
+        await forkHooks[0]({ sessionID: "ses_fork_1" });
+
+        expect(forkCalls).toEqual([{ acpSessionId: "acp_parent_1", cwd: forkCwd }]);
+        expect(closeCalls).toEqual(["acp_fork_1"]);
+        expect(storage.data.get("opencode-agy-client:session:ses_fork_1")).toBe("acp_fork_1");
+        expect(storage.data.get("opencode-agy-client:agent:ses_fork_1")).toBe("plan");
+        expect(storage.data.get("opencode-agy-client:instructions:ses_fork_1")).toBe("instr_hash_123");
+        expect(storage.data.get("opencode-agy-client:date:ses_fork_1")).toBe("2026-12-12");
+        expect(storage.data.get("opencode-agy-client:history:ses_fork_1")).toEqual(parentHistory);
+
+        // Subsequent session.forked SSE event and lazy-fork fallback must be no-ops.
+        eventQueue.push({
+          type: "session.forked",
+          data: {
+            sessionID: "ses_fork_1",
+            parentID: "ses_parent",
+            boundary: { type: "through", messageID: "msg_2" },
+          },
+        });
+        await new Promise((r) => setTimeout(r, 25));
+        await capturedBridge!.ensureLazyForkFromParent("ses_fork_1", "ses_parent");
+
+        expect(forkCalls).toHaveLength(1);
+        expect(closeCalls).toEqual(["acp_fork_1"]);
+      } finally {
+        hydrateSpy.mockRestore();
+        eventQueue.close();
+        await dispose?.();
+      }
+    });
+  });
+
+  test("session.hook('fork') safely ignores non-through boundaries, missing live parents, and hook registration failures", async () => {
+    await withTempDir("agy-sync-fork-safe-", async (root) => {
+      const storage = createReloadTestStorage();
+      const sessionsById: Record<string, any> = {
+        ses_before: {
+          id: "ses_before",
+          fork: { sessionID: "ses_parent", boundary: { type: "before", messageID: "msg_1" } },
+          location: { directory: root },
+        },
+        ses_missing_parent: {
+          id: "ses_missing_parent",
+          fork: { sessionID: "ses_nonexistent", boundary: { type: "through", messageID: "msg_1" } },
+          location: { directory: root },
+        },
+        ses_closed_parent: {
+          id: "ses_closed_parent",
+          fork: { sessionID: "ses_dead_parent", boundary: { type: "through", messageID: "msg_1" } },
+          location: { directory: root },
+        },
+        ses_no_fork: {
+          id: "ses_no_fork",
+          location: { directory: root },
+        },
+      };
+      const { ctx, sessionHooks } = createPluginSetupFixture({
+        root,
+        storage,
+        sessionsById,
+      });
+
+      let capturedBridge: AgySessionBridge | undefined;
+      const hydrateSpy = spyOn(AgySessionBridge.prototype, "hydrateCatalog").mockImplementation(async function (this: AgySessionBridge) {
+        capturedBridge = this;
+      });
+      let dispose: (() => Promise<void>) | undefined;
+      let disposeThrowing: (() => Promise<void>) | undefined;
+      try {
+        dispose = (await plugin.setup(ctx)) as () => Promise<void>;
+        const forkHook = (sessionHooks.get("fork") ?? [])[0];
+        expect(forkHook).toBeDefined();
+
+        const liveParent = createFakeForkProc();
+        const closedParent = createFakeForkProc();
+        closedParent.proc.isClosed = true;
+        (capturedBridge as any).sessions.set("ses_parent", {
+          sessionID: "ses_parent",
+          cwd: root,
+          agent: "build",
+          lastActivityAt: Date.now(),
+          lastError: null,
+          acpSessionId: "acp_parent_live",
+          proc: liveParent.proc,
+        });
+        (capturedBridge as any).sessions.set("ses_dead_parent", {
+          sessionID: "ses_dead_parent",
+          cwd: root,
+          agent: "build",
+          lastActivityAt: Date.now(),
+          lastError: null,
+          acpSessionId: "acp_parent_dead",
+          proc: closedParent.proc,
+        });
+
+        await forkHook({ sessionID: "ses_before" });
+        await forkHook({ sessionID: "ses_missing_parent" });
+        await forkHook({ sessionID: "ses_closed_parent" });
+        await forkHook({ sessionID: "ses_no_fork" });
+
+        expect(liveParent.forkCalls).toHaveLength(0);
+        expect(closedParent.forkCalls).toHaveLength(0);
+        expect(storage.data.size).toBe(0);
+
+        // Plugin setup stays resilient if ctx.session.hook("fork", ...) rejects.
+        const throwingFixture = createPluginSetupFixture({
+          root,
+          storage: createReloadTestStorage(),
+          sessionsById: {},
+          onForkHookRegister: () => Promise.reject(new Error("unsupported fork hook")),
+        });
+        disposeThrowing = (await plugin.setup(throwingFixture.ctx)) as () => Promise<void>;
+      } finally {
+        hydrateSpy.mockRestore();
+        await disposeThrowing?.();
+        await dispose?.();
+      }
+    });
+  });
+
+  test("concurrent handleSessionForked and ensureLazyForkFromParent coalesce via pendingForks with one forkSession RPC", async () => {
+    await withTempDir("agy-sync-fork-race-", async (root) => {
+      const storage = createReloadTestStorage();
+      const bridge = createReloadTestBridge({
+        directory: root,
+        storage,
+        session: {
+          get: async () => ({ location: { directory: root } }),
+        },
+      });
+      try {
+        let releaseFork!: () => void;
+        const forkGate = new Promise<void>((resolve) => {
+          releaseFork = resolve;
+        });
+        const { proc, forkCalls, closeCalls } = createFakeForkProc({
+          onFork: async () => {
+            await forkGate;
+            return { sessionId: "acp_fork_coalesced" };
+          },
+        });
+        (bridge as any).sessions.set("ses_parent", {
+          sessionID: "ses_parent",
+          cwd: root,
+          agent: "build",
+          lastActivityAt: Date.now(),
+          lastError: null,
+          acpSessionId: "acp_parent_race",
+          proc,
+          injectedAgentInstructions: "build",
+        });
+
+        let hookDone = false;
+        let eventDone = false;
+        let lazyDone = false;
+        const p1 = bridge
+          .handleSessionForked("ses_race", { parentID: "ses_parent", boundary: { type: "through", messageID: "msg_1" }, cwd: root })
+          .then(() => {
+            hookDone = true;
+          });
+        const p2 = bridge
+          .handleSessionForked("ses_race", { parentID: "ses_parent", boundary: { type: "through", messageID: "msg_1" } })
+          .then(() => {
+            eventDone = true;
+          });
+        const p3 = bridge.ensureLazyForkFromParent("ses_race", "ses_parent").then(() => {
+          lazyDone = true;
+        });
+
+        await new Promise((r) => setTimeout(r, 15));
+        expect(hookDone).toBe(false);
+        expect(eventDone).toBe(false);
+        expect(lazyDone).toBe(false);
+        expect(forkCalls).toHaveLength(1);
+
+        releaseFork();
+        await Promise.all([p1, p2, p3]);
+
+        expect(hookDone).toBe(true);
+        expect(eventDone).toBe(true);
+        expect(lazyDone).toBe(true);
+        expect(forkCalls).toHaveLength(1);
+        expect(closeCalls).toEqual(["acp_fork_coalesced"]);
+        expect(storage.data.get("opencode-agy-client:session:ses_race")).toBe("acp_fork_coalesced");
+        expect(storage.data.get("opencode-agy-client:agent:ses_race")).toBe("build");
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
       }
     });
   });

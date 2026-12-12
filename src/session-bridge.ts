@@ -3961,33 +3961,55 @@ export class AgySessionBridge {
 
   async handleSessionForked(
     sessionID: string,
-    data?: { readonly parentID?: string; readonly boundary?: { readonly type?: string; readonly messageID?: string } },
+    data?: {
+      readonly parentID?: string;
+      readonly boundary?: { readonly type?: string; readonly messageID?: string };
+      readonly cwd?: string;
+    },
   ): Promise<void> {
-    if (
-      !sessionID ||
-      this.disposed ||
-      data?.boundary?.type !== "through" ||
-      this.sessions.has(sessionID) ||
-      this.pendingForks.has(sessionID)
-    )
+    if (!sessionID || this.disposed || data?.boundary?.type !== "through") return;
+    const existingPending = this.pendingForks.get(sessionID);
+    if (existingPending) {
+      await existingPending.catch(() => {});
       return;
+    }
+    const existingSession = this.sessions.get(sessionID);
+    if (existingSession?.deleted || existingSession?.acpSessionId || existingSession?.proc || existingSession?.startLock) {
+      return;
+    }
     const parentID = typeof data?.parentID === "string" ? data.parentID.trim() : "";
     if (!parentID || parentID === sessionID) return;
     const parent = this.sessions.get(parentID);
     if (!parent?.proc || parent.proc.isClosed || !parent.acpSessionId || !parent.proc.supportsForkSession()) return;
     const task = (async () => {
+      const existingStoredId = await this.ctx.storage.get(`${STORAGE_KEY_PREFIX}${sessionID}`).catch(() => undefined);
+      if (typeof existingStoredId === "string" && existingStoredId.trim()) return;
       if (parent?.cancelWaitLock) await parent.cancelWaitLock.catch(() => {});
-      if (!parent?.proc || parent.proc.isClosed || !parent.acpSessionId || !parent.proc.supportsForkSession()) return;
-      let cwd = parent.cwd || this.defaultCwd;
-      try {
-        const info = await this.ctx.session.get({ sessionID });
-        const dir = info?.location?.directory ?? info?.data?.location?.directory ?? info?.directory;
-        if (typeof dir === "string" && dir) cwd = dir;
-      } catch {}
+      if (
+        this.disposed ||
+        !parent?.proc ||
+        parent.proc.isClosed ||
+        !parent.acpSessionId ||
+        !parent.proc.supportsForkSession()
+      ) {
+        return;
+      }
+      const currentSession = this.sessions.get(sessionID);
+      if (currentSession?.deleted || currentSession?.acpSessionId || currentSession?.proc || currentSession?.startLock) {
+        return;
+      }
+      let cwd = typeof data?.cwd === "string" && data.cwd.trim() ? data.cwd.trim() : parent.cwd || this.defaultCwd;
+      if (!data?.cwd) {
+        try {
+          const info = await this.ctx.session.get({ sessionID });
+          const dir = info?.location?.directory ?? info?.data?.location?.directory ?? info?.directory;
+          if (typeof dir === "string" && dir) cwd = dir;
+        } catch {}
+      }
       try {
         const forked = await parent.proc.forkSession(parent.acpSessionId, cwd);
         if (typeof forked?.sessionId === "string" && forked.sessionId) {
-          if (!this.disposed && !this.sessions.get(sessionID)?.acpSessionId) {
+          if (!this.disposed && !this.sessions.get(sessionID)?.acpSessionId && !this.sessions.get(sessionID)?.deleted) {
             await this.ctx.storage.set(`${STORAGE_KEY_PREFIX}${sessionID}`, forked.sessionId).catch(() => {});
             const inheritedAgent =
               parent.injectedAgentInstructions ??

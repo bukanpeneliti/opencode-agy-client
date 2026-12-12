@@ -424,6 +424,38 @@ export default Plugin.define({
       })
       .catch(() => {});
 
+    if (typeof ctx.session?.hook === "function") {
+      try {
+        await Promise.resolve(
+          ctx.session.hook("fork", async (input: any) => {
+            const sid = typeof input?.sessionID === "string" ? input.sessionID.trim() : "";
+            if (!sid || typeof ctx.session?.get !== "function") return;
+            const raw: any = await Promise.resolve(ctx.session.get({ sessionID: sid })).catch(() => undefined);
+            const session: any = raw?.data && typeof raw.data === "object" ? raw.data : raw;
+            const fork = session?.fork;
+            if (!fork || typeof fork !== "object") return;
+            const parentID =
+              typeof fork.sessionID === "string" && fork.sessionID.trim()
+                ? fork.sessionID.trim()
+                : typeof fork.parentID === "string" && fork.parentID.trim()
+                  ? fork.parentID.trim()
+                  : "";
+            if (!parentID) return;
+            const boundary = fork.boundary && typeof fork.boundary === "object" ? fork.boundary : undefined;
+            const dir = session?.location?.directory ?? session?.directory;
+            const cwd = typeof dir === "string" ? dir.trim() : "";
+            await bridge
+              .handleSessionForked(sid, {
+                parentID,
+                boundary,
+                ...(cwd ? { cwd } : {}),
+              })
+              .catch(() => {});
+          }),
+        ).catch(() => {});
+      } catch {}
+    }
+
     if (typeof ctx.command?.transform === "function") {
       const emitCommandOutput = async (sessionID: any, commandName: string, text: string, resolvedProviderID?: string) => {
         if (typeof sessionID !== "string" || !sessionID) {

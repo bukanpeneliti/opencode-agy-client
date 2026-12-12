@@ -1751,7 +1751,10 @@ describe("synchronous session fork hook", () => {
         expect(storage.data.get("opencode-agy-client:agent:ses_fork_1")).toBe("plan");
         expect(storage.data.get("opencode-agy-client:instructions:ses_fork_1")).toBe("instr_hash_123");
         expect(storage.data.get("opencode-agy-client:date:ses_fork_1")).toBe("2026-12-12");
-        expect(storage.data.get("opencode-agy-client:history:ses_fork_1")).toEqual(parentHistory);
+        expect(storage.data.get("opencode-agy-client:history:ses_fork_1")).toEqual({
+          checkpoints: parentHistory,
+          interrupted: false,
+        });
 
         // Subsequent session.forked SSE event and lazy-fork fallback must be no-ops.
         eventQueue.push({

@@ -2,6 +2,56 @@
 
 ## Unreleased
 
+## 0.7.0 - 2026-12-12
+
+### Highlights
+
+- **OpenCode Desktop GUI Entrypoint**: Adds the optional `./gui-experimental` entrypoint (`src/gui-experimental.cjs`) with Desktop command-palette actions, scrollable status and quota dialogs, and a `ComposerPill` quota and alert control. ([`786e41b`](https://github.com/bukanpeneliti/opencode-agy-client/commit/786e41b), [`89eedf1`](https://github.com/bukanpeneliti/opencode-agy-client/commit/89eedf1))
+- **TUI Sidebar Panel and Pushed RPC State**: Adds the `sidebar.content` quota and alert panel (`tui.sidebar`), active alert badges, and pushed `quota_updated` and `state_changed` `AgyRpc` events over reconnect-safe listeners. ([`ba54663`](https://github.com/bukanpeneliti/opencode-agy-client/commit/ba54663), [`582afe5`](https://github.com/bukanpeneliti/opencode-agy-client/commit/582afe5), [`89eedf1`](https://github.com/bukanpeneliti/opencode-agy-client/commit/89eedf1))
+- **Scoped Permission Save Patterns**: Passes scoped `save` patterns to `permission.assert` for `websearch`, Code Mode, skills, and clean workspace-contained single shell commands while omitting `save` on warnings, worktrees, sensitive paths, and unsafe shell forms. ([`450571d`](https://github.com/bukanpeneliti/opencode-agy-client/commit/450571d), [`5a1ed9a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/5a1ed9a))
+- **Quota Reset Parsing and ToS Latch**: Classifies 429 and quota errors, extends bucket cooldowns to parsed reset durations (up to 24 hours), holds per-identity ToS disable latches until credentials change, and pauses quota polling during global blocks. ([`3c9727e`](https://github.com/bukanpeneliti/opencode-agy-client/commit/3c9727e), [`3d2a53b`](https://github.com/bukanpeneliti/opencode-agy-client/commit/3d2a53b))
+- **OpenCode v2.5.1 Bridge and Session Parity**: Adds synchronous session fork hooking, interrupted-turn checkpoints, serialized connect/empty-catalog probes, real-time subagent agent-drift aborts, manual `autoinvoke: false` skill loading, and worktree refresh handling. ([`c3c6b73`](https://github.com/bukanpeneliti/opencode-agy-client/commit/c3c6b73), [`434e3a7`](https://github.com/bukanpeneliti/opencode-agy-client/commit/434e3a7), [`bea78fa`](https://github.com/bukanpeneliti/opencode-agy-client/commit/bea78fa), [`dbd7939`](https://github.com/bukanpeneliti/opencode-agy-client/commit/dbd7939))
+
+### Upgrade notes
+
+- **OpenCode Desktop GUI entrypoint is opt-out via `gui` options.** `./gui-experimental` (`src/gui-experimental.cjs`) inherits plugin ID `opencode-agy-client` from the server plugin; configure `gui.enabled`, `gui.commands`, or `gui.quotaPill` in plugin options to customize or disable Desktop UI elements. ([`786e41b`](https://github.com/bukanpeneliti/opencode-agy-client/commit/786e41b), [`89eedf1`](https://github.com/bukanpeneliti/opencode-agy-client/commit/89eedf1))
+- **TUI sidebar panel can be disabled independently.** Set `"tui": { "sidebar": false }` in plugin options to hide the new `sidebar.content` quota and alert panel while keeping the footer badge and palette commands. ([`ba54663`](https://github.com/bukanpeneliti/opencode-agy-client/commit/ba54663))
+
+### Provider
+
+#### Improvements
+
+- Added the optional `./gui-experimental` OpenCode Desktop entrypoint (`src/gui.ts` bundled to `src/gui-experimental.cjs`) with command-palette actions, scrollable `Markdown`/`Code` dialogs, `ComposerPill` quota and alert rows, and reconnect-aware `AgyRpc` listeners. ([`786e41b`](https://github.com/bukanpeneliti/opencode-agy-client/commit/786e41b), [`89eedf1`](https://github.com/bukanpeneliti/opencode-agy-client/commit/89eedf1), [`fc95764`](https://github.com/bukanpeneliti/opencode-agy-client/commit/fc95764))
+- Added the `./tui` `sidebar.content` quota and alert panel (`tui.sidebar`), active alert badges, monotonic fetch sequence guarding, and `server.connected` reconnect refreshes, and expanded `AgyRpc` with pushed `quota_updated` snapshots, `state_changed` (`AgyBlockState`) events, `markdown`/`block` status fields, and structured `quota_failed` errors. ([`ba54663`](https://github.com/bukanpeneliti/opencode-agy-client/commit/ba54663), [`582afe5`](https://github.com/bukanpeneliti/opencode-agy-client/commit/582afe5), [`8cc57f9`](https://github.com/bukanpeneliti/opencode-agy-client/commit/8cc57f9), [`89eedf1`](https://github.com/bukanpeneliti/opencode-agy-client/commit/89eedf1))
+- Passed scoped `save` patterns to `permission.assert` for `websearch` (`["*"]`), `antigravity.opencode_execute` (`[cwd]`), `skill` (`[skillId]`/`["list"]`), and clean workspace-contained single ACP shell commands, omitting `save` on `agy.security.warning`, worktree tools, external/sensitive paths, and compound, redirected, or variable-expanded shell commands. ([`450571d`](https://github.com/bukanpeneliti/opencode-agy-client/commit/450571d), [`5a1ed9a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/5a1ed9a))
+- Classified 429 and quota errors with parsed reset durations (extending bucket cooldowns up to 24 hours), held per-identity ToS disable latches until credentials switch or reload, and paused quota polling across TUI, Desktop GUI, and the HTTP quota bridge during global blocks. ([`3c9727e`](https://github.com/bukanpeneliti/opencode-agy-client/commit/3c9727e), [`3d2a53b`](https://github.com/bukanpeneliti/opencode-agy-client/commit/3d2a53b))
+- Hooked synchronous session forks for ACP state inheritance, persisted interrupted-turn history checkpoint markers, added serialized connect and empty-catalog health/model probes, enriched model catalog metadata with `time.released`, variant `settings.effort`, `cache.warming: false`, `limit.output: 0`, and Google Vertex `@default` reference pricing, and cached `/agy-quota` via the shared quota fetcher. ([`c3c6b73`](https://github.com/bukanpeneliti/opencode-agy-client/commit/c3c6b73), [`434e3a7`](https://github.com/bukanpeneliti/opencode-agy-client/commit/434e3a7), [`bea78fa`](https://github.com/bukanpeneliti/opencode-agy-client/commit/bea78fa), [`645e49c`](https://github.com/bukanpeneliti/opencode-agy-client/commit/645e49c), [`5b734cc`](https://github.com/bukanpeneliti/opencode-agy-client/commit/5b734cc), [`240cfe0`](https://github.com/bukanpeneliti/opencode-agy-client/commit/240cfe0), [`97dc3e8`](https://github.com/bukanpeneliti/opencode-agy-client/commit/97dc3e8))
+- Hidden `autoinvoke: false` skills from skill instructions and `list` while allowing explicit `load({ id })` behind `permission.assert({ action: "skill" })`, and refreshed recorded worktrees with clear `forceRequired` error handling in `opencode-worktree`. ([`dbd7939`](https://github.com/bukanpeneliti/opencode-agy-client/commit/dbd7939), [`fc95764`](https://github.com/bukanpeneliti/opencode-agy-client/commit/fc95764))
+
+#### Bug fixes
+
+- Omitted `settings.compaction` on `aisdk:*` models to prevent OpenCode compaction validation errors, aligned ACP stop reasons and `<conversation>` title fallbacks, and emitted typed non-retryable `APICallError` failures (`isRetryable: false`). ([`869d294`](https://github.com/bukanpeneliti/opencode-agy-client/commit/869d294), [`4d81948`](https://github.com/bukanpeneliti/opencode-agy-client/commit/4d81948))
+- Rechecked `startLock` after async manual skill probes, deduplicated native rules in ACP instructions, scoped `AgyRpc` by session location, and sized scrollable TUI status dialogs cleanly. ([`594ebd1`](https://github.com/bukanpeneliti/opencode-agy-client/commit/594ebd1), [`3922cc0`](https://github.com/bukanpeneliti/opencode-agy-client/commit/3922cc0), [`33cd866`](https://github.com/bukanpeneliti/opencode-agy-client/commit/33cd866))
+- Removed unused dead code and internal exports, simplified duplicated fork, model-selection, quota, and bridge helpers, and updated documentation to match current OpenCode v2.5.1 behavior and personal-login enforcement guidance. ([`0160ad6`](https://github.com/bukanpeneliti/opencode-agy-client/commit/0160ad6), [`9932432`](https://github.com/bukanpeneliti/opencode-agy-client/commit/9932432), [`4bd27fc`](https://github.com/bukanpeneliti/opencode-agy-client/commit/4bd27fc), [`d9caa59`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d9caa59), [`6cea698`](https://github.com/bukanpeneliti/opencode-agy-client/commit/6cea698), [`17bc611`](https://github.com/bukanpeneliti/opencode-agy-client/commit/17bc611))
+
+### Code Mode
+
+#### Bug fixes
+
+- Hardened Code Mode `LocalConfig` MCP options (`codemode: false` exclusion, clamped timeouts, realpath/sensitive-path `cwd` checks), disposed one-shot `ctx.websearch.transform` probes immediately in `finally` with re-probing on `websearch.updated` and `config.updated`, and disposed the persistent `ctx.mcp.transform` on unload. ([`e52c267`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e52c267), [`fc95764`](https://github.com/bukanpeneliti/opencode-agy-client/commit/fc95764))
+
+### Subagents
+
+#### Improvements
+
+- Aligned subagent eligibility with `mode: "subagent"` and `"all"` and aborted child runs on real-time `session.agent.selected` agent drift (`AGENT_DRIFT`). ([`dbd7939`](https://github.com/bukanpeneliti/opencode-agy-client/commit/dbd7939))
+
+### Commands
+
+#### Improvements
+
+- Added `/agy-status verbose` and aligned `/agy-status` output structure across chat, TUI, Desktop GUI, and `AgyRpc`. ([`1b26fde`](https://github.com/bukanpeneliti/opencode-agy-client/commit/1b26fde), [`89eedf1`](https://github.com/bukanpeneliti/opencode-agy-client/commit/89eedf1))
+
 ## 0.6.1 - 2026-12-11
 
 ### Highlights

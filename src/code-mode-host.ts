@@ -34,7 +34,7 @@ import { ACP_PROVIDER_ID } from "./prompt-guard.js";
 import { normalizeRecordedWorktrees } from "./worktree-bridge.js";
 
 const WORKER_PATH = fileURLToPath(new URL("./code-mode-mcp.mjs", import.meta.url));
-const HOST_VERSION = "0.6.1";
+const HOST_VERSION = "0.7.0";
 const OPENCODE_NAMESPACE = "opencode";
 const MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_CONCURRENT_EXECUTIONS = 4;

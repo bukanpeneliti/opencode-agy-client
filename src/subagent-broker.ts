@@ -172,7 +172,7 @@ class SubagentFailure extends Error {
   }
 }
 
-const SERVER_VERSION = "0.6.1";
+const SERVER_VERSION = "0.7.0";
 const MAX_REQUEST_BYTES = 256 * 1024;
 const MAX_PROMPT_BYTES = 128 * 1024;
 const SUBAGENT_MAX_OUTPUT_BYTES = 32_768;

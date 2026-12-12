@@ -1077,6 +1077,12 @@ function extractUserMessageText(msg: any): string {
   return chunks.join("\n").trim();
 }
 
+function isBatchFlushMarkerPrompt(prompt: readonly any[]): boolean {
+  const trailing = extractTrailingUserMessages(prompt);
+  if (trailing.length === 0) return false;
+  return extractUserMessageText(trailing[trailing.length - 1]) === BATCH_FLUSH_MARKER;
+}
+
 function matchesPendingCommandPrompt(prompt: readonly any[], commandText: string): boolean {
   const trailing = extractTrailingUserMessages(prompt);
   if (trailing.length === 0) return false;
@@ -6096,7 +6102,7 @@ export class AgySessionBridge {
           }
         }
         const effectivePrompt = bgFilter.prompt;
-        if (!flushBufferedOnly && s.pendingBatchFlush && extractTrailingUserText(effectivePrompt) === BATCH_FLUSH_MARKER) {
+        if (!flushBufferedOnly && s.pendingBatchFlush && isBatchFlushMarkerPrompt(effectivePrompt)) {
           if (s.bufferedBackgroundResults?.length) {
             flushBufferedOnly = true;
           } else {
@@ -6112,7 +6118,15 @@ export class AgySessionBridge {
             bgInfo.childIds.every((id) => broker.ownsChildSession(sessionID, id)) &&
             broker.hasOtherActiveRuns(sessionID, bgInfo.childIds)
           ) {
-            (s.bufferedBackgroundResults ??= []).push(...bgInfo.rawBlocks.map((b) => capSubagentBackgroundResults(b)));
+            const buf = (s.bufferedBackgroundResults ??= []);
+            const seen = new Set(buf);
+            for (const raw of bgInfo.rawBlocks) {
+              const capped = capSubagentBackgroundResults(raw);
+              if (!seen.has(capped)) {
+                seen.add(capped);
+                buf.push(capped);
+              }
+            }
             bridge.scheduleBatchFlush(s);
             return { stream: bridge.immediateStream("subagent_batch_waiting", undefined, prevCtx) };
           }
@@ -6291,7 +6305,18 @@ export class AgySessionBridge {
                 image: s.supportsImage !== false,
               });
           if (!flushBufferedOnly && flushed.length > 0) {
-            promptBlocks = [{ type: "text", text: flushed.join("\n\n") }, ...promptBlocks];
+            const presentBlocks = new Set<string>();
+            for (const block of promptBlocks) {
+              if (block?.type !== "text" || typeof block.text !== "string" || !block.text.includes("<background-result")) continue;
+              SUBAGENT_BG_RESULT_RE.lastIndex = 0;
+              for (const match of block.text.matchAll(SUBAGENT_BG_RESULT_RE)) {
+                presentBlocks.add(match[0]);
+              }
+            }
+            const remaining = flushed.filter((block) => !presentBlocks.has(block));
+            if (remaining.length > 0) {
+              promptBlocks = [{ type: "text", text: remaining.join("\n\n") }, ...promptBlocks];
+            }
           }
           if (sessionState === "fresh") {
             const handoff =

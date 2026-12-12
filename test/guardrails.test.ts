@@ -5658,3 +5658,114 @@ describe("scoped permission save patterns", () => {
     }
   });
 });
+
+describe("subagent batch suppression deduplication", () => {
+  test("deduplicates buffered background results when OpenCode omits empty assistant messages and recognizes trailing batch-flush markers", async () => {
+    const sentPrompts: any[][] = [];
+    const activeChildren = new Set<string>(["ses_child_1", "ses_child_2", "ses_child_3"]);
+    const ownedChildren = new Set<string>(["ses_child_1", "ses_child_2", "ses_child_3"]);
+    const fakeBroker: any = {
+      ownsChildSession: (_parent: string, childId: string) => ownedChildren.has(childId),
+      hasOtherActiveRuns: (_parent: string, exclude: readonly string[]) => {
+        const excluded = new Set(exclude);
+        for (const id of activeChildren) {
+          if (!excluded.has(id)) return true;
+        }
+        return false;
+      },
+      consumeSettledChildIds: () => new Set<string>(),
+      shouldSuppressCancelledNotice: () => false,
+      revokeSession: async () => {},
+    };
+
+    const directory = process.cwd();
+    const bridge = new AgySessionBridge(
+      {
+        location: { directory, project: { id: "proj_batch_dedup" } },
+        storage: createReloadTestStorage(),
+      } as any,
+      directory,
+      {
+        disableHandover: true,
+        codeMode: { enabled: false },
+        skills: false,
+        worktrees: false,
+        subagentBroker: fakeBroker,
+      },
+    );
+    try {
+      const fakeProc: any = {
+        alive: true,
+        supportsCloseSession: () => false,
+        stop: async () => {},
+        prompt: async (_acpId: string, blocks: any[]) => {
+          sentPrompts.push(blocks);
+          return { stopReason: "end_turn" };
+        },
+      };
+      const sessionID = "ses_parent_batch_dedup";
+      (bridge as any).ensureAcpSession = async (s: any, modelId: string) => {
+        s.proc = fakeProc;
+        s.acpSessionId = "acp-batch-1";
+        s.lastModelId = modelId;
+        return { proc: fakeProc, acpSessionId: "acp-batch-1", sessionState: "live" as const };
+      };
+      (bridge as any).inspectExternalHistory = async () => ({ contextList: [] });
+
+      const model = bridge.createLanguageModel("gemini-4-neon");
+      const headers = { "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID };
+      const bg1 = `<background-result kind="subagent" sessionID="ses_child_1" state="completed">Result one</background-result>`;
+      const bg2 = `<background-result kind="subagent" sessionID="ses_child_2" state="completed">Result two</background-result>`;
+      const bg3 = `<background-result kind="subagent" sessionID="ses_child_3" state="completed">Result three</background-result>`;
+      const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
+
+      // 1. child_1 completes while child_2 and child_3 are still active -> suppressed & buffered
+      activeChildren.delete("ses_child_1");
+      const r1 = await drainStream((await model.doStream({ prompt: [userMsg(bg1)], headers } as any)).stream);
+      expect(r1.rawFinish).toBe("subagent_batch_waiting");
+
+      // 2. child_2 completes while child_3 is still active; OpenCode omitted empty assistant message so trailing has [bg1, bg2]
+      activeChildren.delete("ses_child_2");
+      const r2 = await drainStream((await model.doStream({ prompt: [userMsg(bg1), userMsg(bg2)], headers } as any)).stream);
+      expect(r2.rawFinish).toBe("subagent_batch_waiting");
+
+      // 3. child_3 completes (all active runs done); OpenCode omitted empty assistant messages so trailing has [bg1, bg2, bg3]
+      activeChildren.delete("ses_child_3");
+      const r3 = await drainStream((await model.doStream({ prompt: [userMsg(bg1), userMsg(bg2), userMsg(bg3)], headers } as any)).stream);
+      expect(r3.rawFinish).toBe("end_turn");
+      expect(sentPrompts.length).toBe(1);
+
+      const combined = sentPrompts[0]
+        .filter((b: any) => b?.type === "text" && typeof b.text === "string")
+        .map((b: any) => b.text)
+        .join("\n");
+      expect(combined.split("Result one").length - 1).toBe(1);
+      expect(combined.split("Result two").length - 1).toBe(1);
+      expect(combined.split("Result three").length - 1).toBe(1);
+
+      // 4. Timer batch-flush marker after suppressed bg1 when OpenCode omitted empty assistant message
+      const flushSessionID = "ses_parent_batch_flush";
+      const flushHeaders = { "x-opencode-request-kind": "primary", "x-opencode-session-id": flushSessionID };
+      activeChildren.add("ses_child_2");
+      const r4 = await drainStream((await model.doStream({ prompt: [userMsg(bg1)], headers: flushHeaders } as any)).stream);
+      expect(r4.rawFinish).toBe("subagent_batch_waiting");
+      activeChildren.delete("ses_child_2");
+      const s = (bridge as any).sessions.get(flushSessionID);
+      s.pendingBatchFlush = true;
+
+      const r5 = await drainStream(
+        (await model.doStream({ prompt: [userMsg(bg1), userMsg("[opencode-agy-client:batch-flush]")], headers: flushHeaders } as any)).stream,
+      );
+      expect(r5.rawFinish).toBe("end_turn");
+      expect(sentPrompts.length).toBe(2);
+      const flushedText = sentPrompts[1]
+        .filter((b: any) => b?.type === "text" && typeof b.text === "string")
+        .map((b: any) => b.text)
+        .join("\n");
+      expect(flushedText.split("Result one").length - 1).toBe(1);
+      expect(flushedText).not.toContain("[opencode-agy-client:batch-flush]");
+    } finally {
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  });
+});

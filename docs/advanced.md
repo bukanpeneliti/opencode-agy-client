@@ -36,7 +36,7 @@ Sidebar quota and alert panel behavior:
 
 ## Experimental GUI entrypoint (`./gui-experimental`)
 
-The `./gui-experimental` export (`src/gui-experimental.cjs`, plugin ID `opencode-agy-client.gui`) targets OpenCode Desktop and Web over `AgyRpc`:
+The `./gui-experimental` export (`src/gui-experimental.cjs`, plugin ID `opencode-agy-client.gui`) targets OpenCode Desktop (Electron) over `AgyRpc` (OpenCode's standalone Web browser UI lists installed plugins by name without loading third-party `./gui-experimental` bundles):
 
 - Registers four command-palette actions: `Antigravity: Show status`, `Antigravity: Show verbose status`, `Antigravity: Show quota`, and `Antigravity: Refresh ACP session`.
 - Registers a `ComposerPill` showing the active model's lowest remaining quota bucket and reset countdown, with quick actions for status, verbose status, quota, and session refresh.

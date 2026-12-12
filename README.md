@@ -11,7 +11,8 @@ Run Antigravity models inside OpenCode through the unmodified Antigravity CLI (`
 - **Code Mode**: Gives `agy` a sandboxed read-only `execute` tool for workspace files (`read`, `glob`, `grep`), web fetches (`webfetch`), and OpenCode tools (`models`, `worktree_list`, and `websearch` when enabled). Proxies no external MCP servers until you add them to `codeMode.mcpAllow`.
 - **OpenCode subagents**: Lets `agy` delegate tasks to your configured non-`agy-client` OpenCode subagents automatically (omitted on Antigravity Orchestrator models).
 - **OpenCode skills and worktrees**: Exposes your session's OpenCode skills (`load`, `list`) and project worktree tools (`worktree_list`, `worktree_create`, `worktree_remove`, `session_move`).
-- **TUI commands and quota badge**: Adds Antigravity actions to the command palette and shows a clickable footer quota indicator while an `agy-client/*` model is active (automatically hidden if `opencode-quota` is installed).
+- **TUI commands, quota badge, and sidebar panel**: Adds Antigravity actions to the command palette, shows a clickable footer quota indicator (automatically hidden if `opencode-quota` is installed), and adds a reactive `sidebar.content` quota and alert panel while an `agy-client/*` model is active.
+- **Desktop and Web GUI (`./gui-experimental`)**: Adds Antigravity command-palette actions and a clickable composer quota pill in OpenCode Desktop and Web.
 
 ## Requirements
 
@@ -180,9 +181,13 @@ OpenCode skills advertised for the current session are exposed automatically thr
 | `mcpForward` | `{ allow: [] }` | Forwards listed OpenCode MCP servers directly to Antigravity (`{ enabled, allow, deny }`). Setting `enabled: true` with an empty `allow` list forwards nothing. |
 | `skills` | `true` | Set to `false` to disable the `opencode-skill` bridge. |
 | `worktrees` | `true` | Set to `false` to disable the `opencode-worktree` bridge. |
-| `tui` | `true` | Set to `false` to disable the TUI entrypoint, or pass `{ enabled, commands, quotaIndicator }`. |
+| `tui` | `true` | Set to `false` to disable the TUI entrypoint, or pass `{ enabled, commands, quotaIndicator, sidebar }`. |
 | `tui.commands` | `true` | Set to `false` to hide Antigravity command-palette commands. |
 | `tui.quotaIndicator` | `"auto"` | Footer quota badge mode: `"auto"` (hides when `opencode-quota` is active), `true`, or `false`. |
+| `tui.sidebar` | `true` | Set to `false` to hide the TUI sidebar quota and alert panel. |
+| `gui` | `true` | Set to `false` to disable the `./gui-experimental` Desktop/Web entrypoint, or pass `{ enabled, commands, quotaPill }`. |
+| `gui.commands` | `true` | Set to `false` to hide Antigravity command-palette commands in Desktop/Web. |
+| `gui.quotaPill` | `true` | Set to `false` to hide the composer quota pill in Desktop/Web. |
 | `quotaBridge.enabled` | `true` | Set to `false` to disable the loopback HTTP quota bridge (`127.0.0.1/quota`). |
 | `quotaBridge.port` | `0` | Fixed port (`1` to `65535`) or `0` for an ephemeral port. Falls back to an ephemeral port on collision. |
 | `quotaBridge.token` | generated | Bearer token (at least 32 characters) for the quota bridge. |
@@ -269,7 +274,7 @@ Bridge tools use dedicated permissions:
 
 ## Advanced documentation
 
-See [docs/advanced.md](https://github.com/bukanpeneliti/opencode-agy-client/blob/main/docs/advanced.md) for Plugin RPC (`opencode-agy-client/rpc`), TUI indicator details, child-process environment filtering, session and bridge internals, and quota bridge security notes.
+See [docs/advanced.md](https://github.com/bukanpeneliti/opencode-agy-client/blob/main/docs/advanced.md) for Plugin RPC (`opencode-agy-client/rpc`), TUI badge and sidebar details, Desktop/Web GUI (`./gui-experimental`), pricing and quota cooldown rules, child-process environment filtering, session and bridge internals, and quota bridge security notes.
 
 ## Terms notice
 

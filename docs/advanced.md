@@ -6,7 +6,7 @@ This document covers developer interfaces, runtime internals, environment filter
 
 The `./rpc` export publishes the `AgyRpc` contract under RPC ID `agy-client` for OpenCode hosts and other plugins:
 
-- `status`: Accepts optional `sessionID` and `verbose` (`boolean`) and returns a status summary with `agyVersion`, `modelCount`, `activeSessionCount`, `apiKeyAuth`, and normalized `tui` options (`enabled`, `commands`, `quotaIndicator`).
+- `status`: Accepts optional `sessionID` and `verbose` (`boolean`) and returns a status summary with `agyVersion`, `modelCount`, `activeSessionCount`, `apiKeyAuth`, and normalized `tui` options (`enabled`, `commands`, `quotaIndicator`, `sidebar`).
 - `quota`: Accepts `{}` and returns formatted quota text plus structured `entries`. Failures return a `quota_failed` error with a message.
 - `reset`: Accepts `{ sessionID }` and resets that session's ACP process.
 
@@ -24,8 +24,24 @@ Footer quota badge behavior:
 - Matches quota groups to the active model: `claude` and `gpt` models use Claude/GPT buckets, `gemini` and orchestrator models use Gemini buckets, and other models use every bucket. The lowest remaining bucket in the matched group sets the displayed value.
 - Aligns to the right edge of the footer and preserves right-aligned spacing when forced on alongside an `opencode-quota` plugin.
 - Clicking the badge opens the quota dialog.
-- Refreshes on startup, when switching to an `agy-client/*` model, on `quota_updated` events (with a 5-second cooldown), and every 5 minutes.
+- Refreshes on startup, when switching to an `agy-client/*` model, on `server.connected` reconnects, on `quota_updated` events (with a 5-second cooldown), and every 5 minutes. In-flight quota fetches use a monotonic sequence guard so slower responses never overwrite newer quota or alert state.
 - In `"auto"` mode (default), inspects `client.plugin.list()` and hides the badge when `opencode-quota` or `@slkiser/opencode-quota` is active.
+
+Sidebar quota and alert panel behavior:
+
+- Appends an `Antigravity Quota` section to `sidebar.content` while an `agy-client/*` model is active and quota rows or a pause/error alert exist.
+- Displays every quota bucket with a 10-cell bar, percentage, and reset countdown, plus any active cooldown, ToS, or RPC alert.
+- Clicking the panel opens the quota dialog.
+- Remains active when `tui.quotaIndicator` yields to `opencode-quota`; disable it with `"tui": { "sidebar": false }`.
+
+## Experimental GUI entrypoint (`./gui-experimental`)
+
+The `./gui-experimental` export (`src/gui-experimental.cjs`, plugin ID `opencode-agy-client.gui`) targets OpenCode Desktop and Web over `AgyRpc`:
+
+- Registers four command-palette actions: `Antigravity: Show status`, `Antigravity: Show verbose status`, `Antigravity: Show quota`, and `Antigravity: Refresh ACP session`.
+- Registers a `ComposerPill` showing the active model's lowest remaining quota bucket and reset countdown, with quick actions for status, verbose status, quota, and session refresh.
+- Configured through plugin option `gui` (`false` or `{ enabled, commands, quotaPill }`; all default to `true`).
+- Maintained in `src/gui.ts` and `src/gui-helpers.ts`, typechecked with `npm run typecheck:gui`, and bundled to `src/gui-experimental.cjs` with `npm run build:gui` (keeping `@opencode/plugin/gui` and `@opencode/plugin/rpc` external).
 
 ## Authentication and environment filtering
 
@@ -43,8 +59,9 @@ Additional auth and catalog behavior:
 
 - An unknown `authMethod` value is ignored and surfaces under `Alerts` in `/agy-status` as `Warning (\`auth\`): Unknown authMethod "<value>" ignored; using cached agy login.` (or `Warning [auth]: ...` in plain/TUI output). Resolution continues to the next source and falls back to the cached `agy` login.
 - `needs_auth` connection status messages include a help URL: `https://antigravity.google/docs/faq` for install and sign-in issues, `https://antigravity.google/terms` for Terms of Service notices, and `https://aistudio.google.com/apikey` for a missing Gemini API key.
-- The `agy-client` model catalog is scoped to the active `sourceConnection` and reloads automatically when credentials switch.
-- `gemini-api-key` connections look up reference pricing from OpenCode's `google` catalog; OAuth, subscription, and ADC connections keep empty cost (`[]`).
+- The `agy-client` model catalog is scoped to the active `sourceConnection`, opts out of OpenCode session warming (`settings.cache.warming = false`), sets `limit.output = 0` when ACP omits an explicit output cap, and reloads automatically when credentials or reference pricing providers change.
+- `gemini-api-key` connections look up reference pricing from OpenCode's `google` catalog, `agent-platform` (Vertex AI / ADC) connections look up reference pricing from OpenCode's `google-vertex` catalog, and OAuth/subscription connections keep empty cost (`[]`).
+- Connecting credentials or starting with an empty model catalog triggers a single serialized catalog and health probe (no polling loops and zero LLM prompts). Probing is skipped when a global cooldown or ToS disable latch is active, and an in-flight probe aborts cleanly if credentials switch mid-probe.
 - Retired discovered models remain selectable in the catalog with `deprecated` status.
 
 ## Session and bridge internals
@@ -54,7 +71,9 @@ Additional auth and catalog behavior:
 - The plugin forwards non-core OpenCode session instructions into ACP sessions, excluding OpenCode-tool-only `core/*` entries plus `core/codemode-agents` and `core/secrets`, deduplicating file-backed rules already loaded natively by Antigravity from workspace and global rule directories, and capping forwarded text at 32,000 characters.
 - Injected instructions are tracked by SHA-256 hash across resume and fork, with an explicit cleared notice sent when instructions are removed.
 - Agent prompts resolve dynamically through `ctx.agent.get`, so edits apply immediately.
-- Persisted history checkpoints detect history edits, reverts, and cross-model turns across resumes and forks.
+- Persisted history checkpoints detect history edits, reverts, and cross-model turns across resumes and forks. When an in-flight turn is interrupted or cancelled, the bridge persists an `interrupted: true` checkpoint marker so the next turn resumes cleanly on the same ACP session without triggering a full reset and handoff.
+- The plugin hooks `ctx.session.hook("fork", ...)` to persist ACP fork lineage synchronously before returning from fork creation, deduplicating against follow-up `session.forked` events and lazy fork fallbacks.
+- Quota and rate-limit errors are classified into transient burst/unavailable vs. quota allowance exhaustion. Every cooldown enforces a 60-second minimum floor; allowance errors extend the affected quota bucket to the parsed reset duration (capped at 24 hours) while leaving sibling quota buckets usable, and credential identity switches clear stored bucket cooldowns.
 - Forwarded Antigravity workflow commands preserve the full prompt payload, attachments, and `delivery` mode (`queue` or `steer`).
 
 ### Code Mode worker and diagnostics

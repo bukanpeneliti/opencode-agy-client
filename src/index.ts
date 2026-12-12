@@ -76,7 +76,10 @@ function buildModelEntries(
       family: inferModelFamily(m, ref?.family),
       name: m.name,
       package: "aisdk:agy-client",
-      settings: { opencodeAgyClientBridgeGeneration: bridgeGeneration },
+      settings: {
+        opencodeAgyClientBridgeGeneration: bridgeGeneration,
+        cache: { warming: false },
+      },
       capabilities: { tools: true, temperature: false, input: ["text", "image", "pdf"], output: ["text"] },
       variants: m.variants.map((v) => ({ id: v.id })),
       time: { released: 0 },

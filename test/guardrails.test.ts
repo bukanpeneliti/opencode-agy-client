@@ -24,6 +24,7 @@ import { hasSensitiveShellToken, isAgyCommand, isBlockedSubagentName } from "../
 import { isOpenCodeWorktreeToolName } from "../src/worktree-bridge.js";
 import { getLastSeenAgyQuota, resolveAgyBinary, resolveAgyBinaryDiagnostic } from "../src/binary.js";
 import { startAgyQuotaBridge } from "../src/quota-bridge.js";
+import plugin from "../src/index.js";
 
 const octet = gen.int({ min: 0, max: 255 });
 const ipv4 = gen.tuple(octet, octet, octet, octet);
@@ -1497,5 +1498,62 @@ describe("ToS fail-stop hardening", () => {
     } finally {
       await handle.close();
     }
+  });
+});
+
+describe("provider model registration", () => {
+  test("generated agy-client/* model entries opt out of OpenCode session warming while preserving bridgeGeneration", async () => {
+    await withTempDir("agy-model-warming-", async (root) => {
+      const storage = createReloadTestStorage();
+      const addedProviders: any[] = [];
+      const ctx: any = {
+        location: { directory: root, project: { id: "proj_warming" } },
+        options: {
+          quotaBridge: { enabled: false },
+          codeMode: { enabled: false },
+          skills: false,
+          worktrees: false,
+        },
+        storage,
+        provider: {
+          transform: async (fn: (editor: any) => void) => {
+            fn({
+              get: () => undefined,
+              remove: () => {},
+              add: (entry: any) => {
+                addedProviders.push(entry);
+              },
+            });
+          },
+          reload: async () => {},
+        },
+        aisdk: { hook: async () => {} },
+        session: {
+          hook: async () => {},
+          get: async () => ({}),
+        },
+      };
+
+      const cleanup = await plugin.setup(ctx);
+      try {
+        expect(addedProviders).toHaveLength(1);
+        const models = addedProviders[0]?.models;
+        expect(Array.isArray(models)).toBe(true);
+        expect(models.length).toBeGreaterThan(0);
+
+        const generations = new Set<string>();
+        for (const model of models) {
+          expect(model.providerID).toBe("agy-client");
+          expect(typeof model.settings?.opencodeAgyClientBridgeGeneration).toBe("string");
+          expect(model.settings.opencodeAgyClientBridgeGeneration.length).toBeGreaterThan(0);
+          generations.add(model.settings.opencodeAgyClientBridgeGeneration);
+          expect(model.settings?.cache).toEqual({ warming: false });
+          expect(model.settings?.cache?.warming).toBe(false);
+        }
+        expect(generations.size).toBe(1);
+      } finally {
+        await cleanup?.();
+      }
+    });
   });
 });

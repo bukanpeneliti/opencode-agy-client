@@ -25,7 +25,8 @@ export interface QuotaV1Response {
 export interface AgyQuotaBridgeOptions {
   readonly getAgyVersion: () => string | undefined;
   readonly authMethod?: string;
-  readonly resolveAuth?: () => Promise<{ readonly authMethod?: string; readonly apiKey?: string }>;
+  readonly resolveAuth?: () => Promise<{ readonly authMethod?: string; readonly apiKey?: string; readonly identity?: string }>;
+  readonly getQuotaPauseReason?: (authIdentity?: string) => string | undefined | Promise<string | undefined>;
   readonly cwd?: string;
   readonly port?: number;
   readonly token?: string;
@@ -170,11 +171,19 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
 
     let authMethod = options.authMethod;
     let apiKey: string | undefined;
+    let authIdentity: string | undefined;
     if (typeof options.resolveAuth === "function") {
       const resolved = await options.resolveAuth().catch(() => undefined);
       if (resolved) {
         authMethod = resolved.authMethod ?? authMethod;
         apiKey = resolved.apiKey;
+        authIdentity = resolved.identity;
+      }
+    }
+    if (typeof options.getQuotaPauseReason === "function") {
+      const pauseReason = await Promise.resolve(options.getQuotaPauseReason(authIdentity)).catch(() => undefined);
+      if (typeof pauseReason === "string" && pauseReason.trim()) {
+        return writeJson(res, 503, { error: scrubSecrets(pauseReason.trim(), apiKey ? [apiKey] : undefined) });
       }
     }
     try {

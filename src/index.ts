@@ -227,7 +227,11 @@ export default Plugin.define({
         quotaBridgeHandle = await startAgyQuotaBridge({
           getAgyVersion: () => bridge.getAgyVersion(),
           authMethod: typeof rawOpts.authMethod === "string" ? rawOpts.authMethod : undefined,
-          resolveAuth: async () => { const auth = await bridge.resolveAuth(); return { authMethod: auth.method, apiKey: auth.apiKey }; },
+          resolveAuth: async () => {
+            const auth = await bridge.resolveAuth();
+            return { authMethod: auth.method, apiKey: auth.apiKey, identity: auth.identity };
+          },
+          getQuotaPauseReason: (identity) => bridge.checkGlobalBlockReason(identity),
           port: quotaBridgePort,
           token: quotaBridgeToken,
         });
@@ -506,11 +510,14 @@ export default Plugin.define({
           description: "Show formatted Antigravity model quota from agy usage.",
           execute: async (input: any) => {
             const auth = await bridge.resolveAuth().catch(() => undefined);
-            const output = await fetchAgyQuota({
-              authMethod: auth?.method ?? (typeof rawOpts.authMethod === "string" ? rawOpts.authMethod : undefined),
-              apiKey: auth?.apiKey,
-              agyVersion: bridge.getAgyVersion(),
-            }).catch((err) => `Failed to fetch Antigravity quota: ${scrubSecrets(err instanceof Error ? err.message : String(err), auth?.apiKey ? [auth.apiKey] : undefined)}`);
+            const paused = await bridge.checkGlobalBlockReason(auth?.identity).catch(() => undefined);
+            const output = paused
+              ? paused
+              : await fetchAgyQuota({
+                  authMethod: auth?.method ?? (typeof rawOpts.authMethod === "string" ? rawOpts.authMethod : undefined),
+                  apiKey: auth?.apiKey,
+                  agyVersion: bridge.getAgyVersion(),
+                }).catch((err) => `Failed to fetch Antigravity quota: ${scrubSecrets(err instanceof Error ? err.message : String(err), auth?.apiKey ? [auth.apiKey] : undefined)}`);
             await emitCommandOutput(input?.sessionID, "agy-quota", output);
           },
         });
@@ -557,6 +564,10 @@ export default Plugin.define({
           },
           quota: async (_input: any, rpcContext: any) => {
             const auth = await bridge.resolveAuth().catch(() => undefined);
+            const paused = await bridge.checkGlobalBlockReason(auth?.identity).catch(() => undefined);
+            if (paused) {
+              return rpcContext.error("quota_failed", paused, { message: paused });
+            }
             const authMethod = auth?.method ?? (typeof rawOpts.authMethod === "string" ? rawOpts.authMethod : undefined);
             try {
               const snapshot = await fetchAgyQuotaStructured({

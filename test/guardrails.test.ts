@@ -23,6 +23,7 @@ import { isOpenCodeSkillToolName } from "../src/skill-bridge.js";
 import { hasSensitiveShellToken, isAgyCommand, isBlockedSubagentName } from "../src/subagent-broker.js";
 import { isOpenCodeWorktreeToolName } from "../src/worktree-bridge.js";
 import { getLastSeenAgyQuota, resolveAgyBinary, resolveAgyBinaryDiagnostic } from "../src/binary.js";
+import { startAgyQuotaBridge } from "../src/quota-bridge.js";
 
 const octet = gen.int({ min: 0, max: 255 });
 const ipv4 = gen.tuple(octet, octet, octet, octet);
@@ -1385,5 +1386,116 @@ describe("status formatting and diagnostics", () => {
 
   test("getLastSeenAgyQuota returns undefined when cache is cold", () => {
     expect(getLastSeenAgyQuota({ authMethod: "oauth-personal", apiKeyFingerprint: "nonexistent-fp" })).toBeUndefined();
+  });
+});
+
+describe("ToS fail-stop hardening", () => {
+  test("latches mid-turn ToS error beyond 60s, publishes connection status, blocks turns and quota, and clears on credential change", async () => {
+    await withTempDir("agy-tos-latch-", async (root) => {
+      const storage = createReloadTestStorage();
+      const publishedStatuses: Array<{ readonly connection: any; readonly status: any }> = [];
+      let activeMethod: "oauth-personal" | "agent-platform" = "oauth-personal";
+      const ctx: any = {
+        location: { directory: root, project: { id: "proj_tos" } },
+        storage,
+        provider: { reload: async () => {} },
+        integration: {
+          connection: {
+            active: async () => ({ id: `conn_${activeMethod}`, label: activeMethod }),
+            resolve: async () => ({ credential: { type: "external", methodID: activeMethod } }),
+            status: async (input: any) => {
+              publishedStatuses.push({ connection: input.connection, status: input.status });
+            },
+          },
+        },
+        session: { get: async () => ({}) },
+      };
+
+      const bridge = new AgySessionBridge(ctx, root, { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false });
+      try {
+        const auth = await bridge.resolveAuth();
+        const session = (bridge as any).getOrCreateSession("ses_tos_1");
+        session.authIdentity = auth.identity;
+        const turn: any = {
+          modelID: "gemini-4-hydrogen-low",
+          partSeq: 0,
+          activeNativeTools: new Map(),
+          emittedStepCallIds: new Set(),
+          pendingStepCallIds: new Set(),
+          resolvedQuestionsByCallId: new Map(),
+          resolvedQuestionQueue: [],
+          hasStreamedContent: false,
+        };
+        session.activeTurn = turn;
+
+        (bridge as any).handleUpstreamApiError(
+          session,
+          turn,
+          "Antigravity is disabled in this account for violation of Terms of Service.",
+          undefined,
+          undefined,
+          "gemini-4-hydrogen-low",
+          true,
+        );
+        await new Promise((r) => setTimeout(r, 15));
+
+        expect(publishedStatuses.length).toBeGreaterThanOrEqual(1);
+        const latestPublished = publishedStatuses[publishedStatuses.length - 1];
+        expect(latestPublished.status?.status).toBe("needs_auth");
+        expect(latestPublished.status?.url).toBe("https://antigravity.google/terms");
+        expect(latestPublished.status?.message).toContain("Terms of Service");
+
+        // Expire the 60s cooldown bucket and verify the ToS latch still blocks turns, status, and quota.
+        (bridge as any).cooldownsByBucket.clear();
+        expect(await bridge.checkGlobalBlockReason(auth.identity)).toContain("Terms of Service");
+        expect(bridge.getStatusMarkdown("ses_tos_1")).toContain("Account disabled (`tos`)");
+        expect(bridge.getStatusSummary("ses_tos_1")).toContain("Account disabled [tos]");
+
+        const model = bridge.createLanguageModel("gemini-4-hydrogen-low");
+        const streamRes = await model.doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+          headers: { "x-opencode-session-id": "ses_tos_1", "x-opencode-request-kind": "primary" },
+        } as any);
+        const chunks: any[] = [];
+        const reader = streamRes.stream.getReader();
+        while (true) {
+          const next = await reader.read();
+          if (next.done) break;
+          chunks.push(next.value);
+        }
+        expect(chunks.some((c) => c.type === "text-delta" && String(c.delta).includes("Terms of Service"))).toBe(true);
+        expect(chunks.some((c) => c.type === "finish" && c.finishReason?.raw === "tos_disabled")).toBe(true);
+
+        // Switching credentials clears both the ToS latch and the global block.
+        activeMethod = "agent-platform";
+        await bridge.handleCredentialChanged("agy-client");
+        const nextAuth = await bridge.resolveAuth();
+        expect(await bridge.checkGlobalBlockReason(nextAuth.identity)).toBeUndefined();
+        expect(bridge.getStatusSummary("ses_tos_1")).not.toContain("Account disabled [tos]");
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("quota bridge pauses with HTTP 503 when getQuotaPauseReason returns a global block", async () => {
+    const token = "a".repeat(32);
+    let pauseReason: string | undefined = "Antigravity global cooldown active (55s remaining) after upstream API error (PERMISSION_DENIED).";
+    const handle = await startAgyQuotaBridge({
+      getAgyVersion: () => "1.5.29",
+      token,
+      port: 0,
+      resolveAuth: async () => ({ authMethod: "oauth-personal", identity: "conn:personal:oauth-personal" }),
+      getQuotaPauseReason: () => pauseReason,
+    });
+    try {
+      const res = await fetch(handle.url, { headers: { Authorization: `Bearer ${token}` } });
+      expect(res.status).toBe(503);
+      const body = (await res.json()) as { error?: string };
+      expect(body.error).toContain("global cooldown active");
+      pauseReason = undefined;
+    } finally {
+      await handle.close();
+    }
   });
 });

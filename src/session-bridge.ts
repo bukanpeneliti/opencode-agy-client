@@ -1904,6 +1904,8 @@ export class AgySessionBridge {
   private sessions = new Map<string, BridgeSession>();
   private catalog: readonly AcpDiscoveredModel[] = FALLBACK_MODELS;
   private cooldownsByBucket = new Map<CooldownBucket, { until: number; reason: string }>();
+  private tosDisabledState?: { readonly identity: string; readonly reason: string };
+  private lastAuthIdentity?: string;
   private cooldownLoadPromise?: Promise<void>;
   private disposed = false;
   private activeProcs = new Set<AcpProcess>();
@@ -2108,20 +2110,26 @@ export class AgySessionBridge {
       if (credential?.type === "key" && typeof credential.key === "string" && credential.key.trim().length > 0) {
         const trimmedKey = credential.key.trim();
         const keyFp = createHash("sha256").update(trimmedKey).digest("hex").slice(0, 16);
+        const identity = `conn:${String(connection.id ?? connection.name ?? "key")}#key:${keyFp}`;
+        this.lastAuthIdentity = identity;
         this.lastAuthSummary = { method: "gemini-api-key", source: "connection", apiKeyFingerprint: keyFp, ...(connectionLabel ? { connectionLabel } : {}) };
         this.activeSourceConnection = connection;
-        return { method: "gemini-api-key", source: "connection", apiKey: trimmedKey, identity: `conn:${String(connection.id ?? connection.name ?? "key")}#key:${keyFp}`, connection, ...(connectionLabel ? { connectionLabel } : {}) };
+        return { method: "gemini-api-key", source: "connection", apiKey: trimmedKey, identity, connection, ...(connectionLabel ? { connectionLabel } : {}) };
       }
       if (credential?.type === "external" && typeof credential.methodID === "string" && isKnownAcpAuthMethod(credential.methodID)) {
+        const identity = `conn:${String(connection.id ?? connection.name ?? credential.methodID)}:${credential.methodID}`;
+        this.lastAuthIdentity = identity;
         this.lastAuthSummary = { method: credential.methodID, source: "connection", ...(connectionLabel ? { connectionLabel } : {}) };
         this.activeSourceConnection = connection;
-        return { method: credential.methodID, source: "connection", identity: `conn:${String(connection.id ?? connection.name ?? credential.methodID)}:${credential.methodID}`, connection, ...(connectionLabel ? { connectionLabel } : {}) };
+        return { method: credential.methodID, source: "connection", identity, connection, ...(connectionLabel ? { connectionLabel } : {}) };
       }
     }
     this.activeSourceConnection = undefined;
     const detail = resolveAuthMethodDetailed(this.bridgeOptions.authMethod);
+    const identity = `${detail.source}:${detail.method ?? "cached"}`;
+    this.lastAuthIdentity = identity;
     this.lastAuthSummary = { ...(detail.method ? { method: detail.method } : {}), source: detail.source, ...(detail.warning ? { warning: detail.warning } : {}) };
-    return { ...(detail.method ? { method: detail.method } : {}), source: detail.source, identity: `${detail.source}:${detail.method ?? "cached"}`, ...(detail.warning ? { warning: detail.warning } : {}) };
+    return { ...(detail.method ? { method: detail.method } : {}), source: detail.source, identity, ...(detail.warning ? { warning: detail.warning } : {}) };
   }
 
   async publishConnectionStatus(problem?: { readonly message: string; readonly url?: string }, secrets?: readonly string[]): Promise<void> {
@@ -2163,6 +2171,11 @@ export class AgySessionBridge {
         return;
       }
     }
+    const tosDisabled = this.getTosDisabledState(auth.identity);
+    if (tosDisabled) {
+      await this.publishConnectionStatus({ message: tosDisabled.reason, url: ANTIGRAVITY_TERMS_URL });
+      return;
+    }
     await this.publishConnectionStatus(undefined);
   }
 
@@ -2177,6 +2190,8 @@ export class AgySessionBridge {
     if (integrationID && integrationID !== ACP_PROVIDER_ID) return false;
     const prevKey = connectionKey(this.activeSourceConnection);
     const auth = await this.resolveAuth();
+    this.tosDisabledState = undefined;
+    this.clearGlobalBreaker();
     await this.syncConnectionHealth().catch(() => {});
     for (const [sid, s] of [...this.sessions.entries()]) {
       if (s.proc && !s.activeTurn && s.authIdentity !== auth.identity) {
@@ -2756,6 +2771,8 @@ export class AgySessionBridge {
       }
     }
 
+    const tosDisabled = this.getTosDisabledState();
+
     return {
       pluginVersion: PLUGIN_VERSION,
       ...(this.lastKnownAgyVersion ? { agyVersion: this.lastKnownAgyVersion } : {}),
@@ -2794,6 +2811,7 @@ export class AgySessionBridge {
         },
       },
       ...(session ? { session } : {}),
+      ...(tosDisabled ? { tosDisabled: { reason: tosDisabled.reason } } : {}),
       warnings: this.startupWarnings.map((w) => ({ category: w.category, message: scrubSecrets(w.message) })),
       cooldowns,
     };
@@ -2841,6 +2859,55 @@ export class AgySessionBridge {
     }
     void this.ctx.storage.set(COOLDOWN_STORAGE_KEY, snapshot).catch(() => {});
     return { until, reason: trimmed };
+  }
+
+  private latchTosDisabled(identity: string | undefined, reason: string): string {
+    const trimmed = scrubSecrets(reason.trim().slice(0, 180));
+    this.tosDisabledState = { identity: identity ?? this.lastAuthIdentity ?? "default", reason: trimmed };
+    return trimmed;
+  }
+
+  private clearGlobalBreaker(): void {
+    const hadGlobal = this.cooldownsByBucket.delete("global");
+    if (!hadGlobal) return;
+    const now = Date.now();
+    const snapshot: Partial<Record<CooldownBucket, { until: number; reason: string }>> = {};
+    for (const [k, v] of this.cooldownsByBucket) {
+      if (v.until > now) snapshot[k] = v;
+      else this.cooldownsByBucket.delete(k);
+    }
+    void this.ctx.storage.set(COOLDOWN_STORAGE_KEY, snapshot).catch(() => {});
+  }
+
+  getLastAuthIdentity(): string | undefined {
+    return this.lastAuthIdentity;
+  }
+
+  getTosDisabledState(identity?: string): { readonly identity: string; readonly reason: string } | undefined {
+    if (!this.tosDisabledState) return undefined;
+    const active = identity ?? this.lastAuthIdentity;
+    if (active && this.tosDisabledState.identity !== "default" && this.tosDisabledState.identity !== active) {
+      return undefined;
+    }
+    return this.tosDisabledState;
+  }
+
+  getGlobalBlockReason(identity?: string): string | undefined {
+    const tos = this.getTosDisabledState(identity);
+    if (tos) {
+      return `Antigravity access is disabled on this account for a Terms of Service violation (${tos.reason}). Switch credentials via /connect (such as Gemini API key or Vertex AI / Agent Platform) or reload after appeal.`;
+    }
+    const now = Date.now();
+    const g = this.cooldownsByBucket.get("global");
+    if (g && g.until > now) {
+      return `Antigravity global cooldown active (${Math.ceil((g.until - now) / 1000)}s remaining) after upstream API error (${g.reason}).`;
+    }
+    return undefined;
+  }
+
+  async checkGlobalBlockReason(identity?: string): Promise<string | undefined> {
+    await this.loadPersistedCooldown();
+    return this.getGlobalBlockReason(identity);
   }
 
   private cooldownForModel(modelID: string): { until: number; reason: string } | undefined {
@@ -3088,6 +3155,10 @@ export class AgySessionBridge {
           disposedByBridge = true;
           if (err instanceof AgyNotFoundError || (err as any)?.acpCode === -32000 || /not found|unauthenticated|sign in|log in|login|gemini_api_key|api key|permission_denied|terms of service/i.test(err instanceof Error ? err.message : String(err))) {
             const errorMessage = err instanceof Error ? err.message : String(err);
+            if (isTosDisabledError(errorMessage)) {
+              this.latchTosDisabled(auth.identity, errorMessage);
+              this.tripCircuitBreaker(errorMessage, "global");
+            }
             const statusUrl = /terms of service/i.test(errorMessage) ? ANTIGRAVITY_TERMS_URL : /gemini_api_key|api key/i.test(errorMessage) ? GEMINI_API_KEY_URL : ANTIGRAVITY_DOCS_URL;
             void this.publishConnectionStatus({ message: errorMessage, url: statusUrl }, auth.apiKey ? [auth.apiKey] : undefined);
           }
@@ -3516,8 +3587,7 @@ export class AgySessionBridge {
   async compactSession(sessionID: string): Promise<{ compacted: boolean; summary: string }> {
     if (this.disposed || !sessionID) return { compacted: false, summary: "" };
     await this.loadPersistedCooldown();
-    const g = this.cooldownsByBucket.get("global");
-    if (g && g.until > Date.now()) return { compacted: false, summary: "" };
+    if (this.getGlobalBlockReason()) return { compacted: false, summary: "" };
     const existing = this.sessions.get(sessionID);
     const hasAcpId =
       Boolean(existing?.acpSessionId) ||
@@ -4500,11 +4570,16 @@ export class AgySessionBridge {
     turn.abortedOnApiError = true;
     if (isGlobalBreakerError(errorText)) {
       s.lastError = this.tripCircuitBreaker(errorText, "global").reason;
+      const tosDisabled = isTosDisabledError(errorText);
+      if (tosDisabled) {
+        this.latchTosDisabled(s.authIdentity ?? this.lastAuthIdentity, errorText);
+        void this.publishConnectionStatus({ message: s.lastError, url: ANTIGRAVITY_TERMS_URL });
+      }
       void this.ctx.storage.remove(`${STORAGE_KEY_PREFIX}${s.sessionID}`).catch(() => {});
       if (proc && !proc.isClosed && acpSessionId) proc.notifyCancel(acpSessionId);
       void this.clearSessionProc(s, proc, { graceMs: 0 });
       s.lastModelId = undefined;
-      const prefix = isTosDisabledError(errorText)
+      const prefix = tosDisabled
         ? 'Google disabled Antigravity access on this account for a Terms of Service violation. Submit an appeal to Google, or switch authMethod to "gemini-api-key" or "agent-platform":'
         : fromStreamNotice
           ? "Antigravity halted immediately after upstream error to avoid retry loops:"
@@ -4999,6 +5074,16 @@ export class AgySessionBridge {
         let savedHistory = await bridge.loadHistoryCheckpoints(s);
         let historyDecision = decideHistorySync(priorPrompt, savedHistory);
         await bridge.loadPersistedCooldown();
+        const tosDisabled = bridge.getTosDisabledState(s.authIdentity ?? bridge.getLastAuthIdentity());
+        if (tosDisabled) {
+          return {
+            stream: bridge.immediateStream(
+              "tos_disabled",
+              `Antigravity access is disabled on this account for a Terms of Service violation (${tosDisabled.reason}). Switch credentials via /connect (such as Gemini API key or Vertex AI / Agent Platform) or reload after appeal.`,
+              prevCtx,
+            ),
+          };
+        }
         const cooldown = bridge.cooldownForModel(modelID);
         if (cooldown) {
           return { stream: bridge.immediateStream("circuit_open", `Antigravity cooldown active (${Math.ceil((cooldown.until - Date.now()) / 1000)}s remaining) after upstream API error (${cooldown.reason}).`, prevCtx) };
@@ -5442,6 +5527,7 @@ export interface AgyStatusSnapshot {
     readonly stepsSummary?: string;
     readonly permissionWaits: readonly { readonly tool: string; readonly durationText: string; readonly outcome: string }[];
   };
+  readonly tosDisabled?: { readonly reason: string };
   readonly warnings: readonly { readonly category: string; readonly message: string }[];
   readonly cooldowns: readonly { readonly bucket: CooldownBucket; readonly remainingSec: number; readonly reason: string }[];
 }
@@ -5569,6 +5655,11 @@ export function formatStatusMarkdown(snapshot: AgyStatusSnapshot, options?: AgyS
   const lines: string[] = ["## Antigravity Status", ""];
 
   const alertItems: string[] = [];
+  if (snapshot.tosDisabled) {
+    alertItems.push(
+      `> - Account disabled (\`tos\`): ${snapshot.tosDisabled.reason}. Switch credentials via /connect or reload after appeal.`,
+    );
+  }
   for (const c of snapshot.cooldowns) {
     alertItems.push(`> - Cooldown (\`${c.bucket}\`): ${c.remainingSec}s remaining (${c.reason})`);
   }
@@ -5678,6 +5769,11 @@ export function formatStatusPlain(snapshot: AgyStatusSnapshot, options?: AgyStat
   const sections: string[] = [];
 
   const alertLines: string[] = [];
+  if (snapshot.tosDisabled) {
+    alertLines.push(
+      `Account disabled [tos]: ${snapshot.tosDisabled.reason}. Switch credentials via /connect or reload after appeal.`,
+    );
+  }
   for (const c of snapshot.cooldowns) {
     alertLines.push(`Cooldown [${c.bucket}]: ${c.remainingSec}s remaining (${c.reason})`);
   }

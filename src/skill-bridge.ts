@@ -653,6 +653,10 @@ export class SkillBridgeHost {
     this.httpServer.capabilities.delete(sessionID);
   }
 
+  getStatusInfo(): { readonly enabled: boolean; readonly activeSessions: number } {
+    return { enabled: this.isEnabled, activeSessions: this.httpServer.capabilities.size };
+  }
+
   getStatusSummary(): string {
     if (!this.isEnabled) return "disabled";
     const active = this.httpServer.capabilities.size;

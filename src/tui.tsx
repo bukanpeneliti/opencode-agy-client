@@ -85,14 +85,18 @@ export default Plugin.define({
       return context.theme.text.muted ?? context.theme.text.base;
     }
 
-    async function runStatus(): Promise<void> {
+    async function runStatus(verbose = false): Promise<void> {
       const sessionID = currentSessionID();
+      const title = verbose ? "Antigravity Status (Verbose)" : "Antigravity Status";
       try {
-        const res = await rpc.status(sessionID ? { sessionID } : {});
-        await context.ui.dialog.alert({ title: "Antigravity Status", message: res.summary });
+        const res = await rpc.status({
+          ...(sessionID ? { sessionID } : {}),
+          ...(verbose ? { verbose: true } : {}),
+        });
+        await context.ui.dialog.alert({ title, message: res.summary });
       } catch (err) {
         context.ui.toast.show({
-          title: "Antigravity Status",
+          title,
           message: formatRpcError(err),
           variant: "error",
         });
@@ -146,7 +150,14 @@ export default Plugin.define({
             title: "Antigravity: Show status",
             group: "Antigravity",
             palette: true,
-            run: runStatus,
+            run: () => runStatus(false),
+          },
+          {
+            id: "agy-client.status.verbose",
+            title: "Antigravity: Show verbose status",
+            group: "Antigravity",
+            palette: true,
+            run: () => runStatus(true),
           },
           {
             id: "agy-client.quota",

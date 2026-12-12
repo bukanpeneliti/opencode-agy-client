@@ -543,13 +543,13 @@ describe("session-bridge worktree integration", () => {
         expect((bridge as any).sessions.has("ses_out")).toBe(true);
         await bridge.handleSessionMoved("ses_out", outside);
         expect((bridge as any).sessions.has("ses_out")).toBe(false);
-        expect(bridge.getStatusSummary()).toContain("0 tracked session(s)");
+        expect(bridge.getStatusSummary()).toContain("0 tracked,");
 
         (bridge as any).getOrCreateSession("ses_in");
         await bridge.handleSessionMoved("ses_in", inside);
         expect((bridge as any).sessions.has("ses_in")).toBe(true);
         expect((bridge as any).sessions.get("ses_in").cwd).toBe(inside);
-        expect(bridge.getStatusSummary()).toContain("Worktrees: enabled");
+        expect(bridge.getStatusSummary()).toMatch(/Worktrees\s+enabled/);
       } finally {
         await bridge.disposeAll({ allowHandover: false });
       }

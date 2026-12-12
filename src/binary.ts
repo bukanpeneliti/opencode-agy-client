@@ -643,8 +643,56 @@ export async function fetchAgyQuota(options?: {
 }
 
 const DEFAULT_AGY_QUOTA_CACHE_TTL_MS = 60_000;
+const DEFAULT_AGY_QUOTA_LAST_SEEN_MAX_AGE_MS = 10 * 60_000;
 const agyQuotaCache = new Map<string, { expiresAtMs: number; snapshot: AgyQuotaSnapshot }>();
+const agyQuotaLastSeen = new Map<string, { fetchedAtMs: number; snapshot: AgyQuotaSnapshot }>();
 const agyQuotaInFlight = new Map<string, Promise<AgyQuotaSnapshot>>();
+
+export interface CachedAgyQuota {
+  readonly snapshot: AgyQuotaSnapshot;
+  readonly fetchedAtMs: number;
+  readonly ageMs: number;
+}
+
+function quotaKeyFingerprint(apiKey?: string, apiKeyFingerprint?: string): string {
+  if (typeof apiKeyFingerprint === "string" && apiKeyFingerprint.trim()) return apiKeyFingerprint.trim();
+  if (typeof apiKey === "string" && apiKey.trim()) {
+    return createHash("sha256").update(apiKey.trim()).digest("hex").slice(0, 16);
+  }
+  return "";
+}
+
+/**
+ * Returns the most recently fetched in-memory quota snapshot for the matching
+ * `agy` binary and auth identity when it is within `maxAgeMs` (default 10m).
+ * Never spawns `agy` or throws when the binary is absent.
+ */
+export function getLastSeenAgyQuota(options?: {
+  readonly authMethod?: string;
+  readonly apiKey?: string;
+  readonly apiKeyFingerprint?: string;
+  readonly maxAgeMs?: number;
+  readonly nowMs?: number;
+}): CachedAgyQuota | undefined {
+  let binary: string;
+  try {
+    binary = resolveAgyBinary(process.env);
+  } catch {
+    return undefined;
+  }
+  const keyFp = quotaKeyFingerprint(options?.apiKey, options?.apiKeyFingerprint);
+  const lastSeenKey = `${binary}\0${options?.authMethod ?? ""}\0${keyFp}`;
+  const entry = agyQuotaLastSeen.get(lastSeenKey);
+  if (!entry) return undefined;
+  const nowMs = options?.nowMs ?? Date.now();
+  const maxAgeMs = options?.maxAgeMs ?? DEFAULT_AGY_QUOTA_LAST_SEEN_MAX_AGE_MS;
+  const ageMs = Math.max(0, nowMs - entry.fetchedAtMs);
+  if (ageMs > maxAgeMs) {
+    agyQuotaLastSeen.delete(lastSeenKey);
+    return undefined;
+  }
+  return { snapshot: entry.snapshot, fetchedAtMs: entry.fetchedAtMs, ageMs };
+}
 
 /** Fetches `agy usage` as a structured snapshot, with a short-lived in-process cache and request coalescing. */
 export async function fetchAgyQuotaStructured(options?: {
@@ -661,7 +709,8 @@ export async function fetchAgyQuotaStructured(options?: {
   const timeoutMs = options?.timeoutMs ?? 60_000;
   const tryJson = !options?.agyVersion || isVersionAtLeast(options.agyVersion, MIN_AGY_JSON_QUOTA_VERSION);
   const cacheTtlMs = options?.cacheTtlMs ?? DEFAULT_AGY_QUOTA_CACHE_TTL_MS;
-  const keyFp = typeof options?.apiKey === "string" && options.apiKey.trim() ? createHash("sha256").update(options.apiKey.trim()).digest("hex").slice(0, 16) : "";
+  const keyFp = quotaKeyFingerprint(options?.apiKey);
+  const lastSeenKey = `${binary}\0${authMethod ?? ""}\0${keyFp}`;
   const cacheKey = `${binary}\0${authMethod ?? ""}\0${tryJson ? "json" : "tsv"}\0${keyFp}`;
 
   if (cacheTtlMs > 0) {
@@ -691,8 +740,10 @@ export async function fetchAgyQuotaStructured(options?: {
       buckets = parseAgyUsageTsv(stdout);
     }
     const snapshot: AgyQuotaSnapshot = { buckets };
+    const fetchedAtMs = Date.now();
+    agyQuotaLastSeen.set(lastSeenKey, { fetchedAtMs, snapshot });
     if (cacheTtlMs > 0) {
-      agyQuotaCache.set(cacheKey, { expiresAtMs: Date.now() + cacheTtlMs, snapshot });
+      agyQuotaCache.set(cacheKey, { expiresAtMs: fetchedAtMs + cacheTtlMs, snapshot });
     }
     return snapshot;
   })();

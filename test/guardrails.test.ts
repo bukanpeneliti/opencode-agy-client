@@ -13,13 +13,16 @@ import {
   collectAntigravityNativeRulePaths,
   deriveToolTitle,
   extractOpenCodeInstructions,
+  formatStatusMarkdown,
+  formatStatusPlain,
   normalizeToolDisplayName,
   unwrapLazyMcpToolCall,
+  type AgyStatusSnapshot,
 } from "../src/session-bridge.js";
 import { isOpenCodeSkillToolName } from "../src/skill-bridge.js";
 import { hasSensitiveShellToken, isAgyCommand, isBlockedSubagentName } from "../src/subagent-broker.js";
 import { isOpenCodeWorktreeToolName } from "../src/worktree-bridge.js";
-import { resolveAgyBinary, resolveAgyBinaryDiagnostic } from "../src/binary.js";
+import { getLastSeenAgyQuota, resolveAgyBinary, resolveAgyBinaryDiagnostic } from "../src/binary.js";
 
 const octet = gen.int({ min: 0, max: 255 });
 const ipv4 = gen.tuple(octet, octet, octet, octet);
@@ -1253,5 +1256,134 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
       expect(extracted).toContain("parent rule outside git");
       expect(extracted).not.toContain("child rule");
     });
+  });
+});
+
+describe("status formatting and diagnostics", () => {
+  const sampleSnapshot: AgyStatusSnapshot = {
+    pluginVersion: "0.6.1",
+    agyVersion: "1.5.29",
+    agyBinaryPath: "C:\\tools\\agy.exe",
+    nativeCommandCount: 9,
+    auth: {
+      method: "oauth-personal",
+      source: "connection",
+      connectionLabel: "Google login",
+      warning: "Check account policy",
+    },
+    sessions: {
+      tracked: 2,
+      liveProcesses: 1,
+      activeTurns: 1,
+      maxConcurrentTurns: 3,
+      queuedTurns: 1,
+    },
+    catalog: {
+      total: 8,
+      deprecated: 1,
+    },
+    cachedQuota: {
+      buckets: [
+        { group: "Gemini 3 Pro", window: "5 Hour Remaining", percentRemaining: 100 },
+        { group: "Gemini 3 Flash", window: "Weekly Remaining", percentRemaining: 92 },
+        { group: "Claude / GPT", window: "5 Hour Remaining", percentRemaining: 80 },
+      ],
+      ageMs: 125_000,
+    },
+    bridges: {
+      codeMode: {
+        state: "enabled",
+        openCodeTools: ["models", "worktree_list", "websearch"],
+        proxiedMcps: ["context7"],
+        connectedMcps: ["context7"],
+        activeExecutions: 0,
+        workerNode: "C:\\Program Files\\nodejs\\node.exe",
+        workerPath: "C:\\plugin\\src\\code-mode-mcp.mjs",
+      },
+      skills: { state: "enabled", activeSessions: 1 },
+      worktrees: { state: "enabled", tools: ["worktree_list", "worktree_create"], activeSessions: 1 },
+      subagents: {
+        state: "ready",
+        serverName: "opencode-subagent",
+        activeRuns: 0,
+        maxOutputBytes: 65536,
+        modelResolution: "override > agent.model > OpenCode default (non-agy-client)",
+      },
+      forwardedMcp: [],
+      quotaBridge: { enabled: true, active: true, url: "http://127.0.0.1:47921/quota", fallback: true },
+    },
+    session: {
+      sessionID: "ses_abc123456789",
+      agent: "build",
+      modelId: "gemini-4-hydrogen-low",
+      busy: false,
+      liveProcess: true,
+      acpSessionId: "acp_1234567890abcdef123456",
+      idleMs: 180_000,
+      cwd: "D:\\work\\repo",
+      revertStaged: true,
+      lastError: "transient network error",
+      skills: { state: "attached", count: 3 },
+      contextUsed: 24100,
+      contextSize: 1048576,
+      stepsSummary: "2/4 · Run tests",
+      permissionWaits: [{ tool: "shell", durationText: "1.2s", outcome: "approved" }],
+    },
+    warnings: [{ category: "quota bridge", message: "fallback port in use" }],
+    cooldowns: [{ bucket: "global", remainingSec: 42, reason: "RESOURCE_EXHAUSTED" }],
+  };
+
+  test("formatStatusMarkdown renders concise default view with hoisted alerts and cached quota", () => {
+    const md = formatStatusMarkdown(sampleSnapshot);
+    expect(md).toContain("## Antigravity Status");
+    expect(md.indexOf("> **Alerts**")).toBeLessThan(md.indexOf("| Runtime | Value |"));
+    expect(md).toContain("Cooldown (`global`): 42s remaining (RESOURCE_EXHAUSTED)");
+    expect(md).toContain("Warning (`auth`): Check account policy");
+    expect(md).toContain("Warning (`quota bridge`): fallback port in use");
+    expect(md).toContain("| Plugin | `0.6.1` |");
+    expect(md).toContain("| agy CLI | `v1.5.29` |");
+    expect(md).toContain("| Quota (cached) | Gemini 92%, Claude/GPT 80% (2m ago) |");
+    expect(md).toContain("2 tracked, 1 live ACP process, 1/3 active turns, 1 queued");
+    expect(md).toContain("`acp_123456789...`");
+    expect(md).toContain("last active 3m ago");
+    expect(md).toContain("| Subagents | ready | 0 active runs |");
+    expect(md).not.toContain("### Diagnostics");
+    expect(md).not.toContain("C:\\tools\\agy.exe");
+    expect(md).not.toContain("Permission waits");
+  });
+
+  test("formatStatusMarkdown verbose includes full ACP ID, diagnostics table, and session debug rows", () => {
+    const md = formatStatusMarkdown(sampleSnapshot, { verbose: true });
+    expect(md).toContain("### Diagnostics");
+    expect(md).toContain("`acp_1234567890abcdef123456`");
+    expect(md).toContain("`C:\\tools\\agy.exe`");
+    expect(md).toContain("| ACP commands | 9 discovered |");
+    expect(md).toContain("| Quota bridge | active http://127.0.0.1:47921/quota (fallback port) |");
+    expect(md).toContain("`C:\\Program Files\\nodejs\\node.exe` · `C:\\plugin\\src\\code-mode-mcp.mjs`");
+    expect(md).toContain("override > agent.model > OpenCode default (non-agy-client)");
+    expect(md).toContain("- **Workspace**: `D:\\work\\repo`");
+    expect(md).toContain("- **Revert**: staged");
+    expect(md).toContain("- **Last error**: transient network error");
+    expect(md).toContain("- **Permission waits**: shell 1.2s (approved)");
+  });
+
+  test("formatStatusPlain renders aligned plain text for TUI dialogs in default and verbose modes", () => {
+    const plain = formatStatusPlain(sampleSnapshot);
+    expect(plain).not.toContain("## Antigravity Status");
+    expect(plain).not.toContain("| Runtime |");
+    expect(plain.indexOf("Alerts\n")).toBe(0);
+    expect(plain).toContain("Quota         Gemini 92%, Claude/GPT 80% (2m ago)");
+    expect(plain).toContain("Subagents     ready (0 active runs)");
+    expect(plain).not.toContain("\nDiagnostics\n");
+
+    const plainVerbose = formatStatusPlain(sampleSnapshot, { verbose: true });
+    expect(plainVerbose).toContain("\nDiagnostics\n");
+    expect(plainVerbose).toContain("C:\\tools\\agy.exe");
+    expect(plainVerbose).toContain("acp_1234567890abcdef123456");
+    expect(plainVerbose).toContain("shell 1.2s (approved)");
+  });
+
+  test("getLastSeenAgyQuota returns undefined when cache is cold", () => {
+    expect(getLastSeenAgyQuota({ authMethod: "oauth-personal", apiKeyFingerprint: "nonexistent-fp" })).toBeUndefined();
   });
 });

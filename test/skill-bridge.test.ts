@@ -348,15 +348,15 @@ describe("session-bridge lazy MCP unwrap, permissions, and status", () => {
         session.skillBridgeAttached = true;
 
         // Per-session status shows attached count
-        expect(bridge.getStatusSummary("ses_bridge_test")).toContain("skills: attached (1)");
+        expect(bridge.getStatusSummary("ses_bridge_test")).toMatch(/Skills\s+attached \(1\)/);
 
         session.skillBridgeAttached = false;
-        expect(bridge.getStatusSummary("ses_bridge_test")).toContain("skills: detached (1)");
+        expect(bridge.getStatusSummary("ses_bridge_test")).toMatch(/Skills\s+detached \(1\)/);
 
         session.openCodeSkills = undefined;
         session.resolvedOpenCodeSkills = undefined;
         session.skillBridgeDesired = false;
-        expect(bridge.getStatusSummary("ses_bridge_test")).toContain("skills: none");
+        expect(bridge.getStatusSummary("ses_bridge_test")).toMatch(/Skills\s+none/);
 
         // Restore skills for permission and update checks
         session.openCodeSkills = [{ id: "onedrive-share", description: "Share link" }];

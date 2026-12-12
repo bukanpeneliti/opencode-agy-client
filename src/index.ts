@@ -486,10 +486,19 @@ export default Plugin.define({
       await ctx.command.transform((editor: any) => {
         editor.add({
           name: "agy-status",
-          description: "Show opencode-agy-client ACP session, process, model catalog, and cooldown status.",
+          description: "Show opencode-agy-client runtime, session, and bridge status (pass 'verbose' for diagnostics).",
           execute: async (input: any) => {
             await bridge.resolveAuth().catch(() => {});
-            await emitCommandOutput(input?.sessionID, "agy-status", bridge.getStatusSummary(input?.sessionID));
+            const rawArgs =
+              typeof input?.prompt?.text === "string"
+                ? input.prompt.text
+                : typeof input?.text === "string"
+                  ? input.text
+                  : typeof input?.arguments === "string"
+                    ? input.arguments
+                    : "";
+            const verbose = /(?:^|\s)(?:--verbose|-v|verbose)(?:\s|$)/i.test(rawArgs.trim());
+            await emitCommandOutput(input?.sessionID, "agy-status", bridge.getStatusMarkdown(input?.sessionID, { verbose }));
           },
         });
         editor.add({
@@ -534,10 +543,11 @@ export default Plugin.define({
         rpcRegistration = await ctx.rpc.register(AgyRpc, {
           status: async (input: any) => {
             const sessionID = typeof input?.sessionID === "string" && input.sessionID ? input.sessionID : undefined;
+            const verbose = input?.verbose === true;
             await bridge.resolveAuth().catch(() => {});
             const agyVersion = bridge.getAgyVersion();
             return {
-              summary: bridge.getStatusSummary(sessionID),
+              summary: bridge.getStatusSummary(sessionID, { verbose }),
               ...(agyVersion ? { agyVersion } : {}),
               modelCount: bridge.getModels().length,
               activeSessionCount: bridge.getActiveSessionCount(),

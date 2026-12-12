@@ -13,7 +13,10 @@ export const AgyRpc = Rpc.define({
     status: {
       input: {
         type: "object",
-        properties: { sessionID: { type: "string" } },
+        properties: {
+          sessionID: { type: "string" },
+          verbose: { type: "boolean" },
+        },
         additionalProperties: false,
       },
       output: {

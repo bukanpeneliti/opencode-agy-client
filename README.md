@@ -76,7 +76,7 @@ For zero personal-account enforcement risk, choose `Gemini API key` or `Vertex A
 
 Local commands (also available in the TUI command palette when `./tui` is enabled):
 
-- `/agy-status`: Shows the resolved `agy` binary path, auth source, model catalog, bridge status, and current session state.
+- `/agy-status` (or `/agy-status verbose`): Shows plugin and `agy` CLI versions, auth source, live sessions/turns, model catalog, cached quota (when recently fetched), bridge status, and current session state. Pass `verbose` (`--verbose` / `-v`) for binary paths, worker paths, quota bridge URL, and permission wait diagnostics.
 - `/agy-quota`: Shows your current Antigravity quota from `agy usage`.
 - `/agy-refresh`: Refreshes the current session's ACP process and stored ACP session ID while preserving OpenCode chat history (recent turns are handed off automatically, up to 64 KB).
 

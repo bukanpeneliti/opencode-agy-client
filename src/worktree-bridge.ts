@@ -252,6 +252,14 @@ export class WorktreeBridgeHost {
     this.httpServer.capabilities.delete(sessionID);
   }
 
+  getStatusInfo(): { readonly enabled: boolean; readonly tools: readonly string[]; readonly activeSessions: number } {
+    return {
+      enabled: this.isEnabled,
+      tools: this.getAvailableToolNames(),
+      activeSessions: this.httpServer.capabilities.size,
+    };
+  }
+
   getStatusSummary(): string {
     if (!this.isEnabled) return "disabled";
     const tools = this.getAvailableToolNames();

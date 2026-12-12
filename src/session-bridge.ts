@@ -24,7 +24,7 @@ import {
   type AcpPromptResult,
   type AcpSessionUpdate,
 } from "./acp-client.js";
-import { AgyNotFoundError, isKnownAcpAuthMethod, resolveAgyBinaryDiagnostic, resolveAuthMethodDetailed, scrubSecrets } from "./binary.js";
+import { AgyNotFoundError, getLastSeenAgyQuota, isKnownAcpAuthMethod, resolveAgyBinaryDiagnostic, resolveAuthMethodDetailed, scrubSecrets, type AgyQuotaBucket } from "./binary.js";
 import { buildForwardedMcpServers, normalizeCodeModeOptions, type AcpMcpServer, type CodeModeOptions, type McpForwardOptions } from "./code-mode-config.js";
 import { CodeModeHost } from "./code-mode-host.js";
 import { isPathInsideRoot } from "./security.mjs";
@@ -67,6 +67,7 @@ import {
   isGlobalBreakerError,
   isOrchestratorModel,
   isTosDisabledError,
+  PLUGIN_VERSION,
   quotaBucketForModel,
   sliceDeltaMessages,
   type HistoryCheckpoint,
@@ -1929,7 +1930,7 @@ export class AgySessionBridge {
   private startupWarnings: Array<{ readonly category: string; readonly message: string }> = [];
   private forwardedMcpNames: string[] = [];
   private lastKnownCommandCount?: number;
-  private lastAuthSummary?: { readonly method?: string; readonly source: ResolvedBridgeAuth["source"]; readonly connectionLabel?: string; readonly warning?: string };
+  private lastAuthSummary?: { readonly method?: string; readonly source: ResolvedBridgeAuth["source"]; readonly connectionLabel?: string; readonly warning?: string; readonly apiKeyFingerprint?: string };
   private activeSourceConnection: unknown = undefined;
   private lastKnownAgyVersion?: string;
   private probedThoughtLevels = new Map<string, readonly string[]>();
@@ -2107,7 +2108,7 @@ export class AgySessionBridge {
       if (credential?.type === "key" && typeof credential.key === "string" && credential.key.trim().length > 0) {
         const trimmedKey = credential.key.trim();
         const keyFp = createHash("sha256").update(trimmedKey).digest("hex").slice(0, 16);
-        this.lastAuthSummary = { method: "gemini-api-key", source: "connection", ...(connectionLabel ? { connectionLabel } : {}) };
+        this.lastAuthSummary = { method: "gemini-api-key", source: "connection", apiKeyFingerprint: keyFp, ...(connectionLabel ? { connectionLabel } : {}) };
         this.activeSourceConnection = connection;
         return { method: "gemini-api-key", source: "connection", apiKey: trimmedKey, identity: `conn:${String(connection.id ?? connection.name ?? "key")}#key:${keyFp}`, connection, ...(connectionLabel ? { connectionLabel } : {}) };
       }
@@ -2597,112 +2598,213 @@ export class AgySessionBridge {
     return { servers, subagentWarning, subagentServerAttached, skillServerAttached, worktreeServerAttached, hasPluginHostedMcp };
   }
 
-  getStatusSummary(sessionID?: string): string {
+  getStatusSnapshot(sessionID?: string): AgyStatusSnapshot {
+    const now = Date.now();
     const diag = this.codeModeHost?.getDiagnostics();
     const openCodeTools = this.codeModeHost?.getOpenCodeToolNames() ?? [];
-    const codeModeStatus = !this.codeModeHost
-      ? "disabled"
+    const proxiedMcps = this.codeModeHost?.getProxiedMcpNames() ?? [];
+    const codeMode: AgyStatusSnapshot["bridges"]["codeMode"] = !this.codeModeHost
+      ? { state: "disabled" }
       : this.codeModeWarning
-        ? `unavailable (${this.codeModeWarning})`
-        : `enabled (HTTP MCP, read-only; opencode tools: ${openCodeTools.join(", ") || "none"}; proxied MCP: ${this.codeModeHost.getProxiedMcpNames().join(", ") || "none"}; live MCPs: ${diag?.connectedMcps.length ?? 0}, active runs: ${diag?.activeExecutions ?? 0})`;
-    const forwardedNames =
+        ? { state: "unavailable", warning: scrubSecrets(this.codeModeWarning) }
+        : {
+            state: "enabled",
+            openCodeTools,
+            proxiedMcps,
+            connectedMcps: diag?.connectedMcps ?? [],
+            activeExecutions: diag?.activeExecutions ?? 0,
+            ...(this.codeModeHost.nodeBinary ? { workerNode: this.codeModeHost.nodeBinary } : {}),
+            ...(this.codeModeHost.workerPath ? { workerPath: this.codeModeHost.workerPath } : {}),
+          };
+
+    const skillInfo = this.skillBridgeHost?.getStatusInfo();
+    const skills: AgyStatusSnapshot["bridges"]["skills"] = this.skillBridgeWarning
+      ? { state: "unavailable", warning: scrubSecrets(this.skillBridgeWarning) }
+      : skillInfo?.enabled
+        ? { state: "enabled", activeSessions: skillInfo.activeSessions }
+        : { state: "disabled" };
+
+    const worktreeInfo = this.worktreeBridgeHost?.getStatusInfo();
+    const worktrees: AgyStatusSnapshot["bridges"]["worktrees"] = this.worktreeBridgeWarning
+      ? { state: "unavailable", warning: scrubSecrets(this.worktreeBridgeWarning) }
+      : worktreeInfo?.enabled
+        ? { state: "enabled", tools: worktreeInfo.tools, activeSessions: worktreeInfo.activeSessions }
+        : { state: "disabled" };
+
+    const subagentInfo = this.bridgeOptions.subagentBroker?.getStatusInfo();
+    const subagents: AgyStatusSnapshot["bridges"]["subagents"] = this.subagentWarning
+      ? { state: "unavailable", warning: scrubSecrets(this.subagentWarning) }
+      : subagentInfo
+        ? {
+            state: subagentInfo.state,
+            serverName: subagentInfo.serverName,
+            activeRuns: subagentInfo.activeRuns,
+            maxOutputBytes: subagentInfo.maxOutputBytes,
+            modelResolution: subagentInfo.modelResolution,
+          }
+        : { state: "disabled" };
+
+    const forwardedMcp =
       this.forwardedMcpNames.length > 0
-        ? this.forwardedMcpNames
+        ? [...this.forwardedMcpNames]
         : this.bridgeOptions.getOpenCodeMcpServers
           ? buildForwardedMcpServers(this.bridgeOptions.getOpenCodeMcpServers(), this.bridgeOptions.mcpForward).names
           : [];
-    let agyLine: string;
+
+    let agyBinaryPath: string | undefined;
+    let agyBinaryError: string | undefined;
     try {
       const diagnostic = resolveAgyBinaryDiagnostic();
-      agyLine = diagnostic.error ? `agy: ${scrubSecrets(diagnostic.error)}` : `agy: ${diagnostic.path ?? "not found"}.`;
+      if (diagnostic.error) agyBinaryError = scrubSecrets(diagnostic.error);
+      else if (diagnostic.path) agyBinaryPath = diagnostic.path;
     } catch (err) {
-      agyLine = `agy: ${scrubSecrets(err instanceof Error ? err.message : String(err))}`;
+      agyBinaryError = scrubSecrets(err instanceof Error ? err.message : String(err));
     }
-    let authSummary: { method?: string; source: ResolvedBridgeAuth["source"]; connectionLabel?: string; warning?: string };
+
+    let authSummary: {
+      method?: string;
+      source: ResolvedBridgeAuth["source"];
+      connectionLabel?: string;
+      warning?: string;
+      apiKeyFingerprint?: string;
+    };
     if (this.lastAuthSummary) {
       authSummary = this.lastAuthSummary;
     } else {
       try {
         const detail = resolveAuthMethodDetailed(this.bridgeOptions.authMethod);
-        authSummary = { ...(detail.method ? { method: detail.method } : {}), source: detail.source, ...(detail.warning ? { warning: detail.warning } : {}) };
+        authSummary = {
+          ...(detail.method ? { method: detail.method } : {}),
+          source: detail.source,
+          ...(detail.warning ? { warning: detail.warning } : {}),
+        };
       } catch {
         authSummary = { source: "cached-login" };
       }
     }
-    const workerNode = this.codeModeHost?.nodeBinary;
-    const workerPath = this.codeModeHost?.workerPath;
-    const codeModeWorkerLine =
-      workerNode && workerPath ? `code mode worker: ${workerNode}; worker: ${workerPath}.` : "code mode worker: not built yet.";
+
+    const lastSeenQuota = getLastSeenAgyQuota({
+      authMethod: authSummary.method ?? this.bridgeOptions.authMethod,
+      apiKeyFingerprint: authSummary.apiKeyFingerprint,
+      nowMs: now,
+    });
+    const cachedQuota =
+      lastSeenQuota && lastSeenQuota.snapshot.buckets.length > 0
+        ? { buckets: lastSeenQuota.snapshot.buckets, ageMs: lastSeenQuota.ageMs }
+        : undefined;
+
     const quotaInfo = this.quotaBridgeInfo;
-    const quotaBridgeLine = !quotaInfo.enabled
-      ? "quota bridge: disabled."
-      : quotaInfo.active && quotaInfo.url
-        ? `quota bridge: active ${quotaInfo.url}${
-            quotaInfo.fallback ||
-            (quotaInfo.requestedPort !== undefined && quotaInfo.port !== undefined && quotaInfo.requestedPort !== quotaInfo.port)
-              ? " (fallback port)"
-              : ""
-          }.`
-        : "quota bridge: inactive.";
-    const deprecatedCount = this.catalog.filter((m) => m.deprecated).length;
-    const modelCountLabel =
-      deprecatedCount > 0 ? `${this.catalog.length} model(s) (${deprecatedCount} deprecated)` : `${this.catalog.length} model(s)`;
-    const lines = [
-      `opencode-agy-client status: ${this.sessions.size} tracked session(s), ${this.activeProcs.size} live ACP process(es), ${modelCountLabel}.`,
-      `Code Mode: ${codeModeStatus}.`,
-      `Skills: ${this.skillBridgeWarning ? `unavailable (${this.skillBridgeWarning})` : this.skillBridgeHost ? this.skillBridgeHost.getStatusSummary() : "disabled"}.`,
-      `Worktrees: ${this.worktreeBridgeWarning ? `unavailable (${this.worktreeBridgeWarning})` : this.worktreeBridgeHost ? this.worktreeBridgeHost.getStatusSummary() : "disabled"}.`,
-      `Subagents: ${this.subagentWarning ? `unavailable (${this.subagentWarning})` : this.bridgeOptions.subagentBroker ? this.bridgeOptions.subagentBroker.getStatusSummary() : "disabled"}.`,
-      `Forwarded MCP: ${forwardedNames.length > 0 ? forwardedNames.join(", ") : "disabled"}.`,
-      ...(this.lastKnownAgyVersion ? [`agy CLI: v${this.lastKnownAgyVersion}.`] : []),
-      ...(typeof this.lastKnownCommandCount === "number" ? [`ACP native commands: ${this.lastKnownCommandCount} discovered.`] : []),
-      agyLine,
-      `auth: ${authSummary.method ?? "cached agy login"} (source: ${authSummary.source}${authSummary.connectionLabel ? `: ${authSummary.connectionLabel}` : ""}).`,
-      ...(authSummary.warning ? [`auth warning: ${scrubSecrets(authSummary.warning)}`] : []),
-      codeModeWorkerLine,
-      quotaBridgeLine,
-      ...this.startupWarnings.map((w) => `warning: ${w.category}: ${w.message}`),
-    ];
+    const quotaFallback = Boolean(
+      quotaInfo.fallback ||
+        (quotaInfo.requestedPort !== undefined && quotaInfo.port !== undefined && quotaInfo.requestedPort !== quotaInfo.port),
+    );
+
+    const deprecated = this.catalog.filter((m) => m.deprecated).length;
     const target = sessionID ? this.sessions.get(sessionID) : this.sessions.size === 1 ? [...this.sessions.values()][0] : undefined;
+    let session: AgyStatusSnapshot["session"];
     if (target) {
-      const parts = [`Session ${target.sessionID}`, `agent: ${target.agent}`, `model: ${target.lastModelId ?? "unknown"}`];
+      let sessionSkills: NonNullable<AgyStatusSnapshot["session"]>["skills"];
       if (this.isSkillBridgeEnabled()) {
         const skillCount = target.resolvedOpenCodeSkills?.length ?? target.openCodeSkills?.length ?? 0;
         if (target.skillBridgeAttached) {
-          parts.push(`skills: attached (${skillCount})`);
+          sessionSkills = { state: "attached", count: skillCount };
         } else if (skillCount > 0) {
-          parts.push(`skills: detached (${skillCount})`);
+          sessionSkills = { state: "detached", count: skillCount };
         } else if (target.skillBridgeDesired === false) {
-          parts.push("skills: none");
+          sessionSkills = { state: "none", count: 0 };
         }
       }
-      if (target.subagentAttached === false && this.isSubagentBrokerEnabled()) parts.push("subagents: omitted (orchestrator)");
-      else if (target.subagentOmittedForCatalog) parts.push("subagents: omitted (no eligible non-agy-client subagents)");
-      if (typeof target.lastContextUsed === "number") {
-        parts.push(
-          typeof target.lastContextSize === "number" && target.lastContextSize > 0
-            ? `context: ${target.lastContextUsed.toLocaleString("en-US")} / ${target.lastContextSize.toLocaleString("en-US")} (${Math.round((target.lastContextUsed / target.lastContextSize) * 100)}%)`
-            : `context: ${target.lastContextUsed.toLocaleString("en-US")} tokens`,
-        );
-      }
-      if (target.lastSteps && target.lastSteps.length > 0) {
-        parts.push(`steps: ${formatStepsTitle(target.lastSteps)}`);
-      }
-      if (target.permissionWaits && target.permissionWaits.length > 0) {
-        const recent = target.permissionWaits
-          .slice(-3)
-          .map((w) => `${w.tool} ${this.formatWaitDuration(w.durationMs)} (${w.outcome})`)
-          .join(", ");
-        parts.push(`recent permission waits: ${recent}`);
-      }
-      lines.push(`${parts.join(", ")}.`);
+      const subagentsOmittedReason =
+        target.subagentAttached === false && this.isSubagentBrokerEnabled()
+          ? ("orchestrator" as const)
+          : target.subagentOmittedForCatalog
+            ? ("no eligible non-agy-client subagents" as const)
+            : undefined;
+      const busy = Boolean(target.activeTurn);
+      const liveProcess = Boolean(target.proc && !target.proc.isClosed);
+      const idleMs = !busy && target.lastActivityAt > 0 ? Math.max(0, now - target.lastActivityAt) : undefined;
+      const permissionWaits = (target.permissionWaits ?? []).slice(-3).map((w) => ({
+        tool: w.tool,
+        durationText: this.formatWaitDuration(w.durationMs),
+        outcome: w.outcome,
+      }));
+      session = {
+        sessionID: target.sessionID,
+        agent: target.agent,
+        ...(target.lastModelId ? { modelId: target.lastModelId } : {}),
+        busy,
+        liveProcess,
+        ...(target.acpSessionId ? { acpSessionId: target.acpSessionId } : {}),
+        ...(idleMs !== undefined ? { idleMs } : {}),
+        cwd: target.cwd,
+        revertStaged: Boolean(target.revertStaged),
+        ...(target.lastError ? { lastError: scrubSecrets(target.lastError) } : {}),
+        ...(sessionSkills ? { skills: sessionSkills } : {}),
+        ...(subagentsOmittedReason ? { subagentsOmittedReason } : {}),
+        ...(typeof target.lastContextUsed === "number" ? { contextUsed: target.lastContextUsed } : {}),
+        ...(typeof target.lastContextSize === "number" && target.lastContextSize > 0 ? { contextSize: target.lastContextSize } : {}),
+        ...(target.lastSteps && target.lastSteps.length > 0 ? { stepsSummary: formatStepsTitle(target.lastSteps) } : {}),
+        permissionWaits,
+      };
     }
-    const now = Date.now();
+
+    const cooldowns: Array<{ readonly bucket: CooldownBucket; readonly remainingSec: number; readonly reason: string }> = [];
     for (const bucket of COOLDOWN_BUCKETS) {
       const c = this.cooldownsByBucket.get(bucket);
-      if (c && c.until > now) lines.push(`cooldown[${bucket}]: ${Math.ceil((c.until - now) / 1000)}s remaining (${c.reason})`);
+      if (c && c.until > now) {
+        cooldowns.push({ bucket, remainingSec: Math.ceil((c.until - now) / 1000), reason: scrubSecrets(c.reason) });
+      }
     }
-    return lines.join("\n");
+
+    return {
+      pluginVersion: PLUGIN_VERSION,
+      ...(this.lastKnownAgyVersion ? { agyVersion: this.lastKnownAgyVersion } : {}),
+      ...(agyBinaryPath ? { agyBinaryPath } : {}),
+      ...(agyBinaryError ? { agyBinaryError } : {}),
+      ...(typeof this.lastKnownCommandCount === "number" ? { nativeCommandCount: this.lastKnownCommandCount } : {}),
+      auth: {
+        ...(authSummary.method ? { method: authSummary.method } : {}),
+        source: authSummary.source,
+        ...(authSummary.connectionLabel ? { connectionLabel: authSummary.connectionLabel } : {}),
+        ...(authSummary.warning ? { warning: scrubSecrets(authSummary.warning) } : {}),
+      },
+      sessions: {
+        tracked: this.sessions.size,
+        liveProcesses: this.activeProcs.size,
+        activeTurns: this.activeTurnSlots,
+        maxConcurrentTurns: MAX_CONCURRENT_ACP_TURNS,
+        queuedTurns: this.turnSlotWaiters.length,
+      },
+      catalog: {
+        total: this.catalog.length,
+        deprecated,
+      },
+      ...(cachedQuota ? { cachedQuota } : {}),
+      bridges: {
+        codeMode,
+        skills,
+        worktrees,
+        subagents,
+        forwardedMcp,
+        quotaBridge: {
+          enabled: quotaInfo.enabled,
+          active: quotaInfo.active,
+          ...(quotaInfo.url ? { url: quotaInfo.url } : {}),
+          fallback: quotaFallback,
+        },
+      },
+      ...(session ? { session } : {}),
+      warnings: this.startupWarnings.map((w) => ({ category: w.category, message: scrubSecrets(w.message) })),
+      cooldowns,
+    };
+  }
+
+  getStatusSummary(sessionID?: string, options?: AgyStatusFormatOptions): string {
+    return formatStatusPlain(this.getStatusSnapshot(sessionID), options);
+  }
+
+  getStatusMarkdown(sessionID?: string, options?: AgyStatusFormatOptions): string {
+    return formatStatusMarkdown(this.getStatusSnapshot(sessionID), options);
   }
 
   private loadPersistedCooldown(): Promise<void> {
@@ -5250,4 +5352,421 @@ export class AgySessionBridge {
       },
     };
   }
+}
+
+export interface AgyStatusFormatOptions {
+  readonly verbose?: boolean;
+}
+
+export interface AgyStatusSnapshot {
+  readonly pluginVersion: string;
+  readonly agyVersion?: string;
+  readonly agyBinaryPath?: string;
+  readonly agyBinaryError?: string;
+  readonly nativeCommandCount?: number;
+  readonly auth: {
+    readonly method?: string;
+    readonly source: ResolvedBridgeAuth["source"];
+    readonly connectionLabel?: string;
+    readonly warning?: string;
+  };
+  readonly sessions: {
+    readonly tracked: number;
+    readonly liveProcesses: number;
+    readonly activeTurns: number;
+    readonly maxConcurrentTurns: number;
+    readonly queuedTurns: number;
+  };
+  readonly catalog: {
+    readonly total: number;
+    readonly deprecated: number;
+  };
+  readonly cachedQuota?: {
+    readonly buckets: readonly AgyQuotaBucket[];
+    readonly ageMs: number;
+  };
+  readonly bridges: {
+    readonly codeMode:
+      | { readonly state: "disabled" }
+      | { readonly state: "unavailable"; readonly warning: string }
+      | {
+          readonly state: "enabled";
+          readonly openCodeTools: readonly string[];
+          readonly proxiedMcps: readonly string[];
+          readonly connectedMcps: readonly string[];
+          readonly activeExecutions: number;
+          readonly workerNode?: string;
+          readonly workerPath?: string;
+        };
+    readonly skills:
+      | { readonly state: "disabled" }
+      | { readonly state: "unavailable"; readonly warning: string }
+      | { readonly state: "enabled"; readonly activeSessions: number };
+    readonly worktrees:
+      | { readonly state: "disabled" }
+      | { readonly state: "unavailable"; readonly warning: string }
+      | { readonly state: "enabled"; readonly tools: readonly string[]; readonly activeSessions: number };
+    readonly subagents:
+      | { readonly state: "disabled" }
+      | { readonly state: "unavailable"; readonly warning: string }
+      | {
+          readonly state: "ready" | "running" | "disposed";
+          readonly serverName: string;
+          readonly activeRuns: number;
+          readonly maxOutputBytes: number;
+          readonly modelResolution: string;
+        };
+    readonly forwardedMcp: readonly string[];
+    readonly quotaBridge: {
+      readonly enabled: boolean;
+      readonly active: boolean;
+      readonly url?: string;
+      readonly fallback: boolean;
+    };
+  };
+  readonly session?: {
+    readonly sessionID: string;
+    readonly agent: string;
+    readonly modelId?: string;
+    readonly busy: boolean;
+    readonly liveProcess: boolean;
+    readonly acpSessionId?: string;
+    readonly idleMs?: number;
+    readonly cwd: string;
+    readonly revertStaged: boolean;
+    readonly lastError?: string;
+    readonly skills?: { readonly state: "attached" | "detached" | "none"; readonly count: number };
+    readonly subagentsOmittedReason?: "orchestrator" | "no eligible non-agy-client subagents";
+    readonly contextUsed?: number;
+    readonly contextSize?: number;
+    readonly stepsSummary?: string;
+    readonly permissionWaits: readonly { readonly tool: string; readonly durationText: string; readonly outcome: string }[];
+  };
+  readonly warnings: readonly { readonly category: string; readonly message: string }[];
+  readonly cooldowns: readonly { readonly bucket: CooldownBucket; readonly remainingSec: number; readonly reason: string }[];
+}
+
+function pluralize(count: number, singular: string, plural = `${singular}s`): string {
+  return `${count} ${count === 1 ? singular : plural}`;
+}
+
+function formatAgeShort(ageMs: number): string {
+  const clamped = Math.max(0, Math.floor(ageMs));
+  if (clamped < 5_000) return "just now";
+  if (clamped < 60_000) return `${Math.floor(clamped / 1_000)}s ago`;
+  if (clamped < 3_600_000) return `${Math.floor(clamped / 60_000)}m ago`;
+  if (clamped < 86_400_000) return `${Math.floor(clamped / 3_600_000)}h ago`;
+  return `${Math.floor(clamped / 86_400_000)}d ago`;
+}
+
+function shortenStatusId(id: string, maxLen = 16): string {
+  return id.length > maxLen ? `${id.slice(0, maxLen - 3)}...` : id;
+}
+
+function shortenQuotaGroupLabel(group: string): string {
+  if (/gemini/i.test(group)) return "Gemini";
+  if (/claude|gpt/i.test(group)) return "Claude/GPT";
+  return group.trim() || "Quota";
+}
+
+function formatCachedQuotaSummary(cached?: AgyStatusSnapshot["cachedQuota"]): string | undefined {
+  if (!cached || cached.buckets.length === 0) return undefined;
+  const lowestByGroup = new Map<string, number>();
+  for (const bucket of cached.buckets) {
+    if (!Number.isFinite(bucket.percentRemaining)) continue;
+    const label = shortenQuotaGroupLabel(bucket.group);
+    const pct = Math.min(100, Math.max(0, Math.round(bucket.percentRemaining)));
+    const prev = lowestByGroup.get(label);
+    if (prev === undefined || pct < prev) lowestByGroup.set(label, pct);
+  }
+  if (lowestByGroup.size === 0) return undefined;
+  const parts = [...lowestByGroup.entries()].map(([label, pct]) => `${label} ${pct}%`);
+  return `${parts.join(", ")} (${formatAgeShort(cached.ageMs)})`;
+}
+
+function formatContextUsage(used: number, size?: number): string {
+  if (typeof size === "number" && size > 0) {
+    return `${used.toLocaleString("en-US")} / ${size.toLocaleString("en-US")} (${Math.round((used / size) * 100)}%)`;
+  }
+  return `${used.toLocaleString("en-US")} tokens`;
+}
+
+function formatSessionSkills(skills: NonNullable<NonNullable<AgyStatusSnapshot["session"]>["skills"]>): string {
+  if (skills.state === "none") return "none";
+  return `${skills.state} (${skills.count})`;
+}
+
+function formatQuotaBridgeValue(info: AgyStatusSnapshot["bridges"]["quotaBridge"]): string {
+  if (!info.enabled) return "disabled";
+  if (info.active && info.url) return `active ${info.url}${info.fallback ? " (fallback port)" : ""}`;
+  return "inactive";
+}
+
+function escapeMarkdownCell(value: string): string {
+  return value.replace(/\|/g, "\\|").replace(/\r?\n/g, " ").trim();
+}
+
+function formatAlignedRows(rows: readonly (readonly [string, string])[]): string[] {
+  const width = Math.max(12, ...rows.map(([label]) => label.length));
+  return rows.map(([label, value]) => `${label.padEnd(width)}  ${value}`);
+}
+
+function formatAgyCliValue(snapshot: AgyStatusSnapshot): string {
+  if (snapshot.agyBinaryError) return `error (${snapshot.agyBinaryError})`;
+  if (snapshot.agyVersion) return `v${snapshot.agyVersion}`;
+  if (snapshot.agyBinaryPath) return "found";
+  return "not found";
+}
+
+function formatBridgeSummaryRow(
+  bridge: "codeMode" | "skills" | "worktrees" | "subagents" | "forwardedMcp",
+  snapshot: AgyStatusSnapshot,
+  verbose: boolean,
+): { readonly label: string; readonly status: string; readonly detail: string } {
+  if (bridge === "codeMode") {
+    const cm = snapshot.bridges.codeMode;
+    if (cm.state === "disabled") return { label: "Code Mode", status: "disabled", detail: "none" };
+    if (cm.state === "unavailable") return { label: "Code Mode", status: "unavailable", detail: cm.warning };
+    const detail = verbose
+      ? `opencode: ${cm.openCodeTools.join(", ") || "none"}; proxied: ${cm.proxiedMcps.join(", ") || "none"}; connected: ${cm.connectedMcps.length}; active runs: ${cm.activeExecutions}`
+      : `${pluralize(cm.openCodeTools.length, "OpenCode tool")}, ${cm.proxiedMcps.length} proxied MCP, ${pluralize(cm.activeExecutions, "active run")}`;
+    return { label: "Code Mode", status: "enabled", detail };
+  }
+  if (bridge === "skills") {
+    const sk = snapshot.bridges.skills;
+    if (sk.state === "disabled") return { label: "Skills", status: "disabled", detail: "none" };
+    if (sk.state === "unavailable") return { label: "Skills", status: "unavailable", detail: sk.warning };
+    return { label: "Skills", status: "enabled", detail: pluralize(sk.activeSessions, "active session") };
+  }
+  if (bridge === "worktrees") {
+    const wt = snapshot.bridges.worktrees;
+    if (wt.state === "disabled") return { label: "Worktrees", status: "disabled", detail: "none" };
+    if (wt.state === "unavailable") return { label: "Worktrees", status: "unavailable", detail: wt.warning };
+    if (wt.tools.length === 0) return { label: "Worktrees", status: "enabled", detail: "no host APIs available" };
+    const detail = verbose
+      ? `tools: ${wt.tools.join(", ")}; ${pluralize(wt.activeSessions, "active session")}`
+      : `${pluralize(wt.tools.length, "tool")}, ${pluralize(wt.activeSessions, "active session")}`;
+    return { label: "Worktrees", status: "enabled", detail };
+  }
+  if (bridge === "subagents") {
+    const sa = snapshot.bridges.subagents;
+    if (sa.state === "disabled") return { label: "Subagents", status: "disabled", detail: "none" };
+    if (sa.state === "unavailable") return { label: "Subagents", status: "unavailable", detail: sa.warning };
+    const detail = verbose
+      ? `${sa.serverName}, ${pluralize(sa.activeRuns, "active run")}, max ${sa.maxOutputBytes} bytes`
+      : pluralize(sa.activeRuns, "active run");
+    return { label: "Subagents", status: sa.state, detail };
+  }
+  const forwarded = snapshot.bridges.forwardedMcp;
+  return forwarded.length > 0
+    ? { label: "Forwarded MCP", status: "enabled", detail: forwarded.join(", ") }
+    : { label: "Forwarded MCP", status: "disabled", detail: "none" };
+}
+
+/** Formats a structured bridge status snapshot as Markdown for the `/agy-status` chat command. */
+export function formatStatusMarkdown(snapshot: AgyStatusSnapshot, options?: AgyStatusFormatOptions): string {
+  const verbose = options?.verbose === true;
+  const lines: string[] = ["## Antigravity Status", ""];
+
+  const alertItems: string[] = [];
+  for (const c of snapshot.cooldowns) {
+    alertItems.push(`> - Cooldown (\`${c.bucket}\`): ${c.remainingSec}s remaining (${c.reason})`);
+  }
+  if (snapshot.auth.warning) {
+    alertItems.push(`> - Warning (\`auth\`): ${snapshot.auth.warning}`);
+  }
+  for (const w of snapshot.warnings) {
+    alertItems.push(`> - Warning (\`${w.category}\`): ${w.message}`);
+  }
+  if (alertItems.length > 0) {
+    lines.push("> **Alerts**", ...alertItems, "");
+  }
+
+  const authSource = `${snapshot.auth.source}${snapshot.auth.connectionLabel ? `: ${snapshot.auth.connectionLabel}` : ""}`;
+  const authValue = `\`${snapshot.auth.method ?? "cached agy login"}\` (source: ${authSource})`;
+  const sessionsValue =
+    `${snapshot.sessions.tracked} tracked, ${pluralize(snapshot.sessions.liveProcesses, "live ACP process", "live ACP processes")}, ` +
+    `${snapshot.sessions.activeTurns}/${snapshot.sessions.maxConcurrentTurns} active turns` +
+    (snapshot.sessions.queuedTurns > 0 ? `, ${snapshot.sessions.queuedTurns} queued` : "");
+  const catalogValue =
+    pluralize(snapshot.catalog.total, "model") +
+    (snapshot.catalog.deprecated > 0 ? ` (${snapshot.catalog.deprecated} deprecated)` : "");
+  const quotaLine = formatCachedQuotaSummary(snapshot.cachedQuota);
+
+  const runtimeRows: Array<readonly [string, string]> = [
+    ["Plugin", `\`${snapshot.pluginVersion}\``],
+    ["agy CLI", snapshot.agyVersion ? `\`v${snapshot.agyVersion}\`` : formatAgyCliValue(snapshot)],
+    ["Auth", authValue],
+    ["Sessions", sessionsValue],
+    ["Catalog", catalogValue],
+    ...(quotaLine ? ([["Quota (cached)", quotaLine]] as const) : []),
+  ];
+
+  lines.push("| Runtime | Value |", "| --- | --- |");
+  for (const [label, value] of runtimeRows) {
+    lines.push(`| ${escapeMarkdownCell(label)} | ${escapeMarkdownCell(value)} |`);
+  }
+
+  if (snapshot.session) {
+    const s = snapshot.session;
+    const acpId = s.acpSessionId ? (verbose ? s.acpSessionId : shortenStatusId(s.acpSessionId)) : undefined;
+    const stateParts = [
+      s.busy ? "running" : "idle",
+      s.liveProcess ? `live ACP${acpId ? ` (\`${acpId}\`)` : ""}` : "no live ACP process",
+      ...(!s.busy && s.idleMs !== undefined ? [`last active ${formatAgeShort(s.idleMs)}`] : []),
+    ];
+    lines.push("", `### Current Session (\`${s.sessionID}\`)`);
+    lines.push(`- **State**: ${stateParts.join(" · ")}`);
+    lines.push(`- **Model / Agent**: \`${s.modelId ?? "unknown"}\` · \`${s.agent}\``);
+    if (s.contextUsed !== undefined) {
+      lines.push(`- **Context**: ${formatContextUsage(s.contextUsed, s.contextSize)}`);
+    }
+    if (s.skills) {
+      lines.push(`- **Skills**: ${formatSessionSkills(s.skills)}`);
+    }
+    if (s.subagentsOmittedReason) {
+      lines.push(`- **Subagents**: omitted (${s.subagentsOmittedReason})`);
+    }
+    if (s.stepsSummary) {
+      lines.push(`- **Steps**: ${s.stepsSummary}`);
+    }
+    if (verbose) {
+      lines.push(`- **Workspace**: \`${s.cwd}\``);
+      if (s.revertStaged) lines.push("- **Revert**: staged");
+      if (s.lastError) lines.push(`- **Last error**: ${s.lastError}`);
+      if (s.permissionWaits.length > 0) {
+        const waits = s.permissionWaits.map((w) => `${w.tool} ${w.durationText} (${w.outcome})`).join(", ");
+        lines.push(`- **Permission waits**: ${waits}`);
+      }
+    }
+  }
+
+  lines.push("", "### Bridges", "| Bridge | Status | Details |", "| --- | --- | --- |");
+  for (const key of ["codeMode", "skills", "worktrees", "subagents", "forwardedMcp"] as const) {
+    const row = formatBridgeSummaryRow(key, snapshot, verbose);
+    lines.push(`| ${escapeMarkdownCell(row.label)} | ${escapeMarkdownCell(row.status)} | ${escapeMarkdownCell(row.detail)} |`);
+  }
+
+  if (verbose) {
+    const diagRows: Array<readonly [string, string]> = [
+      ["agy binary", snapshot.agyBinaryError ? `error: ${snapshot.agyBinaryError}` : snapshot.agyBinaryPath ? `\`${snapshot.agyBinaryPath}\`` : "not found"],
+      ["ACP commands", snapshot.nativeCommandCount !== undefined ? `${snapshot.nativeCommandCount} discovered` : "not discovered yet"],
+      ["Quota bridge", formatQuotaBridgeValue(snapshot.bridges.quotaBridge)],
+    ];
+    if (snapshot.bridges.codeMode.state === "enabled") {
+      const cm = snapshot.bridges.codeMode;
+      diagRows.push([
+        "Code Mode worker",
+        cm.workerNode && cm.workerPath ? `\`${cm.workerNode}\` · \`${cm.workerPath}\`` : "not built yet",
+      ]);
+    }
+    if (snapshot.bridges.subagents.state !== "disabled" && snapshot.bridges.subagents.state !== "unavailable") {
+      diagRows.push(["Subagent models", snapshot.bridges.subagents.modelResolution]);
+    }
+    lines.push("", "### Diagnostics", "| Item | Value |", "| --- | --- |");
+    for (const [label, value] of diagRows) {
+      lines.push(`| ${escapeMarkdownCell(label)} | ${escapeMarkdownCell(value)} |`);
+    }
+  }
+
+  return scrubSecrets(lines.join("\n"));
+}
+
+/** Formats a structured bridge status snapshot as aligned plain text for TUI dialogs and plain callers. */
+export function formatStatusPlain(snapshot: AgyStatusSnapshot, options?: AgyStatusFormatOptions): string {
+  const verbose = options?.verbose === true;
+  const sections: string[] = [];
+
+  const alertLines: string[] = [];
+  for (const c of snapshot.cooldowns) {
+    alertLines.push(`Cooldown [${c.bucket}]: ${c.remainingSec}s remaining (${c.reason})`);
+  }
+  if (snapshot.auth.warning) {
+    alertLines.push(`Warning [auth]: ${snapshot.auth.warning}`);
+  }
+  for (const w of snapshot.warnings) {
+    alertLines.push(`Warning [${w.category}]: ${w.message}`);
+  }
+  if (alertLines.length > 0) {
+    sections.push(["Alerts", ...alertLines].join("\n"));
+  }
+
+  const authSource = `${snapshot.auth.source}${snapshot.auth.connectionLabel ? `: ${snapshot.auth.connectionLabel}` : ""}`;
+  const sessionsValue =
+    `${snapshot.sessions.tracked} tracked, ${snapshot.sessions.liveProcesses} live ACP, ` +
+    `${snapshot.sessions.activeTurns}/${snapshot.sessions.maxConcurrentTurns} turns` +
+    (snapshot.sessions.queuedTurns > 0 ? `, ${snapshot.sessions.queuedTurns} queued` : "");
+  const catalogValue =
+    pluralize(snapshot.catalog.total, "model") +
+    (snapshot.catalog.deprecated > 0 ? ` (${snapshot.catalog.deprecated} deprecated)` : "");
+  const quotaLine = formatCachedQuotaSummary(snapshot.cachedQuota);
+
+  const runtimeRows: Array<readonly [string, string]> = [
+    ["Plugin", snapshot.pluginVersion],
+    ["agy CLI", formatAgyCliValue(snapshot)],
+    ["Auth", `${snapshot.auth.method ?? "cached agy login"} (${authSource})`],
+    ["Sessions", sessionsValue],
+    ["Catalog", catalogValue],
+    ...(quotaLine ? ([["Quota", quotaLine]] as const) : []),
+  ];
+  sections.push(formatAlignedRows(runtimeRows).join("\n"));
+
+  if (snapshot.session) {
+    const s = snapshot.session;
+    const acpId = s.acpSessionId ? (verbose ? s.acpSessionId : shortenStatusId(s.acpSessionId)) : undefined;
+    const stateParts = [
+      s.busy ? "running" : "idle",
+      s.liveProcess ? `live ACP${acpId ? ` (${acpId})` : ""}` : "no live ACP",
+      ...(!s.busy && s.idleMs !== undefined ? [formatAgeShort(s.idleMs)] : []),
+    ];
+    const sessionRows: Array<readonly [string, string]> = [
+      ["Session", s.sessionID],
+      ["State", stateParts.join(", ")],
+      ["Model", `${s.modelId ?? "unknown"} (${s.agent})`],
+    ];
+    if (s.contextUsed !== undefined) sessionRows.push(["Context", formatContextUsage(s.contextUsed, s.contextSize)]);
+    if (s.skills) sessionRows.push(["Skills", formatSessionSkills(s.skills)]);
+    if (s.subagentsOmittedReason) sessionRows.push(["Subagents", `omitted (${s.subagentsOmittedReason})`]);
+    if (s.stepsSummary) sessionRows.push(["Steps", s.stepsSummary]);
+    if (verbose) {
+      sessionRows.push(["Workspace", s.cwd]);
+      if (s.revertStaged) sessionRows.push(["Revert", "staged"]);
+      if (s.lastError) sessionRows.push(["Last error", s.lastError]);
+      if (s.permissionWaits.length > 0) {
+        const waits = s.permissionWaits.map((w) => `${w.tool} ${w.durationText} (${w.outcome})`).join(", ");
+        sessionRows.push(["Perm waits", waits]);
+      }
+    }
+    sections.push(formatAlignedRows(sessionRows).join("\n"));
+  }
+
+  const bridgeRows: Array<readonly [string, string]> = [];
+  for (const key of ["codeMode", "skills", "worktrees", "subagents", "forwardedMcp"] as const) {
+    const row = formatBridgeSummaryRow(key, snapshot, verbose);
+    const shortLabel = key === "forwardedMcp" ? "Forwarded" : row.label;
+    const value = row.status === "disabled" && row.detail === "none" ? "disabled" : `${row.status} (${row.detail})`;
+    bridgeRows.push([shortLabel, value]);
+  }
+  sections.push(["Bridges", ...formatAlignedRows(bridgeRows)].join("\n"));
+
+  if (verbose) {
+    const diagRows: Array<readonly [string, string]> = [
+      ["agy binary", snapshot.agyBinaryError ? `error: ${snapshot.agyBinaryError}` : snapshot.agyBinaryPath ?? "not found"],
+      ["ACP commands", snapshot.nativeCommandCount !== undefined ? `${snapshot.nativeCommandCount} discovered` : "not discovered yet"],
+      ["Quota bridge", formatQuotaBridgeValue(snapshot.bridges.quotaBridge)],
+    ];
+    if (snapshot.bridges.codeMode.state === "enabled") {
+      const cm = snapshot.bridges.codeMode;
+      diagRows.push([
+        "Code worker",
+        cm.workerNode && cm.workerPath ? `${cm.workerNode}; ${cm.workerPath}` : "not built yet",
+      ]);
+    }
+    if (snapshot.bridges.subagents.state !== "disabled" && snapshot.bridges.subagents.state !== "unavailable") {
+      diagRows.push(["Subagents", snapshot.bridges.subagents.modelResolution]);
+    }
+    sections.push(["Diagnostics", ...formatAlignedRows(diagRows)].join("\n"));
+  }
+
+  return scrubSecrets(sections.join("\n\n"));
 }

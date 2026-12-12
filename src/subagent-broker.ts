@@ -891,13 +891,25 @@ export class SubagentBroker {
     }
   }
 
+  getStatusInfo(): {
+    readonly state: "ready" | "running" | "disposed";
+    readonly serverName: string;
+    readonly activeRuns: number;
+    readonly maxOutputBytes: number;
+    readonly modelResolution: string;
+  } {
+    return {
+      state: this.disposed ? "disposed" : this.started ? "running" : "ready",
+      serverName: SUBAGENT_SERVER_NAME,
+      activeRuns: this.runs.size,
+      maxOutputBytes: SUBAGENT_MAX_OUTPUT_BYTES,
+      modelResolution: "override > agent.model > OpenCode default (non-agy-client)",
+    };
+  }
+
   getStatusSummary(): string {
-    const state = this.disposed ? "disposed" : this.started ? "running" : "ready";
-    return [
-      `opencode-agy-client subagents: ${state} (${SUBAGENT_SERVER_NAME}, HTTP MCP), active runs: ${this.runs.size}`,
-      `max output: ${SUBAGENT_MAX_OUTPUT_BYTES} bytes`,
-      "model resolution: override > agent.model > OpenCode default (non-agy-client)",
-    ].join("\n");
+    const info = this.getStatusInfo();
+    return `${info.state} (${info.serverName}, HTTP MCP; active runs: ${info.activeRuns}; max output: ${info.maxOutputBytes} bytes; model resolution: ${info.modelResolution})`;
   }
 
   private disposePromise?: Promise<void>;

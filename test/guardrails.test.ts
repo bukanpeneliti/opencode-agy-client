@@ -1419,7 +1419,13 @@ describe("ToS fail-stop hardening", () => {
         session: { get: async () => ({}) },
       };
 
-      const bridge = new AgySessionBridge(ctx, root, { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false });
+      const bridge = new AgySessionBridge(ctx, root, {
+        disableHandover: true,
+        codeMode: { enabled: false },
+        skills: false,
+        worktrees: false,
+        probeRunner: async () => undefined,
+      });
       try {
         const auth = await bridge.resolveAuth();
         const session = (bridge as any).getOrCreateSession("ses_tos_1");
@@ -2869,5 +2875,566 @@ describe("history checkpoint interrupted state", () => {
         await harness.bridge.disposeAll({ allowHandover: false });
       }
     });
+  });
+});
+
+describe("catalog and health probe", () => {
+  const sampleSessionModels = (id: string, name: string) => ({
+    models: {
+      currentModelId: `${id}-medium`,
+      availableModels: [
+        { modelId: `${id}-low`, name },
+        { modelId: `${id}-medium`, name },
+      ],
+    },
+    configOptions: [
+      { id: "model", currentValue: id, options: [{ value: id, name }] },
+      {
+        id: "thought_level",
+        currentValue: "medium",
+        options: [
+          { value: "low", name: "Low" },
+          { value: "medium", name: "Medium" },
+        ],
+      },
+    ],
+  });
+
+  function makeProbeHarness(options?: {
+    readonly directory?: string;
+    readonly hasConnection?: boolean;
+    readonly authMethod?: "oauth-personal" | "oauth-business" | "agent-platform" | "key";
+    readonly apiKey?: string;
+    readonly binaryPath?: string | null;
+    readonly binaryError?: string | null;
+    readonly storedCatalog?: unknown;
+    readonly storedCooldowns?: unknown;
+    readonly probeRunner?: (input: any) => Promise<any>;
+    readonly createProc?: (opts: any) => any;
+  }) {
+    const directory = options?.directory ?? process.cwd();
+    const storage = createReloadTestStorage();
+    if (options?.storedCatalog !== undefined) {
+      void storage.set("opencode-agy-client:catalog:v1", options.storedCatalog);
+    }
+    if (options?.storedCooldowns !== undefined) {
+      void storage.set("opencode-agy-client:cooldowns:v1", options.storedCooldowns);
+    }
+    const publishedStatuses: Array<{ readonly connection: any; readonly status: any }> = [];
+    let reloadCount = 0;
+    let hasConnection = options?.hasConnection ?? true;
+    let authMethod = options?.authMethod ?? "oauth-personal";
+    let apiKey = options?.apiKey ?? "AIzaSy-test-secret-key-1234567890";
+    let connId = `conn_${authMethod}`;
+
+    const ctx: any = {
+      location: { directory, project: { id: "proj_probe" } },
+      storage,
+      provider: {
+        reload: async () => {
+          reloadCount += 1;
+        },
+      },
+      integration: {
+        connection: {
+          active: async () => (hasConnection ? { id: connId, label: authMethod } : undefined),
+          resolve: async () =>
+            authMethod === "key"
+              ? { credential: { type: "key", key: apiKey } }
+              : { credential: { type: "external", methodID: authMethod } },
+          status: async (input: any) => {
+            publishedStatuses.push({ connection: input.connection, status: input.status });
+          },
+        },
+      },
+      session: { get: async () => ({}) },
+    };
+
+    const bridge = new AgySessionBridge(ctx, directory, {
+      disableHandover: true,
+      codeMode: { enabled: false },
+      skills: false,
+      worktrees: false,
+      resolveBinaryDiagnostic: () => ({
+        path: options?.binaryPath === undefined ? "/mock/bin/agy" : options.binaryPath,
+        error: options?.binaryError ?? null,
+      }),
+      ...(options?.probeRunner ? { probeRunner: options.probeRunner } : {}),
+      ...(options?.createProc ? { createProc: options.createProc } : {}),
+    });
+
+    return {
+      bridge,
+      storage,
+      publishedStatuses,
+      getReloadCount: () => reloadCount,
+      setConnection: (next: {
+        readonly active?: boolean;
+        readonly authMethod?: "oauth-personal" | "oauth-business" | "agent-platform" | "key";
+        readonly apiKey?: string;
+        readonly id?: string;
+      }) => {
+        if (next.active !== undefined) hasConnection = next.active;
+        if (next.authMethod !== undefined) authMethod = next.authMethod;
+        if (next.apiKey !== undefined) apiKey = next.apiKey;
+        connId = next.id ?? `conn_${authMethod}`;
+      },
+    };
+  }
+
+  test("triggers one-shot startup probe on empty catalog and skips when temp dir, missing binary, or no active connection", async () => {
+    let probeCalls = 0;
+    const h = makeProbeHarness({
+      probeRunner: async () => {
+        probeCalls += 1;
+        return {
+          agentVersion: "1.6.0",
+          ...sampleSessionModels("gemini-4-discovered", "Gemini 4 Discovered"),
+        };
+      },
+    });
+    try {
+      await h.bridge.hydrateCatalog();
+      await h.bridge.resolveAuth();
+      expect(h.bridge.hasHydratedCatalog()).toBe(false);
+      expect(h.bridge.canStartEmptyCatalogProbe()).toBe(true);
+
+      const outcome = await h.bridge.maybeStartEmptyCatalogProbe();
+      expect(outcome).toEqual({ status: "ok" });
+      expect(probeCalls).toBe(1);
+      expect(h.bridge.hasHydratedCatalog()).toBe(true);
+      expect(h.bridge.getAgyVersion()).toBe("1.6.0");
+      expect(h.bridge.getModels().some((m) => m.id === "gemini-4-discovered")).toBe(true);
+      expect(h.getReloadCount()).toBe(1);
+
+      const persisted = await h.storage.get("opencode-agy-client:catalog:v1");
+      expect(Array.isArray(persisted?.models)).toBe(true);
+      expect(persisted.models.some((m: any) => m.id === "gemini-4-discovered")).toBe(true);
+      expect(h.publishedStatuses[h.publishedStatuses.length - 1]?.status).toBeUndefined();
+
+      // Once hydrated, non-forced startup probe skips.
+      expect(h.bridge.canStartEmptyCatalogProbe()).toBe(false);
+      expect(await h.bridge.maybeStartEmptyCatalogProbe()).toEqual({ status: "skipped", reason: "catalog-hydrated" });
+      expect(probeCalls).toBe(1);
+    } finally {
+      await h.bridge.disposeAll({ allowHandover: false });
+    }
+
+    // Skipped in temp directories.
+    await withTempDir("agy-probe-tmp-", async (tmpDir) => {
+      let tmpCalls = 0;
+      const tmpHarness = makeProbeHarness({
+        directory: tmpDir,
+        probeRunner: async () => {
+          tmpCalls += 1;
+          return sampleSessionModels("gemini-tmp", "Gemini Tmp");
+        },
+      });
+      try {
+        await tmpHarness.bridge.hydrateCatalog();
+        await tmpHarness.bridge.resolveAuth();
+        expect(tmpHarness.bridge.canStartEmptyCatalogProbe()).toBe(false);
+        expect(await tmpHarness.bridge.maybeStartEmptyCatalogProbe()).toEqual({ status: "skipped", reason: "temp-directory" });
+        expect(tmpCalls).toBe(0);
+      } finally {
+        await tmpHarness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+
+    // Skipped when binary is missing.
+    let missingBinCalls = 0;
+    const missingBin = makeProbeHarness({
+      binaryPath: null,
+      probeRunner: async () => {
+        missingBinCalls += 1;
+        return sampleSessionModels("gemini-missing", "Gemini Missing");
+      },
+    });
+    try {
+      await missingBin.bridge.hydrateCatalog();
+      await missingBin.bridge.resolveAuth();
+      expect(missingBin.bridge.canStartEmptyCatalogProbe()).toBe(false);
+      expect(await missingBin.bridge.maybeStartEmptyCatalogProbe()).toEqual({ status: "skipped", reason: "binary-missing" });
+      expect(await missingBin.bridge.probeCatalogAndHealth({ force: true })).toEqual({ status: "skipped", reason: "binary-missing" });
+      expect(missingBinCalls).toBe(0);
+    } finally {
+      await missingBin.bridge.disposeAll({ allowHandover: false });
+    }
+
+    // Skipped when no active connection exists.
+    let noConnCalls = 0;
+    const noConn = makeProbeHarness({
+      hasConnection: false,
+      probeRunner: async () => {
+        noConnCalls += 1;
+        return sampleSessionModels("gemini-noconn", "Gemini NoConn");
+      },
+    });
+    try {
+      await noConn.bridge.hydrateCatalog();
+      await noConn.bridge.resolveAuth();
+      expect(noConn.bridge.canStartEmptyCatalogProbe()).toBe(false);
+      expect(await noConn.bridge.maybeStartEmptyCatalogProbe()).toEqual({ status: "skipped", reason: "no-active-connection" });
+      expect(noConnCalls).toBe(0);
+    } finally {
+      await noConn.bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("skips startup probe when catalog was already hydrated from storage", async () => {
+    let probeCalls = 0;
+    const h = makeProbeHarness({
+      storedCatalog: {
+        version: 1,
+        models: [
+          {
+            id: "gemini-cached",
+            name: "Gemini Cached",
+            family: "gemini-cached",
+            defaultAcpModelId: "gemini-cached",
+            variants: [],
+          },
+        ],
+        probed: {},
+        contextLimits: {},
+      },
+      probeRunner: async () => {
+        probeCalls += 1;
+        return sampleSessionModels("gemini-fresh", "Gemini Fresh");
+      },
+    });
+    try {
+      await h.bridge.hydrateCatalog();
+      await h.bridge.resolveAuth();
+      expect(h.bridge.hasHydratedCatalog()).toBe(true);
+      expect(h.bridge.canStartEmptyCatalogProbe()).toBe(false);
+      expect(await h.bridge.maybeStartEmptyCatalogProbe()).toEqual({ status: "skipped", reason: "catalog-hydrated" });
+      expect(await h.bridge.probeCatalogAndHealth()).toEqual({ status: "skipped", reason: "catalog-hydrated" });
+      expect(probeCalls).toBe(0);
+    } finally {
+      await h.bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("triggers forced catalog and health probe on credential.switched for agy-client", async () => {
+    const probedMethods: Array<string | undefined> = [];
+    const h = makeProbeHarness({
+      storedCatalog: {
+        version: 1,
+        models: [
+          {
+            id: "gemini-old",
+            name: "Gemini Old",
+            family: "gemini-old",
+            defaultAcpModelId: "gemini-old",
+            variants: [],
+          },
+        ],
+        probed: {},
+        contextLimits: {},
+      },
+      probeRunner: async (input) => {
+        probedMethods.push(input.auth.method);
+        return sampleSessionModels("gemini-business", "Gemini Business");
+      },
+    });
+    try {
+      await h.bridge.hydrateCatalog();
+      await h.bridge.resolveAuth();
+      expect(h.bridge.hasHydratedCatalog()).toBe(true);
+
+      // Credential events for other integrations are ignored.
+      expect(await h.bridge.handleCredentialChanged("anthropic")).toBe(false);
+      await h.bridge.waitForCatalogProbe();
+      expect(probedMethods).toEqual([]);
+
+      // Explicit /connect switch for agy-client probes even though catalog was already hydrated.
+      h.setConnection({ authMethod: "oauth-business" });
+      expect(await h.bridge.handleCredentialChanged("agy-client")).toBe(true);
+      await h.bridge.waitForCatalogProbe();
+      expect(probedMethods).toEqual(["oauth-business"]);
+      expect(h.bridge.getModels().some((m) => m.id === "gemini-business")).toBe(true);
+      expect(h.publishedStatuses[h.publishedStatuses.length - 1]?.status).toBeUndefined();
+
+      // Disconnecting (no active connection) does not probe.
+      h.setConnection({ active: false });
+      await h.bridge.handleCredentialChanged("agy-client");
+      await h.bridge.waitForCatalogProbe();
+      expect(probedMethods).toEqual(["oauth-business"]);
+    } finally {
+      await h.bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("coalesces concurrent probe calls so probes never overlap", async () => {
+    let probeCalls = 0;
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    const h = makeProbeHarness({
+      probeRunner: async () => {
+        probeCalls += 1;
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        try {
+          await firstGate;
+          return sampleSessionModels("gemini-coalesced", "Gemini Coalesced");
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    });
+    try {
+      await h.bridge.resolveAuth();
+      const p1 = h.bridge.probeCatalogAndHealth({ force: true });
+      const p2 = h.bridge.probeCatalogAndHealth({ force: true });
+      const p3 = h.bridge.probeCatalogAndHealth();
+      expect(p1).toBe(p2);
+      expect(p2).toBe(p3);
+      releaseFirst();
+      const results = await Promise.all([p1, p2, p3]);
+      expect(results).toEqual([{ status: "ok" }, { status: "ok" }, { status: "ok" }]);
+      expect(probeCalls).toBe(1);
+      expect(maxInFlight).toBe(1);
+    } finally {
+      await h.bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("aborts stale in-flight probe on credential switch and runs replacement probe sequentially", async () => {
+    const startedMethods: Array<string | undefined> = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let firstAborted = false;
+    let notifyFirstStarted!: () => void;
+    const firstStarted = new Promise<void>((resolve) => {
+      notifyFirstStarted = resolve;
+    });
+
+    const h = makeProbeHarness({
+      authMethod: "oauth-personal",
+      probeRunner: async (input) => {
+        startedMethods.push(input.auth.method);
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        try {
+          if (input.auth.method === "oauth-personal") {
+            notifyFirstStarted();
+            await new Promise<void>((resolve) => {
+              if (input.signal.aborted) {
+                firstAborted = true;
+                resolve();
+                return;
+              }
+              input.signal.addEventListener(
+                "abort",
+                () => {
+                  firstAborted = true;
+                  resolve();
+                },
+                { once: true },
+              );
+            });
+            return undefined;
+          }
+          return sampleSessionModels("gemini-switched-seq", "Gemini Switched Seq");
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    });
+    try {
+      await h.bridge.resolveAuth();
+      const firstProbe = h.bridge.probeCatalogAndHealth({ force: true });
+      await firstStarted;
+
+      h.setConnection({ authMethod: "oauth-business" });
+      await h.bridge.handleCredentialChanged("agy-client");
+      const firstOutcome = await firstProbe;
+      await h.bridge.waitForCatalogProbe();
+
+      expect(firstAborted).toBe(true);
+      expect(firstOutcome).toEqual({ status: "skipped", reason: "aborted" });
+      expect(startedMethods).toEqual(["oauth-personal", "oauth-business"]);
+      expect(maxInFlight).toBe(1);
+      expect(h.bridge.getModels().some((m) => m.id === "gemini-switched-seq")).toBe(true);
+    } finally {
+      await h.bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("skips probing when a global cooldown or ToS disable latch is active", async () => {
+    let cooldownProbeCalls = 0;
+    const cooldownHarness = makeProbeHarness({
+      storedCooldowns: {
+        global: { until: Date.now() + 50_000, reason: "RESOURCE_EXHAUSTED (429)" },
+      },
+      probeRunner: async () => {
+        cooldownProbeCalls += 1;
+        return sampleSessionModels("gemini-blocked", "Gemini Blocked");
+      },
+    });
+    try {
+      await cooldownHarness.bridge.resolveAuth();
+      const outcome = await cooldownHarness.bridge.probeCatalogAndHealth({ force: true });
+      expect(outcome.status).toBe("skipped");
+      expect(outcome.reason).toContain("global cooldown active");
+      expect(cooldownProbeCalls).toBe(0);
+    } finally {
+      await cooldownHarness.bridge.disposeAll({ allowHandover: false });
+    }
+
+    let tosProbeCalls = 0;
+    const tosHarness = makeProbeHarness({
+      probeRunner: async () => {
+        tosProbeCalls += 1;
+        throw new Error("Antigravity is disabled in this account for violation of Terms of Service.");
+      },
+    });
+    try {
+      const auth = await tosHarness.bridge.resolveAuth();
+      const first = await tosHarness.bridge.probeCatalogAndHealth({ force: true });
+      expect(first.status).toBe("error");
+      expect(tosProbeCalls).toBe(1);
+      expect(await tosHarness.bridge.checkGlobalBlockReason(auth.identity)).toContain("Terms of Service");
+
+      const latestStatus = tosHarness.publishedStatuses[tosHarness.publishedStatuses.length - 1];
+      expect(latestStatus?.status?.status).toBe("needs_auth");
+      expect(latestStatus?.status?.url).toBe("https://antigravity.google/terms");
+
+      // Expire the 60s cooldown bucket so only the ToS latch remains; probe still skips!
+      (tosHarness.bridge as any).cooldownsByBucket.clear();
+      const second = await tosHarness.bridge.probeCatalogAndHealth({ force: true });
+      expect(second.status).toBe("skipped");
+      expect(second.reason).toContain("Terms of Service");
+      expect(tosProbeCalls).toBe(1);
+    } finally {
+      await tosHarness.bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("publishes scrubbed needs_auth status on probe auth failure without retrying", async () => {
+    let probeCalls = 0;
+    const secretKey = "AIzaSy-super-secret-probe-key-999999";
+    const h = makeProbeHarness({
+      authMethod: "key",
+      apiKey: secretKey,
+      probeRunner: async () => {
+        probeCalls += 1;
+        throw new Error(`Invalid GEMINI_API_KEY (${secretKey}) (ACP code -32000)`);
+      },
+    });
+    try {
+      await h.bridge.resolveAuth();
+      const outcome = await h.bridge.probeCatalogAndHealth({ force: true });
+      expect(outcome.status).toBe("error");
+      expect(probeCalls).toBe(1);
+
+      const latest = h.publishedStatuses[h.publishedStatuses.length - 1];
+      expect(latest?.status?.status).toBe("needs_auth");
+      expect(latest?.status?.url).toBe("https://aistudio.google.com/apikey");
+      expect(latest?.status?.message).toContain("GEMINI_API_KEY");
+      expect(latest?.status?.message).not.toContain(secretKey);
+    } finally {
+      await h.bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("default probe runner spawns temp AcpProcess without MCP servers or prompts and aborts cleanly on disposeAll", async () => {
+    const events: string[] = [];
+    let receivedMcpServers: unknown;
+    let promptCalled = false;
+
+    const h = makeProbeHarness({
+      createProc: (opts) => {
+        receivedMcpServers = opts.mcpServers;
+        events.push("spawn");
+        const proc: any = {
+          isClosed: false,
+          agentVersion: "1.6.2",
+          initialize: async () => {
+            events.push("initialize");
+            return { agentInfo: { version: "1.6.2" } };
+          },
+          authenticateIfConfigured: async (method?: string) => {
+            events.push(`auth:${method ?? "none"}`);
+            return Boolean(method);
+          },
+          withAuthRetry: async <T>(fn: () => Promise<T>) => fn(),
+          newSession: async () => {
+            events.push("session/new");
+            return {
+              sessionId: "acp_probe_1",
+              ...sampleSessionModels("gemini-default-runner", "Gemini Default Runner"),
+            };
+          },
+          prompt: async () => {
+            promptCalled = true;
+            throw new Error("prompt must never be called during probe");
+          },
+          supportsCloseSession: () => true,
+          closeSession: async (sid: string) => {
+            events.push(`session/close:${sid}`);
+          },
+          dispose: async (graceMs = 1500) => {
+            proc.isClosed = true;
+            events.push(`dispose:${graceMs}`);
+          },
+        };
+        return proc;
+      },
+    });
+    try {
+      await h.bridge.resolveAuth();
+      const outcome = await h.bridge.probeCatalogAndHealth({ force: true });
+      expect(outcome).toEqual({ status: "ok" });
+      expect(receivedMcpServers).toEqual([]);
+      expect(promptCalled).toBe(false);
+      expect(events).toEqual(["spawn", "initialize", "auth:oauth-personal", "session/new", "session/close:acp_probe_1", "dispose:1500"]);
+      expect(h.bridge.getModels().some((m) => m.id === "gemini-default-runner")).toBe(true);
+    } finally {
+      await h.bridge.disposeAll({ allowHandover: false });
+    }
+
+    // In-flight probe is aborted and disposed cleanly during disposeAll().
+    let abortDisposeGrace: number | undefined;
+    let releaseInit!: () => void;
+    const initStarted = new Promise<void>((resolve) => {
+      releaseInit = resolve;
+    });
+    const abortHarness = makeProbeHarness({
+      createProc: () => {
+        let rejectInit!: (err: Error) => void;
+        const proc: any = {
+          isClosed: false,
+          initialize: () => {
+            releaseInit();
+            return new Promise((_resolve, reject) => {
+              rejectInit = reject;
+            });
+          },
+          supportsCloseSession: () => true,
+          closeSession: async () => {},
+          dispose: async (graceMs = 1500) => {
+            if (abortDisposeGrace === undefined) abortDisposeGrace = graceMs;
+            proc.isClosed = true;
+            rejectInit?.(new Error("AcpProcess halted immediately"));
+          },
+        };
+        return proc;
+      },
+    });
+    await abortHarness.bridge.resolveAuth();
+    const inFlightProbe = abortHarness.bridge.probeCatalogAndHealth({ force: true });
+    await initStarted;
+    await abortHarness.bridge.disposeAll({ allowHandover: false });
+    const abortedOutcome = await inFlightProbe;
+    expect(abortedOutcome).toEqual({ status: "skipped", reason: "disposed" });
+    expect(abortDisposeGrace).toBe(0);
+    expect(abortHarness.publishedStatuses).toEqual([]);
   });
 });

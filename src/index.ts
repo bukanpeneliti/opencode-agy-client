@@ -800,6 +800,13 @@ export default Plugin.define({
     }, 300);
     resumeTimer.unref?.();
 
+    if (bridge.canStartEmptyCatalogProbe()) {
+      queueMicrotask(() => {
+        if (stopped) return;
+        void bridge.maybeStartEmptyCatalogProbe().catch(() => {});
+      });
+    }
+
     return () => disposePlugin({ allowHandover: !isTempDirectory(ctx.location?.directory) });
   },
 });

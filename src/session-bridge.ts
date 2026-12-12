@@ -24,7 +24,7 @@ import {
   type AcpPromptResult,
   type AcpSessionUpdate,
 } from "./acp-client.js";
-import { AgyNotFoundError, getLastSeenAgyQuota, isKnownAcpAuthMethod, resolveAgyBinaryDiagnostic, resolveAuthMethodDetailed, scrubSecrets, type AgyQuotaBucket } from "./binary.js";
+import { AgyNotFoundError, getLastSeenAgyQuota, isKnownAcpAuthMethod, resolveAgyBinaryDiagnostic, resolveAuthMethodDetailed, scrubSecrets, type AgyBinaryDiagnostic, type AgyQuotaBucket } from "./binary.js";
 import { buildForwardedMcpServers, normalizeCodeModeOptions, type AcpMcpServer, type CodeModeOptions, type McpForwardOptions } from "./code-mode-config.js";
 import { CodeModeHost } from "./code-mode-host.js";
 import { isPathInsideRoot } from "./security.mjs";
@@ -186,6 +186,30 @@ export interface ResolvedBridgeAuth {
   readonly warning?: string;
 }
 
+/** Model and version metadata returned by an ACP catalog/health probe. */
+export interface AgyProbeResult {
+  readonly agentVersion?: string;
+  readonly models?: unknown;
+  readonly configOptions?: unknown;
+}
+
+/** Inputs passed to the ACP catalog/health probe runner. */
+export interface AgyProbeInput {
+  readonly cwd: string;
+  readonly auth: ResolvedBridgeAuth;
+  readonly binaryPath: string;
+  readonly signal: AbortSignal;
+}
+
+/** Injectable runner for probing `agy acp` catalog and auth health. */
+export type AgyProbeRunner = (input: AgyProbeInput) => Promise<AgyProbeResult | undefined>;
+
+/** Outcome reported by a serialized catalog/health probe attempt. */
+export interface AgyProbeOutcome {
+  readonly status: "ok" | "skipped" | "error";
+  readonly reason?: string;
+}
+
 export interface AgyBridgeOptions {
   readonly authMethod?: string;
   readonly codeMode?: CodeModeOptions;
@@ -197,6 +221,8 @@ export interface AgyBridgeOptions {
   readonly worktrees?: boolean;
   readonly disableHandover?: boolean;
   readonly resolveSessionProviderID?: (sessionID: string) => Promise<string | undefined>;
+  readonly probeRunner?: AgyProbeRunner;
+  readonly resolveBinaryDiagnostic?: () => AgyBinaryDiagnostic;
 }
 
 /** Status snapshot of the loopback quota bridge, without credentials. */
@@ -2033,6 +2059,10 @@ export class AgySessionBridge {
   private contextLimitsByModel = new Map<string, number>();
   private catalogHydratedFromSource = false;
   private catalogWriteChain: Promise<void> = Promise.resolve();
+  private catalogProbePromise?: Promise<AgyProbeOutcome>;
+  private catalogProbeAbort?: AbortController;
+  private catalogProbeAuthIdentity?: string;
+  private pendingReprobeAfterAbort = false;
   private lastSessionCatalogSource?: { readonly models?: unknown; readonly configOptions?: unknown };
   private pendingPermissions = new Map<symbol, { readonly sessionID: string; readonly cancel: () => void }>();
   private readonly pendingForks = new Map<string, Promise<void>>();
@@ -2051,6 +2081,7 @@ export class AgySessionBridge {
   private readonly disposeAbort = new AbortController();
   private disposePromise?: Promise<void>;
   private createProcFn: (options: AcpProcessOptions) => AcpProcess;
+  private readonly resolveBinaryDiagnosticFn: () => AgyBinaryDiagnostic;
 
   constructor(
     private readonly ctx: BridgeContext,
@@ -2094,6 +2125,7 @@ export class AgySessionBridge {
     }
     this.subagentWarning = options?.subagentWarning;
     this.createProcFn = options?.createProc ?? ((opts) => new AcpProcess(opts));
+    this.resolveBinaryDiagnosticFn = options?.resolveBinaryDiagnostic ?? (() => resolveAgyBinaryDiagnostic());
     this.reaperTimer = setInterval(() => void this.reapIdleSessions(), Math.min(SESSION_IDLE_TIMEOUT_MS, 60_000));
     this.reaperTimer.unref?.();
     if (options?.disableHandover !== true) this.adoptHandoverProcesses();
@@ -2257,7 +2289,7 @@ export class AgySessionBridge {
   }
 
   async syncConnectionHealth(): Promise<void> {
-    const diagnostic = resolveAgyBinaryDiagnostic();
+    const diagnostic = this.resolveBinaryDiagnosticFn();
     if (diagnostic.error) {
       await this.publishConnectionStatus({ message: diagnostic.error, url: ANTIGRAVITY_DOCS_URL });
       return;
@@ -2294,9 +2326,9 @@ export class AgySessionBridge {
    */
   async handleCredentialChanged(integrationID?: string): Promise<boolean> {
     if (integrationID && integrationID !== ACP_PROVIDER_ID) return false;
+    const prevIdentity = this.lastAuthIdentity;
     const prevKey = connectionKey(this.activeSourceConnection);
     const prevPricingProvider = this.getPricingProviderId();
-    const prevIdentity = this.lastAuthIdentity;
     const auth = await this.resolveAuth();
     this.tosDisabledState = undefined;
     if (prevIdentity !== undefined && auth.identity !== prevIdentity) {
@@ -2310,11 +2342,235 @@ export class AgySessionBridge {
         await this.disposeSessionProcess(sid).catch(() => {});
       }
     }
-    if (connectionKey(auth.connection) !== prevKey || this.getPricingProviderId() !== prevPricingProvider) {
+    const reloaded = connectionKey(auth.connection) !== prevKey || this.getPricingProviderId() !== prevPricingProvider;
+    if (reloaded) {
       await this.ctx.provider.reload().catch(() => {});
-      return true;
     }
-    return false;
+    const shouldProbe =
+      !this.disposed &&
+      (integrationID === ACP_PROVIDER_ID || reloaded || auth.identity !== prevIdentity) &&
+      (Boolean(auth.connection) || typeof this.ctx.integration?.connection?.active !== "function");
+    if (shouldProbe) {
+      if (this.catalogProbePromise && this.catalogProbeAuthIdentity && this.catalogProbeAuthIdentity !== auth.identity) {
+        this.catalogProbeAbort?.abort(new Error("Credential changed during catalog probe"));
+        if (!this.pendingReprobeAfterAbort) {
+          this.pendingReprobeAfterAbort = true;
+          const stale = this.catalogProbePromise;
+          void stale.catch(() => {}).then(() => {
+            this.pendingReprobeAfterAbort = false;
+            if (!this.disposed) void this.probeCatalogAndHealth({ force: true });
+          });
+        }
+      } else {
+        void this.probeCatalogAndHealth({ force: true });
+      }
+    }
+    return reloaded;
+  }
+
+  /** Reports whether a real model catalog has already been hydrated from storage or ACP. */
+  hasHydratedCatalog(): boolean {
+    return this.catalogHydratedFromSource;
+  }
+
+  /**
+   * Checks whether startup should run the one-shot background catalog/health probe:
+   * no persisted catalog yet, an active `agy-client` connection, an existing `agy` binary,
+   * and a non-temporary workspace directory.
+   */
+  canStartEmptyCatalogProbe(): boolean {
+    if (this.disposed || this.catalogHydratedFromSource || isTempDirectory(this.defaultCwd)) return false;
+    if (!this.activeSourceConnection) return false;
+    const diagnostic = this.resolveBinaryDiagnosticFn();
+    return Boolean(diagnostic.path && !diagnostic.error);
+  }
+
+  /** Runs the one-shot empty-catalog startup probe when all startup preconditions hold. */
+  async maybeStartEmptyCatalogProbe(): Promise<AgyProbeOutcome> {
+    if (this.disposed) return { status: "skipped", reason: "disposed" };
+    if (this.catalogHydratedFromSource) return { status: "skipped", reason: "catalog-hydrated" };
+    if (isTempDirectory(this.defaultCwd)) return { status: "skipped", reason: "temp-directory" };
+    const diagnostic = this.resolveBinaryDiagnosticFn();
+    if (diagnostic.error || !diagnostic.path) {
+      return { status: "skipped", reason: diagnostic.error ? "binary-invalid" : "binary-missing" };
+    }
+    const activeConnection =
+      this.activeSourceConnection ??
+      (await this.ctx.integration?.connection?.active?.(ACP_PROVIDER_ID).catch(() => undefined));
+    if (!activeConnection) return { status: "skipped", reason: "no-active-connection" };
+    return this.probeCatalogAndHealth({ force: false });
+  }
+
+  /**
+   * Runs a single serialized ACP catalog and auth health probe, coalescing concurrent callers
+   * so probes never overlap. Never retries automatically and never runs prompts.
+   */
+  probeCatalogAndHealth(options?: { readonly force?: boolean }): Promise<AgyProbeOutcome> {
+    if (this.disposed) return Promise.resolve({ status: "skipped", reason: "disposed" });
+    if (this.catalogProbePromise) return this.catalogProbePromise;
+    if (!options?.force && this.catalogHydratedFromSource) {
+      return Promise.resolve({ status: "skipped", reason: "catalog-hydrated" });
+    }
+    const abortController = new AbortController();
+    const onDispose = () => abortController.abort(new Error("opencode-agy-client plugin was disposed"));
+    this.disposeAbort.signal.addEventListener("abort", onDispose, { once: true });
+    this.catalogProbeAbort = abortController;
+
+    const run = this.executeCatalogAndHealthProbe(options, abortController.signal).finally(() => {
+      this.disposeAbort.signal.removeEventListener("abort", onDispose);
+      if (this.catalogProbePromise === run) {
+        this.catalogProbePromise = undefined;
+        this.catalogProbeAuthIdentity = undefined;
+      }
+      if (this.catalogProbeAbort === abortController) this.catalogProbeAbort = undefined;
+    });
+    this.catalogProbePromise = run;
+    return run;
+  }
+
+  /** Awaits any in-flight catalog probe and queued catalog storage writes. */
+  async waitForCatalogProbe(): Promise<void> {
+    while (this.catalogProbePromise || this.pendingReprobeAfterAbort) {
+      if (this.catalogProbePromise) {
+        await this.catalogProbePromise.catch(() => {});
+      } else {
+        await Promise.resolve();
+      }
+    }
+    await this.catalogWriteChain.catch(() => {});
+  }
+
+  private async executeCatalogAndHealthProbe(
+    options: { readonly force?: boolean } | undefined,
+    signal: AbortSignal,
+  ): Promise<AgyProbeOutcome> {
+    if (this.disposed || signal.aborted) {
+      return { status: "skipped", reason: this.disposed ? "disposed" : "aborted" };
+    }
+    if (!options?.force && this.catalogHydratedFromSource) {
+      return { status: "skipped", reason: "catalog-hydrated" };
+    }
+    const diagnostic = this.resolveBinaryDiagnosticFn();
+    if (diagnostic.error || !diagnostic.path) {
+      return { status: "skipped", reason: diagnostic.error ? "binary-invalid" : "binary-missing" };
+    }
+    const auth = await this.resolveAuth();
+    if (this.disposed || signal.aborted) {
+      return { status: "skipped", reason: this.disposed ? "disposed" : "aborted" };
+    }
+    this.catalogProbeAuthIdentity = auth.identity;
+    const blocked = await this.checkGlobalBlockReason(auth.identity).catch(() => undefined);
+    if (blocked) {
+      return { status: "skipped", reason: blocked };
+    }
+    if (this.disposed || signal.aborted) {
+      return { status: "skipped", reason: this.disposed ? "disposed" : "aborted" };
+    }
+    if (auth.method === "gemini-api-key" && !auth.apiKey) {
+      const hasEnvKey = Object.entries(process.env).some(
+        ([k, v]) => (process.platform === "win32" ? k.toLowerCase() === "gemini_api_key" : k === "GEMINI_API_KEY") && !!v?.trim(),
+      );
+      if (!hasEnvKey) {
+        const message = "Gemini API key is missing. Connect a Gemini API key via /connect or set GEMINI_API_KEY.";
+        await this.publishConnectionStatus({ message, url: GEMINI_API_KEY_URL });
+        return { status: "error", reason: message };
+      }
+    }
+
+    const runner = this.bridgeOptions.probeRunner ?? ((input: AgyProbeInput) => this.runDefaultCatalogAndHealthProbe(input));
+    try {
+      const probeResult = await runner({
+        cwd: this.defaultCwd,
+        auth,
+        binaryPath: diagnostic.path,
+        signal,
+      });
+      if (this.disposed || signal.aborted) {
+        return { status: "skipped", reason: this.disposed ? "disposed" : "aborted" };
+      }
+      if (this.lastAuthIdentity && this.lastAuthIdentity !== auth.identity) {
+        return { status: "skipped", reason: "auth-changed" };
+      }
+      if (typeof probeResult?.agentVersion === "string" && probeResult.agentVersion.trim()) {
+        this.lastKnownAgyVersion = probeResult.agentVersion.trim();
+      }
+      if (probeResult && hasLiveModelSource(probeResult)) {
+        this.updateCatalogFromSessionData(probeResult);
+        await this.catalogWriteChain;
+      }
+      if (!this.disposed && !signal.aborted && (!this.lastAuthIdentity || this.lastAuthIdentity === auth.identity)) {
+        await this.syncConnectionHealth().catch(() => {});
+      }
+      return { status: "ok" };
+    } catch (err) {
+      if (this.disposed || signal.aborted) {
+        return { status: "skipped", reason: this.disposed ? "disposed" : "aborted" };
+      }
+      if (this.lastAuthIdentity && this.lastAuthIdentity !== auth.identity) {
+        return { status: "skipped", reason: "auth-changed" };
+      }
+      const secrets = auth.apiKey ? [auth.apiKey] : undefined;
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      const errorMessage = scrubSecrets(rawMessage, secrets);
+      if (isTosDisabledError(errorMessage)) {
+        this.latchTosDisabled(auth.identity, errorMessage);
+        this.tripCircuitBreaker(errorMessage, "global");
+      } else if (isGlobalBreakerError(errorMessage)) {
+        this.tripCircuitBreaker(errorMessage, "global");
+      }
+      const statusUrl =
+        isTosDisabledError(errorMessage) || /terms of service/i.test(errorMessage)
+          ? ANTIGRAVITY_TERMS_URL
+          : /gemini_api_key|api key/i.test(errorMessage)
+            ? GEMINI_API_KEY_URL
+            : ANTIGRAVITY_DOCS_URL;
+      await this.publishConnectionStatus({ message: errorMessage, url: statusUrl }, secrets);
+      return { status: "error", reason: errorMessage };
+    }
+  }
+
+  private async runDefaultCatalogAndHealthProbe(input: AgyProbeInput): Promise<AgyProbeResult | undefined> {
+    if (this.disposed || input.signal.aborted) return undefined;
+    const proc = this.createProcFn({
+      binaryPath: input.binaryPath,
+      authMethod: input.auth.method,
+      apiKey: input.auth.apiKey,
+      mcpServers: [],
+      onUpdate: () => {},
+      onPermissionRequest: async () => ({ outcome: "cancelled" }),
+      onElicitationRequest: undefined,
+      onExit: () => {},
+    });
+    this.activeProcs.add(proc);
+    const onAbort = () => {
+      void proc.dispose(0).catch(() => {});
+    };
+    input.signal.addEventListener("abort", onAbort, { once: true });
+    let acpSessionId: string | undefined;
+    try {
+      if (this.disposed || input.signal.aborted) return undefined;
+      const initRes: any = await proc.initialize();
+      const agyVer =
+        proc.agentVersion ?? (typeof initRes?.agentInfo?.version === "string" ? initRes.agentInfo.version.trim() : undefined);
+      if (this.disposed || input.signal.aborted) return undefined;
+      const authed = await proc.authenticateIfConfigured(input.auth.method);
+      if (this.disposed || input.signal.aborted) return undefined;
+      const res: any = await proc.withAuthRetry(() => proc.newSession(input.cwd), authed);
+      acpSessionId = typeof res?.sessionId === "string" && res.sessionId.trim() ? res.sessionId.trim() : undefined;
+      return {
+        ...(agyVer ? { agentVersion: agyVer } : {}),
+        ...(res?.models !== undefined ? { models: res.models } : {}),
+        ...(res?.configOptions !== undefined ? { configOptions: res.configOptions } : {}),
+      };
+    } finally {
+      input.signal.removeEventListener("abort", onAbort);
+      if (acpSessionId && !proc.isClosed && proc.supportsCloseSession() && !this.disposed && !input.signal.aborted) {
+        await proc.closeSession(acpSessionId).catch(() => {});
+      }
+      this.intentionallyDisposed.add(proc);
+      this.activeProcs.delete(proc);
+      await proc.dispose(this.disposed || input.signal.aborted ? 0 : 1500).catch(() => {});
+    }
   }
 
   getModels(): readonly AcpDiscoveredModel[] {
@@ -2347,10 +2603,15 @@ export class AgySessionBridge {
   }
 
   private updateCatalogFromSessionData(sessionResult?: { readonly models?: unknown; readonly configOptions?: unknown }, explicitModelId?: string): void {
-    if (sessionResult?.models || sessionResult?.configOptions) {
+    if (sessionResult?.models) {
       this.lastSessionCatalogSource = {
-        models: sessionResult.models ?? this.lastSessionCatalogSource?.models,
-        configOptions: sessionResult.configOptions ?? this.lastSessionCatalogSource?.configOptions,
+        models: sessionResult.models,
+        ...(sessionResult.configOptions !== undefined ? { configOptions: sessionResult.configOptions } : {}),
+      };
+    } else if (sessionResult?.configOptions) {
+      this.lastSessionCatalogSource = {
+        models: this.lastSessionCatalogSource?.models,
+        configOptions: sessionResult.configOptions,
       };
     }
     const configOptions = Array.isArray(sessionResult?.configOptions) ? sessionResult.configOptions : [];
@@ -4324,6 +4585,8 @@ export class AgySessionBridge {
       return this.disposePromise;
     }
     this.disposed = true;
+    this.pendingReprobeAfterAbort = false;
+    this.catalogProbeAbort?.abort(new Error("opencode-agy-client plugin was disposed"));
     this.disposeAbort.abort();
     this.pendingForks.clear();
     this.pendingCommandReplies.clear();
@@ -4347,6 +4610,9 @@ export class AgySessionBridge {
         await this.ctx.storage.set(this.interruptedTurnsStorageKey(), { savedAt: Date.now(), sessions: interruptedSessionIds }).catch(() => {});
       }
       const jobs: Promise<void>[] = [];
+      if (this.catalogProbePromise) {
+        jobs.push(this.catalogProbePromise.then(() => undefined, () => undefined));
+      }
       const parked: ParkedProcessEntry[] = [];
       for (const s of this.sessions.values()) {
         this.clearBatchBuffer(s);

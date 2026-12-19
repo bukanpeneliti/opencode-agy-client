@@ -3240,3 +3240,190 @@ describe("summarized history checkpoint prefix reuse", () => {
     expect(trailingReads).toBe(0);
   });
 });
+
+describe("canonicalJsonWithoutProviderOptions and user-group prefix splitting", () => {
+  test("fingerprintPromptGroups and decideHistorySync ignore providerOptions in tool-result outputs including rich and circular values", () => {
+    const buildOutput = (includeProviderOptions: boolean) => {
+      const nullProto: Record<string, unknown> = Object.create(null);
+      nullProto.flag = true;
+      const circular: Record<string, unknown> = { label: "cycle-node" };
+      circular.self = circular;
+      const nestedArray: unknown[] = [
+        { item: 1, url: new URL("https://example.com/a?x=1") },
+        new Date("2026-12-01T00:00:00.000Z"),
+        new Uint8Array([1, 2, 3, 4]),
+        new Uint8Array([5, 6]).buffer,
+      ];
+      const output: Record<string, unknown> = {
+        ok: true,
+        nullProto,
+        circular,
+        nested: { list: nestedArray, count: 4 },
+      };
+      if (includeProviderOptions) {
+        output.providerOptions = { "agy-client": { top: true }, extra: circular };
+        nullProto.providerOptions = { fromNullProto: 1 };
+        circular.providerOptions = { fromCircular: true };
+        (output.nested as Record<string, unknown>).providerOptions = { fromNested: "yes" };
+        (nestedArray[0] as Record<string, unknown>).providerOptions = { fromArray: [1, 2] };
+      }
+      return output;
+    };
+
+    const promptWithout = [
+      userMessage("run tool"),
+      acpAssistant([toolCallPart("tc_rich")]),
+      {
+        role: "tool",
+        content: [{ type: "tool-result", toolCallId: "tc_rich", toolName: "read", output: buildOutput(false) }],
+      },
+      acpAssistant([{ type: "text", text: "done" }]),
+    ];
+    const promptWith = [
+      userMessage("run tool"),
+      acpAssistant([toolCallPart("tc_rich")]),
+      {
+        role: "tool",
+        content: [{ type: "tool-result", toolCallId: "tc_rich", toolName: "read", output: buildOutput(true) }],
+      },
+      acpAssistant([{ type: "text", text: "done" }]),
+    ];
+
+    const groupsWithout = fingerprintPromptGroups(promptWithout);
+    const groupsWith = fingerprintPromptGroups(promptWith);
+    expect(groupsWith).toEqual(groupsWithout);
+    expect(decideHistorySync(promptWith, savedCheckpoints(promptWithout))).toEqual({ kind: "continue" });
+    expect(decideHistorySync(promptWithout, savedCheckpoints(promptWith))).toEqual({ kind: "continue" });
+
+    // Non-plain class instances preserve providerOptions (matching prior stripProviderOptions prototype check).
+    class CustomOutput {
+      providerOptions: Record<string, unknown>;
+      nested: Record<string, unknown>;
+      constructor(tag: string) {
+        this.providerOptions = { tag };
+        this.nested = { providerOptions: { nestedTag: tag }, ok: true };
+      }
+    }
+    const customPromptA = [
+      { role: "tool", content: [{ type: "tool-result", toolCallId: "tc_c", toolName: "read", output: new CustomOutput("a") }] },
+    ];
+    const customPromptB = [
+      { role: "tool", content: [{ type: "tool-result", toolCallId: "tc_c", toolName: "read", output: new CustomOutput("b") }] },
+    ];
+    expect(fingerprintPromptGroups(customPromptA)[0]?.hash).not.toBe(fingerprintPromptGroups(customPromptB)[0]?.hash);
+    expect(decideHistorySync(customPromptB, savedCheckpoints(customPromptA))).toEqual({ kind: "changed" });
+  });
+
+  test("exported canonicalJson retains providerOptions at top level, nested objects, arrays, and null-prototype objects", () => {
+    const nullProto: Record<string, unknown> = Object.create(null);
+    nullProto.providerOptions = { nullProto: true };
+    nullProto.a = 1;
+    const value = {
+      b: 1,
+      providerOptions: { top: "kept" },
+      nested: { z: 2, providerOptions: { inner: 3 }, list: [{ providerOptions: { arr: 4 }, ok: true }] },
+      nullProto,
+      a: 2,
+    };
+    expect(canonicalJson(value)).toBe(
+      '{"a":2,"b":1,"nested":{"list":[{"ok":true,"providerOptions":{"arr":4}}],"providerOptions":{"inner":3},"z":2},"nullProto":{"a":1,"providerOptions":{"nullProto":true}},"providerOptions":{"top":"kept"}}',
+    );
+  });
+
+  test("user-group prefix splitting handles 1st message, middle message, and multi-message groups with interleaved skipped/empty messages", () => {
+    const sys = { role: "system", content: [{ type: "text", text: "sys" }] };
+    const localStatus = {
+      role: "assistant",
+      providerMetadata: { "agy-client": { localStatus: true } },
+      content: [{ type: "text", text: "status" }],
+    };
+    const emptyUser = { role: "user", content: [] };
+    const u1 = userMessage("u1");
+    const u2 = userMessage("u2");
+    const u3 = userMessage("u3");
+    const u4 = userMessage("u4");
+    const reply = acpAssistant([{ type: "text", text: "reply" }]);
+
+    // Indices: 0:sys, 1:emptyUser, 2:u1, 3:sys, 4:localStatus, 5:emptyUser, 6:u2, 7:localStatus, 8:u3, 9:emptyUser, 10:u4, 11:reply
+    const prompt = [sys, emptyUser, u1, sys, localStatus, emptyUser, u2, localStatus, u3, emptyUser, u4, reply];
+    const hashOf = (msgs: readonly any[]) => fingerprintPromptGroups(msgs)[0]!.hash;
+
+    const h1 = hashOf([u1]);
+    const h12 = hashOf([u1, u2]);
+    const h23 = hashOf([u2, u3]);
+    const h234 = hashOf([u2, u3, u4]);
+    const h34 = hashOf([u3, u4]);
+    const h4 = hashOf([u4]);
+    const h1234 = hashOf([u1, u2, u3, u4]);
+    const hReply = hashOf([reply]);
+
+    // Split on 1st user message: must stop at index 3 without consuming following skipped/empty messages or u2.
+    expect(fingerprintPromptGroups(prompt, [{ hash: h1, role: "user" }])).toEqual([
+      { hash: h1, role: "user", start: 2, end: 3 },
+      { hash: h234, role: "user", start: 6, end: 11 },
+      { hash: hReply, role: "assistant", start: 11, end: 12 },
+    ]);
+
+    // Split on middle message: group 0 spans u1..u2 (including skipped/empty between them), group 1 spans u3..u4.
+    expect(fingerprintPromptGroups(prompt, [{ hash: h12, role: "user" }])).toEqual([
+      { hash: h12, role: "user", start: 2, end: 7 },
+      { hash: h34, role: "user", start: 8, end: 11 },
+      { hash: hReply, role: "assistant", start: 11, end: 12 },
+    ]);
+
+    // Chained multi-message splits: [u1], [u2, u3], [u4], [reply].
+    expect(
+      fingerprintPromptGroups(prompt, [
+        { hash: h1, role: "user" },
+        { hash: h23, role: "user" },
+      ]),
+    ).toEqual([
+      { hash: h1, role: "user", start: 2, end: 3 },
+      { hash: h23, role: "user", start: 6, end: 9 },
+      { hash: h4, role: "user", start: 10, end: 11 },
+      { hash: hReply, role: "assistant", start: 11, end: 12 },
+    ]);
+
+    // Non-matching prefix falls back to merging all contiguous user messages identically to no prefix.
+    const unsplit = [
+      { hash: h1234, role: "user", start: 2, end: 11 },
+      { hash: hReply, role: "assistant", start: 11, end: 12 },
+    ];
+    expect(fingerprintPromptGroups(prompt)).toEqual(unsplit);
+    expect(fingerprintPromptGroups(prompt, [{ hash: "0".repeat(64), role: "user" }])).toEqual(unsplit);
+
+    // Leading tool-media user message without a prior tool group starts a user group, and a subsequent tool-media user breaks it.
+    const toolMediaUser = {
+      role: "user",
+      content: [
+        { type: "text", text: "Attached media from tool result: shot.png" },
+        { type: "file", mediaType: "image/png", filename: "shot.png", data: "abcd" },
+      ],
+    };
+    expect(fingerprintPromptGroups([toolMediaUser, u1])).toEqual([
+      { hash: hashOf([toolMediaUser, u1]), role: "user", start: 0, end: 2 },
+    ]);
+    expect(fingerprintPromptGroups([u1, toolMediaUser])).toEqual([
+      { hash: h1, role: "user", start: 0, end: 1 },
+      { hash: hashOf([toolMediaUser]), role: "user", start: 1, end: 2 },
+    ]);
+
+    // First user message content is parsed once (no duplicate visibleMessageParts call when entering user group).
+    let contentReads = 0;
+    const spiedFirst: any = { role: "user" };
+    Object.defineProperty(spiedFirst, "content", {
+      enumerable: true,
+      get: () => {
+        contentReads++;
+        return u1.content;
+      },
+    });
+    const spiedResult = fingerprintPromptGroups([spiedFirst, u2], [{ hash: h1, role: "user" }]);
+    expect(spiedResult).toEqual([
+      { hash: h1, role: "user", start: 0, end: 1 },
+      { hash: hashOf([u2]), role: "user", start: 1, end: 2 },
+    ]);
+    // 2 reads in isLocalStatusMessage + 3 in visibleMessageParts + 2 in isToolMediaMessage (down from 12 with duplicate first-message parsing).
+    expect(contentReads).toBeLessThanOrEqual(7);
+  });
+});

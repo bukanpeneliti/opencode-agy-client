@@ -350,7 +350,7 @@ export function sliceDeltaMessages(priorPrompt: readonly any[], count: number) {
   return priorPrompt.slice(start);
 }
 
-function canonicalJsonInner(value: unknown, seen: Set<object>): string | undefined {
+function canonicalJsonInner(value: unknown, seen: Set<object>, omitProviderOptions = false): string | undefined {
   if (value === null || typeof value === "string" || typeof value === "boolean") return JSON.stringify(value);
   if (typeof value === "number") return Number.isFinite(value) ? JSON.stringify(value) : "null";
   if (typeof value === "bigint") return JSON.stringify(String(value));
@@ -363,29 +363,31 @@ function canonicalJsonInner(value: unknown, seen: Set<object>): string | undefin
   if (seen.has(value)) return JSON.stringify("[Circular]");
   seen.add(value);
   try {
-    if (Array.isArray(value)) return `[${value.map((x) => canonicalJsonInner(x, seen) ?? "null").join(",")}]`;
-    const entries = Object.keys(value).sort().flatMap((k) => {
-      const enc = canonicalJsonInner((value as Record<string, unknown>)[k], seen);
-      return enc !== undefined ? [`${JSON.stringify(k)}:${enc}`] : [];
-    });
+    if (Array.isArray(value)) {
+      const items: string[] = new Array(value.length);
+      for (let i = 0; i < value.length; i++) {
+        items[i] = canonicalJsonInner(value[i], seen, omitProviderOptions) ?? "null";
+      }
+      return `[${items.join(",")}]`;
+    }
+    const keys = Object.keys(value).sort();
+    const proto = omitProviderOptions ? Object.getPrototypeOf(value) : undefined;
+    const skipProviderOptions = omitProviderOptions && (proto === Object.prototype || proto === null);
+    const entries: string[] = [];
+    const record = value as Record<string, unknown>;
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (skipProviderOptions && k === "providerOptions") continue;
+      const enc = canonicalJsonInner(record[k], seen, skipProviderOptions);
+      if (enc !== undefined) entries.push(`${JSON.stringify(k)}:${enc}`);
+    }
     return `{${entries.join(",")}}`;
   } finally { seen.delete(value); }
 }
 
-export const canonicalJson = (value: unknown) => canonicalJsonInner(value, new Set()) ?? "null";
+export const canonicalJson = (value: unknown) => canonicalJsonInner(value, new Set(), false) ?? "null";
+const canonicalJsonWithoutProviderOptions = (value: unknown) => canonicalJsonInner(value, new Set(), true) ?? "null";
 const sha256Hex = (value: unknown) => createHash("sha256").update(canonicalJson(value)).digest("hex");
-
-function stripProviderOptions(value: unknown, seen = new Set<object>()): unknown {
-  if (!value || typeof value !== "object" || seen.has(value)) return value;
-  const proto = Object.getPrototypeOf(value);
-  if (!Array.isArray(value) && proto !== Object.prototype && proto !== null) return value;
-  seen.add(value);
-  try {
-    return Array.isArray(value)
-      ? value.map((item) => stripProviderOptions(item, seen))
-      : Object.fromEntries(Object.entries(value as Record<string, unknown>).filter(([k]) => k !== "providerOptions").map(([k, v]) => [k, stripProviderOptions(v, seen)]));
-  } finally { seen.delete(value); }
-}
 
 const readAcpToolFlags = (part: any): Record<string, unknown> | undefined =>
   [part?.providerMetadata, part?.providerOptions, part?.metadata, part?.native].map((b) => b?.[ACP_PROVIDER_ID]).find((f) => f && typeof f === "object");
@@ -429,7 +431,7 @@ function visibleMessageParts(msg: any): unknown[] {
     flush();
     if (part.type === "file" || part.type === "image") out.push({ type: "file", mediaType: part.mediaType ?? part.mimeType ?? null, filename: part.filename ?? null, data: normalizeFileData(part.data ?? part.file ?? part.url ?? part.source) });
     else if (part.type === "tool-call") out.push({ type: "tool-call", id: part.toolCallId ?? part.id ?? null, name: part.toolName ?? part.name ?? null, input: part.input ?? part.args ?? part.arguments ?? null });
-    else if (part.type === "tool-result") out.push({ type: "tool-result", id: part.toolCallId ?? part.id ?? null, name: part.toolName ?? part.name ?? null, output: stripProviderOptions(part.output ?? part.result ?? null) });
+    else if (part.type === "tool-result") out.push({ type: "tool-result", id: part.toolCallId ?? part.id ?? null, name: part.toolName ?? part.name ?? null, output: part.output ?? part.result ?? null });
   }
   flush();
   return out;
@@ -443,7 +445,7 @@ const hashSortedCanonicalMembers = (role: HistoryCheckpoint["role"], sortedCanon
   createHash("sha256").update(`{"members":[${sortedCanonical.join(",")}],"role":${JSON.stringify(role)}}`).digest("hex");
 
 const groupHash = (role: HistoryCheckpoint["role"], members: readonly unknown[]): string => {
-  const sortedCanonical = members.map((member) => canonicalJson(member)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const sortedCanonical = members.map((member) => canonicalJsonWithoutProviderOptions(member)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   return hashSortedCanonicalMembers(role, sortedCanonical);
 };
 
@@ -467,21 +469,27 @@ export function fingerprintPromptGroups(prompt: readonly any[], prefix: readonly
       continue;
     }
     if (role === "user") {
-      const start = i, members: unknown[][] = [];
-      let end = i + 1, hash = "";
+      const start = i, members: unknown[][] = [parts];
+      let end = ++i, hash = "";
       const exp = prefix[groups.length];
-      const checkPrefix = exp?.role === "user";
+      const checkPrefix = exp?.role === "user" ? exp : undefined;
       const sortedCanonical: string[] = [];
-      while (i < prompt.length) {
+      let matchedPrefix = false;
+      if (checkPrefix) {
+        sortedCanonical.push(canonicalJsonWithoutProviderOptions(parts));
+        hash = hashSortedCanonicalMembers("user", sortedCanonical);
+        matchedPrefix = checkPrefix.hash === hash;
+      }
+      while (!matchedPrefix && i < prompt.length) {
         const cur = prompt[i];
         if (isSkippedHistoryMsg(cur)) { i++; continue; }
-        if (cur.role !== "user" || (members.length > 0 && isToolMediaMessage(cur))) break;
+        if (cur.role !== "user" || isToolMediaMessage(cur)) break;
         const cp = visibleMessageParts(cur);
         if (cp.length === 0) { i++; continue; }
         members.push(cp);
         end = ++i;
         if (checkPrefix) {
-          const canonical = canonicalJson(cp);
+          const canonical = canonicalJsonWithoutProviderOptions(cp);
           let lo = 0, hi = sortedCanonical.length;
           while (lo < hi) {
             const mid = (lo + hi) >>> 1;
@@ -490,11 +498,11 @@ export function fingerprintPromptGroups(prompt: readonly any[], prefix: readonly
           }
           sortedCanonical.splice(lo, 0, canonical);
           hash = hashSortedCanonicalMembers("user", sortedCanonical);
-          if (exp && exp.hash === hash) break;
+          if (checkPrefix.hash === hash) break;
         }
       }
       if (!checkPrefix) hash = groupHash("user", members);
-      groups.push({ hash: hash || groupHash("user", members), role: "user", start, end, members });
+      groups.push({ hash, role: "user", start, end, members });
       continue;
     }
     groups.push({ hash: groupHash(role, [parts]), role, start: i, end: ++i, members: [parts] });

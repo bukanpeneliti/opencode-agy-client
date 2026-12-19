@@ -9931,7 +9931,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       const suppressed = await drainParts(
         (await model.doStream({ prompt: [userMsg(bgCancelled)], headers: headersFor("ses_v265_suppressed") } as any)).stream,
       );
-      assertLocalStatusStop(suppressed, "subagent_background_suppressed", "Background subagent notice suppressed.");
+      assertLocalStatusStop(suppressed, "subagent_background_suppressed", "Skipped duplicate or cancelled background subagent notice; no reply needed.");
 
       const flushSession = "ses_v265_flushed";
       const s = (bridge as any).getOrCreateSession(flushSession);
@@ -9939,13 +9939,13 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       const flushed = await drainParts(
         (await model.doStream({ prompt: [userMsg("[opencode-agy-client:batch-flush]")], headers: headersFor(flushSession) } as any)).stream,
       );
-      assertLocalStatusStop(flushed, "subagent_batch_flushed", "Background subagent results were already delivered.");
+      assertLocalStatusStop(flushed, "subagent_batch_flushed", "Background subagent results were already delivered; no further reply needed.");
 
       const bgWaiting = '<background-result kind="subagent" sessionID="ses_child_wait_1" state="completed">Wait result</background-result>';
       const waiting = await drainParts(
         (await model.doStream({ prompt: [userMsg(bgWaiting)], headers: headersFor("ses_v265_waiting") } as any)).stream,
       );
-      assertLocalStatusStop(waiting, "subagent_batch_waiting", "Waiting for remaining background subagents to finish.");
+      assertLocalStatusStop(waiting, "subagent_batch_waiting", "Buffered completed subagent result; waiting for the remaining background subagents before replying.");
     } finally {
       await bridge.disposeAll({ allowHandover: false });
     }
@@ -10027,7 +10027,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       history.push(userMsg(bg1));
       const t2 = await drainParts((await model.doStream({ prompt: [...history], headers } as any)).stream);
       expect(t2.rawFinish).toBe("subagent_batch_waiting");
-      expect(t2.text).toBe("Waiting for remaining background subagents to finish.");
+      expect(t2.text).toBe("Buffered completed subagent result; waiting for the remaining background subagents before replying.");
       expect(sentPrompts.length).toBe(0);
       history.push(assistantLocal(t2.text));
 
@@ -10035,7 +10035,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       history.push(userMsg(bg2));
       const t3 = await drainParts((await model.doStream({ prompt: [...history], headers } as any)).stream);
       expect(t3.rawFinish).toBe("subagent_batch_waiting");
-      expect(t3.text).toBe("Waiting for remaining background subagents to finish.");
+      expect(t3.text).toBe("Buffered completed subagent result; waiting for the remaining background subagents before replying.");
       expect(sentPrompts.length).toBe(0);
       history.push(assistantLocal(t3.text));
 
@@ -10123,7 +10123,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       });
       const model = bridge.createLanguageModel("gemini-4-neon");
       const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
-      const notice = "Permission request declined; continuing with an alternative approach.";
+      const notice = "Permission request was declined; continuing automatically with another approach.";
       const denial = { kind: "blocked" as const, tool: "shell", summary: "blocked command", reason: "Policy rejected" };
 
       // 1. Zero prior visible output emits LOCAL_META notice before stop finish.
@@ -11612,7 +11612,7 @@ describe("OpenCode v2 permission rejection continuation", () => {
         const r1 = await drainStream((await model.doStream({ prompt: [userMsg(firstPrompt)], headers } as any)).stream);
         expect(harness.requests()).toBe(1);
         expect(r1.rawFinish).toBe("end_turn");
-        expect(r1.text).toBe("Permission request declined; continuing with an alternative approach.");
+        expect(r1.text).toBe("Permission request was declined; continuing automatically with another approach.");
         expect(syntheticCalls).toHaveLength(1);
         expect(syntheticCalls[0].sessionID).toBe(sessionID);
         expect(syntheticCalls[0].delivery).toBe("queue");
@@ -11666,7 +11666,7 @@ describe("OpenCode v2 permission rejection continuation", () => {
         const headers = { "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID };
         const r1 = await drainStream((await model.doStream({ prompt: [userMsg("Deploy the change")], headers } as any)).stream);
         expect(r1.rawFinish).toBe("end_turn");
-        expect(r1.text).toBe("Permission request declined; continuing with an alternative approach.");
+        expect(r1.text).toBe("Permission request was declined; continuing automatically with another approach.");
         expect(syntheticCalls).toHaveLength(1);
         expect(syntheticCalls[0].description).toBe("opencode-agy-client permission feedback");
         expect(syntheticCalls[0].text).toContain("The user rejected permission for action edit");

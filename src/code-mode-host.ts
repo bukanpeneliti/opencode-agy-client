@@ -28,6 +28,7 @@ const WARM_WORKER_IDLE_MS = 60_000, MAX_WARM_WORKERS = 4, MAX_WARM_DEPTH = 2, CL
 const BUILTIN_NAMESPACE = "builtin";
 const MCP_IDLE_TIMEOUT_MS = 5 * 60_000, REAPER_INTERVAL_MS = 60_000, OPENCODE_MCP_TOOL_LIST_TTL_MS = 30_000;
 const MAX_SEARCH_CATALOG_CACHE_ENTRIES = 32;
+const CODE_MODE_PRETTY_THRESHOLD_BYTES = 9_500;
 
 interface WarmWorkerSlot {
   readonly child: ChildProcessWithoutNullStreams;
@@ -1072,8 +1073,17 @@ export class CodeModeHost {
   }
 
   private formatToolResult(payload: unknown, isError = false) {
-    const text = JSON.stringify(payload);
-    return Buffer.byteLength(text, "utf8") > CODE_MODE_MAX_OUTPUT_BYTES ? mcpTextResult(JSON.stringify({ error: `Code Mode result exceeds the ${CODE_MODE_MAX_OUTPUT_BYTES}-byte output limit` }), true) : mcpTextResult(scrubSecrets(text, this.collectProxiedEnvSecrets()), isError);
+    const compact = JSON.stringify(payload);
+    const compactBytes = Buffer.byteLength(compact, "utf8");
+    if (compactBytes > CODE_MODE_MAX_OUTPUT_BYTES) {
+      return mcpTextResult(JSON.stringify({ error: `Code Mode result exceeds the ${CODE_MODE_MAX_OUTPUT_BYTES}-byte output limit` }), true);
+    }
+    let text = compact;
+    if (compactBytes > CODE_MODE_PRETTY_THRESHOLD_BYTES) {
+      const pretty = JSON.stringify(payload, null, 2);
+      if (Buffer.byteLength(pretty, "utf8") <= CODE_MODE_MAX_OUTPUT_BYTES) text = pretty;
+    }
+    return mcpTextResult(scrubSecrets(text, this.collectProxiedEnvSecrets()), isError);
   }
 
   private trackTermination(p: Promise<unknown>): Promise<void> {

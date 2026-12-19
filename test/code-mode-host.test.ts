@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import { CodeModeHost, isTransientMcpError } from "../src/code-mode-host.js";
 import {
   CODE_MODE_BACKGROUND_TIMEOUT_MS,
+  CODE_MODE_MAX_OUTPUT_BYTES,
   buildForwardedMcpServers,
   clearCodeModeRuntimeCache,
   isSafeMcpIdentifier,
@@ -2521,6 +2522,57 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(buildCodeModeInstructionBlock(["fake"], ["models"])).toContain(sentence);
       const definition = (host as any).buildToolDefinition([]);
       expect(definition.description).toContain(sentence);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("inline size target and read_file truncation guidance appear in the instruction block", () => {
+    const guidance =
+      "Combine independent read-only calls in one script with Promise.allSettled and return a compact JSON-serializable summary (target under 9 KB so results stay inline without truncation). If a large result from an expensive web or MCP call is truncated to a file, read the saved output file with native read_file (using line ranges or ByteOffset) before re-running the call.";
+    expect(buildCodeModeInstructionBlock([], [])).toContain(guidance);
+    expect(buildCodeModeInstructionBlock(["fake"], ["models"])).toContain(guidance);
+  });
+
+  test("formatToolResult pretty-prints payloads above 9500 bytes and falls back to compact when pretty exceeds output limit", async () => {
+    const cwd = process.cwd();
+    const host = new CodeModeHost(cwd, { enabled: true }, () => [], undefined, () => "build");
+    try {
+      const format = (payload: unknown) => (host as any).formatToolResult(payload);
+
+      const atThreshold = { items: ["a".repeat(9_500 - '{"items":[""]}'.length)] };
+      expect(Buffer.byteLength(JSON.stringify(atThreshold), "utf8")).toBe(9_500);
+      const smallRes = format(atThreshold);
+      const smallText = String(smallRes.content[0].text);
+      expect(smallRes.isError).toBe(false);
+      expect(smallText.includes("\n")).toBe(false);
+      expect(JSON.parse(smallText)).toEqual(atThreshold);
+
+      const aboveThreshold = { items: ["a".repeat(9_501 - '{"items":[""]}'.length)] };
+      expect(Buffer.byteLength(JSON.stringify(aboveThreshold), "utf8")).toBe(9_501);
+      const prettyRes = format(aboveThreshold);
+      const prettyText = String(prettyRes.content[0].text);
+      expect(prettyRes.isError).toBe(false);
+      expect(prettyText.includes("\n")).toBe(true);
+      expect(JSON.parse(prettyText)).toEqual(aboveThreshold);
+
+      const fallbackPayload = Array.from({ length: 120_000 }, () => 1);
+      const fallbackCompact = JSON.stringify(fallbackPayload);
+      expect(Buffer.byteLength(fallbackCompact, "utf8")).toBeLessThanOrEqual(CODE_MODE_MAX_OUTPUT_BYTES);
+      expect(Buffer.byteLength(JSON.stringify(fallbackPayload, null, 2), "utf8")).toBeGreaterThan(CODE_MODE_MAX_OUTPUT_BYTES);
+      const fallbackRes = format(fallbackPayload);
+      const fallbackText = String(fallbackRes.content[0].text);
+      expect(fallbackRes.isError).toBe(false);
+      expect(fallbackText.includes("\n")).toBe(false);
+      expect(fallbackText).toBe(fallbackCompact);
+
+      const oversized = { text: "x".repeat(CODE_MODE_MAX_OUTPUT_BYTES) };
+      expect(Buffer.byteLength(JSON.stringify(oversized), "utf8")).toBeGreaterThan(CODE_MODE_MAX_OUTPUT_BYTES);
+      const errRes = format(oversized);
+      expect(errRes.isError).toBe(true);
+      expect(JSON.parse(String(errRes.content[0].text))).toEqual({
+        error: `Code Mode result exceeds the ${CODE_MODE_MAX_OUTPUT_BYTES}-byte output limit`,
+      });
     } finally {
       await host.dispose().catch(() => {});
     }

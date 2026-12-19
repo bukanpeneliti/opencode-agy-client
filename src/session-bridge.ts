@@ -4155,19 +4155,19 @@ export class AgySessionBridge {
         let flushBufferedOnly = false;
         if (bgFilter.suppressTurn) {
           if (s.bufferedBackgroundResults?.length && !broker?.hasOtherActiveRuns(sessionID, [])) flushBufferedOnly = true;
-          else return { stream: bridge.immediateStream("subagent_background_suppressed", "Background subagent notice suppressed.", prevCtx) };
+          else return { stream: bridge.immediateStream("subagent_background_suppressed", "Skipped duplicate or cancelled background subagent notice; no reply needed.", prevCtx) };
         }
         const effectivePrompt = bgFilter.prompt, lastTrailingText = msgText(extractTrailingUserMessages(effectivePrompt).at(-1));
         if (!flushBufferedOnly && s.pendingBatchFlush && lastTrailingText === BATCH_FLUSH_MARKER) {
           if (s.bufferedBackgroundResults?.length) flushBufferedOnly = true;
-          else { s.pendingBatchFlush = false; return { stream: bridge.immediateStream("subagent_batch_flushed", "Background subagent results were already delivered.", prevCtx) }; }
+          else { s.pendingBatchFlush = false; return { stream: bridge.immediateStream("subagent_batch_flushed", "Background subagent results were already delivered; no further reply needed.", prevCtx) }; }
         }
         if (!flushBufferedOnly && broker) {
           const bg = inspectBackgroundOnlyPrompt(effectivePrompt);
           if (bg.isBackgroundOnly && !bg.hasNonCompleted && bg.childIds.every((id) => broker.ownsChildSession(sessionID, id)) && broker.hasOtherActiveRuns(sessionID, bg.childIds)) {
             const buf = (s.bufferedBackgroundResults ??= []), seen = new Set(buf);
             for (const raw of bg.rawBlocks) { const cap = capSubagentBackgroundResults(raw); if (!seen.has(cap)) { seen.add(cap); buf.push(cap); } }
-            bridge.scheduleBatchFlush(s); return { stream: bridge.immediateStream("subagent_batch_waiting", "Waiting for remaining background subagents to finish.", prevCtx) };
+            bridge.scheduleBatchFlush(s); return { stream: bridge.immediateStream("subagent_batch_waiting", "Buffered completed subagent result; waiting for the remaining background subagents before replying.", prevCtx) };
           }
         }
         const permissionContinueTurn = lastTrailingText.startsWith(PERMISSION_CONTINUE_PREFIX);
@@ -4370,7 +4370,7 @@ export class AgySessionBridge {
                     s.permissionAutoContinuesInUserTurn = (s.permissionAutoContinuesInUserTurn ?? 0) + 1;
                     if (!turn.hasVisibleOutput) {
                       bridge.closeOpenBlocks(turn);
-                      bridge.emitTextBlock(turn, "Permission request declined; continuing with an alternative approach.", LOCAL_META);
+                      bridge.emitTextBlock(turn, "Permission request was declined; continuing automatically with another approach.", LOCAL_META);
                     }
                     bridge.emitFinishTurn(s, turn, mapped.raw, mapped.unified, false);
                     void Promise.resolve().then(() => bridge.ctx.session.synthetic({

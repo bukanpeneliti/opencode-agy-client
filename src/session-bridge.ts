@@ -1521,7 +1521,7 @@ export class AgySessionBridge {
   async syncConnectionHealth(options?: { readonly activeConnection?: any }): Promise<void> {
     const diag = this.resolveBinaryDiagnosticFn();
     if (diag.error) { await this.publishConnectionStatus({ message: diag.error, url: ANTIGRAVITY_DOCS_URL }, undefined, options); return; }
-    if (!diag.path) { await this.publishConnectionStatus({ message: 'Antigravity CLI ("agy") was not found. Install it, sign in with "agy", and add "agy" to PATH (or set AGY_BIN).', url: ANTIGRAVITY_DOCS_URL }, undefined, options); return; }
+    if (!diag.path) { await this.publishConnectionStatus({ message: 'Antigravity CLI ("agy") was not found. Install it, sign in with "agy", and add "agy" to PATH, set AGY_BIN, or run "opencode service set env AGY_BIN <path>".', url: ANTIGRAVITY_DOCS_URL }, undefined, options); return; }
     const auth = await this.resolveAuth(options);
     if (auth.method === "gemini-api-key" && !auth.apiKey && !hasEnvGeminiApiKey()) {
       await this.publishConnectionStatus({ message: "Gemini API key is missing. Add a key with /connect or set GEMINI_API_KEY.", url: GEMINI_API_KEY_URL }, undefined, options);

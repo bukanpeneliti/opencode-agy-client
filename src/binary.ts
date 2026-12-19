@@ -8,7 +8,7 @@ import { scrubSecrets as scrubSecretsImpl } from "./security.mjs";
 
 export class AgyNotFoundError extends Error {
   constructor(binary: string) {
-    super(`Antigravity CLI ("${binary}") was not found. Install it, sign in with "agy", and add "agy" to PATH (or set AGY_BIN).`);
+    super(`Antigravity CLI ("${binary}") was not found. Install it, sign in with "agy", and add "agy" to PATH, set AGY_BIN, or run "opencode service set env AGY_BIN <path>".`);
     this.name = "AgyNotFoundError";
   }
 }
@@ -62,8 +62,13 @@ export function invalidateAgyBinaryCacheForPath(binaryPath: string): void {
   for (const [key, entry] of agyBinaryCache) if (entry.path === binaryPath) agyBinaryCache.delete(key);
 }
 
-const binaryCacheKey = (env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string =>
-  `${env.AGY_BIN ?? ""}\0${env.PATH ?? env.Path ?? ""}\0${env.PATHEXT ?? ""}\0${platform}`;
+const binaryCacheKey = (env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string => {
+  const isWin = platform === "win32";
+  const pathext = isWin ? (findEnvValue(env, "PATHEXT", true) ?? "") : "";
+  const home = env.HOME ?? env.USERPROFILE ?? "";
+  const extra = isWin ? (env.LOCALAPPDATA ?? "") : (env.HOMEBREW_PREFIX ?? "");
+  return `${env.AGY_BIN ?? ""}\0${env.PATH ?? env.Path ?? ""}\0${pathext}\0${home}\0${extra}\0${platform}`;
+};
 
 /** Clears the positive `agy` binary resolution cache. */
 export function clearAgyBinaryCache(): void {
@@ -149,12 +154,20 @@ export function resolveAgyBinaryDiagnostic(env: NodeJS.ProcessEnv = process.env,
     }
 
     const home = env.HOME || env.USERPROFILE || os.homedir();
+    const homebrewPrefix = typeof env.HOMEBREW_PREFIX === "string" ? env.HOMEBREW_PREFIX.trim() : "";
     const fallbacks = isWin
       ? [
           ...(env.LOCALAPPDATA ? [path.join(env.LOCALAPPDATA, "agy", "bin", "agy.exe"), path.join(env.LOCALAPPDATA, "Programs", "Antigravity", "bin", "agy.exe")] : []),
           ...(home ? [path.join(home, ".local", "bin", "agy.exe")] : []),
         ]
-      : [...(home ? [path.join(home, ".local", "bin", "agy"), path.join(home, "bin", "agy")] : []), "/opt/homebrew/bin/agy", "/usr/local/bin/agy", "/usr/bin/agy"];
+      : [...new Set([
+          ...(home ? [path.join(home, ".local", "bin", "agy"), path.join(home, "bin", "agy")] : []),
+          ...(homebrewPrefix ? [path.join(homebrewPrefix, "bin", "agy")] : []),
+          "/opt/homebrew/bin/agy",
+          "/usr/local/bin/agy",
+          "/home/linuxbrew/.linuxbrew/bin/agy",
+          "/usr/bin/agy",
+        ])];
     const fallback = fallbacks.find((c) => isExecutableFile(c, isWin));
     if (fallback) {
       cacheResolvedAgyBinary(cacheKey, fallback);

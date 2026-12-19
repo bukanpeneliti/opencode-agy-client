@@ -110,7 +110,7 @@ function collectAlerts(snap: AgyStatusSnapshot): Array<{ readonly prefix: string
   if (snap.agyBinaryError) {
     setupAlerts.push({ prefix: "Setup", tag: "agy", body: snap.agyBinaryError });
   } else if (!snap.agyBinaryPath && !snap.agyVersion) {
-    setupAlerts.push({ prefix: "Setup", tag: "agy", body: 'Antigravity CLI ("agy") was not found. Install agy, sign in by running agy, and add it to PATH or set AGY_BIN.' });
+    setupAlerts.push({ prefix: "Setup", tag: "agy", body: 'Antigravity CLI ("agy") was not found. Install agy, sign in with "agy", and add it to PATH, set AGY_BIN, or run "opencode service set env AGY_BIN <path>".' });
   }
   if (snap.agyVersion && parseSemver(snap.agyVersion) && !isVersionAtLeast(snap.agyVersion, MIN_AGY_ACP_VERSION)) {
     setupAlerts.push({ prefix: "Setup", tag: "agy", body: `Antigravity CLI v${snap.agyVersion} is unsupported (requires >= 1.5.1). Update agy and run /agy-refresh.` });

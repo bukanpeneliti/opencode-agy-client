@@ -2836,10 +2836,10 @@ describe("status formatting and diagnostics", () => {
     };
     const md = formatStatusMarkdown(missingAgy);
     expect(md.indexOf("> **Alerts**")).toBeLessThan(md.indexOf("| Runtime | Value |"));
-    expect(md).toContain("Setup (`agy`): Antigravity CLI (\"agy\") was not found. Install agy, sign in by running agy, and add it to PATH or set AGY_BIN.");
+    expect(md).toContain('Setup (`agy`): Antigravity CLI ("agy") was not found. Install agy, sign in with "agy", and add it to PATH, set AGY_BIN, or run "opencode service set env AGY_BIN <path>".');
     const plain = formatStatusPlain(missingAgy);
     expect(plain.indexOf("Alerts\n")).toBe(0);
-    expect(plain).toContain("Setup [agy]: Antigravity CLI (\"agy\") was not found. Install agy, sign in by running agy, and add it to PATH or set AGY_BIN.");
+    expect(plain).toContain('Setup [agy]: Antigravity CLI ("agy") was not found. Install agy, sign in with "agy", and add it to PATH, set AGY_BIN, or run "opencode service set env AGY_BIN <path>".');
   });
 
   test("formatStatusMarkdown and formatStatusPlain hoist setup alert for agyBinaryError", () => {
@@ -13104,6 +13104,70 @@ describe("server polish shell and push hooks", () => {
         clearAgyBinaryCache();
       }
     });
+  });
+
+  test("resolveAgyBinaryDiagnostic resolves POSIX ~/.local/bin and HOMEBREW_PREFIX fallbacks with isolated cache keys", async () => {
+    clearAgyBinaryCache();
+    await withTempDir("agy-bin-posix-", async (root) => {
+      const homeA = path.join(root, "home-a");
+      const homeAgy = path.join(homeA, ".local", "bin", "agy");
+      const brewB = path.join(root, "brew-b");
+      const brewAgy = path.join(brewB, "bin", "agy");
+      const emptyHome = path.join(root, "empty-home");
+      fs.mkdirSync(path.dirname(homeAgy), { recursive: true });
+      fs.mkdirSync(path.dirname(brewAgy), { recursive: true });
+      fs.mkdirSync(emptyHome, { recursive: true });
+      fs.writeFileSync(homeAgy, "");
+      fs.writeFileSync(brewAgy, "");
+      if (process.platform !== "win32") {
+        fs.chmodSync(homeAgy, 0o755);
+        fs.chmodSync(brewAgy, 0o755);
+      }
+      try {
+        expect(resolveAgyBinaryDiagnostic({ PATH: "", HOME: homeA }, "darwin")).toEqual({ path: homeAgy, error: null });
+        expect(resolveAgyBinaryDiagnostic({ PATH: "", HOME: emptyHome, HOMEBREW_PREFIX: brewB }, "darwin")).toEqual({ path: brewAgy, error: null });
+        expect(resolveAgyBinaryDiagnostic({ PATH: "", HOME: emptyHome, HOMEBREW_PREFIX: brewB }, "linux")).toEqual({ path: brewAgy, error: null });
+        if (process.platform !== "win32") {
+          const nonExecHome = path.join(root, "non-exec-home");
+          const nonExecAgy = path.join(nonExecHome, ".local", "bin", "agy");
+          fs.mkdirSync(path.dirname(nonExecAgy), { recursive: true });
+          fs.writeFileSync(nonExecAgy, "");
+          fs.chmodSync(nonExecAgy, 0o644);
+          expect(resolveAgyBinaryDiagnostic({ PATH: "", HOME: nonExecHome, HOMEBREW_PREFIX: brewB }, "linux")).toEqual({ path: brewAgy, error: null });
+        }
+      } finally {
+        clearAgyBinaryCache();
+      }
+    });
+  });
+
+  test("resolveAgyBinaryDiagnostic rejects Windows .cmd shim when native agy.exe is absent", async () => {
+    clearAgyBinaryCache();
+    await withTempDir("agy-bin-win-shim-", async (root) => {
+      const shimDir = path.join(root, "shim");
+      const emptyDir = path.join(root, "empty");
+      const shimPath = path.join(shimDir, "agy.cmd");
+      fs.mkdirSync(shimDir, { recursive: true });
+      fs.mkdirSync(emptyDir, { recursive: true });
+      fs.writeFileSync(shimPath, "@echo off\r\n");
+      try {
+        const diagnostic = resolveAgyBinaryDiagnostic(
+          { PATH: shimDir, HOME: emptyDir, USERPROFILE: emptyDir, LOCALAPPDATA: emptyDir },
+          "win32",
+        );
+        expect(diagnostic.path).toBeNull();
+        expect(diagnostic.error).toContain("native agy.exe");
+        expect(diagnostic.error).toContain(shimPath);
+      } finally {
+        clearAgyBinaryCache();
+      }
+    });
+  });
+
+  test("AgyNotFoundError includes opencode service set env AGY_BIN guidance", () => {
+    const message = new AgyNotFoundError("agy").message;
+    expect(message).toContain("opencode service set env AGY_BIN <path>");
+    expect(message).toContain("set AGY_BIN");
   });
 
   test("extractOpenCodeInstructions caches native rule discovery and invalidates via clearInstructionRuleCache", async () => {

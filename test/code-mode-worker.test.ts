@@ -527,6 +527,64 @@ describe("code-mode-mcp pure helpers", () => {
     });
   });
 
+  test("webfetch scrubs sensitive tokens across json, raw, markdown, and text formats in a single pass", async () => {
+    const jsonToken = "sk-ant-api03-jsonfield123456";
+    const jsonBearer = "jsonbearervalue123456";
+    const jsonBody = JSON.stringify(
+      {
+        token: "keep-key",
+        api_key: jsonToken,
+        note: `Bearer ${jsonBearer}`,
+      },
+      null,
+      2,
+    );
+    await withWebfetchFixture(jsonBody, "application/json; charset=utf-8", async (url, limits) => {
+      const jsonResult = await webfetchTool({ url, format: "json" }, limits);
+      expect(jsonResult.truncated).toBe(false);
+      expect(jsonResult.json).toEqual({
+        token: "keep-key",
+        api_key: "[REDACTED]",
+        note: "Bearer [REDACTED]",
+      });
+      const textResult = await webfetchTool({ url, format: "text" }, limits);
+      expect(textResult.truncated).toBe(false);
+      expect(textResult.content).toBe('{"token=[REDACTED],"api_key=[REDACTED],"note":"Bearer [REDACTED]"}');
+      expect(textResult.content).not.toContain(jsonToken);
+      expect(textResult.content).not.toContain(jsonBearer);
+    });
+
+    const rawToken = "sk-ant-api03-rawvalue123456";
+    const rawBearer = "rawbearervalue123456";
+    const rawBody = `line one\nAuthorization: Bearer ${rawBearer}\napi_key=${rawToken}\nline four`;
+    await withWebfetchFixture(rawBody, "text/plain; charset=utf-8", async (url, limits) => {
+      const result = await webfetchTool({ url, format: "raw" }, limits);
+      expect(result.truncated).toBe(false);
+      expect(result.content).not.toContain(rawToken);
+      expect(result.content).not.toContain(rawBearer);
+      expect(result.content).toBe("line one\nAuthorization: [REDACTED]\napi_key=[REDACTED]\nline four");
+    });
+
+    const htmlToken = "sk-ant-api03-htmlbody123456";
+    const htmlLinkToken = "htmllinktoken123456";
+    const htmlEncoded = "&#115;" + htmlToken.slice(1);
+    const htmlBody = `<p>key ${htmlEncoded} and <a href="https://example.com/cb?token=${htmlLinkToken}">docs</a></p>`;
+    await withWebfetchFixture(htmlBody, "text/html; charset=utf-8", async (url, limits) => {
+      const mdResult = await webfetchTool({ url, format: "markdown" }, limits);
+      expect(mdResult.truncated).toBe(false);
+      expect(mdResult.content).not.toContain(htmlToken);
+      expect(mdResult.content).not.toContain(htmlLinkToken);
+      expect(mdResult.content).toContain("[REDACTED]");
+      expect(mdResult.content).toContain("[docs](https://example.com/cb?token=[REDACTED]");
+
+      const textResult = await webfetchTool({ url, format: "text" }, limits);
+      expect(textResult.truncated).toBe(false);
+      expect(textResult.content).not.toContain(htmlToken);
+      expect(textResult.content).not.toContain(htmlLinkToken);
+      expect(textResult.content).toContain("key [REDACTED] and docs");
+    });
+  });
+
   test("webfetch truncates a single oversized response chunk to its byte-limit prefix", async () => {
     const body = "a".repeat(256);
     await withWebfetchFixture(
@@ -1324,6 +1382,57 @@ describe("code-mode-mcp worker subprocess", () => {
         expect(result.content).not.toContain("MIIEowIBAAKCAQEA1234567890secret");
         expect(result.content).not.toContain("-----BEGIN");
         expect(result.content).not.toContain("-----END");
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "read preserves exact line counts and identical redaction across LF and CRLF files",
+    async () => {
+      await withWorkerFixture(async (worker, root) => {
+        const lines = [
+          "visible before",
+          "key sk-1234567890abcdef end",
+          "Authorization: supersecretvalue123",
+          "api_key=supersecretvalue123",
+          "-----BEGIN RSA PRIVATE KEY-----",
+          "MIIEowIBAAKCAQEA1234567890secret",
+          "abcdefghijklmnopqrstuvwxyz",
+          "-----END RSA PRIVATE KEY-----",
+          "visible after pem",
+        ];
+        fs.writeFileSync(path.join(root, "pem-lf.txt"), lines.join("\n"), "utf8");
+        fs.writeFileSync(path.join(root, "pem-crlf.txt"), lines.join("\r\n"), "utf8");
+        const code = [
+          'const lf = await tools.read({ path: "pem-lf.txt", lineNumbers: true });',
+          'const crlf = await tools.read({ path: "pem-crlf.txt", lineNumbers: true });',
+          "return { lf, crlf };",
+        ].join("\n");
+        worker.send({ type: "run", code });
+        const done = await worker.next((message) => message.type === "done");
+        const exit = await worker.exited;
+        expect(exit.timedOut).toBe(false);
+        expect(exit.code).toBe(0);
+        expect(done.ok).toBe(true);
+        const { lf, crlf } = done.output.result;
+        const expected =
+          "1: visible before\n2: key [REDACTED] end\n3: Authorization: [REDACTED]\n4: api_key=[REDACTED]\n5: [REDACTED]\n6: [REDACTED]\n7: [REDACTED]\n8: [REDACTED]\n9: visible after pem";
+        expect(lf.totalLines).toBe(9);
+        expect(crlf.totalLines).toBe(9);
+        expect(lf.truncated).toBe(false);
+        expect(crlf.truncated).toBe(false);
+        expect(lf.content.split("\n")).toHaveLength(9);
+        expect(crlf.content.split("\n")).toHaveLength(9);
+        expect(lf.content).toBe(expected);
+        expect(crlf.content).toBe(expected);
+        for (const text of [lf.content, crlf.content]) {
+          expect(text).not.toContain("sk-1234567890abcdef");
+          expect(text).not.toContain("supersecretvalue123");
+          expect(text).not.toContain("MIIEowIBAAKCAQEA1234567890secret");
+          expect(text).not.toContain("-----BEGIN");
+          expect(text).not.toContain("-----END");
+        }
       });
     },
     WORKER_TEST_TIMEOUT_MS,

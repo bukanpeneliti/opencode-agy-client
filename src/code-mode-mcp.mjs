@@ -215,25 +215,11 @@ async function readTextFile(root, absolute, maxFileBytes, knownStat) {
 
 const MULTILINE_REDACTED_LINES = (block) => Array.from({ length: block.split(/\r?\n/).length }, () => "[REDACTED]").join("\n");
 
-function countNewlines(text) {
-  let count = 0;
-  let idx = text.indexOf("\n");
-  while (idx !== -1) {
-    count += 1;
-    idx = text.indexOf("\n", idx + 1);
-  }
-  return count;
-}
-
 function redactMultilineSecrets(rawText) {
   const replaced = rawText.replace(
     /(^|\r?\n)[ \t]*(?:(?:[A-Za-z0-9_]*key["']?[ \t]*[:=][ \t]*)?["']?[ \t]*)?-----BEGIN[A-Z ]*-----[\s\S]{0,16384}?-----END [A-Z ]+-----["']?[ \t]*(?=\r?\n|$)/gi,
     (match, lead) => lead + MULTILINE_REDACTED_LINES(match.slice(lead.length)),
   );
-  if (!replaced.includes("\r")) {
-    const fast = scrubSecrets(replaced);
-    if (countNewlines(fast) === countNewlines(replaced)) return fast;
-  }
   return replaced.split(/\r?\n/).map((line) => scrubSecrets(line)).join("\n");
 }
 
@@ -903,11 +889,11 @@ export async function webfetchTool(input, limits) {
     const mime = contentType.split(";")[0].trim().toLowerCase();
     throw new Error(`webfetch rejected non-textual content type "${mime}": binary content can be fetched via global fetch() and arrayBuffer()`);
   }
-  let content = scrubSecrets(body), truncated = initialTruncated;
   if (format === "json") {
-    if (truncated) throw new Error(`webfetch JSON response exceeded ${limits.maxFileBytes}-byte read limit`);
+    if (initialTruncated) throw new Error(`webfetch JSON response exceeded ${limits.maxFileBytes}-byte read limit`);
     return { url: target.url.href, status, contentType, json: scrubJsonValue(body), truncated: false };
   }
+  let content = body, truncated = initialTruncated;
   if (format === "markdown" || format === "text") {
     if (/html/i.test(contentType)) content = format === "markdown" ? htmlToMarkdown(content, target.url.href) : htmlToText(content);
     if (/json/i.test(contentType) && !truncated) { try { content = JSON.stringify(JSON.parse(content)); } catch {} }

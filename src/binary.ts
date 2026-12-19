@@ -392,17 +392,23 @@ function parseAgyUsageJson(rawJson: string): ParsedAgyUsage | undefined {
   return undefined;
 }
 
-function formatParsedAgyUsage(parsed: ParsedAgyUsage, nowMs: number): string {
+function formatAgyQuotaTableLines(buckets: readonly AgyQuotaBucket[], nowMs: number, textRows: readonly AgyQuotaTextRow[] = []): string[] {
   const cell = (v: string) => v.replace(/\|/g, "\\|").replace(/\r?\n/g, " ").trim();
-  const bodyParts: string[] = [];
-  const rows = [
-    ...parsed.buckets.map((b) => {
-      const pct = `${b.percentRemaining}%`;
-      return `| ${cell(b.group)} | ${cell(stripRemainingSuffix(b.window))} | ${cell(pct)} | ${cell(formatQuotaReset(b.resetTimeIso, pct, nowMs))} |`;
-    }),
-    ...parsed.textRows.map((r) => `| ${cell(r.group)} | ${cell(stripRemainingSuffix(r.window))} | ${cell(r.remaining)} | ${cell(formatQuotaReset(r.resetTimeIso, r.remaining, nowMs))} |`),
+  const row = (group: string, win: string, remaining: string, resetTimeIso: string | undefined) =>
+    `| ${cell(group)} | ${cell(stripRemainingSuffix(win))} | ${cell(remaining)} | ${cell(formatQuotaReset(resetTimeIso, remaining, nowMs))} |`;
+  return [
+    "| Model Group | Window | Remaining | Resets |",
+    "| --- | --- | --- | --- |",
+    ...buckets.map((b) => row(b.group, b.window, `${b.percentRemaining}%`, b.resetTimeIso)),
+    ...textRows.map((r) => row(r.group, r.window, r.remaining, r.resetTimeIso)),
   ];
-  if (rows.length > 0) bodyParts.push(["| Model Group | Window | Remaining | Resets |", "| --- | --- | --- | --- |", ...rows].join("\n"));
+}
+
+function formatParsedAgyUsage(parsed: ParsedAgyUsage, nowMs: number): string {
+  const bodyParts: string[] = [];
+  if (parsed.buckets.length > 0 || parsed.textRows.length > 0) {
+    bodyParts.push(formatAgyQuotaTableLines(parsed.buckets, nowMs, parsed.textRows).join("\n"));
+  }
   for (const section of parsed.info) bodyParts.push(section.title ? `### ${section.title}\n${section.body}` : section.body);
   if (parsed.responseText) bodyParts.push(parsed.responseText);
   if (bodyParts.length === 0) return "No Antigravity quota data available.";
@@ -412,12 +418,7 @@ function formatParsedAgyUsage(parsed: ParsedAgyUsage, nowMs: number): string {
 /** Formats structured quota buckets into a Markdown table. */
 export function formatAgyQuotaBuckets(buckets: readonly AgyQuotaBucket[], nowMs = Date.now()): string {
   if (buckets.length === 0) return "No Antigravity quota data available.";
-  const cell = (v: string) => v.replace(/\|/g, "\\|").replace(/\r?\n/g, " ").trim();
-  const rows = buckets.map((b) => {
-    const pct = `${b.percentRemaining}%`;
-    return `| ${cell(b.group)} | ${cell(stripRemainingSuffix(b.window))} | ${cell(pct)} | ${cell(formatQuotaReset(b.resetTimeIso, pct, nowMs))} |`;
-  });
-  return scrubSecrets(["## Antigravity Quota", "", "| Model Group | Window | Remaining | Resets |", "| --- | --- | --- | --- |", ...rows].join("\n"));
+  return scrubSecrets(["## Antigravity Quota", "", ...formatAgyQuotaTableLines(buckets, nowMs)].join("\n"));
 }
 
 export const abortError = (signal: AbortSignal): Error =>

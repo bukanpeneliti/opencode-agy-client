@@ -171,7 +171,46 @@ Scoped "Always Allow" (`save`) pattern rules are documented under [Instructions,
 - Standalone `opencode-quota` CLI commands running outside the OpenCode server process require `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN` to be exported in that shell.
 - Unpatched `@slkiser/opencode-quota` displays custom providers under `Custom providers (<label>)` by default.
 
-## Binary resolution (Windows)
+### External quota integration (`@slkiser/opencode-quota`)
 
-- `AGY_BIN` takes precedence over `PATH` lookup. Outer whitespace and one pair of surrounding quotes are stripped, and the resolved path must point to an executable file.
-- Windows `PATH` lookup searches `PATHEXT` extensions and prefers a compiled `.EXE` match in any `PATH` directory over `.cmd`, `.bat`, or `.ps1` wrapper scripts (shims). If only a wrapper script exists, startup fails with an error that directs you to install `agy.exe` or set `AGY_BIN`.
+If you use `@slkiser/opencode-quota` alongside or in place of the built-in quota indicators:
+
+1. Pin a fixed port (`47921`) under **Antigravity Settings → Quota bridge port**, or set `OPENCODE_AGY_QUOTA_BRIDGE_PORT=47921` in the OpenCode server environment.
+2. Add a `providers.custom` entry in `opencode-quota/settings.jsonc`:
+
+```jsonc
+{
+  "providers": {
+    "custom": [
+      {
+        "id": "antigravity",
+        "providerId": "agy-client",
+        "label": "Antigravity",
+        "mode": "remote-api",
+        "format": "quota-v1",
+        "url": "http://127.0.0.1:47921/quota",
+        "apiKeyEnv": "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN",
+        "minIntervalMs": 60000
+      }
+    ]
+  }
+}
+```
+
+## Environment variables
+
+| Variable | Description |
+| --- | --- |
+| `AGY_BIN` | Explicit path to the compiled `agy` executable (takes precedence over `PATH`). |
+| `ANTIGRAVITY_ACP_AUTH_METHOD` | Fallback auth method override (the saved fallback sign-in setting takes precedence). |
+| `OPENCODE_AGY_CLIENT_NODE_BIN` | Path to a Node.js `24+` or Bun `1.4+` executable for Code Mode workers. |
+| `OPENCODE_AGY_QUOTA_BRIDGE_PORT` | Quota bridge port on localhost (`127.0.0.1`), from `1` to `65535`. Overrides the saved **Quota bridge port** setting and locks that field read-only. |
+| `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN` | Access token (HTTP Bearer) for the quota bridge. Overrides saved UI settings and locks the token input read-only. |
+| `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `http_proxy`, `https_proxy`, `no_proxy`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` | Forwarded to Code Mode workers when set. |
+
+## Binary resolution and CLI versions
+
+- **`agy` CLI version support**: `1.5.1+` is required for ACP, `1.5.22+` adds JSON quota output (`agy usage --json`), `1.5.31+` adds server effort defaults and eager built-in bridges, and `1.6.0+` adds MCP tool annotations and default effort probing.
+- **`AGY_BIN` override**: `AGY_BIN` takes precedence over `PATH` lookup. Outer whitespace and one pair of surrounding quotes are stripped, and the resolved path must point to an executable file. When OpenCode runs as a background service with a minimal `PATH`, set it with `opencode service set env AGY_BIN /path/to/agy`.
+- **Windows lookup**: `PATH` lookup searches `PATHEXT` extensions and prefers a compiled `.EXE` match in any `PATH` directory over `.cmd`, `.bat`, or `.ps1` wrapper scripts (shims). Fallback paths check `%LOCALAPPDATA%\agy\bin\agy.exe`, `%LOCALAPPDATA%\Programs\Antigravity\bin\agy.exe`, and `%USERPROFILE%\.local\bin\agy.exe`. If only a wrapper script exists, startup fails with an error directing you to install `agy.exe` or set `AGY_BIN`.
+- **macOS and Linux lookup**: Searches `PATH` for executable `agy`, then checks `~/.local/bin/agy`, `~/bin/agy`, `$HOMEBREW_PREFIX/bin/agy`, `/opt/homebrew/bin/agy`, `/usr/local/bin/agy`, `/home/linuxbrew/.linuxbrew/bin/agy`, and `/usr/bin/agy`. Code Mode runtime discovery also checks `~/.bun/bin/bun` and standard Homebrew/local paths when an older Node.js appears earlier on `PATH`.

@@ -9866,6 +9866,400 @@ describe("subagent batch suppression deduplication", () => {
   });
 });
 
+describe("OpenCode v2.6.5 empty-stop guards", () => {
+  const drainParts = async (stream: ReadableStream<any>) => {
+    const parts: any[] = [];
+    const textDeltas: string[] = [];
+    let rawFinish: string | undefined;
+    let unifiedFinish: string | undefined;
+    let finishMeta: any;
+    const reader = stream.getReader();
+    while (true) {
+      const next = await reader.read();
+      if (next.done) break;
+      parts.push(next.value);
+      if (next.value?.type === "text-delta" && typeof next.value.delta === "string") textDeltas.push(next.value.delta);
+      if (next.value?.type === "finish") {
+        rawFinish = next.value.finishReason?.raw;
+        unifiedFinish = next.value.finishReason?.unified;
+        finishMeta = next.value.providerMetadata;
+      }
+    }
+    return { parts, text: textDeltas.join(""), rawFinish, unifiedFinish, finishMeta };
+  };
+
+  test("emits visible LOCAL_META status text with unified stop for suppressed and waiting subagent returns", async () => {
+    const ownedChildren = new Set(["ses_child_wait_1", "ses_child_wait_2", "ses_child_suppressed"]);
+    const activeChildren = new Set(["ses_child_wait_2"]);
+    const suppressCancelled = new Set(["ses_child_suppressed"]);
+    const fakeBroker: any = {
+      ownsChildSession: (_parent: string, childId: string) => ownedChildren.has(childId),
+      hasOtherActiveRuns: (_parent: string, exclude: readonly string[]) => {
+        const excluded = new Set(exclude);
+        for (const id of activeChildren) {
+          if (!excluded.has(id)) return true;
+        }
+        return false;
+      },
+      consumeSettledChildIds: () => new Set<string>(),
+      shouldSuppressCancelledNotice: (childId: string) => suppressCancelled.has(childId),
+      revokeSession: async () => {},
+    };
+    const directory = process.cwd();
+    const bridge = new AgySessionBridge(
+      { location: { directory, project: { id: "proj_v265_local_status" } }, storage: createReloadTestStorage() } as any,
+      directory,
+      { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false, subagentBroker: fakeBroker },
+    );
+    try {
+      const model = bridge.createLanguageModel("gemini-4-neon");
+      const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
+      const headersFor = (sessionID: string) => ({ "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID });
+      const assertLocalStatusStop = (res: Awaited<ReturnType<typeof drainParts>>, rawFinish: string, text: string) => {
+        expect(res.rawFinish).toBe(rawFinish);
+        expect(res.unifiedFinish).toBe("stop");
+        expect(res.text).toBe(text);
+        expect(res.text.trim().length).toBeGreaterThan(0);
+        const textStart = res.parts.find((p) => p?.type === "text-start");
+        const textDelta = res.parts.find((p) => p?.type === "text-delta");
+        expect(textStart?.providerMetadata?.["agy-client"]?.localStatus).toBe(true);
+        expect(textDelta?.delta).toBe(text);
+        expect(res.finishMeta?.["agy-client"]?.localStatus).toBe(true);
+      };
+
+      const bgCancelled = '<background-result kind="subagent" sessionID="ses_child_suppressed" state="cancelled">Cancelled</background-result>';
+      const suppressed = await drainParts(
+        (await model.doStream({ prompt: [userMsg(bgCancelled)], headers: headersFor("ses_v265_suppressed") } as any)).stream,
+      );
+      assertLocalStatusStop(suppressed, "subagent_background_suppressed", "Background subagent notice suppressed.");
+
+      const flushSession = "ses_v265_flushed";
+      const s = (bridge as any).getOrCreateSession(flushSession);
+      s.pendingBatchFlush = true;
+      const flushed = await drainParts(
+        (await model.doStream({ prompt: [userMsg("[opencode-agy-client:batch-flush]")], headers: headersFor(flushSession) } as any)).stream,
+      );
+      assertLocalStatusStop(flushed, "subagent_batch_flushed", "Background subagent results were already delivered.");
+
+      const bgWaiting = '<background-result kind="subagent" sessionID="ses_child_wait_1" state="completed">Wait result</background-result>';
+      const waiting = await drainParts(
+        (await model.doStream({ prompt: [userMsg(bgWaiting)], headers: headersFor("ses_v265_waiting") } as any)).stream,
+      );
+      assertLocalStatusStop(waiting, "subagent_batch_waiting", "Waiting for remaining background subagents to finish.");
+    } finally {
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("delivers batched background results once without duplicate delta handoff when LOCAL_META replies stay in priorPrompt", async () => {
+    const sentPrompts: any[][] = [];
+    const activeChildren = new Set(["ses_b1", "ses_b2", "ses_b3"]);
+    const ownedChildren = new Set(["ses_b1", "ses_b2", "ses_b3"]);
+    const fakeBroker: any = {
+      ownsChildSession: (_parent: string, childId: string) => ownedChildren.has(childId),
+      hasOtherActiveRuns: (_parent: string, exclude: readonly string[]) => {
+        const excluded = new Set(exclude);
+        for (const id of activeChildren) {
+          if (!excluded.has(id)) return true;
+        }
+        return false;
+      },
+      consumeSettledChildIds: () => new Set<string>(),
+      shouldSuppressCancelledNotice: () => false,
+      revokeSession: async () => {},
+    };
+    const directory = process.cwd();
+    const bridge = new AgySessionBridge(
+      { location: { directory, project: { id: "proj_v265_batch_local" } }, storage: createReloadTestStorage() } as any,
+      directory,
+      { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false, subagentBroker: fakeBroker },
+    );
+    try {
+      const fakeProc: any = {
+        alive: true,
+        isClosed: false,
+        supportsCloseSession: () => false,
+        stop: async () => {},
+        dispose: async () => {},
+        prompt: async (_acpId: string, blocks: any[]) => {
+          sentPrompts.push(blocks);
+          return { stopReason: "end_turn" };
+        },
+      };
+      let sessionState: "live" | "fresh" = "live";
+      (bridge as any).ensureAcpSession = async (s: any, modelId: string) => {
+        s.proc = fakeProc;
+        s.acpSessionId = "acp-v265-batch-1";
+        s.lastModelId = modelId;
+        return { proc: fakeProc, acpSessionId: "acp-v265-batch-1", sessionState };
+      };
+      (bridge as any).inspectExternalHistory = async () => ({
+        hasExternalHistory: false,
+        trailingExternalAssistantCount: 0,
+        contextList: [],
+      });
+
+      const model = bridge.createLanguageModel("gemini-4-neon");
+      const sessionID = "ses_v265_batch_preserved";
+      const headers = { "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID };
+      const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
+      const assistantAcp = (text: string) => ({
+        role: "assistant",
+        content: [{ type: "text", text }],
+        providerMetadata: { "agy-client": { acp: true } },
+      });
+      const assistantLocal = (text: string) => ({
+        role: "assistant",
+        content: [{ type: "text", text, providerMetadata: { "agy-client": { localStatus: true } } }],
+        providerMetadata: { "agy-client": { localStatus: true } },
+      });
+      const bg1 = '<background-result kind="subagent" sessionID="ses_b1" state="completed">Batch result one</background-result>';
+      const bg2 = '<background-result kind="subagent" sessionID="ses_b2" state="completed">Batch result two</background-result>';
+      const bg3 = '<background-result kind="subagent" sessionID="ses_b3" state="completed">Batch result three</background-result>';
+
+      const history: any[] = [userMsg("Launch three subagents")];
+      const t1 = await drainParts((await model.doStream({ prompt: [...history], headers } as any)).stream);
+      expect(t1.rawFinish).toBe("end_turn");
+      history.push(assistantAcp("Launched all three."));
+      sentPrompts.length = 0;
+
+      activeChildren.delete("ses_b1");
+      history.push(userMsg(bg1));
+      const t2 = await drainParts((await model.doStream({ prompt: [...history], headers } as any)).stream);
+      expect(t2.rawFinish).toBe("subagent_batch_waiting");
+      expect(t2.text).toBe("Waiting for remaining background subagents to finish.");
+      expect(sentPrompts.length).toBe(0);
+      history.push(assistantLocal(t2.text));
+
+      activeChildren.delete("ses_b2");
+      history.push(userMsg(bg2));
+      const t3 = await drainParts((await model.doStream({ prompt: [...history], headers } as any)).stream);
+      expect(t3.rawFinish).toBe("subagent_batch_waiting");
+      expect(t3.text).toBe("Waiting for remaining background subagents to finish.");
+      expect(sentPrompts.length).toBe(0);
+      history.push(assistantLocal(t3.text));
+
+      activeChildren.delete("ses_b3");
+      history.push(userMsg(bg3));
+      const t4 = await drainParts((await model.doStream({ prompt: [...history], headers } as any)).stream);
+      expect(t4.rawFinish).toBe("end_turn");
+      expect(sentPrompts.length).toBe(1);
+      const combined = sentPrompts[0]
+        .filter((b: any) => b?.type === "text" && typeof b.text === "string")
+        .map((b: any) => b.text)
+        .join("\n");
+      expect(combined.split("Batch result one").length - 1).toBe(1);
+      expect(combined.split("Batch result two").length - 1).toBe(1);
+      expect(combined.split("Batch result three").length - 1).toBe(1);
+      expect(combined).not.toContain("[Context from external-provider turns");
+
+      // Fresh handoff path also strips flushed background results from priorPrompt.
+      sentPrompts.length = 0;
+      const freshSession = "ses_v265_batch_fresh";
+      const freshHeaders = { "x-opencode-request-kind": "primary", "x-opencode-session-id": freshSession };
+      activeChildren.add("ses_b2");
+      const f1 = await drainParts((await model.doStream({ prompt: [userMsg(bg1)], headers: freshHeaders } as any)).stream);
+      expect(f1.rawFinish).toBe("subagent_batch_waiting");
+      activeChildren.delete("ses_b2");
+      sessionState = "fresh";
+      const f2 = await drainParts(
+        (await model.doStream({
+          prompt: [userMsg("Start fresh"), assistantAcp("Working"), userMsg(bg1), assistantLocal(f1.text), userMsg(bg2)],
+          headers: freshHeaders,
+        } as any)).stream,
+      );
+      expect(f2.rawFinish).toBe("end_turn");
+      expect(sentPrompts.length).toBe(1);
+      const freshCombined = sentPrompts[0]
+        .filter((b: any) => b?.type === "text" && typeof b.text === "string")
+        .map((b: any) => b.text)
+        .join("\n");
+      expect(freshCombined.split("Batch result one").length - 1).toBe(1);
+      expect(freshCombined.split("Batch result two").length - 1).toBe(1);
+    } finally {
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("permission auto-continue emits LOCAL_META text only when no visible output was emitted", async () => {
+    const syntheticCalls: any[] = [];
+    const directory = process.cwd();
+    const bridge = new AgySessionBridge(
+      {
+        location: { directory, project: { id: "proj_v265_perm_continue" } },
+        storage: createReloadTestStorage(),
+        session: {
+          synthetic: async (input: any) => { syntheticCalls.push(input); },
+        },
+      } as any,
+      directory,
+      { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false },
+    );
+    try {
+      let onPrompt: (s: any) => void = () => {};
+      const fakeProc: any = {
+        alive: true,
+        isClosed: false,
+        supportsCloseSession: () => false,
+        stop: async () => {},
+        dispose: async () => {},
+        prompt: async () => {
+          onPrompt(currentSession);
+          return { stopReason: "end_turn" };
+        },
+      };
+      let currentSession: any;
+      (bridge as any).ensureAcpSession = async (s: any, modelId: string) => {
+        currentSession = s;
+        s.proc = fakeProc;
+        s.acpSessionId = "acp-v265-perm-1";
+        s.lastModelId = modelId;
+        return { proc: fakeProc, acpSessionId: "acp-v265-perm-1", sessionState: "live" as const };
+      };
+      (bridge as any).inspectExternalHistory = async () => ({
+        hasExternalHistory: false,
+        trailingExternalAssistantCount: 0,
+        contextList: [],
+      });
+      const model = bridge.createLanguageModel("gemini-4-neon");
+      const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
+      const notice = "Permission request declined; continuing with an alternative approach.";
+      const denial = { kind: "blocked" as const, tool: "shell", summary: "blocked command", reason: "Policy rejected" };
+
+      // 1. Zero prior visible output emits LOCAL_META notice before stop finish.
+      onPrompt = (s) => {
+        s.activeTurn.lastPermissionDenial = denial;
+        s.activeTurn.hasTextAfterLastPermissionDenial = false;
+      };
+      const rEmpty = await drainParts(
+        (await model.doStream({ prompt: [userMsg("run cmd")], headers: { "x-opencode-request-kind": "primary", "x-opencode-session-id": "ses_v265_perm_empty" } } as any)).stream,
+      );
+      await new Promise((r) => setImmediate(r));
+      expect(rEmpty.unifiedFinish).toBe("stop");
+      expect(rEmpty.text).toBe(notice);
+      const localStart = rEmpty.parts.find((p) => p?.type === "text-start");
+      expect(localStart?.providerMetadata?.["agy-client"]?.localStatus).toBe(true);
+      expect(syntheticCalls.length).toBe(1);
+
+      // 2. Prior tool call suppresses extra LOCAL_META notice.
+      onPrompt = (s) => {
+        (bridge as any).handleAcpUpdate(s, { sessionUpdate: "tool_call", toolCallId: "tc_1", name: "read_file", rawInput: { path: "a.ts" } });
+        s.activeTurn.lastPermissionDenial = denial;
+        s.activeTurn.hasTextAfterLastPermissionDenial = false;
+      };
+      const rTool = await drainParts(
+        (await model.doStream({ prompt: [userMsg("inspect then run")], headers: { "x-opencode-request-kind": "primary", "x-opencode-session-id": "ses_v265_perm_tool" } } as any)).stream,
+      );
+      await new Promise((r) => setImmediate(r));
+      expect(rTool.unifiedFinish).toBe("stop");
+      expect(rTool.text).not.toContain(notice);
+      expect(syntheticCalls.length).toBe(2);
+
+      // 3. Prior streamed non-whitespace text suppresses extra LOCAL_META notice even before microtask flush.
+      onPrompt = (s) => {
+        (bridge as any).handleAcpUpdate(s, { sessionUpdate: "agent_message_chunk", content: { text: "Checking options." } });
+        s.activeTurn.lastPermissionDenial = denial;
+        s.activeTurn.hasTextAfterLastPermissionDenial = false;
+      };
+      const rText = await drainParts(
+        (await model.doStream({ prompt: [userMsg("check then run")], headers: { "x-opencode-request-kind": "primary", "x-opencode-session-id": "ses_v265_perm_text" } } as any)).stream,
+      );
+      await new Promise((r) => setImmediate(r));
+      expect(rText.unifiedFinish).toBe("stop");
+      expect(rText.text).toBe("Checking options.");
+      expect(rText.text).not.toContain(notice);
+      expect(syntheticCalls.length).toBe(3);
+    } finally {
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("mid-stream plugin_disposed with zero visible output and non-aborted signal emits LOCAL_META text before stop finish", async () => {
+    const directory = process.cwd();
+    const runCase = async (opts: { emitText?: boolean; abort?: boolean; rejectPrompt?: boolean }) => {
+      const bridge = new AgySessionBridge(
+        { location: { directory, project: { id: "proj_v265_disposed" } }, storage: createReloadTestStorage() } as any,
+        directory,
+        { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false },
+      );
+      try {
+        let releasePrompt!: () => void;
+        const gate = new Promise<void>((resolve) => { releasePrompt = resolve; });
+        let currentSession: any;
+        const fakeProc: any = {
+          alive: true,
+          isClosed: false,
+          supportsCloseSession: () => false,
+          notifyCancel: () => {},
+          stop: async () => {},
+          dispose: async () => {},
+          prompt: async () => {
+            if (opts.emitText) {
+              (bridge as any).handleAcpUpdate(currentSession, { sessionUpdate: "agent_message_chunk", content: { text: "Partial reply" } });
+            }
+            await gate;
+            if (opts.rejectPrompt) throw new Error("Socket closed during reload");
+            return { stopReason: "end_turn" };
+          },
+        };
+        (bridge as any).ensureAcpSession = async (s: any, modelId: string) => {
+          currentSession = s;
+          s.proc = fakeProc;
+          s.acpSessionId = "acp-v265-disposed";
+          s.lastModelId = modelId;
+          return { proc: fakeProc, acpSessionId: "acp-v265-disposed", sessionState: "live" as const };
+        };
+        (bridge as any).inspectExternalHistory = async () => ({
+          hasExternalHistory: false,
+          trailingExternalAssistantCount: 0,
+          contextList: [],
+        });
+        const ac = new AbortController();
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const { stream } = await model.doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "Hello" }] }],
+          headers: { "x-opencode-request-kind": "primary", "x-opencode-session-id": "ses_v265_disposed" },
+          abortSignal: ac.signal,
+        } as any);
+        const drained = drainParts(stream);
+        await new Promise((r) => setImmediate(r));
+        (bridge as any).disposed = true;
+        if (opts.abort) ac.abort();
+        releasePrompt();
+        return await drained;
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    };
+
+    const notice = "Plugin reloading; Antigravity session will resume automatically.";
+
+    const emptyResolved = await runCase({});
+    expect(emptyResolved.rawFinish).toBe("plugin_disposed");
+    expect(emptyResolved.unifiedFinish).toBe("stop");
+    expect(emptyResolved.text).toBe(notice);
+    expect(emptyResolved.parts.find((p) => p?.type === "text-start")?.providerMetadata?.["agy-client"]?.localStatus).toBe(true);
+    expect(emptyResolved.finishMeta?.["agy-client"]?.localStatus).toBe(true);
+
+    const emptyRejected = await runCase({ rejectPrompt: true });
+    expect(emptyRejected.rawFinish).toBe("plugin_disposed");
+    expect(emptyRejected.unifiedFinish).toBe("stop");
+    expect(emptyRejected.text).toBe(notice);
+    expect(emptyRejected.finishMeta?.["agy-client"]?.localStatus).toBe(true);
+
+    const withOutput = await runCase({ emitText: true });
+    expect(withOutput.rawFinish).toBe("plugin_disposed");
+    expect(withOutput.unifiedFinish).toBe("stop");
+    expect(withOutput.text).toBe("Partial reply");
+    expect(withOutput.text).not.toContain(notice);
+
+    const aborted = await runCase({ abort: true });
+    expect(aborted.rawFinish).toBe("plugin_disposed");
+    expect(aborted.unifiedFinish).toBe("stop");
+    expect(aborted.text).toBe("");
+  });
+});
+
 describe("subagent restored context and suppressed background counts", () => {
   test("resumed turns list active OpenCode subagents and omit the block when live or empty", async () => {
     const sentPrompts: any[][] = [];
@@ -11218,7 +11612,7 @@ describe("OpenCode v2 permission rejection continuation", () => {
         const r1 = await drainStream((await model.doStream({ prompt: [userMsg(firstPrompt)], headers } as any)).stream);
         expect(harness.requests()).toBe(1);
         expect(r1.rawFinish).toBe("end_turn");
-        expect(r1.text).toBe("");
+        expect(r1.text).toBe("Permission request declined; continuing with an alternative approach.");
         expect(syntheticCalls).toHaveLength(1);
         expect(syntheticCalls[0].sessionID).toBe(sessionID);
         expect(syntheticCalls[0].delivery).toBe("queue");
@@ -11272,7 +11666,7 @@ describe("OpenCode v2 permission rejection continuation", () => {
         const headers = { "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID };
         const r1 = await drainStream((await model.doStream({ prompt: [userMsg("Deploy the change")], headers } as any)).stream);
         expect(r1.rawFinish).toBe("end_turn");
-        expect(r1.text).toBe("");
+        expect(r1.text).toBe("Permission request declined; continuing with an alternative approach.");
         expect(syntheticCalls).toHaveLength(1);
         expect(syntheticCalls[0].description).toBe("opencode-agy-client permission feedback");
         expect(syntheticCalls[0].text).toContain("The user rejected permission for action edit");

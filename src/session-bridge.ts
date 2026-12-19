@@ -94,7 +94,7 @@ interface ActiveTurn {
   readonly emittedStepCallIds: Set<string>; readonly pendingStepCallIds: Set<string>;
   readonly resolvedQuestionsByCallId: Map<string, ResolvedQuestionResult>;
   readonly resolvedQuestionQueue: Array<{ readonly callId?: string; readonly resolved: ResolvedQuestionResult }>;
-  hasStreamedContent: boolean; trimNextTextLeadingNewlines?: boolean; promptPromise?: Promise<void>;
+  hasStreamedContent: boolean; hasVisibleOutput?: boolean; trimNextTextLeadingNewlines?: boolean; promptPromise?: Promise<void>;
   heartbeatTimer?: ReturnType<typeof setInterval>; promptInFlight?: boolean;
   cancelled?: boolean; cancelReason?: string; abortedOnApiError?: boolean; steerPivotFired?: boolean;
   submittedCheckpoints?: readonly HistoryCheckpoint[]; submittedHistory?: PersistedHistoryWindow;
@@ -3546,7 +3546,10 @@ export class AgySessionBridge {
     if (!pending) return;
     turn.streamPending = undefined;
     if (pending.kind === "reasoning") { if (turn.openReasoningId) this.emitPart(turn, { type: "reasoning-delta", id: turn.openReasoningId, delta: pending.text }); }
-    else if (turn.openTextId) this.emitPart(turn, { type: "text-delta", id: turn.openTextId, delta: pending.text });
+    else if (turn.openTextId) {
+      if (pending.text.trim() !== "") turn.hasVisibleOutput = true;
+      this.emitPart(turn, { type: "text-delta", id: turn.openTextId, delta: pending.text });
+    }
   }
   private bufferStreamDelta(turn: ActiveTurn, kind: "reasoning" | "text", text: string): void {
     const pending = turn.streamPending;
@@ -3561,12 +3564,14 @@ export class AgySessionBridge {
     }
   }
   private emitTextBlock(turn: ActiveTurn, text: string, meta: { readonly providerMetadata: Record<string, any> } = { providerMetadata: ACP_META }): void {
+    if (text.trim() !== "") turn.hasVisibleOutput = true;
     const id = `t_${++turn.partSeq}`;
     this.emitPart(turn, { type: "text-start", id, ...meta });
     this.emitPart(turn, { type: "text-delta", id, delta: text });
     this.emitPart(turn, { type: "text-end", id, ...meta });
   }
   private emitToolCall(turn: ActiveTurn, id: string, toolName: string, input: string, title?: string): void {
+    turn.hasVisibleOutput = true;
     this.emitPart(turn, { type: "tool-input-start", id, toolName, providerExecuted: true, dynamic: true, ...(title ? { title } : {}) });
     this.emitPart(turn, { type: "tool-input-delta", id, delta: input });
     this.emitPart(turn, { type: "tool-input-end", id });
@@ -3738,6 +3743,7 @@ export class AgySessionBridge {
         let delta = text;
         if (!turn.openTextId && turn.trimNextTextLeadingNewlines) { delta = text.replace(/^(?:\r?\n)+/, ""); if (!delta) return; turn.trimNextTextLeadingNewlines = false; }
         if (!turn.openTextId) this.emitPart(turn, { type: "text-start", id: (turn.openTextId = `t_${++turn.partSeq}`), providerMetadata: ACP_META });
+        if (delta.trim() !== "") turn.hasVisibleOutput = true;
         if (addHint) {
           this.flushStreamDelta(turn);
           this.emitPart(turn, { type: "text-delta", id: turn.openTextId, delta: `${delta.trimEnd()}\n\n${ACP_UNKNOWN_MODEL_KEY_HINT}\n` });
@@ -3911,17 +3917,65 @@ export class AgySessionBridge {
     precomputedIns?: Awaited<ReturnType<AgySessionBridge["computeSessionInstructions"]>>,
   ) {
     const flushed = this.clearBatchBuffer(s);
+    const flushedSet = flushed.length > 0 ? new Set(flushed) : undefined;
+    const stripFlushedBackgroundResults = (msgs: readonly any[], set: ReadonlySet<string>): any[] => {
+      const stripText = (text: string): { text: string; stripped: boolean } => {
+        if (!text.includes("<background-result")) return { text, stripped: false };
+        let stripped = false;
+        SUBAGENT_BG_RESULT_RE.lastIndex = 0;
+        const next = text.replace(SUBAGENT_BG_RESULT_RE, (full) => {
+          if (set.has(capSubagentBackgroundResults(full))) {
+            stripped = true;
+            return "";
+          }
+          return full;
+        });
+        return { text: next, stripped };
+      };
+      const out: any[] = [];
+      for (const msg of msgs) {
+        if (msg?.role !== "user") { out.push(msg); continue; }
+        if (typeof msg.content === "string") {
+          const r = stripText(msg.content);
+          if (!r.stripped) { out.push(msg); continue; }
+          const cleaned = r.text.trim();
+          if (cleaned) out.push({ ...msg, content: cleaned });
+          continue;
+        }
+        if (!Array.isArray(msg.content)) { out.push(msg); continue; }
+        let changed = false;
+        const nextContent: any[] = [];
+        for (const part of msg.content) {
+          if (part?.type === "text" && typeof part.text === "string") {
+            const r = stripText(part.text);
+            if (!r.stripped) { nextContent.push(part); continue; }
+            changed = true;
+            const cleaned = r.text.trim();
+            if (cleaned) nextContent.push({ ...part, text: cleaned });
+          } else {
+            nextContent.push(part);
+          }
+        }
+        if (!changed) out.push(msg);
+        else if (nextContent.length > 0) out.push({ ...msg, content: nextContent });
+      }
+      return out;
+    };
     let blocks: any[] = flushBufferedOnly ? [{ type: "text", text: flushed.join("\n\n") }] : buildThinPromptBlocks(effectivePrompt, { embeddedContext: s.supportsEmbeddedContext === true, image: s.supportsImage !== false, audio: s.supportsAudio === true });
     if (!flushBufferedOnly && flushed.length > 0) {
       const present = new Set<string>();
-      for (const b of blocks) if (b?.type === "text" && typeof b.text === "string" && b.text.includes("<background-result")) { SUBAGENT_BG_RESULT_RE.lastIndex = 0; for (const m of b.text.matchAll(SUBAGENT_BG_RESULT_RE)) present.add(m[0]); }
+      for (const b of blocks) if (b?.type === "text" && typeof b.text === "string" && b.text.includes("<background-result")) {
+        SUBAGENT_BG_RESULT_RE.lastIndex = 0;
+        for (const m of b.text.matchAll(SUBAGENT_BG_RESULT_RE)) { present.add(m[0]); present.add(capSubagentBackgroundResults(m[0])); }
+      }
       const remaining = flushed.filter((b) => !present.has(b));
       if (remaining.length > 0) blocks = [{ type: "text", text: remaining.join("\n\n") }, ...blocks];
     }
+    const filterFlushed = (msgs: readonly any[]) => (flushedSet ? stripFlushedBackgroundResults(msgs, flushedSet) : msgs);
     const handoff = sessionState === "fresh"
-      ? (buildPlainTextHandoffBlock(priorPrompt, { mode: "full" }) ?? buildPlainTextHandoffBlock(await this.loadPriorMessagesFromContext(sessionID, history.contextList, s.suppressedBackgroundCounts), { mode: "full" }))
-      : historyDecision.kind === "catch-up" ? buildPlainTextHandoffBlock(priorPrompt.slice(historyDecision.deltaStart), { mode: "delta" })
-        : historyDecision.kind === "untracked" && history.hasExternalHistory && history.trailingExternalAssistantCount > 0 ? buildPlainTextHandoffBlock(sliceDeltaMessages(priorPrompt, history.trailingExternalAssistantCount), { mode: "delta" }) : undefined;
+      ? (buildPlainTextHandoffBlock(filterFlushed(priorPrompt), { mode: "full" }) ?? buildPlainTextHandoffBlock(filterFlushed(await this.loadPriorMessagesFromContext(sessionID, history.contextList, s.suppressedBackgroundCounts)), { mode: "full" }))
+      : historyDecision.kind === "catch-up" ? buildPlainTextHandoffBlock(filterFlushed(priorPrompt.slice(historyDecision.deltaStart)), { mode: "delta" })
+        : historyDecision.kind === "untracked" && history.hasExternalHistory && history.trailingExternalAssistantCount > 0 ? buildPlainTextHandoffBlock(filterFlushed(sliceDeltaMessages(priorPrompt, history.trailingExternalAssistantCount)), { mode: "delta" }) : undefined;
     if (handoff) blocks = [handoff, ...blocks];
     if (sessionState === "resumed") {
       const activeRuns = this.bridgeOptions.subagentBroker?.listActiveRuns?.(sessionID) ?? [];
@@ -4101,19 +4155,19 @@ export class AgySessionBridge {
         let flushBufferedOnly = false;
         if (bgFilter.suppressTurn) {
           if (s.bufferedBackgroundResults?.length && !broker?.hasOtherActiveRuns(sessionID, [])) flushBufferedOnly = true;
-          else return { stream: bridge.immediateStream("subagent_background_suppressed", undefined, prevCtx) };
+          else return { stream: bridge.immediateStream("subagent_background_suppressed", "Background subagent notice suppressed.", prevCtx) };
         }
         const effectivePrompt = bgFilter.prompt, lastTrailingText = msgText(extractTrailingUserMessages(effectivePrompt).at(-1));
         if (!flushBufferedOnly && s.pendingBatchFlush && lastTrailingText === BATCH_FLUSH_MARKER) {
           if (s.bufferedBackgroundResults?.length) flushBufferedOnly = true;
-          else { s.pendingBatchFlush = false; return { stream: bridge.immediateStream("subagent_batch_flushed", undefined, prevCtx) }; }
+          else { s.pendingBatchFlush = false; return { stream: bridge.immediateStream("subagent_batch_flushed", "Background subagent results were already delivered.", prevCtx) }; }
         }
         if (!flushBufferedOnly && broker) {
           const bg = inspectBackgroundOnlyPrompt(effectivePrompt);
           if (bg.isBackgroundOnly && !bg.hasNonCompleted && bg.childIds.every((id) => broker.ownsChildSession(sessionID, id)) && broker.hasOtherActiveRuns(sessionID, bg.childIds)) {
             const buf = (s.bufferedBackgroundResults ??= []), seen = new Set(buf);
             for (const raw of bg.rawBlocks) { const cap = capSubagentBackgroundResults(raw); if (!seen.has(cap)) { seen.add(cap); buf.push(cap); } }
-            bridge.scheduleBatchFlush(s); return { stream: bridge.immediateStream("subagent_batch_waiting", undefined, prevCtx) };
+            bridge.scheduleBatchFlush(s); return { stream: bridge.immediateStream("subagent_batch_waiting", "Waiting for remaining background subagents to finish.", prevCtx) };
           }
         }
         const permissionContinueTurn = lastTrailingText.startsWith(PERMISSION_CONTINUE_PREFIX);
@@ -4172,6 +4226,17 @@ export class AgySessionBridge {
         }
         s.preparingTurn = prep;
         const clearPreparing = () => { prep.cleanup?.(); prep.cleanup = undefined; if (s.preparingTurn === prep) s.preparingTurn = undefined; };
+        const handleDisposedDuringPrep = async (): Promise<LanguageModelV3StreamResult> => {
+          const wasUserCancelled = prep.cancelled;
+          clearPreparing();
+          if (!wasUserCancelled && !bridge.bridgeOptions.subagentBroker?.isChildSession?.(sessionID)) {
+            await bridge.persistInterruptedTurns({ reason: bridge.persistedInterruptedReason, extraSessionIds: [sessionID], onlyExtra: true }).catch(() => {});
+            notifyLiveBridgesForLocation(bridge.locationKey);
+            return { stream: bridge.immediateStream("plugin_disposed", "Plugin reloading; Antigravity session will resume automatically.", prevCtx) };
+          }
+          if (wasUserCancelled || abortSignal?.aborted) return { stream: errorStream(new Error("Aborted")) };
+          return { stream: bridge.immediateStream("plugin_disposed", "Antigravity plugin reloaded. Send a new message to continue.", prevCtx) };
+        };
         if (s.activeTurn) { await bridge.handleInterrupt(sessionID, "Superseded by new prompt"); historyDecision = evalDecision(savedHistory = await bridge.loadHistoryCheckpoints(s)); }
         let historyRebuilt = false;
         if (s.revertStaged || historyDecision.kind === "changed") {
@@ -4213,17 +4278,7 @@ export class AgySessionBridge {
           promptBlocks = await bridge.assembleTurnContextBlocks(s, sessionID, agentForTurn, turnContext, storedCtx, ensured.sessionState, historyDecision, history, priorPrompt, effectivePrompt, flushBufferedOnly, ensured.computedInstructions);
           if (abortSignal?.aborted) throw new Error("Aborted");
         } catch (err) {
-          if (bridge.disposed) {
-            const wasUserCancelled = prep.cancelled;
-            clearPreparing();
-            if (!wasUserCancelled && !bridge.bridgeOptions.subagentBroker?.isChildSession?.(sessionID)) {
-              await bridge.persistInterruptedTurns({ reason: bridge.persistedInterruptedReason, extraSessionIds: [sessionID], onlyExtra: true }).catch(() => {});
-              notifyLiveBridgesForLocation(bridge.locationKey);
-              return { stream: bridge.immediateStream("plugin_disposed", "Plugin reloading; Antigravity session will resume automatically.", prevCtx) };
-            }
-            if (wasUserCancelled || abortSignal?.aborted) return { stream: errorStream(new Error("Aborted")) };
-            return { stream: bridge.immediateStream("plugin_disposed", "Antigravity plugin reloaded. Send a new message to continue.", prevCtx) };
-          }
+          if (bridge.disposed) return handleDisposedDuringPrep();
           clearPreparing();
           if (abortSignal?.aborted) return { stream: errorStream(new Error("Aborted")) };
           throw toUpstreamApiCallError(err);
@@ -4244,17 +4299,7 @@ export class AgySessionBridge {
           submittedCheckpoints: submittedHistory?.checkpoints, submittedHistory,
         };
         while (s.activeTurn) await bridge.handleInterrupt(sessionID, "Superseded by new prompt");
-        if (bridge.disposed) {
-          const wasUserCancelled = prep.cancelled;
-          clearPreparing();
-          if (!wasUserCancelled && !bridge.bridgeOptions.subagentBroker?.isChildSession?.(sessionID)) {
-            await bridge.persistInterruptedTurns({ reason: bridge.persistedInterruptedReason, extraSessionIds: [sessionID], onlyExtra: true }).catch(() => {});
-            notifyLiveBridgesForLocation(bridge.locationKey);
-            return { stream: bridge.immediateStream("plugin_disposed", "Plugin reloading; Antigravity session will resume automatically.", prevCtx) };
-          }
-          if (wasUserCancelled || abortSignal?.aborted) return { stream: errorStream(new Error("Aborted")) };
-          return { stream: bridge.immediateStream("plugin_disposed", "Antigravity plugin reloaded. Send a new message to continue.", prevCtx) };
-        }
+        if (bridge.disposed) return handleDisposedDuringPrep();
         if (abortSignal?.aborted) { clearPreparing(); return { stream: errorStream(new Error("Aborted")) }; }
         s.lastActivityAt = Date.now();
         if (s.pendingSteerInboxIds?.size) {
@@ -4277,8 +4322,20 @@ export class AgySessionBridge {
               const warnings = s.resumeFallbackWarning ? [{ type: "other", message: s.resumeFallbackWarning }] : [];
               s.resumeFallbackWarning = undefined;
               controller.enqueue({ type: "stream-start", warnings });
+              const finishInterruptedTurn = () => {
+                if (!turn.controller) return;
+                if (bridge.disposed) {
+                  if (!turn.hasVisibleOutput && !abortSignal?.aborted) {
+                    bridge.emitFinishTurn(s, turn, "plugin_disposed", "stop", true, "Plugin reloading; Antigravity session will resume automatically.");
+                  } else {
+                    bridge.emitFinishTurn(s, turn, "plugin_disposed", "stop", false);
+                  }
+                  return;
+                }
+                bridge.emitFinishTurn(s, turn, "cancelled", "stop", false);
+              };
               turn.promptPromise = (async () => {
-                if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed || turn.cancelled) { if (turn.controller) bridge.emitFinishTurn(s, turn, bridge.disposed ? "plugin_disposed" : "cancelled", "stop", false); return; }
+                if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed || turn.cancelled) { finishInterruptedTurn(); return; }
                 if (bridge.isPromptTargetStale(s, liveProc, liveAcpSid)) {
                   const revived = await bridge.ensureAcpSession(s, target.acpModelId, turnContext, storedCtx).catch(() => undefined);
                   if (!revived || revived.proc.isClosed) {
@@ -4295,7 +4352,7 @@ export class AgySessionBridge {
                     if (!(turn.cancelled || abortSignal?.aborted)) throw err;
                   }
                   if (turn.cancelled || abortSignal?.aborted) {
-                    if (turn.controller) bridge.emitFinishTurn(s, turn, bridge.disposed ? "plugin_disposed" : "cancelled", "stop", false);
+                    finishInterruptedTurn();
                     return;
                   }
                 }
@@ -4303,7 +4360,7 @@ export class AgySessionBridge {
                 const promptCall = liveProc.prompt(liveAcpSid, promptBlocks);
                 bridge.maybeTriggerSteerPivot(sessionID);
                 const res = await promptCall, cancelled = turn.cancelled === true || res?.stopReason === "cancelled";
-                if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) { if (turn.controller) bridge.emitFinishTurn(s, turn, bridge.disposed ? "plugin_disposed" : "cancelled", "stop", false); return; }
+                if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) { finishInterruptedTurn(); return; }
                 void bridge.persistTurnHistoryCheckpoints(s, turn, cancelled);
                 turn.promptResult = res; s.lastError = null;
                 if (!cancelled) bridge.clearAuthConnectionStatus();
@@ -4311,6 +4368,10 @@ export class AgySessionBridge {
                 if (denial && (denial.kind === "blocked" || denial.kind === "corrected") && !turn.hasTextAfterLastPermissionDenial && !turn.cancelled && !turn.abortedOnApiError && !bridge.disposed && (mapped.unified === "stop" || rawFinish === "end_turn")) {
                   if (!bridge.getGlobalBlockReason() && !bridge.cooldownForModel(modelID) && (s.permissionAutoContinuesInUserTurn ?? 0) < 1) {
                     s.permissionAutoContinuesInUserTurn = (s.permissionAutoContinuesInUserTurn ?? 0) + 1;
+                    if (!turn.hasVisibleOutput) {
+                      bridge.closeOpenBlocks(turn);
+                      bridge.emitTextBlock(turn, "Permission request declined; continuing with an alternative approach.", LOCAL_META);
+                    }
                     bridge.emitFinishTurn(s, turn, mapped.raw, mapped.unified, false);
                     void Promise.resolve().then(() => bridge.ctx.session.synthetic({
                       sessionID, text: buildPermissionContinuationPrompt(denial),
@@ -4320,7 +4381,7 @@ export class AgySessionBridge {
                   } else bridge.emitFinishTurn(s, turn, mapped.raw, mapped.unified, false, buildPermissionStopNotice(denial));
                 } else bridge.emitFinishTurn(s, turn, mapped.raw, mapped.unified, false);
               })().catch(async (err) => {
-                if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) { if (turn.controller) bridge.emitFinishTurn(s, turn, bridge.disposed ? "plugin_disposed" : "cancelled", "stop", false); return; }
+                if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) { finishInterruptedTurn(); return; }
                 const error = err instanceof Error ? err : new Error(String(err));
                 if (API_ERROR_ABORT_PATTERN.test(error.message)) return bridge.handleUpstreamApiError(s, turn, error.message, liveProc, liveAcpSid, modelID, false);
                 if (turn.cancelled && turn.promptInFlight) await bridge.persistTurnHistoryCheckpoints(s, turn, true);

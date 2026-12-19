@@ -881,7 +881,7 @@ export async function webfetchTool(input, limits) {
   const maxChars = input.maxChars === undefined ? undefined : boundedNumber(input.maxChars, limits.maxOutputBytes, 100, limits.maxOutputBytes);
   const accept = format === "markdown" ? "text/markdown;q=1.0, text/html;q=0.9, application/xhtml+xml;q=0.8, application/json;q=0.7, text/plain;q=0.6, */*;q=0.1" : "text/html,application/xhtml+xml,application/json,text/plain,*/*";
   const { target, status, responseHeaders, body, truncated: initialTruncated } = await fetchPinnedResponse({
-    url: rawUrl, headers: { Accept: accept, "User-Agent": "code/0.10.0" }, timeoutMs, maxFileBytes: limits.maxFileBytes, errorPrefix: "webfetch",
+    url: rawUrl, headers: { Accept: accept, "User-Agent": "code/0.10.1" }, timeoutMs, maxFileBytes: limits.maxFileBytes, errorPrefix: "webfetch",
     readBody: readLimitedResponseBody,
   });
   const contentType = firstHeaderValue(responseHeaders["content-type"]) ?? "";

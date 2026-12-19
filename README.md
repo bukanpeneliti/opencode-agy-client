@@ -1,6 +1,6 @@
 # opencode-agy-client
 
-[![npm version](https://img.shields.io/npm/v/opencode-agy-client?style=flat-square)](https://www.npmjs.com/package/opencode-agy-client) [![npm downloads](https://img.shields.io/npm/dm/opencode-agy-client?style=flat-square&label=downloads%2Fmonth)](https://www.npmjs.com/package/opencode-agy-client) [![CI](https://img.shields.io/github/actions/workflow/status/bukanpeneliti/opencode-agy-client/ci.yml?branch=main&style=flat-square&label=CI%20Linux%2FmacOS%2FWindows)](https://github.com/bukanpeneliti/opencode-agy-client/actions/workflows/ci.yml) ![OpenCode tested](https://img.shields.io/badge/OpenCode-v2.6.4%20tested-2563eb?style=flat-square)
+[![npm version](https://img.shields.io/npm/v/opencode-agy-client?style=flat-square)](https://www.npmjs.com/package/opencode-agy-client) [![npm downloads](https://img.shields.io/npm/dm/opencode-agy-client?style=flat-square&label=downloads%2Fmonth)](https://www.npmjs.com/package/opencode-agy-client) [![CI](https://img.shields.io/github/actions/workflow/status/bukanpeneliti/opencode-agy-client/ci.yml?branch=main&style=flat-square&label=CI%20Linux%2FmacOS%2FWindows)](https://github.com/bukanpeneliti/opencode-agy-client/actions/workflows/ci.yml) ![OpenCode tested](https://img.shields.io/badge/OpenCode-v2.6.5%20tested-2563eb?style=flat-square)
 <a href="https://opencode.ai"><picture><source media="(prefers-color-scheme: dark)" srcset="https://opencode.ai/brand/badges/opencode-works-with-g-dark-20.svg"><img alt="Works with OpenCode" src="https://opencode.ai/brand/badges/opencode-works-with-g-light-20.svg" height="20"></picture></a> <a href="https://opencode.ai"><picture><source media="(prefers-color-scheme: dark)" srcset="https://opencode.ai/brand/badges/opencode-built-with-g-dark-20.svg"><img alt="Built with OpenCode" src="https://opencode.ai/brand/badges/opencode-built-with-g-light-20.svg" height="20"></picture></a>
 
 Use Antigravity models inside OpenCode with your existing Antigravity CLI (`agy`) login. `opencode-agy-client` connects directly through the official `agy acp` interface with zero OAuth token extraction, adding native OpenCode permissions, live quota indicators in TUI and OpenCode Desktop (Rune), restart-safe sessions, Code Mode, skills, Git worktrees, and subagents.
@@ -45,8 +45,8 @@ opencode plugin add opencode-agy-client@latest
 opencode plugin add opencode-agy-client
 
 # Or pin a specific release (npm or GitHub)
-opencode plugin add opencode-agy-client@0.10.0
-opencode plugin add github:bukanpeneliti/opencode-agy-client#0.10.0
+opencode plugin add opencode-agy-client@0.10.1
+opencode plugin add github:bukanpeneliti/opencode-agy-client#0.10.1
 ```
 
 3. Start OpenCode, run `/connect` (or `opencode auth login agy-client`), and connect **Antigravity Client (ACP)**.
@@ -254,7 +254,7 @@ See [docs/advanced.md](https://github.com/bukanpeneliti/opencode-agy-client/blob
 ## Update and uninstall
 
 - **Update**: Run `opencode plugin update`.
-- **Pin a version**: Specify an exact version in your OpenCode config (for example, `opencode-agy-client@0.10.0`).
+- **Pin a version**: Specify an exact version in your OpenCode config (for example, `opencode-agy-client@0.10.1`).
 - **Disable**: Prefix the plugin entry in `plugins` with `-`.
 
 ## License

@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.10.1 - 2026-12-20
+
+### Highlights
+
+- **OpenCode 2.6.5 Empty-Stop Protection**: Prevents synthetic continuation loops in OpenCode `2.6.5` by emitting plain-language local-status stop notices and stripping flushed background results from handoff inputs. ([`a9ab548`](https://github.com/bukanpeneliti/opencode-agy-client/commit/a9ab548), [`31d66a0`](https://github.com/bukanpeneliti/opencode-agy-client/commit/31d66a0))
+- **Faster History Hashing and Code Mode Scrubbing**: Inlines `providerOptions` skipping in `canonicalJsonInner` (~1.48x faster heavy tool-output hashing), removes slow whole-text LF scrubbing in Code Mode, and scrubs `webfetch` once per format. ([`98e94bf`](https://github.com/bukanpeneliti/opencode-agy-client/commit/98e94bf), [`d931003`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d931003))
+- **POSIX `agy` Discovery, Code Mode Output, and Docs**: Adds Homebrew and Linuxbrew `agy` fallbacks with `opencode service set env AGY_BIN` guidance, pretty-prints large spilled Code Mode JSON payloads, and simplifies [README.md](https://github.com/bukanpeneliti/opencode-agy-client/blob/main/README.md) for users. ([`c6c401c`](https://github.com/bukanpeneliti/opencode-agy-client/commit/c6c401c), [`2419691`](https://github.com/bukanpeneliti/opencode-agy-client/commit/2419691), [`31d66a0`](https://github.com/bukanpeneliti/opencode-agy-client/commit/31d66a0))
+
+### Provider
+
+#### Improvements
+
+- Added `$HOMEBREW_PREFIX/bin/agy` and `/home/linuxbrew/.linuxbrew/bin/agy` POSIX fallbacks, expanded `binaryCacheKey` with platform-aware `PATHEXT`, `HOME`/`USERPROFILE`, and `LOCALAPPDATA`/`HOMEBREW_PREFIX`, and added `opencode service set env AGY_BIN <path>` guidance to missing-`agy` messages. ([`c6c401c`](https://github.com/bukanpeneliti/opencode-agy-client/commit/c6c401c))
+- Folded plain-object `providerOptions` omission into loop-based `canonicalJsonInner` in `src/prompt-guard.ts` to eliminate deep clones during heavy tool-output fingerprinting (~1.48x faster with identical digests), and extracted shared quota Markdown table formatting in `src/binary.ts`. ([`98e94bf`](https://github.com/bukanpeneliti/opencode-agy-client/commit/98e94bf), [`d931003`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d931003))
+- Streamlined [README.md](https://github.com/bukanpeneliti/opencode-agy-client/blob/main/README.md) for end users (inline GIF preview for npm and GitHub, clear subagent wording, `@latest` install option, and official ACP links) and moved technical environment, `@slkiser/opencode-quota`, and binary resolution details to [docs/advanced.md](https://github.com/bukanpeneliti/opencode-agy-client/blob/main/docs/advanced.md). ([`2419691`](https://github.com/bukanpeneliti/opencode-agy-client/commit/2419691), [`d931003`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d931003))
+
+#### Bug fixes
+
+- Prevented OpenCode `2.6.5` `EmptyResponse` continuation loops by emitting concise plain-language local-status stop notices for suppressed, buffered, flushed, declined-permission, and non-aborted disposed turns, and stripping flushed background results from delta and full handoff inputs. ([`a9ab548`](https://github.com/bukanpeneliti/opencode-agy-client/commit/a9ab548), [`31d66a0`](https://github.com/bukanpeneliti/opencode-agy-client/commit/31d66a0))
+
+### Code Mode
+
+#### Improvements
+
+- Aligned LF file reads onto per-line secret scrubbing (removing 2.6x to 3.2x whole-text overhead) and scrubbed `webfetch` responses once per format in `src/code-mode-mcp.mjs`. ([`d931003`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d931003))
+- Added 9 KB inline target and `read_file` truncation guidance to Code Mode session instructions and pretty-printed `formatToolResult` JSON above 9,500 bytes (falling back to compact when near the output cap) so spilled output files are line-readable. ([`31d66a0`](https://github.com/bukanpeneliti/opencode-agy-client/commit/31d66a0))
+
 ## 0.10.0 - 2026-12-19
 
 ### Highlights

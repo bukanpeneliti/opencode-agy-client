@@ -1,0 +1,403 @@
+#!/usr/bin/env node
+// Isolated ConPTY TUI verification against an existing isolated `opencode serve` instance.
+// Usage: node scripts/lib/tui-verify.mjs --help
+
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const USAGE = `Usage: node scripts/lib/tui-verify.mjs --help
+
+Library module for isolated ConPTY TUI verification with @microsoft/tui-test.
+runTuiVerification() installs the package under <probeRoot>/tui-runner at
+runtime and never modifies the repository's package.json or node_modules.
+
+Options:
+  --help, -h   Print this usage and exit`;
+
+const POLL_INTERVAL_MS = 150;
+const INSTALL_TIMEOUT_MS = 180000;
+const MAX_TRANSCRIPT_TAIL = 4000;
+const TUI_COLS = 120;
+const TUI_ROWS = 36;
+
+const FATAL_PATTERNS = [
+  /\bUnhandled(?:PromiseRejection|Exception|Error)\b/i,
+  /\b(?:TypeError|ReferenceError|SyntaxError|RangeError|URIError|EvalError|AssertionError):/,
+  /(?:^|\n)\s*FATAL\b/,
+  /\bpanicked at\b/i,
+  /\n\s+at\s+\S+\s+\([^)\r\n]+:\d+:\d+\)/,
+];
+
+const BOOT_ERROR_PATTERNS = [
+  ...FATAL_PATTERNS,
+  /(?:^|\n)\s*Error:\s/,
+  /\b(?:ECONNREFUSED|ENOTFOUND|EACCES)\b/,
+];
+
+const STATUS_PATTERNS = [
+  /Antigravity Status[\s\S]{0,1200}(?:Runtime|Bridges|Current Session|ACP)/i,
+  /\bRuntime\b[\s\S]{0,1200}\bBridges\b/,
+];
+
+const QUOTA_PATTERNS = [
+  /No Antigravity quota data available/i,
+  /Failed to fetch Antigravity quota/i,
+  /Antigravity quota (?:check )?is paused/i,
+  /quota checks are paused/i,
+  /paused during cooldown/i,
+  /Antigravity (?:global )?cooldown is active/i,
+  /Quota refresh is paused during cooldown/i,
+  /Antigravity Quota[\s\S]{0,600}(?:\d+\s*%|resets?\s+in|resetting|No Antigravity|failed|paused|disabled|cooldown)/i,
+  /\bModel Group\b[\s\S]{0,200}\bRemaining\b/,
+];
+
+const DIALOG_OPEN_PATTERN = /enter close|↑\/↓ scroll|↓ scroll/;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function tailText(text, maxLength) {
+  const value = typeof text === "string" ? text : String(text ?? "");
+  return value.length > maxLength ? value.slice(-maxLength) : value;
+}
+
+function errorMessage(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function samePath(a, b) {
+  const left = path.resolve(a);
+  const right = path.resolve(b);
+  return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
+}
+
+function requireNonEmptyString(value, name) {
+  if (typeof value !== "string" || value.trim() === "") {
+    throw new TypeError(`${name} must be a non-empty string`);
+  }
+  return value;
+}
+
+function validateOptions(options) {
+  if (options === null || typeof options !== "object" || Array.isArray(options)) {
+    throw new TypeError("runTuiVerification requires an options object");
+  }
+  const opencodeExe = requireNonEmptyString(options.opencodeExe, "opencodeExe");
+  const serverUrl = requireNonEmptyString(options.serverUrl, "serverUrl");
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(serverUrl);
+  } catch {
+    throw new TypeError("serverUrl must be a valid URL");
+  }
+  if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+    throw new TypeError("serverUrl must use http or https");
+  }
+  const wsDir = requireNonEmptyString(options.wsDir, "wsDir");
+  const probeRoot = requireNonEmptyString(options.probeRoot, "probeRoot");
+  const { isolatedEnv } = options;
+  if (isolatedEnv === null || typeof isolatedEnv !== "object" || Array.isArray(isolatedEnv)) {
+    throw new TypeError("isolatedEnv must be an object");
+  }
+  const envEntries = Object.entries(isolatedEnv);
+  for (const [key, value] of envEntries) {
+    if (typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean") {
+      throw new TypeError(`isolatedEnv.${key} must be a string, number, or boolean`);
+    }
+  }
+  const timeoutMs = options.timeoutMs === undefined ? 45000 : options.timeoutMs;
+  if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new TypeError("timeoutMs must be a positive finite number");
+  }
+  const cleanupRunner = options.cleanupRunner === undefined ? true : options.cleanupRunner;
+  if (typeof cleanupRunner !== "boolean") {
+    throw new TypeError("cleanupRunner must be a boolean");
+  }
+  return {
+    opencodeExe,
+    serverUrl,
+    wsDir,
+    isolatedEnv: Object.fromEntries(envEntries),
+    probeRoot,
+    timeoutMs,
+    cleanupRunner,
+  };
+}
+
+function createRedactor(password) {
+  if (typeof password !== "string" || password.length === 0) {
+    return (value) => (typeof value === "string" ? value : String(value ?? ""));
+  }
+  return (value) => {
+    const text = typeof value === "string" ? value : String(value ?? "");
+    return text.split(password).join("[REDACTED]");
+  };
+}
+
+async function installTuiTest(tuiRunnerDir, redact) {
+  const npmCli = path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
+  if (!existsSync(npmCli)) {
+    throw new Error(`npm CLI not found beside node at ${npmCli}`);
+  }
+  const env = { ...process.env };
+  delete env.OPENCODE_PASSWORD;
+  delete env.GOOGLE_APPLICATION_CREDENTIALS;
+  const args = [npmCli, "install", "--no-audit", "--no-fund", "--no-package-lock", "@microsoft/tui-test"];
+  return await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, args, {
+      cwd: tuiRunnerDir,
+      env,
+      shell: false,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let collected = "";
+    let settled = false;
+    const append = (chunk) => {
+      collected = tailText(collected + chunk, 8192);
+    };
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) reject(error);
+      else resolve(value);
+    };
+    const timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {}
+      finish(new Error(`npm install @microsoft/tui-test timed out after ${INSTALL_TIMEOUT_MS}ms`));
+    }, INSTALL_TIMEOUT_MS);
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", append);
+    child.stderr.on("data", append);
+    child.on("error", (error) => {
+      finish(new Error(redact(`failed to start npm install: ${errorMessage(error)}`)));
+    });
+    child.on("close", (code, signal) => {
+      if (code === 0) {
+        finish(undefined, collected);
+        return;
+      }
+      const status = code === null ? `signal ${signal ?? "unknown"}` : `code ${code}`;
+      finish(new Error(redact(`npm install @microsoft/tui-test failed (${status}): ${collected.trim()}`)));
+    });
+  });
+}
+
+function resolveExportsEntry(value) {
+  if (typeof value === "string") return value;
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  for (const key of ["import", "node", "default"]) {
+    if (Object.prototype.hasOwnProperty.call(value, key)) {
+      const entry = resolveExportsEntry(value[key]);
+      if (entry) return entry;
+    }
+  }
+  return undefined;
+}
+
+function resolveTuiTestEntry(tuiRunnerDir) {
+  const pkgDir = path.join(tuiRunnerDir, "node_modules", "@microsoft", "tui-test");
+  const pkgPath = path.join(pkgDir, "package.json");
+  if (!existsSync(pkgPath)) {
+    throw new Error(`@microsoft/tui-test is not installed at ${pkgDir}`);
+  }
+  let pkg;
+  try {
+    pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
+  } catch (error) {
+    throw new Error(`failed to read @microsoft/tui-test package.json: ${errorMessage(error)}`);
+  }
+  const exportsField = pkg.exports;
+  const rootExport = exportsField !== null
+    && typeof exportsField === "object"
+    && !Array.isArray(exportsField)
+    && Object.prototype.hasOwnProperty.call(exportsField, ".")
+    ? exportsField["."]
+    : exportsField;
+  const entry = resolveExportsEntry(rootExport)
+    ?? (typeof pkg.main === "string" && pkg.main.trim() ? pkg.main.trim() : "index.js");
+  return path.resolve(pkgDir, entry);
+}
+
+async function loadTuiTest(tuiRunnerDir) {
+  const entryPath = resolveTuiTestEntry(tuiRunnerDir);
+  const mod = await import(pathToFileURL(entryPath).href);
+  const TuiTest = mod.TuiTest ?? mod.default?.TuiTest ?? mod.default;
+  if (!TuiTest || typeof TuiTest.ephemeral !== "function") {
+    throw new Error("@microsoft/tui-test did not export TuiTest.ephemeral()");
+  }
+  return TuiTest;
+}
+
+async function readText(terminal, full = false) {
+  return full ? await terminal.text({ full: true }) : await terminal.text();
+}
+
+async function readExitCode(terminal) {
+  if (typeof terminal.getExitCode !== "function") return null;
+  try {
+    const code = await terminal.getExitCode();
+    return typeof code === "number" ? code : null;
+  } catch {
+    return null;
+  }
+}
+
+function matchesAny(patterns, text) {
+  return typeof text === "string" && patterns.some((pattern) => pattern.test(text));
+}
+
+function hasBootChrome(text) {
+  if (typeof text !== "string") return false;
+  const meaningful = text.replace(/[\s\u2500-\u257f]/g, "").length;
+  if (meaningful < 8) return false;
+  const hasBrand = /opencode/i.test(text);
+  const hasPrompt = /ask anything|type (?:a )?message|what do you want/i.test(text);
+  const hasKeyHint = /\b(?:ctrl|alt)\s*\+\s*[a-z]\b|\btab\b[\s\S]{0,20}\bagents\b|commands/i.test(text);
+  const hasBorder = /[╭╮╰╯┌┐└┘│─]/.test(text);
+  return hasBrand || hasPrompt || hasKeyHint || hasBorder;
+}
+
+async function waitForScreen(terminal, predicate, timeoutMs) {
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  let text = "";
+  for (;;) {
+    text = await readText(terminal, true);
+    if (predicate(text)) return text;
+    if (Date.now() >= deadline) return text;
+    await sleep(POLL_INTERVAL_MS);
+  }
+}
+
+async function submitCommand(terminal, command) {
+  if (typeof terminal.type === "function" && typeof terminal.press === "function") {
+    await terminal.type(command);
+    await sleep(250);
+    await terminal.press("Enter");
+    return;
+  }
+  if (typeof terminal.submit === "function") {
+    await terminal.submit(command);
+    return;
+  }
+  throw new Error("TUI client does not support keyboard input");
+}
+
+async function dismissDialogIfOpen(terminal, text) {
+  if (!DIALOG_OPEN_PATTERN.test(text) || typeof terminal.press !== "function") return;
+  await terminal.press("Enter");
+  await sleep(300);
+}
+
+export async function runTuiVerification(options) {
+  const { opencodeExe, serverUrl, wsDir, isolatedEnv, probeRoot, timeoutMs, cleanupRunner } = validateOptions(options);
+  const redact = createRedactor(isolatedEnv.OPENCODE_PASSWORD);
+  const tuiRunnerDir = path.join(path.resolve(probeRoot), "tui-runner");
+  const checks = { boot: false, statusCommand: false, quotaCommand: false };
+  let lastText = "";
+  let verificationError = "";
+  let terminal;
+
+  try {
+    mkdirSync(tuiRunnerDir, { recursive: true });
+    writeFileSync(
+      path.join(tuiRunnerDir, "package.json"),
+      `${JSON.stringify({ name: "agy-tui-verify-runner", private: true, type: "module" }, null, 2)}\n`,
+      "utf8",
+    );
+    await installTuiTest(tuiRunnerDir, redact);
+    const TuiTest = await loadTuiTest(tuiRunnerDir);
+    terminal = TuiTest.ephemeral("agy-tui-verify");
+    try {
+      await terminal.run(opencodeExe, ["--server", serverUrl, wsDir], {
+        cwd: path.resolve(wsDir),
+        env: isolatedEnv,
+        rows: TUI_ROWS,
+        cols: TUI_COLS,
+        waitReady: false,
+      });
+
+      const bootTimeoutMs = Math.min(timeoutMs, 20000);
+      lastText = await waitForScreen(
+        terminal,
+        (text) => matchesAny(BOOT_ERROR_PATTERNS, text) || hasBootChrome(text),
+        bootTimeoutMs,
+      );
+      checks.boot = !matchesAny(BOOT_ERROR_PATTERNS, lastText)
+        && hasBootChrome(lastText)
+        && (await readExitCode(terminal)) === null;
+
+      const commandTimeoutMs = Math.min(timeoutMs, 10000);
+
+      if (checks.boot) {
+        await submitCommand(terminal, "/agy-status");
+        lastText = await waitForScreen(
+          terminal,
+          (text) => matchesAny(FATAL_PATTERNS, text) || matchesAny(STATUS_PATTERNS, text),
+          commandTimeoutMs,
+        );
+        checks.statusCommand = !matchesAny(FATAL_PATTERNS, lastText)
+          && matchesAny(STATUS_PATTERNS, lastText)
+          && (await readExitCode(terminal)) === null;
+        if (checks.statusCommand) await dismissDialogIfOpen(terminal, lastText);
+      }
+
+      if (checks.boot && !matchesAny(FATAL_PATTERNS, lastText) && (await readExitCode(terminal)) === null) {
+        await submitCommand(terminal, "/agy-quota");
+        lastText = await waitForScreen(
+          terminal,
+          (text) => matchesAny(FATAL_PATTERNS, text) || matchesAny(QUOTA_PATTERNS, text),
+          commandTimeoutMs,
+        );
+        checks.quotaCommand = !matchesAny(FATAL_PATTERNS, lastText)
+          && matchesAny(QUOTA_PATTERNS, lastText)
+          && (await readExitCode(terminal)) === null;
+      }
+    } catch (error) {
+      verificationError = redact(errorMessage(error));
+    }
+  } finally {
+    if (terminal) {
+      try {
+        const finalText = await readText(terminal, true);
+        if (typeof finalText === "string" && finalText.trim()) lastText = finalText;
+      } catch {}
+      try {
+        if (typeof terminal.closeQuiet === "function") await terminal.closeQuiet();
+        else if (typeof terminal.close === "function") await terminal.close();
+      } catch {}
+    }
+    if (cleanupRunner) {
+      try {
+        rmSync(tuiRunnerDir, { recursive: true, force: true });
+      } catch {}
+    }
+  }
+
+  const combined = verificationError ? `${lastText}${lastText ? "\n" : ""}[verification error] ${verificationError}` : lastText;
+  return {
+    ok: checks.boot && checks.statusCommand && checks.quotaCommand,
+    checks,
+    transcriptTail: redact(tailText(combined, MAX_TRANSCRIPT_TAIL)),
+  };
+}
+
+const invokedDirectly = typeof process.argv[1] === "string"
+  && samePath(process.argv[1], fileURLToPath(import.meta.url));
+
+if (invokedDirectly) {
+  const args = process.argv.slice(2);
+  if (args.includes("--help") || args.includes("-h")) {
+    console.log(USAGE);
+    process.exit(0);
+  }
+  console.error(USAGE);
+  process.exit(1);
+}

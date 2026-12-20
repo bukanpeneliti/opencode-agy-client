@@ -176,6 +176,61 @@ describe("non-ACP model sanitization", () => {
     expect(text).toContain("[Antigravity tool `read` result: ok]");
     expect(JSON.stringify(content)).not.toContain(ACP_PROVIDER_ID);
   });
+
+  test("rewrites canonical v2 id/name tool-call and embedded tool-result parts without providerMetadata", () => {
+    const messages: any[] = [
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            id: "call-v2-1",
+            name: "read_file",
+            input: { path: "README.md" },
+          },
+          {
+            type: "tool-result",
+            id: "call-v2-1",
+            name: "read_file",
+            output: { type: "text", value: "hello world" },
+          },
+        ],
+      },
+    ];
+
+    sanitizeForNonAcpModel(messages);
+
+    const content = messages[0].content as any[];
+    expect(content).toHaveLength(1);
+    expect(content[0].type).toBe("text");
+    expect(content[0].text).toContain("[Antigravity tool call `read_file`: {\"path\":\"README.md\"}]");
+    expect(content[0].text).toContain("[Antigravity tool `read_file` result: hello world]");
+    expect(content[0].text).not.toContain("tool-call");
+  });
+
+  test("leaves non-embedded v2 tool-call parts untouched when providerMetadata is absent", () => {
+    const toolCall = {
+      type: "tool-call",
+      id: "call-ext-1",
+      name: "read",
+      input: { path: "package.json" },
+    };
+    const toolResult = {
+      type: "tool-result",
+      id: "call-ext-1",
+      name: "read",
+      output: { type: "text", value: "{}" },
+    };
+    const messages: any[] = [
+      { role: "assistant", content: [toolCall] },
+      { role: "tool", content: [toolResult] },
+    ];
+
+    sanitizeForNonAcpModel(messages);
+
+    expect(messages[0].content).toEqual([toolCall]);
+    expect(messages[1].content).toEqual([toolResult]);
+  });
 });
 
 describe("history hashing", () => {

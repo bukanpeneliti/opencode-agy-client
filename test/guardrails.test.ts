@@ -3507,6 +3507,83 @@ describe("provider model registration", () => {
       }
     });
   });
+
+  test("sanitizes embedded v2 tool parts on compaction, generate, and title hooks for non-ACP models", async () => {
+    await withTempDir("agy-cross-provider-hooks-", async (root) => {
+      const storage = createReloadTestStorage();
+      const hooks: Record<string, ((input: any) => Promise<void> | void) | undefined> = {};
+      const ctx: any = {
+        location: { directory: root, project: { id: "proj_cross_provider" } },
+        options: {
+          quotaBridge: { enabled: false },
+          codeMode: { enabled: false },
+          skills: false,
+          worktrees: false,
+        },
+        storage,
+        provider: {
+          transform: async () => {},
+          reload: async () => {},
+        },
+        aisdk: { hook: async () => {} },
+        session: {
+          hook: async (name: string, fn: any, filter?: any) => {
+            if (!filter?.providerID && (name === "compaction" || name === "generate" || name === "title")) {
+              hooks[name] = fn;
+            }
+          },
+          get: async () => ({}),
+        },
+      };
+
+      const cleanup = await plugin.setup(withPluginServices(ctx));
+      try {
+        for (const hookName of ["compaction", "generate", "title"] as const) {
+          expect(hooks[hookName]).toBeDefined();
+
+          const nonAcpInput: any = {
+            sessionID: `sess_${hookName}_non_acp`,
+            model: { providerID: "google-ai-plan", modelID: "gemini-2.5-pro" },
+            messages: [
+              { role: "user", content: [{ type: "text", text: "Check README" }] },
+              {
+                role: "assistant",
+                content: [
+                  { type: "tool-call", id: "v2-1", name: "read_file", input: { path: "README.md" } },
+                  { type: "tool-result", id: "v2-1", name: "read_file", output: { type: "text", value: "readme body" } },
+                ],
+              },
+            ],
+          };
+          await hooks[hookName]!(nonAcpInput);
+          const assistantContent = nonAcpInput.messages[1].content as any[];
+          expect(assistantContent.every((part) => part.type === "text")).toBe(true);
+          expect(assistantContent[0].text).toContain("[Antigravity tool call `read_file`:");
+          expect(assistantContent[0].text).toContain("[Antigravity tool `read_file` result: readme body]");
+
+          const acpMessages = [
+            { role: "user", content: [{ type: "text", text: "Check README" }] },
+            {
+              role: "assistant",
+              content: [
+                { type: "tool-call", id: "v2-2", name: "read_file", input: { path: "README.md" } },
+                { type: "tool-result", id: "v2-2", name: "read_file", output: { type: "text", value: "readme body" } },
+              ],
+            },
+          ];
+          const acpSnapshot = JSON.parse(JSON.stringify(acpMessages));
+          await hooks[hookName]!({
+            sessionID: `sess_${hookName}_acp`,
+            model: { providerID: "agy-client", modelID: "gemini-4-neon" },
+            messages: acpMessages,
+          });
+          expect(acpMessages).toEqual(acpSnapshot);
+        }
+      } finally {
+        await cleanup?.();
+      }
+    });
+  });
 });
 
 describe("synchronous session fork hook", () => {

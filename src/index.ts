@@ -5,6 +5,7 @@ import type { RpcCallContext, RpcRegistration } from "@opencode/plugin/promise/r
 import type { AcpDiscoveredModel } from "./acp-client.js";
 import { SubagentBroker } from "./subagent-broker.js";
 import { abortError, clearAgyQuotaCache, fetchAgyQuotaStructured, formatAgyQuotaBuckets, isAbortError, scrubSecrets } from "./binary.js";
+import { prewarmCodeModeRuntime } from "./code-mode-config.js";
 import { isValidQuotaBridgeToken, parseEnvQuotaBridgePort, QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV, startAgyQuotaBridge, toQuotaV1Payload, type AgyQuotaBridgeHandle } from "./quota-bridge.js";
 import { ACP_PROVIDER_ID, defaultContextLimitForModel, flagAcpToolErrors, PLUGIN_ID, sanitizeForAcpModel, sanitizeForNonAcpModel, summarizeTitleFromMessages } from "./prompt-guard.js";
 import { AgySessionBridge, clearReloadHandoverForLocation, extractOpenCodeDate, extractOpenCodeInstructions, isTempDirectory, resolveAgentSystem, writeAcpTurnContext } from "./session-bridge.js";
@@ -442,9 +443,13 @@ export default Plugin.define({
         ctx.session.hook("prompt", (input) => {
           bridge.handlePromptAdmitted({ sessionID: input.sessionID, messageID: input.messageID, delivery: input.delivery });
         }),
-        ctx.session.hook("generate", (input) => { stripLocalReports(input); }),
+        ctx.session.hook("generate", (input) => {
+          stripLocalReports(input);
+          if (input.model?.providerID !== ACP_PROVIDER_ID) sanitizeForNonAcpModel(input.messages);
+        }),
         (async () => {
           const first = await ctx.session.hook("title", (input) => {
+            if (input.model?.providerID !== ACP_PROVIDER_ID) sanitizeForNonAcpModel(input.messages);
             if (!stripLocalReports(input) || input.result !== undefined) return;
             const hasText = input.messages.some((m) => Array.isArray(m?.content) && m.content.some((p) => p?.type === "text" && typeof p?.text === "string" && p.text.trim() !== ""));
             if (!hasText) input.result = "";
@@ -460,7 +465,10 @@ export default Plugin.define({
           return [first, second];
         })(),
         (async () => {
-          const first = await ctx.session.hook("compaction", (input) => { stripLocalReports(input); });
+          const first = await ctx.session.hook("compaction", (input) => {
+            stripLocalReports(input);
+            if (input.model?.providerID !== ACP_PROVIDER_ID) sanitizeForNonAcpModel(input.messages);
+          });
           const second = await ctx.session.hook("compaction", async (input) => {
             if (input.result) return;
             const res = await bridge.compactSession(input.sessionID).catch(() => ({ compacted: false, summary: "", tokens: undefined }));
@@ -781,6 +789,7 @@ export default Plugin.define({
 
     resumeTimer = setTimeout(() => { if (!stopped) void Promise.allSettled([subagentBroker?.restoreInterruptedRuns(), bridge.scheduleResumeInterruptedTurns()]); }, 300);
     resumeTimer.unref?.();
+    if (effectiveSettings.codeMode.enabled) void prewarmCodeModeRuntime().catch(() => {});
     if (bridge.canStartEmptyCatalogProbe()) {
       if (bridge.hasHydratedCatalog()) bridge.scheduleStaleCatalogProbe();
       else queueMicrotask(() => { if (!stopped) void bridge.maybeStartEmptyCatalogProbe().catch(() => {}); });

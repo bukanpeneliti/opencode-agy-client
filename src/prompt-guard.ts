@@ -26,7 +26,7 @@ interface HistoryGroup extends HistoryCheckpoint { readonly start: number; reado
 type HistorySyncDecision = { readonly kind: "untracked" | "continue" | "changed" } | { readonly kind: "catch-up"; readonly deltaStart: number };
 
 export const defaultContextLimitForModel = (modelID: string): number => ((modelID ?? "").toLowerCase().includes("claude") ? 1_000_000 : 1_048_576);
-export const TOS_DISABLED_PATTERN = /disabled in this account for violation of Terms of Service/i;
+const TOS_DISABLED_PATTERN = /disabled in this account for violation of Terms of Service/i;
 export const isTosDisabledError = (message: string): boolean => TOS_DISABLED_PATTERN.test(message);
 export const isGlobalBreakerError = (message: string): boolean => /\(code 403\)|PERMISSION_DENIED/i.test(message) || isTosDisabledError(message);
 export const isQuotaFailureError = (message: string): boolean =>
@@ -870,12 +870,18 @@ export function sanitizeForNonAcpModel(messages: any[]): void {
     if (msg.role !== "assistant") return undefined;
     if (!msg.content.some((p: any) => p?.type === "tool-call" || p?.type === "tool-result")) return undefined;
     const msgIsAcp = hasAcpMeta(msg) || msg.content.some(hasAcpMeta);
-    const embeddedIds = new Set<string>(msg.content.flatMap((p: any) => (p?.type === "tool-result" && typeof p.toolCallId === "string" ? [p.toolCallId] : [])));
+    const readCallId = (p: any): string | undefined =>
+      typeof p?.toolCallId === "string" ? p.toolCallId : typeof p?.id === "string" ? p.id : undefined;
+    const embeddedIds = new Set<string>(msg.content.flatMap((p: any) => {
+      if (p?.type !== "tool-result") return [];
+      const id = readCallId(p);
+      return id ? [id] : [];
+    }));
     const rewrittenIds = new Set<string>();
     let changed = false;
     const next = msg.content.map((p: any) => {
       if (!p || typeof p !== "object") return p;
-      const name = String(p.toolName ?? p.name ?? "tool"), callId = typeof p.toolCallId === "string" ? p.toolCallId : undefined;
+      const name = String(p.toolName ?? p.name ?? "tool"), callId = readCallId(p);
       if (p.type === "tool-call" && (p.providerExecuted === true || Boolean(callId && embeddedIds.has(callId))) && (hasAcpMeta(p) || msgIsAcp || name.startsWith("acp_") || Boolean(callId && embeddedIds.has(callId)))) {
         changed = true;
         if (callId) rewrittenIds.add(callId);

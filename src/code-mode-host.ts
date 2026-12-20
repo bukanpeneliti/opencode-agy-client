@@ -9,7 +9,7 @@ import {
   CODE_MODE_BACKGROUND_TIMEOUT_MS, CODE_MODE_CANCEL_TOOL_NAME, CODE_MODE_MAX_FILE_BYTES, CODE_MODE_MAX_FOREGROUND_TIMEOUT_MS,
   CODE_MODE_MAX_OUTPUT_BYTES, CODE_MODE_SERVER_NAME,
   CODE_MODE_TIMEOUT_MS, CODE_MODE_TOOL_NAME, getRootMcpNamespace, isReservedOrBuiltinMcpName, isSafeMcpIdentifier, normalizeCodeModeOptions, parseClampedTimeoutMs,
-  resolveCodeModeMcpTargets, resolveNodeBinary, resolveValidatedProxiedMcpCwd,
+  resolveCodeModeMcpTargets, resolveNodeBinary, resolveNodeBinaryAsync, resolveValidatedProxiedMcpCwd,
   type AcpHttpMcpServer, type CodeModeOptions, type CodeModeProxiedMcpTarget, type CodeModeStdioMcpTarget, type NormalizedCodeModeOptions,
 } from "./code-mode-config.js";
 import {
@@ -26,7 +26,7 @@ const WORKER_PATH = fileURLToPath(new URL("./code-mode-mcp.mjs", import.meta.url
 const OPENCODE_NAMESPACE = "opencode", MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024, MAX_CONCURRENT_EXECUTIONS = 6, MAX_SEARCH_RESULTS = 50;
 const WARM_WORKER_IDLE_MS = 60_000, MAX_WARM_WORKERS = 4, MAX_WARM_DEPTH = 2, CLEAN_WORKER_EXIT_GRACE_MS = 75;
 const BUILTIN_NAMESPACE = "builtin";
-const MCP_IDLE_TIMEOUT_MS = 5 * 60_000, REAPER_INTERVAL_MS = 60_000, OPENCODE_MCP_TOOL_LIST_TTL_MS = 30_000;
+const MCP_IDLE_TIMEOUT_MS = 15 * 60_000, REAPER_INTERVAL_MS = 60_000, OPENCODE_MCP_TOOL_LIST_TTL_MS = 30_000;
 const MAX_SEARCH_CATALOG_CACHE_ENTRIES = 32;
 const CODE_MODE_PRETTY_THRESHOLD_BYTES = 9_500;
 
@@ -61,11 +61,11 @@ interface IndexedSearchTool {
   readonly compactItem: Record<string, unknown>;
   readonly fullItem: Record<string, unknown>;
 }
-export const CODE_MODE_WAIT_TOOL_NAME = "wait";
-export const CODE_MODE_MAX_WAIT_MS = 270_000;
-export const CODE_MODE_DEFAULT_WAIT_MS = 120_000;
-export const CODE_MODE_COMPLETED_JOB_TTL_MS = 5 * 60_000;
-export const CODE_MODE_MAX_COMPLETED_JOBS = 128;
+const CODE_MODE_WAIT_TOOL_NAME = "wait";
+const CODE_MODE_MAX_WAIT_MS = 270_000;
+const CODE_MODE_DEFAULT_WAIT_MS = 120_000;
+const CODE_MODE_COMPLETED_JOB_TTL_MS = 5 * 60_000;
+const CODE_MODE_MAX_COMPLETED_JOBS = 128;
 const normalizeMcpNamespace = (serverName: string) => serverName.replace(/[^a-zA-Z0-9_-]/g, "_");
 function extractRegisteredNamespaces(tools: readonly RegisteredOpenCodeTool[]): string[] {
   const seen = new Set<string>();
@@ -977,14 +977,13 @@ export class CodeModeHost {
     if (!isPathInsideRoot(resolvedRoot, resolvedCwd) || !isPathInsideRoot(canonicalizePath(resolvedRoot), canonicalizePath(resolvedCwd))) {
       throw new Error(`Code Mode working directory is outside the workspace root: ${cwd}`);
     }
-    const nodeBinary = (this.lastResolvedNodeBinary ??= resolveNodeBinary());
+    this.lastResolvedNodeBinary ??= await resolveNodeBinaryAsync();
     if (!this.websearchStateInitialized) await (this.websearchRefreshPromise ?? this.refreshWebsearchState(resolvedCwd));
     const server = await this.server.issueSessionServer({ serverName: CODE_MODE_SERVER_NAME, sessionID, canReuse: (e) => normalizePathKey(e.cwd) === normalizePathKey(resolvedCwd), create: (base) => ({ ...base, cwd: resolvedCwd }) });
     if (server && this.limits.enabled && !this.server.disposed) {
       const key = normalizePathKey(resolvedCwd);
       const pool = this.warmWorkers.get(key);
-      if (!pool || pool.slots.length === 0) this.scheduleWarmWorker(resolvedCwd, nodeBinary);
-      else this.refreshWarmWorkerPool(key, pool);
+      if (pool && pool.slots.length > 0) this.refreshWarmWorkerPool(key, pool);
     }
     return server;
   }
@@ -1984,7 +1983,7 @@ export class CodeModeHost {
     return undefined;
   }
 
-  private scheduleWarmWorker(workspaceRoot: string, nodeBinary: string): void {
+  private scheduleWarmWorker(workspaceRoot: string, nodeBinary: string, targetDepth?: number): void {
     if (this.server.disposed || !this.limits.enabled) return;
     const key = normalizePathKey(workspaceRoot);
     if (!this.hasActiveCapabilityForWorkspace(key)) return;
@@ -1996,10 +1995,11 @@ export class CodeModeHost {
           for (const evicted of this.evictWarmWorker(oldest)) void this.trackTermination(terminateProcessTree(evicted, 0));
         }
       }
-      pool = { slots: [], targetDepth: 1 };
+      pool = { slots: [], targetDepth: targetDepth ?? 1 };
       this.warmWorkers.set(key, pool);
-    } else if (pool.slots.length > 0) {
-      this.refreshWarmWorkerPool(key, pool);
+    } else {
+      if (targetDepth !== undefined) pool.targetDepth = Math.max(pool.targetDepth, targetDepth);
+      if (pool.slots.length > 0) this.refreshWarmWorkerPool(key, pool);
     }
     while (pool.slots.length < pool.targetDepth) {
       let child: ChildProcessWithoutNullStreams;
@@ -2022,7 +2022,8 @@ export class CodeModeHost {
 
   private async runInWorker(cap: SessionCapability, code: string, abortSignal: AbortSignal, options: { readonly foregroundTimeoutMs: number; readonly background: boolean } = { foregroundTimeoutMs: CODE_MODE_TIMEOUT_MS, background: false }): Promise<unknown> {
     if (Buffer.byteLength(code, "utf8") > MAX_HTTP_BODY_BYTES) throw new Error("Code Mode input exceeds the 4 MB limit");
-    const nodeBinary = (this.lastResolvedNodeBinary ??= resolveNodeBinary());
+    this.lastResolvedNodeBinary ??= await resolveNodeBinaryAsync();
+    const nodeBinary = this.lastResolvedNodeBinary;
     await this.acquireExecutionSlot(cap.sessionID, abortSignal);
     const cur = this.server.capabilities.get(cap.sessionID);
     if (abortSignal.aborted || this.server.disposed || !cur || cur.token !== cap.token) { this.releaseExecutionSlot(); throw new Error("Code Mode execution was cancelled"); }
@@ -2048,7 +2049,7 @@ export class CodeModeHost {
       } catch (error) { this.releaseExecutionSlot(); throw error; }
     })();
     this.activeWorkspaceExecutions.set(workspaceKey, (this.activeWorkspaceExecutions.get(workspaceKey) ?? 0) + 1);
-    queueMicrotask(() => this.scheduleWarmWorker(workspaceRoot, nodeBinary));
+    queueMicrotask(() => this.scheduleWarmWorker(workspaceRoot, nodeBinary, MAX_WARM_DEPTH));
     child.stdin.on("error", () => {});
     const executionId = "exec-" + ++this.executionSeq, executionCalls = new Map<string, CodeModeToolCallRecord>(), startedAt = Date.now();
     this.activeCallsByExecution.set(executionId, executionCalls);

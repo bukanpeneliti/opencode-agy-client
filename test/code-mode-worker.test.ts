@@ -925,6 +925,48 @@ describe("executeCodeModeScript prepared signal", () => {
   });
 });
 
+describe("erasable TypeScript annotations in execute scripts", () => {
+  const runScript = async (code: string): Promise<any> => {
+    const root = createWorkspaceFixture();
+    try {
+      return await executeCodeModeScript(
+        { workspaceRoot: root, timeoutMs: 5_000, maxOutputBytes: 1024 * 1024, maxFileBytes: 1024 * 1024, maxToolCalls: 1_000, code, mcpServerNames: [] },
+        { search: async () => [], call: async () => ({}) },
+        undefined,
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  };
+
+  test("executes typed variables, function types, assertions, interfaces, and type aliases", async () => {
+    const result = await runScript([
+      "interface Point { x: number; y: number }",
+      "type Pair = { total: number };",
+      "const origin: Point = { x: 1, y: 2 };",
+      "function sum(p: Point): number { return p.x + p.y; }",
+      "const viaAssertion = sum(origin) as number;",
+      "const pair: Pair = { total: viaAssertion };",
+      "return pair.total + (origin.x as number);",
+    ].join("\n"));
+    expect(result.output.result).toBe(4);
+  });
+
+  test("plain JavaScript produces the same result as the typed equivalent", async () => {
+    const typed = await runScript("const value: number = 20; function double(n: number): number { return n * 2; } return double(value);");
+    const plain = await runScript("const value = 20; function double(n) { return n * 2; } return double(value);");
+    expect(typed.output.result).toBe(40);
+    expect(plain.output.result).toBe(typed.output.result);
+  });
+
+  test("reports a DiagnosticError ParseError for invalid typed syntax", async () => {
+    const err = await runScript("const value: = 1; return value;").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(DiagnosticError);
+    expect((err as any).diagnostic.kind).toBe("ParseError");
+    expect(String((err as any).diagnostic.message)).toContain("value");
+  });
+});
+
 describe("code-mode-mcp worker subprocess", () => {
   test(
     "prepared message precedes done for valid code and is absent on syntax error",
@@ -2481,6 +2523,17 @@ describe("code-mode parallel walker under the Node worker", () => {
         const done = await runNodeCode(worker, "return " + JSON.stringify(expected) + ";");
         expect(done.output.result).toEqual(expected);
         expect(done.toolCalls).toEqual([]);
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "erasable TypeScript with a trailing single-line comment and no trailing newline executes under the Node worker",
+    async () => {
+      await withNodeWorkerFixture(() => {}, async (worker) => {
+        const done = await runNodeCode(worker, "const n: number = 42; return n; // trailing comment");
+        expect(done.output.result).toBe(42);
       });
     },
     WORKER_TEST_TIMEOUT_MS,

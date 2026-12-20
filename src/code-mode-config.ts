@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -14,7 +14,7 @@ export const CODE_MODE_BACKGROUND_TIMEOUT_MS = 900_000;
 export const CODE_MODE_MAX_OUTPUT_BYTES = 512 * 1024;
 export const CODE_MODE_MAX_FILE_BYTES = 2 * 1024 * 1024;
 export const RESERVED_MCP_NAMES = new Set([CODE_MODE_SERVER_NAME, "opencode", "opencode-code-mode", "opencode-skill", "opencode-subagent", "opencode-delegate", "opencode-worktree"]);
-export const CODE_MODE_BUILTIN_NAMES = new Set(["search", "read", "glob", "grep", "webfetch", "fetch", "builtin"]);
+const CODE_MODE_BUILTIN_NAMES = new Set(["search", "read", "glob", "grep", "webfetch", "fetch", "builtin"]);
 
 export function getRootMcpNamespace(name: string): string {
   const trimmed = name.trim();
@@ -88,7 +88,7 @@ interface CodeModeRemoteMcpTarget {
   readonly executionTimeoutMs?: number;
 }
 
-export interface CodeModeRegisteredMcpTarget {
+interface CodeModeRegisteredMcpTarget {
   readonly type: "registered";
   readonly name: string;
   readonly executionTimeoutMs?: number;
@@ -103,10 +103,10 @@ interface EligibleHttpMcpEntry {
   readonly headers: Readonly<Record<string, string>>;
 }
 
-export const MIN_CODE_MODE_NODE_VERSION = [24, 0, 0] as const;
-export const MIN_CODE_MODE_BUN_VERSION = [1, 4, 0] as const;
+const MIN_CODE_MODE_NODE_VERSION = [24, 0, 0] as const;
+const MIN_CODE_MODE_BUN_VERSION = [1, 4, 0] as const;
 
-export type CodeModeRuntimeKind = "node" | "bun";
+type CodeModeRuntimeKind = "node" | "bun";
 
 export interface CodeModeRuntimeProbeResult {
   readonly runtime: CodeModeRuntimeKind;
@@ -123,10 +123,23 @@ export interface CodeModeRuntimeDiagnostic {
 }
 
 const codeModeRuntimeCache = new Map<string, CodeModeRuntimeProbeResult>();
+const CODE_MODE_RUNTIME_DIAGNOSTIC_TTL_MS = 60_000;
 
-/** Clears the memoized Code Mode runtime version probe cache. */
+interface CachedCodeModeRuntimeDiagnostic {
+  readonly diagnostic: CodeModeRuntimeDiagnostic;
+  readonly expiresAt: number;
+  readonly mtimeMs?: number;
+  readonly size?: number;
+}
+
+let diagnosticCacheByProbe = new WeakMap<object, Map<string, CachedCodeModeRuntimeDiagnostic>>();
+let inflightRuntimePrewarm: Promise<CodeModeRuntimeDiagnostic> | undefined;
+
+/** Clears the memoized Code Mode runtime version probe and diagnostic caches. */
 export function clearCodeModeRuntimeCache(): void {
   codeModeRuntimeCache.clear();
+  diagnosticCacheByProbe = new WeakMap();
+  inflightRuntimePrewarm = undefined;
 }
 
 function runtimeKindFromPath(binaryPath: string): CodeModeRuntimeKind {
@@ -134,10 +147,29 @@ function runtimeKindFromPath(binaryPath: string): CodeModeRuntimeKind {
   return execName === "bun" || execName === "bun.exe" ? "bun" : "node";
 }
 
-/** Probes a Node.js or Bun executable for Code Mode minimum version compatibility. */
-export function probeCodeModeRuntime(binaryPath: string): CodeModeRuntimeProbeResult {
+function runtimeProbeResultFromVersion(binaryPath: string, stdout: string, ok: boolean): CodeModeRuntimeProbeResult {
   const runtime = runtimeKindFromPath(binaryPath);
   const label = runtime === "bun" ? "Bun" : "Node.js";
+  const rawVersion = stdout.trim();
+  const parsed = parseSemver(rawVersion);
+  if (!ok || !parsed) {
+    return { runtime, ok: false, error: `Could not verify ${label} version at ${binaryPath}.` };
+  }
+  const version = parsed.join(".");
+  const min = runtime === "bun" ? MIN_CODE_MODE_BUN_VERSION : MIN_CODE_MODE_NODE_VERSION;
+  if (!isVersionAtLeast(rawVersion, min)) {
+    return {
+      runtime,
+      version,
+      ok: false,
+      error: `${label} v${version} at ${binaryPath} is below the required version (Node.js 24+ or Bun 1.4+).`,
+    };
+  }
+  return { runtime, version, ok: true };
+}
+
+/** Probes a Node.js or Bun executable for Code Mode minimum version compatibility. */
+function probeCodeModeRuntime(binaryPath: string): CodeModeRuntimeProbeResult {
   let cacheKey: string | undefined;
   try {
     const stat = fs.statSync(binaryPath);
@@ -154,54 +186,114 @@ export function probeCodeModeRuntime(binaryPath: string): CodeModeRuntimeProbeRe
     windowsHide: true,
     shell: false,
   });
-  const rawVersion = typeof res.stdout === "string" ? res.stdout.trim() : "";
-  const parsed = parseSemver(rawVersion);
-  let result: CodeModeRuntimeProbeResult;
-  if (res.status !== 0 || !parsed) {
-    result = { runtime, ok: false, error: `Could not verify ${label} version at ${binaryPath}.` };
-  } else {
-    const version = parsed.join(".");
-    const min = runtime === "bun" ? MIN_CODE_MODE_BUN_VERSION : MIN_CODE_MODE_NODE_VERSION;
-    if (!isVersionAtLeast(rawVersion, min)) {
-      result = {
-        runtime,
-        version,
-        ok: false,
-        error: `${label} v${version} at ${binaryPath} is below the required version (Node.js 24+ or Bun 1.4+).`,
-      };
-    } else {
-      result = { runtime, version, ok: true };
-    }
-  }
+  const result = runtimeProbeResultFromVersion(binaryPath, typeof res.stdout === "string" ? res.stdout : "", res.status === 0);
   if (cacheKey) codeModeRuntimeCache.set(cacheKey, result);
   return result;
 }
 
-/** Resolves a compatible Node.js 24+ or Bun 1.4+ executable with diagnostic details. */
-export function resolveCodeModeRuntimeDiagnostic(
-  env: NodeJS.ProcessEnv = process.env,
-  platform: NodeJS.Platform = process.platform,
-  probeFn: (binaryPath: string) => CodeModeRuntimeProbeResult = probeCodeModeRuntime,
-): CodeModeRuntimeDiagnostic {
-  const isWin = platform === "win32";
-  const override = env.OPENCODE_AGY_CLIENT_NODE_BIN?.trim();
-  if (override) {
-    const resolved = path.resolve(override);
-    if (!isExecutableFile(resolved, isWin)) {
-      return { path: null, error: `OPENCODE_AGY_CLIENT_NODE_BIN does not point to a Node.js or Bun executable: ${resolved}` };
-    }
-    const probe = probeFn(resolved);
-    if (!probe.ok) {
-      return {
-        path: null,
-        runtime: probe.runtime,
-        ...(probe.version ? { version: probe.version } : {}),
-        error: `OPENCODE_AGY_CLIENT_NODE_BIN (${resolved}) is incompatible: ${probe.error} Install Node.js 24+ or Bun 1.4+, update OPENCODE_AGY_CLIENT_NODE_BIN, or turn off Code Mode in Antigravity Settings.`,
-      };
-    }
-    return { path: resolved, runtime: probe.runtime, ...(probe.version ? { version: probe.version } : {}) };
+/** Asynchronously probes a Node.js or Bun executable for Code Mode minimum version compatibility. */
+export async function probeCodeModeRuntimeAsync(binaryPath: string): Promise<CodeModeRuntimeProbeResult> {
+  let cacheKey: string | undefined;
+  try {
+    const stat = await fs.promises.stat(binaryPath);
+    cacheKey = `${binaryPath}\0${stat.mtimeMs}\0${stat.size}`;
+    const cached = codeModeRuntimeCache.get(cacheKey);
+    if (cached) return cached;
+  } catch {
+    cacheKey = undefined;
   }
 
+  const outcome = await new Promise<{ readonly stdout: string; readonly ok: boolean }>((resolve) => {
+    execFile(binaryPath, ["--version"], { encoding: "utf8", timeout: 3_000, windowsHide: true, shell: false, maxBuffer: 64 * 1024 }, (error, stdout) => {
+      resolve({ stdout: typeof stdout === "string" ? stdout : "", ok: !error });
+    });
+  });
+  const result = runtimeProbeResultFromVersion(binaryPath, outcome.stdout, outcome.ok);
+  if (cacheKey) codeModeRuntimeCache.set(cacheKey, result);
+  return result;
+}
+
+function runtimeDiagnosticCacheKey(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string {
+  return [
+    platform,
+    process.execPath,
+    env.OPENCODE_AGY_CLIENT_NODE_BIN ?? "",
+    env.PATH ?? env.Path ?? "",
+    env.HOME ?? "",
+    env.USERPROFILE ?? "",
+    env.ProgramFiles ?? "",
+    env.LOCALAPPDATA ?? "",
+  ].join("\0");
+}
+
+function cachedRuntimeDiagnosticUsable(entry: CachedCodeModeRuntimeDiagnostic): boolean {
+  return Date.now() < entry.expiresAt;
+}
+
+function getCachedRuntimeDiagnostic(probeFn: object, key: string): CodeModeRuntimeDiagnostic | undefined {
+  const cache = diagnosticCacheByProbe.get(probeFn);
+  const entry = cache?.get(key);
+  if (!entry) return undefined;
+  if (!cachedRuntimeDiagnosticUsable(entry)) {
+    cache?.delete(key);
+    return undefined;
+  }
+  const foundPath = entry.diagnostic.path;
+  if (foundPath) {
+    try {
+      const stat = fs.statSync(foundPath);
+      if (stat.mtimeMs !== entry.mtimeMs || stat.size !== entry.size) {
+        cache?.delete(key);
+        return undefined;
+      }
+    } catch {
+      cache?.delete(key);
+      return undefined;
+    }
+  }
+  return { ...entry.diagnostic };
+}
+
+async function getCachedRuntimeDiagnosticAsync(probeFn: object, key: string): Promise<CodeModeRuntimeDiagnostic | undefined> {
+  const cache = diagnosticCacheByProbe.get(probeFn);
+  const entry = cache?.get(key);
+  if (!entry) return undefined;
+  if (!cachedRuntimeDiagnosticUsable(entry)) {
+    cache?.delete(key);
+    return undefined;
+  }
+  const foundPath = entry.diagnostic.path;
+  if (foundPath) {
+    try {
+      const stat = await fs.promises.stat(foundPath);
+      if (stat.mtimeMs !== entry.mtimeMs || stat.size !== entry.size) {
+        cache?.delete(key);
+        return undefined;
+      }
+    } catch {
+      cache?.delete(key);
+      return undefined;
+    }
+  }
+  return { ...entry.diagnostic };
+}
+
+function rememberRuntimeDiagnostic(probeFn: object, key: string, diagnostic: CodeModeRuntimeDiagnostic, mtimeMs?: number, size?: number): void {
+  let cache = diagnosticCacheByProbe.get(probeFn);
+  if (!cache) {
+    cache = new Map();
+    diagnosticCacheByProbe.set(probeFn, cache);
+  }
+  cache.set(key, {
+    diagnostic: { ...diagnostic },
+    expiresAt: Date.now() + CODE_MODE_RUNTIME_DIAGNOSTIC_TTL_MS,
+    ...(mtimeMs !== undefined ? { mtimeMs } : {}),
+    ...(size !== undefined ? { size } : {}),
+  });
+}
+
+function collectRuntimeCandidates(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
+  const isWin = platform === "win32";
   const seen = new Set<string>();
   const candidates: string[] = [];
   const addCandidate = (p: string | undefined) => {
@@ -230,27 +322,143 @@ export function resolveCodeModeRuntimeDiagnostic(
     addCandidate(process.execPath);
   }
 
-  let firstFailure: CodeModeRuntimeProbeResult | undefined;
-  for (const candidate of candidates) {
-    const probe = probeFn(candidate);
-    if (probe.ok) {
-      return { path: candidate, runtime: probe.runtime, ...(probe.version ? { version: probe.version } : {}) };
-    }
-    if (!firstFailure) firstFailure = probe;
-  }
+  return candidates;
+}
 
-  if (firstFailure) {
+function overrideRuntimeDiagnostic(override: string, probe: CodeModeRuntimeProbeResult): CodeModeRuntimeDiagnostic {
+  const resolved = path.resolve(override);
+  if (!probe.ok) {
     return {
       path: null,
-      runtime: firstFailure.runtime,
-      ...(firstFailure.version ? { version: firstFailure.version } : {}),
-      error: `${firstFailure.error} Install Node.js 24+ or Bun 1.4+, set OPENCODE_AGY_CLIENT_NODE_BIN, or turn off Code Mode in Antigravity Settings.`,
+      runtime: probe.runtime,
+      ...(probe.version ? { version: probe.version } : {}),
+      error: `OPENCODE_AGY_CLIENT_NODE_BIN (${resolved}) is incompatible: ${probe.error} Install Node.js 24+ or Bun 1.4+, update OPENCODE_AGY_CLIENT_NODE_BIN, or turn off Code Mode in Antigravity Settings.`,
     };
   }
+  return { path: resolved, runtime: probe.runtime, ...(probe.version ? { version: probe.version } : {}) };
+}
+
+function firstFailureDiagnostic(firstFailure: CodeModeRuntimeProbeResult): CodeModeRuntimeDiagnostic {
   return {
     path: null,
-    error: "No Node.js 24+ or Bun 1.4+ executable was found. Install Node.js 24+ or Bun 1.4+, set OPENCODE_AGY_CLIENT_NODE_BIN, or turn off Code Mode in Antigravity Settings.",
+    runtime: firstFailure.runtime,
+    ...(firstFailure.version ? { version: firstFailure.version } : {}),
+    error: `${firstFailure.error} Install Node.js 24+ or Bun 1.4+, set OPENCODE_AGY_CLIENT_NODE_BIN, or turn off Code Mode in Antigravity Settings.`,
   };
+}
+
+const NO_RUNTIME_DIAGNOSTIC: CodeModeRuntimeDiagnostic = {
+  path: null,
+  error: "No Node.js 24+ or Bun 1.4+ executable was found. Install Node.js 24+ or Bun 1.4+, set OPENCODE_AGY_CLIENT_NODE_BIN, or turn off Code Mode in Antigravity Settings.",
+};
+
+/** Resolves a compatible Node.js 24+ or Bun 1.4+ executable with diagnostic details. */
+export function resolveCodeModeRuntimeDiagnostic(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  probeFn: (binaryPath: string) => CodeModeRuntimeProbeResult = probeCodeModeRuntime,
+): CodeModeRuntimeDiagnostic {
+  const cacheKey = runtimeDiagnosticCacheKey(env, platform);
+  const cached = getCachedRuntimeDiagnostic(probeFn, cacheKey);
+  if (cached) return cached;
+
+  const isWin = platform === "win32";
+  const override = env.OPENCODE_AGY_CLIENT_NODE_BIN?.trim();
+  let diagnostic: CodeModeRuntimeDiagnostic;
+  if (override) {
+    const resolved = path.resolve(override);
+    if (!isExecutableFile(resolved, isWin)) {
+      diagnostic = { path: null, error: `OPENCODE_AGY_CLIENT_NODE_BIN does not point to a Node.js or Bun executable: ${resolved}` };
+    } else {
+      diagnostic = overrideRuntimeDiagnostic(override, probeFn(resolved));
+    }
+  } else {
+    let firstFailure: CodeModeRuntimeProbeResult | undefined;
+    diagnostic = { ...NO_RUNTIME_DIAGNOSTIC };
+    for (const candidate of collectRuntimeCandidates(env, platform)) {
+      const probe = probeFn(candidate);
+      if (probe.ok) {
+        diagnostic = { path: candidate, runtime: probe.runtime, ...(probe.version ? { version: probe.version } : {}) };
+        break;
+      }
+      if (!firstFailure) firstFailure = probe;
+    }
+    if (!diagnostic.path && firstFailure) diagnostic = firstFailureDiagnostic(firstFailure);
+  }
+
+  let mtimeMs: number | undefined;
+  let size: number | undefined;
+  if (diagnostic.path) {
+    try {
+      const stat = fs.statSync(diagnostic.path);
+      mtimeMs = stat.mtimeMs;
+      size = stat.size;
+    } catch {}
+  }
+  rememberRuntimeDiagnostic(probeFn, cacheKey, diagnostic, mtimeMs, size);
+  return diagnostic;
+}
+
+/** Asynchronously resolves a compatible Node.js 24+ or Bun 1.4+ executable with diagnostic details. */
+export async function resolveCodeModeRuntimeDiagnosticAsync(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  probeFn: (binaryPath: string) => Promise<CodeModeRuntimeProbeResult> = probeCodeModeRuntimeAsync,
+): Promise<CodeModeRuntimeDiagnostic> {
+  const cacheKey = runtimeDiagnosticCacheKey(env, platform);
+  const cached = await getCachedRuntimeDiagnosticAsync(probeFn, cacheKey);
+  if (cached) return cached;
+
+  const isWin = platform === "win32";
+  const override = env.OPENCODE_AGY_CLIENT_NODE_BIN?.trim();
+  let diagnostic: CodeModeRuntimeDiagnostic;
+  if (override) {
+    const resolved = path.resolve(override);
+    if (!isExecutableFile(resolved, isWin)) {
+      diagnostic = { path: null, error: `OPENCODE_AGY_CLIENT_NODE_BIN does not point to a Node.js or Bun executable: ${resolved}` };
+    } else {
+      diagnostic = overrideRuntimeDiagnostic(override, await probeFn(resolved));
+    }
+  } else {
+    let firstFailure: CodeModeRuntimeProbeResult | undefined;
+    diagnostic = { ...NO_RUNTIME_DIAGNOSTIC };
+    for (const candidate of collectRuntimeCandidates(env, platform)) {
+      const probe = await probeFn(candidate);
+      if (probe.ok) {
+        diagnostic = { path: candidate, runtime: probe.runtime, ...(probe.version ? { version: probe.version } : {}) };
+        break;
+      }
+      if (!firstFailure) firstFailure = probe;
+    }
+    if (!diagnostic.path && firstFailure) diagnostic = firstFailureDiagnostic(firstFailure);
+  }
+
+  let mtimeMs: number | undefined;
+  let size: number | undefined;
+  if (diagnostic.path) {
+    try {
+      const stat = await fs.promises.stat(diagnostic.path);
+      mtimeMs = stat.mtimeMs;
+      size = stat.size;
+    } catch {}
+  }
+  rememberRuntimeDiagnostic(probeFn, cacheKey, diagnostic, mtimeMs, size);
+  return diagnostic;
+}
+
+/** Asynchronously resolves a compatible Node.js 24+ or Bun 1.4+ executable, without blocking the event loop on version probes. */
+export async function resolveNodeBinaryAsync(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): Promise<string> {
+  const diag = await resolveCodeModeRuntimeDiagnosticAsync(env, platform);
+  if (!diag.path) throw new Error(diag.error ?? "No Node.js 24+ or Bun 1.4+ executable was found.");
+  return diag.path;
+}
+
+/** Pre-warms the cached Code Mode runtime diagnostic. Concurrent calls share one resolution. */
+export function prewarmCodeModeRuntime(): Promise<CodeModeRuntimeDiagnostic> {
+  inflightRuntimePrewarm ??= resolveCodeModeRuntimeDiagnosticAsync().finally(() => {
+    inflightRuntimePrewarm = undefined;
+  });
+  return inflightRuntimePrewarm;
 }
 
 export function resolveNodeBinary(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {

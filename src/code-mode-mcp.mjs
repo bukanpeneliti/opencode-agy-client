@@ -6,8 +6,25 @@ import net from "node:net";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
+import nodeModule from "node:module";
 import { Host, Runtime } from "psychoscript";
 import { isPathInsideRoot, isSensitiveRelativePath, sanitizeProcessEnv, scrubSecrets } from "./security.mjs";
+
+const stripTypeScriptTypes = typeof nodeModule?.stripTypeScriptTypes === "function" ? nodeModule.stripTypeScriptTypes : undefined;
+const TS_STRIP_PREFIX = "async function __codeModeScriptBody() {\n";
+const TS_STRIP_SUFFIX = "\n}";
+
+function stripErasableTypeScript(code) {
+  if (!stripTypeScriptTypes || typeof code !== "string" || !code) return code;
+  try {
+    const stripped = stripTypeScriptTypes(`${TS_STRIP_PREFIX}${code}${TS_STRIP_SUFFIX}`);
+    if (typeof stripped !== "string") return code;
+    if (!stripped.startsWith(TS_STRIP_PREFIX) || !stripped.endsWith(TS_STRIP_SUFFIX)) return code;
+    return stripped.slice(TS_STRIP_PREFIX.length, stripped.length - TS_STRIP_SUFFIX.length);
+  } catch {
+    return code;
+  }
+}
 
 const MAX_INPUT_BYTES = 4 * 1024 * 1024;
 const MAX_GLOB_RESULTS = 1_000;
@@ -1031,7 +1048,7 @@ export async function fetchTool(rawUrl, init, limits) {
   };
 }
 
-export async function runCodeMode(options, hostBridge, onToolEvent) {
+async function runCodeMode(options, hostBridge, onToolEvent) {
   const root = await fs.realpath(options.workspaceRoot);
   const limits = { maxFileBytes: options.maxFileBytes, maxOutputBytes: options.maxOutputBytes, maxToolCalls: options.maxToolCalls, timeoutMs: options.timeoutMs };
   const logs = [], recordedCalls = [];
@@ -1233,7 +1250,7 @@ export async function runCodeMode(options, hostBridge, onToolEvent) {
     translate: { functions: "drop", promises: "await", arrayBuffers: "preserve" },
     globals: () => ({ tools: toolsNs, search: searchTool, fetch: fetchGlobal, console: { log: logTool, info: logTool, warn: logTool, error: logTool }, ...(typeof options.sessionID === "string" && options.sessionID ? { sessionID: options.sessionID } : {}) }),
   });
-  const compiled = runtime.compile(options.code);
+  const compiled = runtime.compile(stripErasableTypeScript(options.code));
   if (!compiled.ok) throw new DiagnosticError(normalizeDiagnostic(compiled.error), logs, logsTruncated, snapshotRecordedCalls());
   options.onPrepared?.();
   const outcome = await runtime.execute(compiled.value);

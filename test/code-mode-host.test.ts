@@ -11,8 +11,10 @@ import {
   clearCodeModeRuntimeCache,
   isSafeMcpIdentifier,
   parseClampedTimeoutMs,
+  prewarmCodeModeRuntime,
   resolveCodeModeMcpTargets,
   resolveCodeModeRuntimeDiagnostic,
+  resolveCodeModeRuntimeDiagnosticAsync,
   resolveNodeBinary,
   type CodeModeRuntimeProbeResult,
 } from "../src/code-mode-config.js";
@@ -2645,7 +2647,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
     }
   });
 
-  test("single-use standby worker pool pre-warms on buildMcpServer, consumes standby on execute, isolates state, and cleans up on revokeSession/dispose", async () => {
+  test("lazy standby worker pool spawns no worker on buildMcpServer, warms to depth 2 after first execute, isolates state, and cleans up on revokeSession/dispose", async () => {
     const cwd = process.cwd();
     const host = new CodeModeHost(cwd, { enabled: true }, () => [], undefined, () => "build");
     const hostAny = host as any;
@@ -2660,29 +2662,26 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
 
       const server1 = await host.buildMcpServer("warm-s1", cwd);
       expect(server1).toBeDefined();
-      expect(hostAny.warmWorkers.size).toBe(1);
-      expect(spawnedPids.length).toBe(1);
-      const prewarmedPool = [...hostAny.warmWorkers.values()][0];
-      expect(prewarmedPool.slots.length).toBe(1);
-      const prewarmedPid = prewarmedPool.slots[0].child.pid;
+      expect(hostAny.warmWorkers.size).toBe(0);
+      expect(spawnedPids.length).toBe(0);
 
       const target1 = { url: server1!.url, auth: server1!.headers?.[0]?.value ?? "" };
 
-      // First execute consumes the pre-warmed standby worker and schedules 1 fresh standby worker.
+      // First execute runs in a fresh cold worker and warms the pool to depth 2 while active.
       const res1 = await runExecute(target1, "const callOneLocal = 'from-call-1'; return { ok: 1, callOneLocal };");
       expect(res1.ok).toBe(true);
       expect(res1.result).toEqual({ ok: 1, callOneLocal: "from-call-1" });
       expect(hostAny.warmWorkers.size).toBe(1);
-      expect(spawnedPids.length).toBe(2);
-      const firstCallPid = prewarmedPid;
+      expect(spawnedPids.length).toBe(3);
 
       const standbyPool1 = [...hostAny.warmWorkers.values()][0];
       expect(standbyPool1).toBeDefined();
-      expect(standbyPool1.slots.length).toBe(1);
+      expect(standbyPool1.targetDepth).toBe(2);
+      expect(standbyPool1.slots.length).toBe(2);
       const standbyEntry1 = standbyPool1.slots[0];
       const standbyPid1 = standbyEntry1.child.pid;
       expect(typeof standbyPid1).toBe("number");
-      expect(standbyPid1).not.toBe(firstCallPid);
+      expect(standbyPool1.slots[1].child.pid).not.toBe(standbyPid1);
 
       // Spy on takeWarmWorker to confirm call 2 consumes the exact standby worker handle.
       const origTakeWarmWorker = hostAny.takeWarmWorker.bind(host);
@@ -2697,13 +2696,14 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(res2.result).toEqual({ leaked: "undefined" });
       expect(claimedChild).toBe(standbyEntry1.child);
       expect(claimedChild.pid).toBe(standbyPid1);
-      expect(claimedChild.pid).not.toBe(firstCallPid);
 
-      // Fresh standby worker is scheduled afterward with a distinct process.
+      // Pool refills to depth 2 afterward with distinct processes.
       expect(hostAny.warmWorkers.size).toBe(1);
-      const standbyEntry2 = [...hostAny.warmWorkers.values()][0].slots[0];
-      expect(standbyEntry2.child).not.toBe(standbyEntry1.child);
-      expect(standbyEntry2.child.pid).not.toBe(standbyPid1);
+      const refilledPool = [...hostAny.warmWorkers.values()][0];
+      expect(refilledPool.targetDepth).toBe(2);
+      expect(refilledPool.slots.length).toBe(2);
+      expect(refilledPool.slots.some((s: any) => s.child === standbyEntry1.child)).toBe(false);
+      const standbyChildren2 = refilledPool.slots.map((s: any) => s.child);
 
       const waitForProcessExit = async (child: any) => {
         if (child.exitCode !== null || child.signalCode !== null) return true;
@@ -2714,24 +2714,30 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
         return child.exitCode !== null || child.signalCode !== null;
       };
 
-      // Revoking the only session for this workspace terminates and removes the standby worker.
+      // Revoking the only session for this workspace terminates and removes the standby workers.
       await host.revokeSession("warm-s1");
       expect(hostAny.warmWorkers.size).toBe(0);
-      expect(await waitForProcessExit(standbyEntry2.child)).toBe(true);
+      for (const child of standbyChildren2) {
+        expect(await waitForProcessExit(child)).toBe(true);
+      }
 
-      // New session + execute warms a standby worker; dispose() terminates it cleanly.
+      // New session build spawns nothing; its first execute warms the pool and dispose() terminates it cleanly.
       const server2 = await host.buildMcpServer("warm-s2", cwd);
       expect(server2).toBeDefined();
+      expect(hostAny.warmWorkers.size).toBe(0);
       const target2 = { url: server2!.url, auth: server2!.headers?.[0]?.value ?? "" };
       const res3 = await runExecute(target2, "return 42;");
       expect(res3.ok).toBe(true);
       expect(res3.result).toBe(42);
       expect(hostAny.warmWorkers.size).toBe(1);
-      const standbyEntry3 = [...hostAny.warmWorkers.values()][0].slots[0];
+      const standbyChildren3 = [...hostAny.warmWorkers.values()][0].slots.map((s: any) => s.child);
+      expect(standbyChildren3.length).toBe(2);
 
       await host.dispose();
       expect(hostAny.warmWorkers.size).toBe(0);
-      expect(await waitForProcessExit(standbyEntry3.child)).toBe(true);
+      for (const child of standbyChildren3) {
+        expect(await waitForProcessExit(child)).toBe(true);
+      }
     } finally {
       await host.dispose().catch(() => {});
     }
@@ -2800,17 +2806,18 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
     try {
       const server = await host.buildMcpServer("burst-s1", cwd);
       expect(server).toBeDefined();
+      expect(hostAny.warmWorkers.size).toBe(0);
       const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
 
-      // First sequential execute sets up depth 1.
+      // First sequential execute warms the pool to depth 2 while active.
       const first = await runExecute(target, "return 1;");
       expect(first.ok).toBe(true);
       const pool = [...hostAny.warmWorkers.values()][0];
       expect(pool).toBeDefined();
-      expect(pool.targetDepth).toBe(1);
-      expect(pool.slots.length).toBe(1);
+      expect(pool.targetDepth).toBe(2);
+      expect(pool.slots.length).toBe(2);
 
-      // Two concurrent same-tick executions cause the second to miss the standby pool while the first is active, bumping targetDepth to 2.
+      // Two concurrent same-tick executions keep targetDepth at 2 and refill the pool.
       const cap = hostAny.server.capabilities.get("burst-s1");
       const ac = new AbortController();
       const [r1, r2] = await Promise.all([
@@ -2879,29 +2886,42 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
     }
   });
 
-  test("buildMcpServer pre-warms one isolated worker and clean done exits with code 0 without forced termination", async () => {
+  test("buildMcpServer alone spawns no worker; first execute runs typed code in a fresh worker, warms depth 2, and clean done exits with code 0", async () => {
     const host = new CodeModeHost(process.cwd(), { enabled: true }, () => []);
     try {
+      const hostAny = host as any;
+      const spawnedChildren: any[] = [];
+      const origSpawnWorker = hostAny.spawnWorkerProcess.bind(host);
+      hostAny.spawnWorkerProcess = (nodeBinary: string, workspaceRoot: string) => {
+        const child = origSpawnWorker(nodeBinary, workspaceRoot);
+        spawnedChildren.push(child);
+        return child;
+      };
+
       const target = await host.buildMcpServer("warm-init-s1", process.cwd());
       expect(target).toBeDefined();
-      const hostAny = host as any;
-      const pool = [...hostAny.warmWorkers.values()][0];
-      expect(pool).toBeDefined();
-      expect(pool.slots.length).toBe(1);
-      const warmedChild = pool.slots[0].child;
+      expect(hostAny.warmWorkers.size).toBe(0);
+      expect(spawnedChildren.length).toBe(0);
 
       const cap = hostAny.server.capabilities.get("warm-init-s1");
-      const result = await hostAny.runInWorker(cap, "return 42;", new AbortController().signal);
+      const result = await hostAny.runInWorker(cap, "const value: number = 21; return value * 2;", new AbortController().signal);
       expect(result).toEqual({ result: 42 });
 
-      if (warmedChild.exitCode === null && warmedChild.signalCode === null) {
+      const pool = [...hostAny.warmWorkers.values()][0];
+      expect(pool).toBeDefined();
+      expect(pool.targetDepth).toBe(2);
+      expect(pool.slots.length).toBe(2);
+      expect(spawnedChildren.length).toBe(3);
+      const coldChild = spawnedChildren[0];
+
+      if (coldChild.exitCode === null && coldChild.signalCode === null) {
         await new Promise<void>((resolve) => {
           const timer = setTimeout(resolve, 2_000);
-          warmedChild.once("exit", () => { clearTimeout(timer); resolve(); });
+          coldChild.once("exit", () => { clearTimeout(timer); resolve(); });
         });
       }
-      expect(warmedChild.exitCode).toBe(0);
-      expect(warmedChild.signalCode).toBeNull();
+      expect(coldChild.exitCode).toBe(0);
+      expect(coldChild.signalCode).toBeNull();
     } finally {
       await host.dispose();
     }
@@ -3318,7 +3338,7 @@ describe("Code Mode host perf caches", () => {
     }
   });
 
-  test("repeated buildMcpServer refreshes the warm slot idle timer without spawning a replacement", async () => {
+  test("repeated buildMcpServer refreshes warm slot idle timers without spawning replacements once warmed", async () => {
     const cwd = process.cwd();
     const host = new CodeModeHost(cwd, { enabled: true }, () => [], undefined, () => "build");
     const hostAny = host as any;
@@ -3332,21 +3352,26 @@ describe("Code Mode host perf caches", () => {
       };
 
       await host.buildMcpServer("warm-refresh-s1", cwd);
+      expect(hostAny.warmWorkers.size).toBe(0);
+      expect(spawnedPids.length).toBe(0);
+
+      const cap = hostAny.server.capabilities.get("warm-refresh-s1");
+      await hostAny.runInWorker(cap, "return 1;", new AbortController().signal);
       expect(hostAny.warmWorkers.size).toBe(1);
       const firstPool = [...hostAny.warmWorkers.values()][0];
-      expect(firstPool.slots.length).toBe(1);
+      expect(firstPool.targetDepth).toBe(2);
+      expect(firstPool.slots.length).toBe(2);
       const firstTimer = firstPool.slots[0].timer;
       const firstChild = firstPool.slots[0].child;
-      expect(spawnedPids.length).toBe(1);
+      expect(spawnedPids.length).toBe(3);
 
       await host.buildMcpServer("warm-refresh-s2", cwd);
       expect(hostAny.warmWorkers.size).toBe(1);
       const refreshedPool = [...hostAny.warmWorkers.values()][0];
-      expect(refreshedPool.slots.length).toBe(1);
+      expect(refreshedPool.slots.length).toBe(2);
       expect(refreshedPool.slots[0].child).toBe(firstChild);
-      expect(refreshedPool.slots[0].child.pid).toBe(spawnedPids[0]);
       expect(refreshedPool.slots[0].timer).not.toBe(firstTimer);
-      expect(spawnedPids.length).toBe(1);
+      expect(spawnedPids.length).toBe(3);
     } finally {
       await host.dispose().catch(() => {});
     }
@@ -3370,7 +3395,12 @@ describe("Code Mode host perf caches", () => {
       return child.exitCode !== null || child.signalCode !== null;
     };
     try {
-      for (let i = 0; i < 4; i += 1) await host.buildMcpServer(`warm-recency-${i}`, dirs[i]!);
+      for (let i = 0; i < 4; i += 1) {
+        await host.buildMcpServer(`warm-recency-${i}`, dirs[i]!);
+        expect(hostAny.warmWorkers.size).toBe(i);
+        const cap = hostAny.server.capabilities.get(`warm-recency-${i}`);
+        await hostAny.runInWorker(cap, "return 1;", new AbortController().signal);
+      }
       expect(hostAny.warmWorkers.size).toBe(4);
       const keysAfterFour = [...hostAny.warmWorkers.keys()];
       const firstKey = keysAfterFour[0]!;
@@ -3382,6 +3412,8 @@ describe("Code Mode host perf caches", () => {
       expect([...hostAny.warmWorkers.keys()].at(-1)).toBe(firstKey);
 
       await host.buildMcpServer("warm-recency-4", dirs[4]!);
+      const cap4 = hostAny.server.capabilities.get("warm-recency-4");
+      await hostAny.runInWorker(cap4, "return 1;", new AbortController().signal);
       expect(hostAny.warmWorkers.size).toBe(4);
       expect(hostAny.warmWorkers.has(secondKey)).toBe(false);
       expect(hostAny.warmWorkers.has(firstKey)).toBe(true);
@@ -3535,5 +3567,86 @@ describe("Code Mode runtime validation", () => {
       expect(diag.error).toContain("turn off Code Mode in Antigravity Settings");
       expect(() => resolveNodeBinary(env, "win32")).toThrow("No Node.js 24+ or Bun 1.4+ executable was found");
     });
+  });
+
+  test("caches the full runtime diagnostic so repeat resolution does not re-probe PATH candidates", () => {
+    withIsolatedRuntimeDirs(({ makeBin, baseEnv }) => {
+      const node24 = makeBin("bin", nodeName);
+      const env = { ...baseEnv, PATH: path.dirname(node24) };
+      let probes = 0;
+      const probe = (bin: string): CodeModeRuntimeProbeResult => {
+        probes += 1;
+        expect(bin).toBe(node24);
+        return { runtime: "node", version: "24.2.0", ok: true };
+      };
+      const first = resolveCodeModeRuntimeDiagnostic(env, process.platform, probe);
+      const second = resolveCodeModeRuntimeDiagnostic(env, process.platform, probe);
+      expect(second).toEqual(first);
+      expect(probes).toBe(1);
+      clearCodeModeRuntimeCache();
+      const third = resolveCodeModeRuntimeDiagnostic(env, process.platform, probe);
+      expect(third).toEqual(first);
+      expect(probes).toBe(2);
+    });
+  });
+
+  test("async resolution probes candidates in order and caches the diagnostic", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-runtime-async-"));
+    try {
+      clearCodeModeRuntimeCache();
+      const makeStub = (sub: string, name: string): string => {
+        const dir = path.join(root, sub);
+        fs.mkdirSync(dir, { recursive: true });
+        const file = path.join(dir, name);
+        fs.writeFileSync(file, "stub", { mode: 0o755 });
+        return file;
+      };
+      const node22 = makeStub("dir1", nodeName);
+      const bun14 = makeStub("dir2", bunName);
+      const emptyDir = path.join(root, "empty");
+      fs.mkdirSync(emptyDir, { recursive: true });
+      const env: NodeJS.ProcessEnv = {
+        PATH: [path.dirname(node22), path.dirname(bun14)].join(path.delimiter),
+        HOME: emptyDir,
+        USERPROFILE: emptyDir,
+        ProgramFiles: emptyDir,
+        LOCALAPPDATA: emptyDir,
+      };
+      const probed: string[] = [];
+      const probeAsync = async (bin: string): Promise<CodeModeRuntimeProbeResult> => {
+        probed.push(bin);
+        if (bin === node22) {
+          return {
+            runtime: "node",
+            version: "22.14.0",
+            ok: false,
+            error: `Node.js v22.14.0 at ${node22} is below the required version (Node.js 24+ or Bun 1.4+).`,
+          };
+        }
+        return { runtime: "bun", version: "1.4.1", ok: true };
+      };
+      const first = await resolveCodeModeRuntimeDiagnosticAsync(env, process.platform, probeAsync);
+      expect(first).toEqual({ path: bun14, runtime: "bun", version: "1.4.1" });
+      const second = await resolveCodeModeRuntimeDiagnosticAsync(env, process.platform, probeAsync);
+      expect(second).toEqual(first);
+      expect(probed).toEqual([node22, bun14]);
+    } finally {
+      clearCodeModeRuntimeCache();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("async pre-warm resolves the real runtime once for concurrent callers", async () => {
+    clearCodeModeRuntimeCache();
+    try {
+      const [first, second] = await Promise.all([prewarmCodeModeRuntime(), prewarmCodeModeRuntime()]);
+      expect(first.path).not.toBeNull();
+      expect(second).toEqual(first);
+      expect(fs.existsSync(first.path!)).toBe(true);
+      const again = await prewarmCodeModeRuntime();
+      expect(again).toEqual(first);
+    } finally {
+      clearCodeModeRuntimeCache();
+    }
   });
 });

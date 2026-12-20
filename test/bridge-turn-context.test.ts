@@ -2167,7 +2167,7 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
 
         const parts1 = await drainFirst;
         const finish1 = parts1.find((part) => part.type === "finish");
-        expect(finish1?.finishReason).toEqual({ unified: "other", raw: "cancelled" });
+        expect(finish1?.finishReason).toEqual({ unified: "stop", raw: "cancelled" });
         expect(parts1.filter((part) => part.type === "error")).toEqual([]);
         expect(finish1?.usage?.inputTokens?.total).toBe(0);
         expect(finish1?.usage?.inputTokens?.noCache).toBe(0);
@@ -2360,7 +2360,7 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(turn1?.cancelReason).toBe("Steered by user");
         const parts1 = await drainFirst;
         const finish1 = parts1.find((part) => part.type === "finish");
-        expect(finish1?.finishReason).toEqual({ unified: "other", raw: "cancelled" });
+        expect(finish1?.finishReason).toEqual({ unified: "stop", raw: "cancelled" });
         expect(parts1.filter((part) => part.type === "error")).toEqual([]);
         expect(finish1?.usage?.inputTokens?.total).toBe(0);
         expect(finish1?.usage?.outputTokens?.total).toBe(0);
@@ -2385,7 +2385,7 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(turn2?.cancelled).toBe(true);
         expect(turn2?.cancelReason).toBe("Steered by user");
         const parts2 = await drainSecond;
-        expect(parts2.find((part) => part.type === "finish")?.finishReason).toEqual({ unified: "other", raw: "cancelled" });
+        expect(parts2.find((part) => part.type === "finish")?.finishReason).toEqual({ unified: "stop", raw: "cancelled" });
         expect(parts2.filter((part) => part.type === "error")).toEqual([]);
       } finally {
         await bridge.disposeAll({ allowHandover: false });
@@ -2434,7 +2434,7 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(harness.interruptCalls).toHaveLength(0);
         expect(s.pendingSteerInboxIds?.has("M-hook")).toBe(true);
         const parts = await drainFirst;
-        expect(parts.find((part) => part.type === "finish")?.finishReason).toEqual({ unified: "other", raw: "cancelled" });
+        expect(parts.find((part) => part.type === "finish")?.finishReason).toEqual({ unified: "stop", raw: "cancelled" });
         expect(parts.filter((part) => part.type === "error")).toEqual([]);
       } finally {
         await bridge.disposeAll({ allowHandover: false });

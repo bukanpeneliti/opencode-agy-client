@@ -2871,7 +2871,7 @@ export class AgySessionBridge {
     if (turn.promptInFlight && s.proc && !s.proc.isClosed && s.acpSessionId) s.proc.notifyCancel(s.acpSessionId);
     const finishCancelled = () => {
       if (reason === "Session execution failed") this.finishControllerWithError(turn, new Error(reason));
-      else this.emitFinishTurn(s, turn, "cancelled", "other", false);
+      else this.emitFinishTurn(s, turn, "cancelled", "stop", false);
       if (s.activeTurn === turn) s.activeTurn = undefined;
     };
     const waitPromise = (async () => {
@@ -3912,12 +3912,12 @@ export class AgySessionBridge {
     if (turn.activeNativeTools.size === 0) this.maybeTriggerSteerPivot(s.sessionID);
   }
 
-  private immediateStream(rawFinish: string, text?: string, contextUsed?: number, unified: UnifiedFinishReason = "stop"): ReadableStream<any> {
+  private immediateStream(rawFinish: string, text?: string, contextUsed?: number): ReadableStream<any> {
     return new ReadableStream({
       start: (c) => {
         c.enqueue({ type: "stream-start", warnings: [] });
         if (text !== undefined && text.length > 0) { c.enqueue({ type: "text-start", id: "t_1", ...LOCAL_META }); c.enqueue({ type: "text-delta", id: "t_1", delta: text }); c.enqueue({ type: "text-end", id: "t_1", ...LOCAL_META }); }
-        c.enqueue({ type: "finish", finishReason: { unified, raw: rawFinish }, usage: buildUsage(undefined, contextUsed), ...LOCAL_META });
+        c.enqueue({ type: "finish", finishReason: { unified: "stop", raw: rawFinish }, usage: buildUsage(undefined, contextUsed), ...LOCAL_META });
         c.close();
       },
     });
@@ -4229,19 +4229,19 @@ export class AgySessionBridge {
         let flushBufferedOnly = false;
         if (bgFilter.suppressTurn) {
           if (s.bufferedBackgroundResults?.length && !broker?.hasOtherActiveRuns(sessionID, [])) flushBufferedOnly = true;
-          else return { stream: bridge.immediateStream("subagent_background_suppressed", undefined, prevCtx, "other") };
+          else return { stream: bridge.immediateStream("subagent_background_suppressed", "Skipped duplicate or cancelled background subagent notice; no reply needed.", prevCtx) };
         }
         const effectivePrompt = bgFilter.prompt, lastTrailingText = msgText(extractTrailingUserMessages(effectivePrompt).at(-1));
         if (!flushBufferedOnly && s.pendingBatchFlush && lastTrailingText === BATCH_FLUSH_MARKER) {
           if (s.bufferedBackgroundResults?.length) flushBufferedOnly = true;
-          else { s.pendingBatchFlush = false; return { stream: bridge.immediateStream("subagent_batch_flushed", undefined, prevCtx, "other") }; }
+          else { s.pendingBatchFlush = false; return { stream: bridge.immediateStream("subagent_batch_flushed", "Background subagent results were already delivered; no further reply needed.", prevCtx) }; }
         }
         if (!flushBufferedOnly && broker) {
           const bg = inspectBackgroundOnlyPrompt(effectivePrompt);
           if (bg.isBackgroundOnly && !bg.hasNonCompleted && bg.childIds.every((id) => broker.ownsChildSession(sessionID, id)) && broker.hasOtherActiveRuns(sessionID, bg.childIds)) {
             const buf = (s.bufferedBackgroundResults ??= []), seen = new Set(buf);
             for (const raw of bg.rawBlocks) { const cap = capSubagentBackgroundResults(raw); if (!seen.has(cap)) { seen.add(cap); buf.push(cap); } }
-            bridge.scheduleBatchFlush(s); return { stream: bridge.immediateStream("subagent_batch_waiting", undefined, prevCtx, "other") };
+            bridge.scheduleBatchFlush(s); return { stream: bridge.immediateStream("subagent_batch_waiting", "Buffered completed subagent result; waiting for the remaining background subagents before replying.", prevCtx) };
           }
         }
         const permissionContinueTurn = lastTrailingText.startsWith(PERMISSION_CONTINUE_PREFIX);
@@ -4402,11 +4402,11 @@ export class AgySessionBridge {
                   if (!turn.hasVisibleOutput && !abortSignal?.aborted) {
                     bridge.emitFinishTurn(s, turn, "plugin_disposed", "stop", true, "Plugin reloading; Antigravity session will resume automatically.");
                   } else {
-                    bridge.emitFinishTurn(s, turn, "plugin_disposed", "other", false);
+                    bridge.emitFinishTurn(s, turn, "plugin_disposed", "stop", false);
                   }
                   return;
                 }
-                bridge.emitFinishTurn(s, turn, "cancelled", "other", false);
+                bridge.emitFinishTurn(s, turn, "cancelled", "stop", false);
               };
               turn.promptPromise = (async () => {
                 if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed || turn.cancelled) { finishInterruptedTurn(); return; }
@@ -4459,7 +4459,7 @@ export class AgySessionBridge {
                 const error = err instanceof Error ? err : new Error(String(err));
                 if (API_ERROR_ABORT_PATTERN.test(error.message)) return bridge.handleUpstreamApiError(s, turn, error.message, liveProc, liveAcpSid, modelID, false);
                 if (turn.cancelled && turn.promptInFlight) await bridge.persistTurnHistoryCheckpoints(s, turn, true);
-                if (turn.cancelled && turn.cancelReason !== "Session execution failed") { bridge.emitFinishTurn(s, turn, "cancelled", "other", false); return; }
+                if (turn.cancelled && turn.cancelReason !== "Session execution failed") { bridge.emitFinishTurn(s, turn, "cancelled", "stop", false); return; }
                 s.lastError = error.message; bridge.finishControllerWithError(turn, error);
                 if (s.activeTurn === turn) s.activeTurn = undefined;
               });

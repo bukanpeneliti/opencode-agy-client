@@ -1407,7 +1407,6 @@ propTest(
     if (trimmed === "max_tokens") expect(mapped.unified).toBe("length");
     else if (trimmed === "refusal") expect(mapped.unified).toBe("content-filter");
     else if (trimmed === "error") expect(mapped.unified).toBe("error");
-    else if (trimmed === "cancelled") expect(mapped.unified).toBe("other");
     else expect(mapped.unified).toBe("stop");
   })
     .example([undefined])

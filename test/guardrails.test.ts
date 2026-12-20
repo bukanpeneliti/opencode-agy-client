@@ -6873,7 +6873,7 @@ describe("mapAcpStopReason finish-reason mapping", () => {
     expect(mapAcpStopReason(undefined)).toEqual({ unified: "stop", raw: "end_turn" });
     expect(mapAcpStopReason("   ")).toEqual({ unified: "stop", raw: "end_turn" });
     expect(mapAcpStopReason("end_turn")).toEqual({ unified: "stop", raw: "end_turn" });
-    expect(mapAcpStopReason("cancelled")).toEqual({ unified: "other", raw: "cancelled" });
+    expect(mapAcpStopReason("cancelled")).toEqual({ unified: "stop", raw: "cancelled" });
     expect(mapAcpStopReason("max_turn_requests")).toEqual({ unified: "stop", raw: "max_turn_requests" });
     expect(mapAcpStopReason("max_tokens")).toEqual({ unified: "length", raw: "max_tokens" });
     expect(mapAcpStopReason("refusal")).toEqual({ unified: "content-filter", raw: "refusal" });
@@ -9933,7 +9933,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
     return { parts, text: textDeltas.join(""), rawFinish, unifiedFinish, finishMeta };
   };
 
-  test("emits silent unified other with empty text for suppressed and waiting subagent returns", async () => {
+  test("emits visible LOCAL_META status text with unified stop for suppressed and waiting subagent returns", async () => {
     const ownedChildren = new Set(["ses_child_wait_1", "ses_child_wait_2", "ses_child_suppressed"]);
     const activeChildren = new Set(["ses_child_wait_2"]);
     const suppressCancelled = new Set(["ses_child_suppressed"]);
@@ -9960,11 +9960,15 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       const model = bridge.createLanguageModel("gemini-4-neon");
       const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
       const headersFor = (sessionID: string) => ({ "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID });
-      const assertSilentOther = (res: Awaited<ReturnType<typeof drainParts>>, rawFinish: string) => {
+      const assertLocalStatusStop = (res: Awaited<ReturnType<typeof drainParts>>, rawFinish: string, text: string) => {
         expect(res.rawFinish).toBe(rawFinish);
-        expect(res.unifiedFinish).toBe("other");
-        expect(res.text).toBe("");
-        expect(res.parts.some((p) => p?.type === "text-start" || p?.type === "text-delta" || p?.type === "text-end")).toBe(false);
+        expect(res.unifiedFinish).toBe("stop");
+        expect(res.text).toBe(text);
+        expect(res.text.trim().length).toBeGreaterThan(0);
+        const textStart = res.parts.find((p) => p?.type === "text-start");
+        const textDelta = res.parts.find((p) => p?.type === "text-delta");
+        expect(textStart?.providerMetadata?.["agy-client"]?.localStatus).toBe(true);
+        expect(textDelta?.delta).toBe(text);
         expect(res.finishMeta?.["agy-client"]?.localStatus).toBe(true);
       };
 
@@ -9972,7 +9976,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       const suppressed = await drainParts(
         (await model.doStream({ prompt: [userMsg(bgCancelled)], headers: headersFor("ses_v265_suppressed") } as any)).stream,
       );
-      assertSilentOther(suppressed, "subagent_background_suppressed");
+      assertLocalStatusStop(suppressed, "subagent_background_suppressed", "Skipped duplicate or cancelled background subagent notice; no reply needed.");
 
       const flushSession = "ses_v265_flushed";
       const s = (bridge as any).getOrCreateSession(flushSession);
@@ -9980,13 +9984,13 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       const flushed = await drainParts(
         (await model.doStream({ prompt: [userMsg("[opencode-agy-client:batch-flush]")], headers: headersFor(flushSession) } as any)).stream,
       );
-      assertSilentOther(flushed, "subagent_batch_flushed");
+      assertLocalStatusStop(flushed, "subagent_batch_flushed", "Background subagent results were already delivered; no further reply needed.");
 
       const bgWaiting = '<background-result kind="subagent" sessionID="ses_child_wait_1" state="completed">Wait result</background-result>';
       const waiting = await drainParts(
         (await model.doStream({ prompt: [userMsg(bgWaiting)], headers: headersFor("ses_v265_waiting") } as any)).stream,
       );
-      assertSilentOther(waiting, "subagent_batch_waiting");
+      assertLocalStatusStop(waiting, "subagent_batch_waiting", "Buffered completed subagent result; waiting for the remaining background subagents before replying.");
     } finally {
       await bridge.disposeAll({ allowHandover: false });
     }
@@ -10068,8 +10072,8 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       history.push(userMsg(bg1));
       const t2 = await drainParts((await model.doStream({ prompt: [...history], headers } as any)).stream);
       expect(t2.rawFinish).toBe("subagent_batch_waiting");
-      expect(t2.unifiedFinish).toBe("other");
-      expect(t2.text).toBe("");
+      expect(t2.unifiedFinish).toBe("stop");
+      expect(t2.text).toBe("Buffered completed subagent result; waiting for the remaining background subagents before replying.");
       expect(sentPrompts.length).toBe(0);
       history.push(assistantLocal(t2.text));
 
@@ -10077,8 +10081,8 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       history.push(userMsg(bg2));
       const t3 = await drainParts((await model.doStream({ prompt: [...history], headers } as any)).stream);
       expect(t3.rawFinish).toBe("subagent_batch_waiting");
-      expect(t3.unifiedFinish).toBe("other");
-      expect(t3.text).toBe("");
+      expect(t3.unifiedFinish).toBe("stop");
+      expect(t3.text).toBe("Buffered completed subagent result; waiting for the remaining background subagents before replying.");
       expect(sentPrompts.length).toBe(0);
       history.push(assistantLocal(t3.text));
 
@@ -10103,8 +10107,8 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       activeChildren.add("ses_b2");
       const f1 = await drainParts((await model.doStream({ prompt: [userMsg(bg1)], headers: freshHeaders } as any)).stream);
       expect(f1.rawFinish).toBe("subagent_batch_waiting");
-      expect(f1.unifiedFinish).toBe("other");
-      expect(f1.text).toBe("");
+      expect(f1.unifiedFinish).toBe("stop");
+      expect(f1.text).toBe("Buffered completed subagent result; waiting for the remaining background subagents before replying.");
       activeChildren.delete("ses_b2");
       sessionState = "fresh";
       const f2 = await drainParts(
@@ -10294,13 +10298,13 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
 
     const withOutput = await runCase({ emitText: true });
     expect(withOutput.rawFinish).toBe("plugin_disposed");
-    expect(withOutput.unifiedFinish).toBe("other");
+    expect(withOutput.unifiedFinish).toBe("stop");
     expect(withOutput.text).toBe("Partial reply");
     expect(withOutput.text).not.toContain(notice);
 
     const aborted = await runCase({ abort: true });
     expect(aborted.rawFinish).toBe("plugin_disposed");
-    expect(aborted.unifiedFinish).toBe("other");
+    expect(aborted.unifiedFinish).toBe("stop");
     expect(aborted.text).toBe("");
   });
 });

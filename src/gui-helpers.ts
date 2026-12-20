@@ -4,11 +4,11 @@
 
 import { type AgyAvailableMcpServer, type AgyQuotaBridgePortInfo, type AgyQuotaBridgeTokenInfo } from "./rpc.js";
 import {
-  QUOTA_BRIDGE_TOKEN_MIN_LENGTH,
   buildMcpServerRowEntries,
   formatBadgeReset,
   formatCompactCooldown,
   formatQuotaBadge,
+  formatQuotaBridgeStatusDescription,
   formatSidebarAlert,
   normalizeQuotaEntries,
   quotaLevel,
@@ -20,9 +20,9 @@ import {
   type QuotaEntryLike,
 } from "./tui-helpers.js";
 
-export type ComposerPillTone = "success" | "warning" | "danger" | "accent";
+type ComposerPillTone = "success" | "warning" | "danger" | "accent";
 export type IconName = string;
-export interface UiSelectOption<Value extends string = string> {
+interface UiSelectOption<Value extends string = string> {
   readonly value: Value;
   readonly label: string;
 }
@@ -53,7 +53,7 @@ export const formatGuiQuotaRowDetail = (badge: QuotaBadgeView): string => `${bad
 
 export type GuiComposerPillCapsuleInput = Omit<GuiComposerPillInput, "actions">;
 
-export interface ComposerPillCapsuleState {
+interface ComposerPillCapsuleState {
   readonly label: string;
   readonly icon: IconName;
   readonly tone?: ComposerPillTone;
@@ -92,12 +92,12 @@ export function computeComposerPillCapsule(input: GuiComposerPillCapsuleInput, n
   };
 }
 
-export interface ModelCatalogEntryLike {
+interface ModelCatalogEntryLike {
   readonly providerId?: string;
   readonly modelId?: string;
 }
 
-export interface ModelQuotaBadge {
+interface ModelQuotaBadge {
   readonly providerId: string;
   readonly modelId: string;
   readonly label: string;
@@ -176,7 +176,7 @@ export function buildModelQuotaBadges(
   return badges;
 }
 
-export type McpServerAccessMode = "default" | "allow" | "deny";
+type McpServerAccessMode = "default" | "allow" | "deny";
 
 export const MCP_ACCESS_SELECT_OPTIONS: readonly UiSelectOption<McpServerAccessMode>[] = [
   { value: "default", label: "Default" },
@@ -219,17 +219,10 @@ export function applyMcpServerMode(allow: readonly string[], deny: readonly stri
 
 export function formatQuotaBridgeTokenDescription(tokenInfo: AgyQuotaBridgeTokenInfo): string {
   const state = resolveQuotaBridgeTokenState(tokenInfo);
-  const masked = tokenInfo.masked ? ` (${tokenInfo.masked})` : "";
-  if (state.kind === "env") return `Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN${masked}. Remove that variable to edit the token here.`;
-  if (state.kind === "stored" && tokenInfo.configured) return `Saved token${masked}. Enter ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters to replace it, or click Clear.`;
-  return `Using a temporary session token. Enter ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters to set a fixed token.`;
+  return formatQuotaBridgeStatusDescription("token", state.kind, "gui", { masked: tokenInfo.masked, configured: tokenInfo.configured });
 }
 
 export function formatQuotaBridgePortDescription(portInfo: AgyQuotaBridgePortInfo): string {
-  const shownPort = portInfo.port > 0 ? String(portInfo.port) : "Auto";
   const st = resolveQuotaBridgePortState(portInfo);
-  if (st === "env") return `Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_PORT (${shownPort}). Remove that variable to edit the port here.`;
-  return st === "stored"
-    ? `Fixed localhost port ${shownPort}. Enter 1 to 65535, or 0 for Auto.`
-    : "Automatic localhost port. Enter 1 to 65535 to set a fixed port, or 0 for Auto.";
+  return formatQuotaBridgeStatusDescription("port", st, "gui", { port: portInfo.port });
 }

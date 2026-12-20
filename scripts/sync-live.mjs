@@ -14,6 +14,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { findOpenCodeExeOnWindows } from "./live-verify.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -306,20 +307,6 @@ if (existsSync(targetPackageJson) && hasDependencies(readFileSync(targetPackageJ
 if (noRestart) {
   console.log("Skipping opencode service restart (--no-restart).");
   process.exit(0);
-}
-
-function findOpenCodeExeOnWindows() {
-  const candidates = [];
-  const pathDirs = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
-  for (const dir of pathDirs) {
-    candidates.push(path.join(dir, "opencode.exe"));
-    candidates.push(path.join(dir, "node_modules", "@opencode", "cli", "bin", "opencode.exe"));
-  }
-  candidates.push(path.join(path.dirname(process.execPath), "node_modules", "@opencode", "cli", "bin", "opencode.exe"));
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
-  }
-  return undefined;
 }
 
 let restartResult;

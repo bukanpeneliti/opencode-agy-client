@@ -38,7 +38,7 @@ const isBlockKind = (v: unknown): v is AgyBlockKind => v === "cooldown" || v ===
 const classifyAlertText = (raw: string): "tos_disabled" | "cooldown" | "other" =>
   TOS_DISABLED_PATTERN.test(raw) ? "tos_disabled" : COOLDOWN_PAUSE_PATTERN.test(raw) ? "cooldown" : "other";
 
-export function parseQuotaEntries(raw: unknown): QuotaEntryLike[] {
+function parseQuotaEntries(raw: unknown): QuotaEntryLike[] {
   return Array.isArray(raw)
     ? (raw.filter((i) => isRecord(i) && typeof i.name === "string" && typeof i.label === "string" && typeof i.percentRemaining === "number") as QuotaEntryLike[])
     : [];
@@ -93,7 +93,7 @@ export function formatBlockTransitionNotice(previous: AgyBlockState | undefined,
     : { transition: "unblocked", title: "Antigravity resumed", message: "Antigravity quota checks are active again." };
 }
 
-export interface BlockAlertTransition {
+interface BlockAlertTransition {
   readonly block: AgyBlockState; readonly alert: string; readonly wasBlocked: boolean; readonly isBlocked: boolean; readonly resumed: boolean; readonly notice?: BlockTransitionNotice;
 }
 
@@ -208,7 +208,7 @@ function resolveQuotaWindow(entry?: QuotaEntryLike): { readonly windowMs: number
   return undefined;
 }
 
-export interface QuotaPaceAssessment {
+interface QuotaPaceAssessment {
   readonly level: QuotaBadgeLevel;
   readonly mode: "pace" | "static";
   readonly expectedPct?: number;
@@ -403,8 +403,8 @@ export function formatQuotaSidebar(entries: readonly QuotaEntryLike[], options?:
   return rows.length > 0 || alert ? { title: "Antigravity Quota", rows, ...(alert ? { alert } : {}) } : undefined;
 }
 
-export type ComposerTopBannerKind = "blocked" | "refresh" | "update";
-export type ComposerTopBannerLevel = "warn" | "low" | "info";
+type ComposerTopBannerKind = "blocked" | "refresh" | "update";
+type ComposerTopBannerLevel = "warn" | "low" | "info";
 
 export interface ComposerTopBannerView {
   readonly kind: ComposerTopBannerKind;
@@ -412,7 +412,7 @@ export interface ComposerTopBannerView {
   readonly level: ComposerTopBannerLevel;
 }
 
-export interface ComposerTopBannerInput {
+interface ComposerTopBannerInput {
   readonly blocked?: boolean;
   readonly requiresRefresh?: boolean;
   readonly updateAvailable?: boolean;
@@ -450,8 +450,8 @@ export function createQuotaSequenceGuard() {
   return { next: () => ++seq, isLatest: (candidate: number) => candidate > 0 && candidate === seq, invalidate: () => { seq += 1; }, current: () => seq };
 }
 
-export interface ServerConnectedSource { readonly on: (type: "server.connected", handler: () => void) => (() => void) | void; }
-export interface RpcEventStreamSource { readonly on: (type: any, handler: (event: any) => void) => (() => void) | void; }
+interface ServerConnectedSource { readonly on: (type: "server.connected", handler: () => void) => (() => void) | void; }
+interface RpcEventStreamSource { readonly on: (type: any, handler: (event: any) => void) => (() => void) | void; }
 
 export function subscribeServerReconnect(data: ServerConnectedSource | undefined, onReconnect: () => void): () => void {
   if (!data) return () => {};
@@ -460,7 +460,7 @@ export function subscribeServerReconnect(data: ServerConnectedSource | undefined
   return () => { if (!active) return; active = false; if (typeof dispose === "function") dispose(); };
 }
 
-export interface PluginUpdatedSource { readonly on: (type: "plugin.updated", handler: (event: any) => void) => (() => void) | void; }
+interface PluginUpdatedSource { readonly on: (type: "plugin.updated", handler: (event: any) => void) => (() => void) | void; }
 
 /** Subscribes to plugin inventory changes; returns a no-op cleanup when the host event bus is unavailable. */
 export function subscribePluginUpdated(data: PluginUpdatedSource | undefined, onPluginUpdated: () => void): () => void {
@@ -510,7 +510,7 @@ export function subscribeAgyRpcEvents(
   return () => { if (!active) return; active = false; disposeAll(); };
 }
 
-export const AGY_PLUGIN_ID = "opencode-agy-client" as const;
+const AGY_PLUGIN_ID = "opencode-agy-client" as const;
 export const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 export const QUOTA_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
 export const AUTO_UPDATE_DELAY_MS = 1500;
@@ -742,20 +742,61 @@ export const resolveQuotaBridgeTokenState = (info: AgyQuotaBridgeTokenInfo) => {
 export const resolveQuotaBridgePortState = (info: AgyQuotaBridgePortInfo) =>
   info.readOnly ? ("env" as const) : info.source === "storage" ? ("stored" as const) : ("auto" as const);
 
+export function formatQuotaBridgeStatusDescription(
+  field: "token" | "port",
+  state: "env" | "stored" | "auto",
+  surface: "tui" | "gui",
+  detail: { readonly masked?: string; readonly configured?: boolean; readonly port?: number } = {},
+): string {
+  const gui = surface === "gui";
+  if (field === "token") {
+    const masked = gui && detail.masked ? ` (${detail.masked})` : "";
+    if (state === "env") {
+      return gui
+        ? `Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN${masked}. Remove that variable to edit the token here.`
+        : "Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN. Remove that variable to edit the token here.";
+    }
+    if (state === "stored" && (!gui || detail.configured === true)) {
+      return gui
+        ? `Saved token${masked}. Enter ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters to replace it, or click Clear.`
+        : `Saved token. Press Enter to replace it (${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters) or clear it below.`;
+    }
+    return gui
+      ? `Using a temporary session token. Enter ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters to set a fixed token.`
+      : `Using a temporary session token. Press Enter to set a fixed token (${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters).`;
+  }
+  const shownPort = typeof detail.port === "number" && detail.port > 0 ? String(detail.port) : "Auto";
+  if (state === "env") {
+    return gui
+      ? `Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_PORT (${shownPort}). Remove that variable to edit the port here.`
+      : "Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_PORT. Remove that variable to edit the port here.";
+  }
+  if (state === "stored") {
+    return gui
+      ? `Fixed localhost port ${shownPort}. Enter 1 to 65535, or 0 for Auto.`
+      : "Saved port. Press Enter to change it (1 to 65535) or enter 0 for Auto.";
+  }
+  return gui
+    ? "Automatic localhost port. Enter 1 to 65535 to set a fixed port, or 0 for Auto."
+    : "Using an automatic localhost port. Press Enter to set a fixed port (1 to 65535).";
+}
+
 export function formatQuotaBridgeTokenStatus(info: AgyQuotaBridgeTokenInfo) {
   const st = resolveQuotaBridgeTokenState(info);
-  if (st.kind === "env") return { valueText: `${st.masked} (read-only)`, description: "Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN. Remove that variable to edit the token here.", canEdit: false, canClear: false };
+  const description = formatQuotaBridgeStatusDescription("token", st.kind, "tui");
+  if (st.kind === "env") return { valueText: `${st.masked} (read-only)`, description, canEdit: false, canClear: false };
   return st.kind === "stored"
-    ? { valueText: `${st.masked} (saved)`, description: `Saved token. Press Enter to replace it (${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters) or clear it below.`, canEdit: true, canClear: true }
-    : { valueText: "Auto (temporary)", description: `Using a temporary session token. Press Enter to set a fixed token (${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters).`, canEdit: true, canClear: false };
+    ? { valueText: `${st.masked} (saved)`, description, canEdit: true, canClear: true }
+    : { valueText: "Auto (temporary)", description, canEdit: true, canClear: false };
 }
 
 export function formatQuotaBridgePortStatus(info: AgyQuotaBridgePortInfo) {
   const st = resolveQuotaBridgePortState(info);
-  if (st === "env") return { valueText: `${info.port} (read-only)`, description: "Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_PORT. Remove that variable to edit the port here.", canEdit: false };
+  const description = formatQuotaBridgeStatusDescription("port", st, "tui");
+  if (st === "env") return { valueText: `${info.port} (read-only)`, description, canEdit: false };
   return st === "stored"
-    ? { valueText: `${info.port} (saved)`, description: "Saved port. Press Enter to change it (1 to 65535) or enter 0 for Auto.", canEdit: true }
-    : { valueText: "Auto", description: "Using an automatic localhost port. Press Enter to set a fixed port (1 to 65535).", canEdit: true };
+    ? { valueText: `${info.port} (saved)`, description, canEdit: true }
+    : { valueText: "Auto", description, canEdit: true };
 }
 
 export function validateQuotaBridgePortInput(raw: string): { readonly ok: true; readonly port: number | null } | { readonly ok: false; readonly message: string } {
@@ -814,22 +855,22 @@ export const hasAnySettingsOverride = (overrides: AgySettingsOverrides | undefin
 // --- Shared Declarative Settings Table (TUI + Rune) ---
 
 type GuiSectionKey = "desktop-tui" | "updates" | "bridges" | "mcp-forward" | "quota-bridge";
-export type TuiQuotaIndicatorSelectValue = "auto" | "true" | "false";
+type TuiQuotaIndicatorSelectValue = "auto" | "true" | "false";
 export const quotaIndicatorToSelectValue = (v: AgyQuotaIndicatorSetting): TuiQuotaIndicatorSelectValue => (v === true ? "true" : v === false ? "false" : "auto");
 export const selectValueToQuotaIndicator = (v: string): AgyQuotaIndicatorSetting => (v === "true" ? true : v === "false" ? false : "auto");
 
-export const TUI_QUOTA_INDICATOR_SELECT_OPTIONS: ReadonlyArray<{ readonly value: TuiQuotaIndicatorSelectValue; readonly label: string }> = [
+const TUI_QUOTA_INDICATOR_SELECT_OPTIONS: ReadonlyArray<{ readonly value: TuiQuotaIndicatorSelectValue; readonly label: string }> = [
   { value: "auto", label: "Auto (hide when opencode-quota is active)" },
   { value: "true", label: "Always show" },
   { value: "false", label: "Hidden" },
 ];
-export const AUTH_METHOD_SELECT_OPTIONS: ReadonlyArray<{ readonly value: AgyAuthMethodSetting; readonly label: string }> = [
+const AUTH_METHOD_SELECT_OPTIONS: ReadonlyArray<{ readonly value: AgyAuthMethodSetting; readonly label: string }> = [
   { value: "", label: "Auto (default)" }, { value: "oauth-personal", label: "Google login (personal)" },
   { value: "oauth-business", label: "Google login (Work or Enterprise)" }, { value: "gemini-api-key", label: "Gemini API key" },
   { value: "agent-platform", label: "Vertex AI / Agent Platform" },
 ];
 
-export interface AgySettingsControlSpec {
+interface AgySettingsControlSpec {
   readonly section: GuiSectionKey; readonly rowId: SettingsRowId; readonly id: string; readonly title: string; readonly tuiLabel: string;
   readonly description: string; readonly tuiDesc?: string; readonly searchDesc?: string; readonly keywords: string;
   readonly kind: "switch" | "select"; readonly options?: ReadonlyArray<{ readonly value: string; readonly label: string }>;
@@ -928,8 +969,8 @@ export function buildSettingsMenuRows(snapshot: AgySettingsSnapshot): SettingsMe
   ];
 }
 
-export type AgyCommandSection = "session" | "model" | "general";
-export interface AgyCommandDescriptor { readonly id: string; readonly title: string; readonly description: string; readonly keywords: string; readonly group: string; readonly section: AgyCommandSection; }
+type AgyCommandSection = "session" | "model" | "general";
+interface AgyCommandDescriptor { readonly id: string; readonly title: string; readonly description: string; readonly keywords: string; readonly group: string; readonly section: AgyCommandSection; }
 
 export const AGY_COMMAND_DESCRIPTORS: readonly AgyCommandDescriptor[] = [
   { id: "status", title: "Antigravity: Show status", description: "Show Antigravity connection and session status", keywords: "antigravity agy acp status", group: "Antigravity", section: "session" },
@@ -943,7 +984,7 @@ export const AGY_COMMAND_DESCRIPTORS: readonly AgyCommandDescriptor[] = [
 export const AUTO_UPDATE_COMMAND_TITLES = { on: "Antigravity: Automatic update checks (On)", off: "Antigravity: Automatic update checks (Off)" } as const;
 export type AgyCommandId = (typeof AGY_COMMAND_DESCRIPTORS)[number]["id"];
 
-export interface AgySelectOptionLike {
+interface AgySelectOptionLike {
   readonly title: string;
   readonly description?: string;
   readonly footer?: string;

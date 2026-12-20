@@ -57,7 +57,7 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function findOpenCodeExeOnWindows() {
+export function findOpenCodeExeOnWindows() {
   const candidates = [];
   const pathDirs = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
   for (const dir of pathDirs) {

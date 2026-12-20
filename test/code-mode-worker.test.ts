@@ -2810,3 +2810,162 @@ describe("createGlobPrecheck", () => {
     }
   });
 });
+
+describe("htmlToMarkdown fast-path guards preserve output", () => {
+  test("plain text without tags, entities, NBSP, or NUL is unchanged", () => {
+    expect(htmlToMarkdown("<p>plain text only</p>")).toBe("plain text only");
+    expect(htmlToMarkdown("just plain")).toBe("just plain");
+    expect(htmlToText("<p>plain text only</p>")).toBe("plain text only");
+  });
+
+  test("literal NBSP and named or numeric entities decode exactly", () => {
+    expect(htmlToMarkdown("<p>a\u00a0b</p>")).toBe("a b");
+    expect(htmlToText("<p>a\u00a0b</p>")).toBe("a b");
+    expect(htmlToMarkdown("<p>a&nbsp;b&#160;c&#xA0;d&#xa0;e</p>")).toBe("a b c d e");
+    expect(htmlToText("<p>a&#160;b</p>")).toBe("a b");
+    expect(htmlToMarkdown("<p>&#65;&#x41;</p>")).toBe("AA");
+    expect(htmlToText("<p>a&#1114112;b</p>")).toBe("ab");
+    expect(htmlToMarkdown("<p>&unknown;</p>")).toBe("&unknown;");
+    expect(htmlToMarkdown("<p>&amp; &lt; &gt; &quot; &#39; &apos;</p>")).toBe("& < > \" ' '");
+  });
+
+  test("uppercase tags, links, code, and breaks convert as before", () => {
+    expect(htmlToMarkdown("<P>Hi <STRONG>bold</STRONG> <EM>em</EM></P>")).toBe("Hi **bold** *em*");
+    expect(htmlToMarkdown('<p><A HREF="https://example.com/x">link</A> <CODE>x=1</CODE></p>')).toBe("[link](https://example.com/x) `x=1`");
+    expect(htmlToMarkdown("<p>a<BR>b</p>")).toBe("a\nb");
+  });
+
+  test("literal and encoded NUL placeholder tokens leave no NUL sentinel", () => {
+    const literal = htmlToMarkdown("<p>a \u0000IC0\u0000 b</p><pre>code</pre>");
+    expect(literal).not.toContain("\u0000");
+    expect(literal).toContain("a b");
+    expect(literal).toContain("```\ncode\n```");
+    const encoded = htmlToMarkdown("<p>a &#0;IC0&#0; b</p><pre>code</pre>");
+    expect(encoded).not.toContain("\u0000");
+    expect(encoded).toContain("a b");
+    const mdToken = htmlToMarkdown("<p>a \u0000MD0\u0000 b</p>");
+    expect(mdToken).not.toContain("\u0000");
+    expect(mdToken).toBe("a  b");
+  });
+
+  test("uppercase tables and lists and pre blocks keep exact formatting", () => {
+    expect(htmlToMarkdown("<TABLE><TR><TH>K&amp;1</TH></TR><TR><TD>a&nbsp;b</TD></TR></TABLE>")).toContain("| K&1 |\n| --- |\n| a b |");
+    expect(htmlToMarkdown("<UL><LI>one</LI><LI>two &amp; three</LI></UL>")).toBe("- one\n- two & three");
+    expect(htmlToMarkdown("<OL><LI>one</LI><LI>two</LI></OL>")).toBe("1. one\n2. two");
+    expect(htmlToMarkdown('<PRE><CODE class="language-ts">const a = 1 &lt; 2;\nconst b = 2;</CODE></PRE>')).toBe("```ts\nconst a = 1 < 2;\nconst b = 2;\n```");
+    expect(htmlToMarkdown("<pre>a\u00a0b\nc&#160;d</pre>")).toBe("```\na b\nc d\n```");
+  });
+});
+
+describe("tools.read index-window slicing parity with split", () => {
+  test(
+    "matches split-based window slicing on empty, LF, CRLF, mixed, trailing-newline, windowed, past-EOF, negative, zero-offset, and limit 0 reads",
+    async () => {
+      await withWorkerFixture(
+        async (worker, root) => {
+          const many = Array.from({ length: 300 }, (_v, i) => `line-${i + 1}`).join("\n");
+          const texts: Record<string, string> = {
+            "empty.txt": "",
+            "lf.txt": "alpha\nbeta\ngamma",
+            "lf-trailing.txt": "alpha\nbeta\ngamma\n",
+            "crlf.txt": "alpha\r\nbeta\r\ngamma\r\n",
+            "mixed.txt": "alpha\nbeta\r\ngamma\ndelta\r\n",
+            "lone-cr.txt": "alpha\rbeta\ngamma",
+            "many.txt": many,
+          };
+          for (const [name, text] of Object.entries(texts)) fs.writeFileSync(path.join(root, name), text, "utf8");
+          const code = [
+            "const out = {};",
+            'out.empty = await tools.read({ path: "empty.txt" });',
+            'out.emptyLimit0 = await tools.read({ path: "empty.txt", limit: 0 });',
+            'out.lf = await tools.read({ path: "lf.txt" });',
+            'out.lfSlice = await tools.read({ path: "lf.txt", offset: 2, limit: 1 });',
+            'out.lfOffset0 = await tools.read({ path: "lf.txt", offset: 0, limit: 2 });',
+            'out.lfPastEof = await tools.read({ path: "lf.txt", offset: 999, limit: 2 });',
+            'out.lfNegative = await tools.read({ path: "lf.txt", offset: -2 });',
+            'out.limit0 = await tools.read({ path: "lf.txt", limit: 0 });',
+            'out.trailing = await tools.read({ path: "lf-trailing.txt" });',
+            'out.crlf = await tools.read({ path: "crlf.txt" });',
+            'out.mixed = await tools.read({ path: "mixed.txt" });',
+            'out.loneCr = await tools.read({ path: "lone-cr.txt" });',
+            'out.windowMid = await tools.read({ path: "many.txt", offset: 100, limit: 10 });',
+            'out.windowNearEnd = await tools.read({ path: "many.txt", offset: 295, limit: 10 });',
+            'out.windowPastEof = await tools.read({ path: "many.txt", offset: 9999, limit: 5 });',
+            'out.windowNegative = await tools.read({ path: "many.txt", offset: -7, limit: 3 });',
+            'out.windowOffset0 = await tools.read({ path: "many.txt", offset: 0, limit: 4 });',
+            'out.lineNumbers = await tools.read({ path: "crlf.txt", offset: 2, limit: 2, lineNumbers: true });',
+            "return out;",
+          ].join("\n");
+          worker.send({ type: "run", code });
+          const done = await worker.next((message) => message.type === "done");
+          const exit = await worker.exited;
+          expect(exit.timedOut).toBe(false);
+          expect(exit.code).toBe(0);
+          expect(done.ok).toBe(true);
+          const result = done.output.result;
+
+          const expectedRead = (text: string, offset = 1, rawLimit = 2_000) => {
+            const rawLines = text.split(/\r?\n/);
+            const totalLines = rawLines.length;
+            const limit = Math.min(20_000, Math.max(1, Math.floor(rawLimit)));
+            let startOffset = offset, tail = false;
+            if (offset < 0) { startOffset = Math.max(1, totalLines + offset + 1); tail = true; }
+            else if (offset > totalLines && totalLines > 0) { startOffset = Math.max(1, totalLines - limit + 1); tail = true; }
+            const startIdx = startOffset - 1, endIdx = Math.min(totalLines, startIdx + limit);
+            const selected = rawLines.slice(startIdx, endIdx);
+            const truncated = startIdx + selected.length < totalLines;
+            return {
+              content: selected.join("\n"),
+              totalLines,
+              truncated,
+              ...(tail ? { tail: true } : {}),
+              ...(truncated ? { next: startOffset + selected.length } : {}),
+            };
+          };
+          const actualFields = (r: any) => ({
+            content: r.content,
+            totalLines: r.totalLines,
+            truncated: r.truncated,
+            ...(r.tail ? { tail: true } : {}),
+            ...(r.next !== undefined ? { next: r.next } : {}),
+          });
+
+          const cases: Array<[string, string, number?, number?]> = [
+            ["empty", texts["empty.txt"]!, 1, 2_000],
+            ["emptyLimit0", texts["empty.txt"]!, 1, 0],
+            ["lf", texts["lf.txt"]!, 1, 2_000],
+            ["lfSlice", texts["lf.txt"]!, 2, 1],
+            ["lfOffset0", texts["lf.txt"]!, 0, 2],
+            ["lfPastEof", texts["lf.txt"]!, 999, 2],
+            ["lfNegative", texts["lf.txt"]!, -2, 2_000],
+            ["limit0", texts["lf.txt"]!, 1, 0],
+            ["trailing", texts["lf-trailing.txt"]!, 1, 2_000],
+            ["crlf", texts["crlf.txt"]!, 1, 2_000],
+            ["mixed", texts["mixed.txt"]!, 1, 2_000],
+            ["loneCr", texts["lone-cr.txt"]!, 1, 2_000],
+            ["windowMid", texts["many.txt"]!, 100, 10],
+            ["windowNearEnd", texts["many.txt"]!, 295, 10],
+            ["windowPastEof", texts["many.txt"]!, 9999, 5],
+            ["windowNegative", texts["many.txt"]!, -7, 3],
+            ["windowOffset0", texts["many.txt"]!, 0, 4],
+          ];
+          for (const [key, text, offset, limit] of cases) {
+            expect(actualFields(result[key])).toEqual(expectedRead(text, offset, limit));
+            expect(result[key].oversized).toBeUndefined();
+          }
+          expect(result.lineNumbers.content).toBe("2: beta\n3: gamma");
+          expect(result.lineNumbers.totalLines).toBe(4);
+          expect(result.lineNumbers.truncated).toBe(true);
+          expect(result.lineNumbers.next).toBe(4);
+          expect(result.crlf.content).not.toContain("\r");
+          expect(result.mixed.content).not.toContain("\r");
+        },
+        {
+          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "262144",
+          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: "65536",
+        },
+      );
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+});

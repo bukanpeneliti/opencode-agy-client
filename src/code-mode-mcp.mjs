@@ -372,6 +372,39 @@ async function buildMissingReadError(root, requested, absoluteLexical) {
   return new Error(message);
 }
 
+function scanReadLineWindow(text, offset, limit) {
+  const starts = [0];
+  let pos = 0;
+  for (;;) {
+    const nl = text.indexOf("\n", pos);
+    if (nl === -1) break;
+    starts.push(nl + 1);
+    pos = nl + 1;
+  }
+  const totalLines = starts.length;
+  let startOffset = offset, tail = false;
+  if (offset < 0) { startOffset = Math.max(1, totalLines + offset + 1); tail = true; }
+  else if (offset > totalLines && totalLines > 0) { startOffset = Math.max(1, totalLines - limit + 1); tail = true; }
+  const startIdx = startOffset - 1, endIdx = Math.min(totalLines, startIdx + limit);
+  const windowed = totalLines > limit + 128;
+  const winStart = windowed ? Math.max(0, startIdx - 64) : 0;
+  const winEnd = windowed ? Math.min(totalLines, endIdx + 64) : totalLines;
+  const lines = [];
+  const from = Math.max(0, winStart), to = Math.min(totalLines, winEnd);
+  for (let i = from; i < to; i += 1) {
+    const start = starts[i];
+    let end;
+    if (i + 1 < totalLines) {
+      end = starts[i + 1] - 1;
+      if (end > start && text.charCodeAt(end - 1) === 13) end -= 1;
+    } else {
+      end = text.length;
+    }
+    lines.push(text.slice(start, end));
+  }
+  return { totalLines, startOffset, tail, startIdx, endIdx, winStart, winEnd, windowed, lines };
+}
+
 async function readTool(input, root, limits) {
   const requested = requiredString(input, "path");
   if (String(requested).replace(/^[A-Za-z]:(?:[\\/]|$)/, "").includes(":")) throw new Error(`Refusing to access path with a colon or Alternate Data Stream: ${requested}`);
@@ -416,18 +449,15 @@ async function readTool(input, root, limits) {
     return { path: relativePosix || ".", entries: selected, totalEntries: names.length, truncated, ...(tail ? { tail: true } : {}), ...(truncated ? { next: startOffset + selected.length } : {}) };
   }
   if (!stat.isFile()) throw new Error(`Path is not a file: ${relativePosix}`);
-  const rawLines = (await readTextFile(root, absolute, limits.maxFileBytes, stat)).split(/\r?\n/), lineNumbers = assertBoolean(input, "lineNumbers", false);
-  let startOffset = offset, tail = false;
-  if (offset < 0) { startOffset = Math.max(1, rawLines.length + offset + 1); tail = true; }
-  else if (offset > rawLines.length && rawLines.length > 0) { startOffset = Math.max(1, rawLines.length - limit + 1); tail = true; }
-  const startIdx = startOffset - 1, endIdx = Math.min(rawLines.length, startIdx + limit);
+  const text = await readTextFile(root, absolute, limits.maxFileBytes, stat), lineNumbers = assertBoolean(input, "lineNumbers", false);
+  const scanned = scanReadLineWindow(text, offset, limit);
+  const { totalLines, startOffset, tail, startIdx, endIdx } = scanned;
   let selectedRaw;
-  if (rawLines.length > limit + 128) {
-    const winStart = Math.max(0, startIdx - 64), winEnd = Math.min(rawLines.length, endIdx + 64);
-    const redactedWindow = redactMultilineSecrets(rawLines.slice(winStart, winEnd).join("\n")).split("\n");
-    selectedRaw = redactedWindow.slice(startIdx - winStart, endIdx - winStart);
+  if (scanned.windowed) {
+    const redactedWindow = redactMultilineSecrets(scanned.lines.join("\n")).split("\n");
+    selectedRaw = redactedWindow.slice(startIdx - scanned.winStart, endIdx - scanned.winStart);
   } else {
-    selectedRaw = redactMultilineSecrets(rawLines.join("\n")).split("\n").slice(startIdx, endIdx);
+    selectedRaw = redactMultilineSecrets(scanned.lines.join("\n")).split("\n").slice(startIdx, endIdx);
   }
   const oversized = [];
   const selected = selectedRaw.map((line, idx) => {
@@ -437,8 +467,8 @@ async function readTool(input, root, limits) {
     return `${excerpt}...[truncated: line exceeds 2000 chars]`;
   });
   const content = (lineNumbers ? selected.map((line, idx) => `${startOffset + idx}: ${line}`) : selected).join("\n");
-  const truncated = startIdx + selected.length < rawLines.length;
-  return { path: relativePosix, content, totalLines: rawLines.length, truncated, ...(tail ? { tail: true } : {}), ...(oversized.length > 0 ? { oversized } : {}), ...(truncated ? { next: startOffset + selected.length } : {}) };
+  const truncated = startIdx + selected.length < totalLines;
+  return { path: relativePosix, content, totalLines, truncated, ...(tail ? { tail: true } : {}), ...(oversized.length > 0 ? { oversized } : {}), ...(truncated ? { next: startOffset + selected.length } : {}) };
 }
 
 async function globTool(input, root) {
@@ -690,12 +720,16 @@ async function grepTool(input, root, limits) {
 }
 
 function decodeHtmlEntities(text) {
+  if (!text.includes("&") && !text.includes("\u00a0")) return text;
   const entity = (n) => Number.isInteger(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : "";
-  return text
-    .replace(/&(?:nbsp|amp|lt|gt|quot|#39|apos|ndash|mdash|hellip|copy|rarr|larr);/gi, (m) => NAMED_HTML_ENTITIES[m.toLowerCase()] ?? m)
-    .replace(/&#(\d+);/g, (_m, c) => entity(Number(c)))
-    .replace(/&#x([0-9a-f]+);/gi, (_m, h) => entity(Number.parseInt(h, 16)))
-    .replace(/\u00a0/g, " ");
+  let decoded = text;
+  if (decoded.includes("&")) {
+    decoded = decoded
+      .replace(/&(?:nbsp|amp|lt|gt|quot|#39|apos|ndash|mdash|hellip|copy|rarr|larr);/gi, (m) => NAMED_HTML_ENTITIES[m.toLowerCase()] ?? m)
+      .replace(/&#(\d+);/g, (_m, c) => entity(Number(c)))
+      .replace(/&#x([0-9a-f]+);/gi, (_m, h) => entity(Number.parseInt(h, 16)));
+  }
+  return decoded.includes("\u00a0") ? decoded.replace(/\u00a0/g, " ") : decoded;
 }
 
 const HTML_ATTR_RE_CACHE = new Map();
@@ -760,29 +794,34 @@ function resolveSafeMarkdownUrl(rawHref, baseUrl) {
 }
 
 function convertInlineHtmlToMarkdown(fragment, baseUrl) {
+  if (!fragment.includes("<") && !fragment.includes("&") && !fragment.includes("\u00a0") && !fragment.includes("\u0000")) return fragment;
   const codes = [];
-  let s = fragment.replace(HTML_CODE_RE, (_m, inner) => {
-    const text = decodeHtmlEntities(inner.replace(HTML_TAG_RE, "")).replace(HTML_WS_RE, " ").trim();
-    if (!text) return "";
-    const fence = "`".repeat(Math.max(0, ...(text.match(HTML_BACKTICK_RUN_RE) ?? []).map((r) => r.length)) + 1);
-    const pad = text.startsWith("`") || text.endsWith("`") || (text.startsWith(" ") && text.endsWith(" ")) ? " " : "";
-    codes.push(`${fence}${pad}${text}${pad}${fence}`);
-    return `\u0000IC${codes.length - 1}\u0000`;
-  });
-  s = s.replace(HTML_IMG_RE, (_m, attrs) => {
-    const alt = (getHtmlAttr(attrs, "alt") ?? "").replace(HTML_ALT_BRACKET_RE, "\\$&").trim(), src = resolveSafeMarkdownUrl(getHtmlAttr(attrs, "src"), baseUrl);
-    return src && alt ? `![${alt}](${src})` : alt;
-  });
-  s = s.replace(HTML_A_RE, (_m, attrs, inner) => {
-    const label = convertInlineHtmlToMarkdown(inner, baseUrl).replace(HTML_WS_RE, " ").trim(), href = resolveSafeMarkdownUrl(getHtmlAttr(attrs, "href"), baseUrl);
-    if (!href) return label;
-    return !label || label === href ? href : `[${label.replace(HTML_LABEL_OPEN_BRACKET_RE, "\\[").replace(HTML_LABEL_CLOSE_BRACKET_RE, "\\]")}](${href})`;
-  });
-  for (const [re, wrap] of [[HTML_STRONG_RE, "**"], [HTML_EM_RE, "*"], [HTML_DEL_RE, "~~"]]) {
-    s = s.replace(re, (_m, inner) => { const t = convertInlineHtmlToMarkdown(inner, baseUrl).trim(); return t ? `${wrap}${t}${wrap}` : ""; });
+  let s = fragment;
+  if (s.includes("<")) {
+    s = s.replace(HTML_CODE_RE, (_m, inner) => {
+      const text = decodeHtmlEntities(inner.replace(HTML_TAG_RE, "")).replace(HTML_WS_RE, " ").trim();
+      if (!text) return "";
+      const fence = "`".repeat(Math.max(0, ...(text.match(HTML_BACKTICK_RUN_RE) ?? []).map((r) => r.length)) + 1);
+      const pad = text.startsWith("`") || text.endsWith("`") || (text.startsWith(" ") && text.endsWith(" ")) ? " " : "";
+      codes.push(`${fence}${pad}${text}${pad}${fence}`);
+      return `\u0000IC${codes.length - 1}\u0000`;
+    });
+    s = s.replace(HTML_IMG_RE, (_m, attrs) => {
+      const alt = (getHtmlAttr(attrs, "alt") ?? "").replace(HTML_ALT_BRACKET_RE, "\\$&").trim(), src = resolveSafeMarkdownUrl(getHtmlAttr(attrs, "src"), baseUrl);
+      return src && alt ? `![${alt}](${src})` : alt;
+    });
+    s = s.replace(HTML_A_RE, (_m, attrs, inner) => {
+      const label = convertInlineHtmlToMarkdown(inner, baseUrl).replace(HTML_WS_RE, " ").trim(), href = resolveSafeMarkdownUrl(getHtmlAttr(attrs, "href"), baseUrl);
+      if (!href) return label;
+      return !label || label === href ? href : `[${label.replace(HTML_LABEL_OPEN_BRACKET_RE, "\\[").replace(HTML_LABEL_CLOSE_BRACKET_RE, "\\]")}](${href})`;
+    });
+    for (const [re, wrap] of [[HTML_STRONG_RE, "**"], [HTML_EM_RE, "*"], [HTML_DEL_RE, "~~"]]) {
+      s = s.replace(re, (_m, inner) => { const t = convertInlineHtmlToMarkdown(inner, baseUrl).trim(); return t ? `${wrap}${t}${wrap}` : ""; });
+    }
+    s = s.replace(HTML_BR_RE, "\n").replace(HTML_TAG_RE, "");
   }
-  s = decodeHtmlEntities(s.replace(HTML_BR_RE, "\n").replace(HTML_TAG_RE, ""));
-  return s.replace(HTML_IC_RE, (_m, i) => codes[Number(i)] ?? "");
+  s = decodeHtmlEntities(s);
+  return s.includes("\u0000") ? s.replace(HTML_IC_RE, (_m, i) => codes[Number(i)] ?? "") : s;
 }
 
 function convertTableToMarkdown(tableHtml, baseUrl) {

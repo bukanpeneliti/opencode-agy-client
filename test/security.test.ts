@@ -989,3 +989,97 @@ test("scrubDeepValue scrubs nested secrets with Set and one-shot iterable secret
   expect(withIterable.a).toBe("[REDACTED]");
   expect(withIterable.deep.b).toEqual(["[REDACTED]"]);
 });
+
+describe("scrubSecrets URL precheck and SECRET_PREFIX_RE gate equivalence", () => {
+  test("leaves URLs with unrelated @ text byte-identical", () => {
+    const clean = [
+      "see https://example.com/path @param name and user@example.com end",
+      "/** @param {string} name see https://example.com/docs */",
+      "https://example.com/path@segment and mailto:user@example.com",
+      "https://example.com/?q=a@b&page=2",
+      "https://example.com/a/b?x=1 @param value",
+    ];
+    for (const text of clean) {
+      expect(scrubSecrets(text)).toBe(text);
+    }
+  });
+
+  test("still redacts URL userinfo with and without passwords", () => {
+    expect(scrubSecrets("https://user:pass@example.com/path")).toBe("https://[REDACTED]:[REDACTED]@example.com/path");
+    expect(scrubSecrets("https://tok3nValue123@example.com/path")).toBe("https://[REDACTED]@example.com/path");
+    expect(scrubSecrets("http://user@example.com/")).toBe("http://[REDACTED]@example.com/");
+    expect(scrubSecrets("HTTPS://USER:PASS@EXAMPLE.COM/p")).toBe("HTTPS://[REDACTED]:[REDACTED]@EXAMPLE.COM/p");
+    expect(scrubSecrets("https://user:p:a:ss@example.com/")).toBe("https://[REDACTED]:[REDACTED]@example.com/");
+    expect(scrubSecrets("prefix https://user:pass@example.com/?token=abc123456 suffix")).toBe(
+      "prefix https://[REDACTED]:[REDACTED]@example.com/?token=[REDACTED] suffix",
+    );
+  });
+
+  test("redacts a payload for every SECRET_PREFIXES family and leaves too-short near misses unchanged", () => {
+    const payloads = [
+      "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart123",
+      "ya29.AbCdEfGhij123456",
+      "1//0gAbCdEfGhij123456",
+      "sk-1234567890abcdef",
+      "AIzaSyD1234567890abcd",
+      "ghp_1234567890abcdefghij",
+      "gho_1234567890abcdefghij",
+      "ghu_1234567890abcdefghij",
+      "ghs_1234567890abcdefghij",
+      "ghr_1234567890abcdefghij",
+      "github_pat_1234567890abcdefghijklmnop",
+      "sk_live_1234567890abcd",
+      "sk_test_1234567890abcd",
+      "npm_1234567890abcdef",
+      "hf_1234567890abcdef",
+      "glpat-1234567890abcdef",
+      "AKIAIOSFODNN7EXAMPLE",
+      "ASIAIOSFODNN7EXAMPLE",
+      "xoxb-1234567890-abcdef",
+      "xoxa-1234567890-abcdef",
+      "xoxp-1234567890-abcdef",
+      "xoxr-1234567890-abcdef",
+      "xoxs-1234567890-abcdef",
+    ];
+    for (const payload of payloads) {
+      const text = `leak ${payload} end`;
+      const out = scrubSecrets(text);
+      expect(out).not.toContain(payload);
+      expect(out).toContain("[REDACTED]");
+      expect(scrubSecrets(out)).toBe(out);
+    }
+    const nearMisses = ["sk-short", "AIza123", "ghp_12345", "AKIA123", "xoxb-12", "ya29.short", "npm_short"];
+    for (const text of nearMisses) {
+      expect(scrubSecrets(text)).toBe(text);
+    }
+  });
+
+  test("SECRET_PREFIX_RE gate is stateless across clean and secret-bearing calls", () => {
+    for (let i = 0; i < 3; i += 1) {
+      expect(scrubSecrets("perfectly clean text with no prefixes")).toBe("perfectly clean text with no prefixes");
+      expect(scrubSecrets("key sk-1234567890abcdef end")).toBe("key [REDACTED] end");
+      expect(scrubSecrets("also clean")).toBe("also clean");
+      expect(scrubSecrets("aws AKIAIOSFODNN7EXAMPLE end")).toBe("aws [REDACTED] end");
+    }
+  });
+
+  test("redacts PEM blocks, Bearer tokens, and sensitive query parameters under the new gates", () => {
+    expect(scrubSecrets("-----BEGIN PRIVATE KEY-----\npembodysecret123456\n-----END PRIVATE KEY-----")).toBe("[REDACTED]");
+    expect(scrubSecrets("Bearer abcdefghijklmnop")).toBe("Bearer [REDACTED]");
+    expect(scrubSecrets("https://api.example.com/v1?key=SECRETVALUE&jwt=JWTVALUE&page=2")).toBe(
+      "https://api.example.com/v1?key=[REDACTED]&jwt=[REDACTED]&page=2",
+    );
+  });
+
+  test("scrubDeepValue keeps clean URL plus @ text identical and redacts credential URLs", () => {
+    const input = {
+      clean: "see https://example.com/@param and user@example.com",
+      nested: [{ cred: "https://user:pass@example.com/p?token=abc123456" }],
+      "https://user:pass@example.com/key": "value",
+    };
+    const out = scrubDeepValue(input) as Record<string, any>;
+    expect(out.clean).toBe(input.clean);
+    expect(out.nested).toEqual([{ cred: "https://[REDACTED]:[REDACTED]@example.com/p?token=[REDACTED]" }]);
+    expect(out["https://[REDACTED]:[REDACTED]@example.com/key"]).toBe("value");
+  });
+});

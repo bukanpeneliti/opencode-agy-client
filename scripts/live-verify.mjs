@@ -70,6 +70,7 @@ function parseArgs(argv) {
     keepBridges: false,
     timeoutMs: 60000,
     suite: "smoke",
+    suiteExplicit: false,
     scenarios: [],
     listScenarios: false,
     withUi: false,
@@ -117,6 +118,7 @@ function parseArgs(argv) {
           fail("--suite must be one of: smoke, full, all");
         }
         options.suite = value;
+        options.suiteExplicit = true;
       } else if (arg === "--scenarios") {
         const ids = value
           .split(",")
@@ -149,72 +151,17 @@ function parseArgs(argv) {
   return options;
 }
 
-function scenarioId(scenario) {
-  if (typeof scenario === "string") return scenario;
-  if (!scenario || typeof scenario !== "object") return undefined;
-  const id = scenario.id ?? scenario.name ?? scenario.scenario;
-  return typeof id === "string" && id ? id : undefined;
+function scenarioFailed(result) {
+  if (!result || typeof result !== "object") return false;
+  return result.status === "failed" || result.status === "error" || result.ok === false || result.passed === false;
 }
 
-function scenarioSuites(scenario) {
-  if (!scenario || typeof scenario !== "object") return [];
-  const suites = [];
-  if (typeof scenario.suite === "string" && scenario.suite) suites.push(scenario.suite.toLowerCase());
-  if (Array.isArray(scenario.suites)) {
-    for (const item of scenario.suites) {
-      if (typeof item === "string" && item) suites.push(item.toLowerCase());
-    }
-  }
-  return suites;
-}
-
-function scenarioIsUi(scenario) {
-  if (!scenario || typeof scenario !== "object") return false;
-  if (scenario.requiresUi || scenario.withUi || scenario.ui || scenario.requiresDesktop || scenario.requiresRune) return true;
-  if (scenario.kind === "ui" || scenario.category === "ui" || scenario.suite === "ui") return true;
-  if (Array.isArray(scenario.tags) && scenario.tags.some((tag) => typeof tag === "string" && tag.toLowerCase() === "ui")) return true;
-  return scenarioSuites(scenario).includes("ui");
-}
-
-function filterScenarioList(list, options) {
-  let out = Array.isArray(list) ? [...list] : [];
-  if (options.scenarios.length > 0) {
-    const wanted = new Set(options.scenarios);
-    out = out.filter((scenario) => wanted.has(scenarioId(scenario)));
-  }
-  const target = options.suite ?? "smoke";
-  if (target !== "all") {
-    out = out.filter((scenario) => {
-      const suites = scenarioSuites(scenario);
-      if (suites.length === 0) return true;
-      if (target === "smoke") return suites.includes("smoke") || (options.withUi && scenarioIsUi(scenario) && suites.includes("ui"));
-      if (target === "full") return suites.includes("full") || suites.includes("smoke");
-      return true;
-    });
-  }
-  if (!options.withUi) out = out.filter((scenario) => !scenarioIsUi(scenario));
-  return out;
-}
-
-function buildScenarioContext(options, worktreePath) {
-  return {
-    suite: options.suite,
-    scenarioIds: options.scenarios,
-    scenarios: options.scenarios,
-    withUi: options.withUi,
-    model: options.model,
-    variant: options.variant,
-    crossModel: options.crossModel,
-    crossVariant: options.crossVariant,
-    crossAuth: options.crossAuth ?? null,
-    paceMs: options.paceMs,
-    timeoutMs: options.timeoutMs,
-    noLlm: options.noLlm,
-    keepBridges: options.keepBridges,
-    prompt: options.prompt,
-    worktree: worktreePath,
-    worktreePath,
-  };
+function normalizeVariantIds(variants) {
+  if (!Array.isArray(variants)) return [];
+  return variants
+    .map((variant) => (typeof variant === "string" ? variant : variant?.id))
+    .map((variant) => (typeof variant === "string" ? variant.trim() : ""))
+    .filter(Boolean);
 }
 
 async function loadLiveScenarios() {
@@ -230,99 +177,6 @@ async function loadLiveScenarios() {
     }
     throw error;
   }
-}
-
-async function resolveScenarioList(mod, options, worktreePath) {
-  const context = buildScenarioContext(options, worktreePath);
-  const resolverEntries = [
-    ["resolveScenarios", mod.resolveScenarios],
-    ["selectScenarios", mod.selectScenarios],
-    ["getScenarios", mod.getScenarios],
-    ["listScenarios", mod.listScenarios],
-  ];
-  const resolverEntry = resolverEntries.find(([, fn]) => typeof fn === "function");
-  let list;
-  if (resolverEntry) {
-    const [name, resolver] = resolverEntry;
-    const result = await resolver({ ...context, options });
-    if (Array.isArray(result)) list = result;
-    else if (result && Array.isArray(result.scenarios)) list = result.scenarios;
-    if (!Array.isArray(list)) throw new Error("live-scenarios module resolver did not return a scenario array");
-    return name === "resolveScenarios" || name === "selectScenarios" ? list : filterScenarioList(list, options);
-  }
-  const rawExport = mod.scenarios ?? mod.SCENARIOS ?? mod.default;
-  if (Array.isArray(rawExport)) {
-    list = rawExport;
-  } else if (typeof rawExport === "function") {
-    const result = await rawExport({ ...context, options });
-    list = Array.isArray(result) ? result : result?.scenarios;
-  }
-  if (!Array.isArray(list)) throw new Error("live-scenarios module did not export a scenario list");
-  return filterScenarioList(list, options);
-}
-
-async function executeScenarios(mod, harness, scenarioList, options, worktreePath, summary, scenarioContext) {
-  const context = { ...buildScenarioContext(options, worktreePath), ...scenarioContext, options, summary };
-  const suiteRunner = [mod.runScenarios, mod.runScenarioSuite, mod.executeScenarios].find((fn) => typeof fn === "function");
-  if (suiteRunner) {
-    let result;
-    if (suiteRunner.length >= 3) {
-      result = await suiteRunner(harness, scenarioList, context);
-    } else {
-      result = await suiteRunner(harness, { ...context, selectedScenarios: scenarioList });
-    }
-    if (Array.isArray(result)) return result;
-    if (result && Array.isArray(result.scenarios)) return result.scenarios;
-    if (result && Array.isArray(result.results)) return result.results;
-    if (result === undefined) return [];
-    return [result];
-  }
-  const results = [];
-  for (const scenario of scenarioList) {
-    const id = scenarioId(scenario);
-    const name = typeof scenario === "object" && typeof scenario?.name === "string" ? scenario.name : id;
-    const scenarioRun = typeof scenario === "object" && scenario ? scenario.run ?? scenario.execute ?? scenario.test : undefined;
-    const fallbackRunner = typeof mod.runScenario === "function" ? mod.runScenario : undefined;
-    if (typeof scenarioRun !== "function" && !fallbackRunner) {
-      throw new Error(`scenario "${id ?? "unknown"}" has no runnable function and live-scenarios module does not export runScenario/runScenarios`);
-    }
-    const startedAt = new Date().toISOString();
-    try {
-      const rawResult =
-        typeof scenarioRun === "function"
-          ? await scenarioRun.call(scenario, harness, { ...context, scenario })
-          : await fallbackRunner.call(mod, harness, scenario, context);
-      let normalized;
-      if (rawResult && typeof rawResult === "object" && !Array.isArray(rawResult)) {
-        normalized = { id: id ?? null, name: name ?? null, ...rawResult };
-        if (normalized.id === undefined) normalized.id = id ?? null;
-        if (normalized.name === undefined) normalized.name = name ?? null;
-      } else {
-        normalized = { id: id ?? null, name: name ?? null, result: rawResult === undefined ? null : rawResult };
-      }
-      if (normalized.status === undefined) {
-        normalized.status = normalized.ok === false || normalized.passed === false || rawResult === false ? "failed" : "ok";
-      }
-      if (normalized.startedAt === undefined) normalized.startedAt = startedAt;
-      if (normalized.finishedAt === undefined) normalized.finishedAt = new Date().toISOString();
-      results.push(normalized);
-    } catch (error) {
-      results.push({
-        id: id ?? null,
-        name: name ?? null,
-        status: "failed",
-        error: harness.redact(errorMessage(error)),
-        startedAt,
-        finishedAt: new Date().toISOString(),
-      });
-    }
-  }
-  return results;
-}
-
-function scenarioFailed(result) {
-  if (!result || typeof result !== "object") return false;
-  return result.status === "failed" || result.status === "error" || result.ok === false || result.passed === false;
 }
 
 async function main() {
@@ -343,41 +197,50 @@ async function main() {
 
   const scenarioMode = options.listScenarios || options.scenarios.length > 0 || options.suite !== "smoke" || options.withUi;
   let scenarioModule;
+  let scenarioNames = [];
+  let scenarioRequiresLlm = false;
   if (scenarioMode) {
     try {
       scenarioModule = await loadLiveScenarios();
+      if (typeof scenarioModule.resolveScenarioNames !== "function") {
+        throw new Error("live-scenarios module does not export resolveScenarioNames");
+      }
+      if (typeof scenarioModule.requiresLlm !== "function") {
+        throw new Error("live-scenarios module does not export requiresLlm");
+      }
+      if (typeof scenarioModule.runScenario !== "function") {
+        throw new Error("live-scenarios module does not export runScenario");
+      }
+      scenarioNames = scenarioModule.resolveScenarioNames({
+        suite: options.suiteExplicit || options.scenarios.length === 0 ? options.suite : undefined,
+        scenarios: options.scenarios,
+        withUi: options.withUi,
+        noLlm: options.noLlm,
+      });
+      if (!Array.isArray(scenarioNames)) {
+        throw new Error("live-scenarios resolveScenarioNames did not return an array");
+      }
+      scenarioRequiresLlm = Boolean(scenarioModule.requiresLlm(scenarioNames));
     } catch (error) {
       fail(errorMessage(error));
     }
   }
 
   if (options.listScenarios) {
-    let scenarioList;
-    try {
-      scenarioList = await resolveScenarioList(scenarioModule, options, worktreePath);
-    } catch (error) {
-      fail(errorMessage(error));
-    }
-    const listed = scenarioList.map((scenario) => {
-      if (typeof scenario === "string") return { id: scenario };
-      const entry = { id: scenarioId(scenario) ?? null };
-      if (typeof scenario?.name === "string") entry.name = scenario.name;
-      if (typeof scenario?.description === "string") entry.description = scenario.description;
-      const suites = scenarioSuites(scenario);
-      if (suites.length > 0) entry.suites = suites;
-      if (scenario?.requiresLlm !== undefined) entry.requiresLlm = Boolean(scenario.requiresLlm);
-      if (scenarioIsUi(scenario)) entry.ui = true;
-      return entry;
-    });
-    process.stdout.write(JSON.stringify({ scenarios: listed }, null, 2) + "\n");
+    const scenarios = scenarioNames.map((id) => ({
+      id,
+      description: scenarioModule.SCENARIO_DESCRIPTIONS?.[id] ?? "",
+    }));
+    process.stdout.write(JSON.stringify({ scenarios }, null, 2) + "\n");
     return 0;
   }
 
+  const useLock = scenarioMode ? (!options.noLlm && scenarioRequiresLlm) : !options.noLlm;
   const harness = createIsolatedHarness({
     worktreePath,
     timeoutMs: options.timeoutMs,
     paceMs: options.paceMs,
-    useLock: !options.noLlm,
+    useLock,
   });
   const probeRoot = harness.probeRoot;
 
@@ -414,7 +277,22 @@ async function main() {
   let generation;
 
   try {
-    harness.writeConfig();
+    if (scenarioMode) {
+      const chosenModelRef = `${options.model.includes("/") ? options.model : `agy-client/${options.model}`}${options.variant ? `#${options.variant}` : ""}`;
+      const crossModelRef = `${options.crossModel}${options.crossVariant ? `#${options.crossVariant}` : ""}`;
+      const extraConfig = scenarioModule.buildInitialConfig({
+        scenarioNames,
+        probeRoot: harness.probeRoot,
+        wsDir: harness.wsDir,
+        worktreePath,
+        fixtureMcpPath: path.join(worktreePath, "scripts", "lib", "fixture-mcp.mjs"),
+        chosenModelRef,
+        crossModelRef,
+      });
+      harness.writeConfig(extraConfig);
+    } else {
+      harness.writeConfig();
+    }
 
     const isolation = harness.verifyIsolation();
     summary.isolation = {
@@ -439,9 +317,10 @@ async function main() {
       matched: plugin.matched,
     };
 
+    const disableBridges = !options.keepBridges && !scenarioMode;
     const settingsPatch = {
       authMethod: "oauth-personal",
-      ...(!options.keepBridges
+      ...(disableBridges
         ? {
             codeMode: { enabled: false },
             skills: false,
@@ -458,7 +337,7 @@ async function main() {
     }
     const mismatches = [];
     if (effective.authMethod !== "oauth-personal") mismatches.push(`authMethod=${JSON.stringify(effective.authMethod)}`);
-    if (!options.keepBridges) {
+    if (disableBridges) {
       if (effective.codeMode?.enabled !== false) mismatches.push(`codeMode.enabled=${JSON.stringify(effective.codeMode?.enabled)}`);
       if (effective.skills !== false) mismatches.push(`skills=${JSON.stringify(effective.skills)}`);
       if (effective.worktrees !== false) mismatches.push(`worktrees=${JSON.stringify(effective.worktrees)}`);
@@ -488,34 +367,76 @@ async function main() {
     const chosenModelInfo = Array.isArray(modelFetch.models)
       ? modelFetch.models.find((entry) => entry.id === chosenModel || entry.modelID === chosenModel)
       : undefined;
-    const availableVariants = Array.isArray(chosenModelInfo?.variants) ? chosenModelInfo.variants : [];
+    const availableVariants = normalizeVariantIds(chosenModelInfo?.variants);
     const variant = options.variant && availableVariants.includes(options.variant) ? options.variant : undefined;
     summary.models = {
       count: modelFetch.ids.length,
       requested: requestedModel,
       chosen: chosenModel,
+      variant: variant ?? null,
       available: modelFetch.ids,
       retried: modelFetch.retried,
     };
 
     if (scenarioMode) {
-      let scenarioList;
-      try {
-        scenarioList = await resolveScenarioList(scenarioModule, options, worktreePath);
-      } catch (error) {
-        throw new Error(`failed to resolve scenarios: ${errorMessage(error)}`);
-      }
-      const scenarioContext = {
-        model: chosenModel,
+      const modelInfos = Array.isArray(modelFetch.models) ? modelFetch.models : [];
+      const allModels = Array.isArray(modelFetch.allModels) ? modelFetch.allModels : modelInfos;
+      const orchestratorInfo = modelInfos.find((entry) => entry?.providerID === "agy-client" && /orchestrator/i.test(entry.id ?? ""));
+      const crossCandidates = allModels.filter((entry) =>
+        entry && typeof entry === "object" && entry.providerID && entry.providerID !== "agy-client" && entry.id
+        && !/embed|embedding|transcrib|tts|speech|whisper|image|audio|video|rerank|moderation/i.test(`${entry.id} ${entry.providerID}`),
+      );
+      const cross = crossCandidates.find((entry) => entry.providerID === "opencode-go")
+        ?? crossCandidates.find((entry) => /opencode-go/i.test(entry.providerID))
+        ?? crossCandidates[0];
+      const crossVariants = Array.isArray(cross?.variants) ? cross.variants : [];
+      const crossVariant = ["low", "medium", "minimal", "high"].find((candidate) => crossVariants.includes(candidate)) ?? crossVariants[0];
+      const state = {
         chosenModel,
-        requestedModel,
-        variant: variant ?? null,
-        requestedVariant: options.variant,
+        chosenVariant: variant ?? null,
+        chosenModelRef: `agy-client/${chosenModel}${variant ? `#${variant}` : ""}`,
+        orchestratorModel: orchestratorInfo ? orchestratorInfo.id : null,
+        orchestratorModelRef: orchestratorInfo ? `agy-client/${orchestratorInfo.id}` : null,
+        hasCrossModel: Boolean(cross),
+        crossModel: cross ? { providerID: cross.providerID, id: cross.id, variant: crossVariant ?? null } : null,
+        crossModelRef: cross ? `${cross.providerID}/${cross.id}${crossVariant ? `#${crossVariant}` : ""}` : null,
         availableModels: modelFetch.ids,
-        modelInfos: modelFetch.models,
-        settings: summary.settings,
+        modelInfos,
+        allModels,
       };
-      const results = await executeScenarios(scenarioModule, harness, scenarioList, options, worktreePath, summary, scenarioContext);
+      const ctx = {
+        harness,
+        options,
+        state,
+        explicitScenarios: new Set(options.scenarios),
+      };
+      const results = [];
+      for (const name of scenarioNames) {
+        const startedAt = new Date().toISOString();
+        try {
+          const rawResult = await scenarioModule.runScenario(name, ctx);
+          const normalized = rawResult && typeof rawResult === "object" && !Array.isArray(rawResult)
+            ? { id: name, name, ...rawResult }
+            : { id: name, name, result: rawResult === undefined ? null : rawResult };
+          if (normalized.id === undefined) normalized.id = name;
+          if (normalized.name === undefined) normalized.name = name;
+          if (normalized.status === undefined) {
+            normalized.status = normalized.ok === false || normalized.passed === false || rawResult === false ? "failed" : "ok";
+          }
+          if (normalized.startedAt === undefined) normalized.startedAt = startedAt;
+          if (normalized.finishedAt === undefined) normalized.finishedAt = new Date().toISOString();
+          results.push(normalized);
+        } catch (error) {
+          results.push({
+            id: name,
+            name,
+            status: "failed",
+            error: harness.redact(errorMessage(error)),
+            startedAt,
+            finishedAt: new Date().toISOString(),
+          });
+        }
+      }
       summary.scenarios = results;
       const failedScenario = results.find(scenarioFailed);
       if (failedScenario) {

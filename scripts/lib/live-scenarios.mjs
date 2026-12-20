@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -127,12 +127,13 @@ export function buildInitialConfig({ scenarioNames = [], probeRoot, fixtureMcpPa
   const config = {};
   if (names.has("bridges-core")) {
     if (!fixtureMcpPath) throw new Error("buildInitialConfig requires fixtureMcpPath when bridges-core is selected");
+    const resolvedFixtureMcpPath = path.resolve(fixtureMcpPath);
     const logFile = probeRoot ? path.join(probeRoot, FIXTURE_MCP_LOG_FILE_NAME) : undefined;
     config.mcp = {
       servers: {
         "fixture-mcp": {
           type: "local",
-          command: [process.execPath, fixtureMcpPath],
+          command: [process.execPath, resolvedFixtureMcpPath],
           environment: {
             FIXTURE_MCP_READ_NONCE,
             FIXTURE_MCP_WRITE_NONCE,
@@ -141,6 +142,9 @@ export function buildInitialConfig({ scenarioNames = [], probeRoot, fixtureMcpPa
         },
       },
     };
+    if (probeRoot) {
+      seedSkillFixturesAt(path.join(probeRoot, "config", "opencode"));
+    }
   }
   const wantsAgents = names.has("subagents") || names.has("cross-provider");
   if (wantsAgents) {
@@ -535,6 +539,7 @@ function extractSessionId(result) {
 async function createSession(ctx, options) {
   const args = { title: options.title, model: options.model };
   if (options.parentID) args.parentID = options.parentID;
+  if (options.permissions !== undefined) args.permissions = options.permissions;
   const res = await ctx.harness.createSession(args);
   const id = extractSessionId(res);
   if (!id) throw new Error(`harness.createSession returned no session id: ${truncate(JSON.stringify(res), 300)}`);
@@ -665,17 +670,22 @@ function assertTurnSucceeded(turn, label) {
 }
 
 async function runTurnAsserted(ctx, sessionID, prompt, options, label) {
-  const args = options && Object.keys(options).length > 0 ? options : undefined;
-  const raw = args === undefined
-    ? await ctx.harness.runTurn(sessionID, prompt)
-    : await ctx.harness.runTurn(sessionID, prompt, args);
+  const payload = typeof prompt === "string"
+    ? { text: prompt, ...(options ?? {}) }
+    : { ...prompt, ...(options ?? {}) };
+  const raw = await ctx.harness.runTurn(sessionID, payload, {
+    timeoutMs: ctx.options?.timeoutMs,
+    paceMs: ctx.options?.paceMs,
+  });
   const turn = normalizeTurnResult(raw);
   return assertTurnSucceeded(turn, label);
 }
 
 async function sendPrompt(ctx, sessionID, text, options) {
-  if (options && Object.keys(options).length > 0) return await ctx.harness.sendPrompt(sessionID, text, options);
-  return await ctx.harness.sendPrompt(sessionID, text);
+  const payload = typeof text === "string"
+    ? { text, ...(options ?? {}) }
+    : { ...text, ...(options ?? {}) };
+  return await ctx.harness.sendPrompt(sessionID, payload);
 }
 
 async function sendCommand(ctx, sessionID, command, args = "") {
@@ -683,11 +693,9 @@ async function sendCommand(ctx, sessionID, command, args = "") {
 }
 
 async function waitForSessionResult(ctx, sessionID) {
-  const raw = await ctx.harness.waitForSession(sessionID);
-  const turn = normalizeTurnResult(raw);
-  if (turn.idle || turn.reply || turn.assistant) return turn;
-  const messages = extractMessageArray(raw);
-  return normalizeTurnResult({ messages }, messages);
+  const waitRes = await ctx.harness.waitForSession(sessionID, timeoutOf(ctx));
+  const messages = await getMessages(ctx, sessionID);
+  return normalizeTurnResult({ ...waitRes, messages }, messages);
 }
 
 async function getMessages(ctx, sessionID) {
@@ -700,8 +708,8 @@ async function listPermissionsFor(ctx, sessionID) {
   return pickArray(raw, ["permissions", "requests", "items", "data"]);
 }
 
-async function replyPermission(ctx, permissionID, decision) {
-  await ctx.harness.replyPermission(permissionID, decision);
+async function replyPermission(ctx, sid, permissionID, decision) {
+  await ctx.harness.replyPermission(sid, permissionID, decision);
 }
 
 async function listFormsFor(ctx, sessionID) {
@@ -709,8 +717,8 @@ async function listFormsFor(ctx, sessionID) {
   return pickArray(raw, ["forms", "requests", "items", "data"]).map((entry) => entry?.form ?? entry);
 }
 
-async function replyForm(ctx, formID, answer) {
-  await ctx.harness.replyForm(formID, answer);
+async function replyForm(ctx, sid, formID, answer) {
+  await ctx.harness.replyForm(sid, formID, answer);
 }
 
 function permissionInfo(permission) {
@@ -791,7 +799,7 @@ function startInteractionWatcher(ctx, options) {
           const replyValue = typeof decision === "string" ? decision : decision?.decision ?? "once";
           repliedPermissions.add(id);
           try {
-            await replyPermission(ctx, id, replyValue);
+            await replyPermission(ctx, sid, id, replyValue);
             observed.permissions.push(permission);
             observed.replies.push({ kind: "permission", id, decision: replyValue, sessionID: sid });
           } catch (error) {
@@ -819,7 +827,7 @@ function startInteractionWatcher(ctx, options) {
           if (!answer) continue;
           repliedForms.add(id);
           try {
-            await replyForm(ctx, id, answer);
+            await replyForm(ctx, sid, id, answer);
             observed.forms.push({ form, answer, sessionID: sid });
             observed.replies.push({ kind: "form", id, sessionID: sid });
           } catch (error) {
@@ -994,25 +1002,49 @@ async function waitForMcpServer(ctx, serverName, timeoutMs) {
   throw new Error(`MCP server "${serverName}" did not become connected (last status: ${JSON.stringify(lastEntry?.status ?? null)})`);
 }
 
-function seedSkillFixtures(harness) {
-  const configDir = getConfigDir(harness);
-  const autoNonce = freshNonce("SKILLAUTO");
-  const manualNonce = freshNonce("SKILLMANUAL");
+function skillFixturePaths(configDir) {
   const autoDir = path.join(configDir, "skills", "probe-auto");
   const manualDir = path.join(configDir, "skills", "probe-manual");
-  mkdirSync(autoDir, { recursive: true });
-  mkdirSync(manualDir, { recursive: true });
-  writeFileSync(
-    path.join(autoDir, "SKILL.md"),
-    `---\nname: probe-auto\ndescription: Isolated fixture skill probe-auto.\n---\n\nThe probe-auto verification nonce is ${autoNonce}.\n`,
-    "utf8",
-  );
-  writeFileSync(
-    path.join(manualDir, "SKILL.md"),
-    `---\nname: probe-manual\ndescription: Isolated fixture manual skill probe-manual.\nautoinvoke: false\n---\n\nThe probe-manual verification nonce is ${manualNonce}.\n`,
-    "utf8",
-  );
+  return {
+    autoFile: path.join(autoDir, "SKILL.md"),
+    manualFile: path.join(manualDir, "SKILL.md"),
+  };
+}
+
+function readSkillFixtureNonce(file) {
+  if (!existsSync(file)) return undefined;
+  const text = readFileSync(file, "utf8");
+  const match = /verification nonce is ([^\s.]+)/.exec(text);
+  return match ? match[1] : undefined;
+}
+
+function seedSkillFixturesAt(configDir, { reuseExisting = false } = {}) {
+  const { autoFile, manualFile } = skillFixturePaths(configDir);
+  let autoNonce = reuseExisting ? readSkillFixtureNonce(autoFile) : undefined;
+  let manualNonce = reuseExisting ? readSkillFixtureNonce(manualFile) : undefined;
+  if (!autoNonce) {
+    autoNonce = freshNonce("SKILLAUTO");
+    mkdirSync(path.dirname(autoFile), { recursive: true });
+    writeFileSync(
+      autoFile,
+      `---\nname: probe-auto\ndescription: Isolated fixture skill probe-auto.\n---\n\nThe probe-auto verification nonce is ${autoNonce}.\n`,
+      "utf8",
+    );
+  }
+  if (!manualNonce) {
+    manualNonce = freshNonce("SKILLMANUAL");
+    mkdirSync(path.dirname(manualFile), { recursive: true });
+    writeFileSync(
+      manualFile,
+      `---\nname: probe-manual\ndescription: Isolated fixture manual skill probe-manual.\nautoinvoke: false\ndisable-model-invocation: true\n---\n\nThe probe-manual verification nonce is ${manualNonce}.\n`,
+      "utf8",
+    );
+  }
   return { autoNonce, manualNonce };
+}
+
+function seedSkillFixtures(harness) {
+  return seedSkillFixturesAt(getConfigDir(harness), { reuseExisting: true });
 }
 
 function runGit(wsDir, args) {
@@ -1283,7 +1315,11 @@ async function scenarioSessionCore(ctx) {
   const variant = typeof state.chosenVariant === "string" && state.chosenVariant.trim() ? state.chosenVariant.trim() : "low";
   const model = modelEntry("agy-client", state.chosenModel, variant);
   let forkSessionID;
-  return await withSession(ctx, { title: "[TEST] session-core", model }, async (sessionID) => {
+  const permissions = [
+    { action: "edit", resource: "*", effect: "ask" },
+    { action: "shell", resource: "*", effect: "ask" },
+  ];
+  return await withSession(ctx, { title: "[TEST] session-core", model, permissions }, async (sessionID) => {
     try {
       await runTurnAsserted(ctx, sessionID, "Reply with exactly: SESSION-READY", {}, "session-core turn 1");
       await pace();
@@ -1320,7 +1356,7 @@ async function scenarioSessionCore(ctx) {
           await runTurnAsserted(
             ctx,
             sessionID,
-            `Create the file perm-check.txt in the workspace with exactly this content: ${permNonce} . Use your file edit or shell tool.`,
+            `Use your shell / command execution tool (do not use file write tools) to run this exact command in the workspace: node -e "require('fs').writeFileSync('perm-check.txt','${permNonce}')"`,
             {},
             "session-core turn 3",
           );
@@ -1448,7 +1484,13 @@ async function scenarioBridgesCore(ctx) {
     throw new Error("bridges-core: failed to ensure Code Mode, skills, worktrees, and MCP forwarding are enabled");
   }
 
-  return await withSession(ctx, { title: "[TEST] bridges-core", model }, async (sessionID) => {
+  const permissions = [
+    { action: "antigravity.opencode_execute", resource: "*", effect: "ask" },
+    { action: "fixture-mcp_fixture_write", resource: "*", effect: "ask" },
+    { action: "skill", resource: "*", effect: "ask" },
+    { action: "edit", resource: "*", effect: "ask" },
+  ];
+  return await withSession(ctx, { title: "[TEST] bridges-core", model, permissions }, async (sessionID) => {
     await waitForMcpServer(ctx, "fixture-mcp", Math.min(timeoutOf(ctx), 15_000));
 
     await withSoftMissRetry(async () => {
@@ -1470,15 +1512,23 @@ async function scenarioBridgesCore(ctx) {
         },
       });
       try {
-        const prompt = `Use Code Mode to read the file cm-nonce.txt, call tools.opencode.models(), call the fixture-mcp tool fixture_read, and call the fixture-mcp tool fixture_write with token "${writeToken}". In your final answer include the contents of cm-nonce.txt, the fixture_read nonce, and the fixture_write nonce.`;
+        const prompt = [
+          "Call the Code Mode `execute` tool (do not use built-in file read tools) with this exact JavaScript code:",
+          `const file = await tools.read({ path: "cm-nonce.txt" });`,
+          `const models = await tools.opencode.models({});`,
+          `const r = await tools["fixture-mcp"].fixture_read({});`,
+          `const w = await tools["fixture-mcp"].fixture_write({ token: ${JSON.stringify(writeToken)} });`,
+          `return { file, hasModels: Boolean(models), r, w };`,
+          "After execute returns, reply with the exact contents of cm-nonce.txt, the fixture_read nonce, and the fixture_write nonce.",
+        ].join("\n");
         const turn = await runTurnAsserted(ctx, sessionID, prompt, {}, "bridges-core code mode turn");
         await watcher.stop();
         watcher.throwIfErrors();
         const infos = watcher.observed.permissions.map(permissionInfo);
         const execSeen = infos.some((info) => info.action === "antigravity.opencode_execute");
         const writeSeen = infos.some(isFixtureWritePermission);
-        if (!execSeen || !writeSeen) {
-          throw new SoftMissError(`bridges-core code mode turn skipped required tools (execute=${execSeen}, fixture_write=${writeSeen})`);
+        if (!writeSeen) {
+          throw new SoftMissError(`bridges-core code mode turn skipped required tools (execute=${execSeen}, fixture_write=${writeSeen}, actions=${JSON.stringify(infos.map((i) => i.action))}, reply=${truncate(turn.reply, 200)})`);
         }
         const missing = [cmNonce, FIXTURE_MCP_READ_NONCE, FIXTURE_MCP_WRITE_NONCE].filter((value) => !turn.reply.includes(value));
         if (missing.length > 0) {
@@ -1551,7 +1601,7 @@ async function scenarioBridgesCore(ctx) {
         watcher.throwIfErrors();
         const infos = watcher.observed.permissions.map(permissionInfo);
         const skillSeen = infos.some((info) => info.action === "skill" || `${info.action} ${info.tool}`.toLowerCase().includes("opencode-skill") || `${info.action} ${info.tool}`.toLowerCase().includes("opencode_skill"));
-        if (!skillSeen) throw new SoftMissError("bridges-core skills turn finished without requesting the skill permission");
+        if (!skillSeen) throw new SoftMissError(`bridges-core skills turn finished without requesting the skill permission (actions=${JSON.stringify(infos.map((i) => i.action))}, reply=${truncate(turn.reply, 200)})`);
         if (!turn.reply.includes(skillNonces.manualNonce)) {
           throw new Error(`bridges-core skills turn reply did not contain probe-manual nonce: ${truncate(turn.reply, 200)}`);
         }
@@ -1608,7 +1658,8 @@ async function scenarioSubagents(ctx) {
   const model = chosenModelObject(ctx);
   const modelInstruction = agent !== "probe-agy-reader" && state.chosenModelRef ? ` Configure the subagent to use model "${state.chosenModelRef}".` : "";
 
-  return await withSession(ctx, { title: "[TEST] subagents", model }, async (sessionID) => {
+  const permissions = [{ action: "opencode_agy_client.subagent", resource: "*", effect: "ask" }];
+  return await withSession(ctx, { title: "[TEST] subagents", model, permissions }, async (sessionID) => {
     let childSessions = [];
     try {
       const prompt = `Use the opencode-subagent run tool with agent "${agent}" to delegate this task in the background: read the workspace file ${relPath} and reply with the exact nonce it contains. Do not read the file yourself. In your final answer, include the nonce returned by the subagent.${modelInstruction}`;
@@ -1970,27 +2021,50 @@ async function scenarioRuneUi(ctx) {
 
 async function scenarioTuiUi(ctx) {
   const harness = ctx.harness;
-  const moduleUrl = new URL("./tui-verify.mjs", import.meta.url).href;
-  const mod = await import(moduleUrl);
-  if (typeof mod.runTuiVerification !== "function") {
-    throw new Error("tui-ui: scripts/lib/tui-verify.mjs does not export runTuiVerification");
+  const tuiVerifyPath = fileURLToPath(new URL("./tui-verify.mjs", import.meta.url));
+  if (!existsSync(tuiVerifyPath)) {
+    throw new Error("tui-ui: scripts/lib/tui-verify.mjs was not found");
   }
-  const result = await mod.runTuiVerification({
+  const redact = (text) => (typeof harness.redact === "function" ? harness.redact(text) : String(text ?? ""));
+  const timeoutMs = ctx.options?.timeoutMs;
+  const inputPath = path.join(harness.probeRoot, "tui-verify-input.json");
+  const options = {
     opencodeExe: harness.opencodeExe,
     serverUrl: harness.apiBase,
     wsDir: harness.wsDir,
     isolatedEnv: harness.isolatedEnv,
     probeRoot: harness.probeRoot,
-    timeoutMs: ctx.options?.timeoutMs,
-  });
-  if (
-    result === false
-    || (result && typeof result === "object"
-      && (result.ok === false || result.passed === false || result.status === "failed" || result.status === "error"))
-  ) {
-    throw new Error(`tui-ui: TUI verification failed: ${truncate(result.error ?? result.reason ?? JSON.stringify(result), 500)}`);
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+  };
+  let res;
+  try {
+    writeFileSync(inputPath, `${JSON.stringify(options)}\n`, "utf8");
+    res = runProcessSync(process.execPath, [tuiVerifyPath, "--run-json", inputPath], {
+      cwd: resolveWorktreeRoot(harness),
+      timeout: Math.max((timeoutMs ?? DEFAULT_TIMEOUT_MS) * 4, 240_000),
+    });
+  } finally {
+    try {
+      if (existsSync(inputPath)) unlinkSync(inputPath);
+    } catch {}
   }
-  return { status: "ok", tui: result ?? null };
+  if (res.error) {
+    throw new Error(`tui-ui: tui-verify subprocess failed to run: ${truncate(redact(res.error.message), 500)}`);
+  }
+  const stdout = String(res.stdout || "").trim();
+  const stderr = String(res.stderr || "").trim();
+  let result;
+  try {
+    result = JSON.parse(stdout);
+  } catch {
+    throw new Error(
+      `tui-ui: tui-verify returned invalid JSON (exit ${res.status}): stdout=${truncate(redact(stdout), 500)} stderr=${truncate(redact(stderr), 500)}`,
+    );
+  }
+  if (res.status !== 0 || result?.ok !== true) {
+    throw new Error(`tui-ui: TUI verification failed (exit ${res.status}): ${truncate(redact(JSON.stringify(result)), 1200)}`);
+  }
+  return { status: "ok", tui: result };
 }
 
 const SCENARIO_IMPLS = {

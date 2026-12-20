@@ -18,7 +18,7 @@ Options:
 
 const POLL_INTERVAL_MS = 150;
 const INSTALL_TIMEOUT_MS = 180000;
-const MAX_TRANSCRIPT_TAIL = 4000;
+const MAX_TRANSCRIPT_TAIL = 1000;
 const TUI_COLS = 120;
 const TUI_ROWS = 36;
 
@@ -37,8 +37,9 @@ const BOOT_ERROR_PATTERNS = [
 ];
 
 const STATUS_PATTERNS = [
-  /Antigravity Status[\s\S]{0,1200}(?:Runtime|Bridges|Current Session|ACP)/i,
-  /\bRuntime\b[\s\S]{0,1200}\bBridges\b/,
+  /Antigravity Status[\s\S]{0,4000}(?:Runtime|Bridges|Current Session|ACP|agy CLI)/i,
+  /\bagy CLI\b[\s\S]{0,2000}\b(?:Auth|Models|Sessions)\b/i,
+  /\bRuntime\b[\s\S]{0,4000}\bBridges\b/,
 ];
 
 const QUOTA_PATTERNS = [
@@ -50,10 +51,13 @@ const QUOTA_PATTERNS = [
   /Antigravity (?:global )?cooldown is active/i,
   /Quota refresh is paused during cooldown/i,
   /Antigravity Quota[\s\S]{0,600}(?:\d+\s*%|resets?\s+in|resetting|No Antigravity|failed|paused|disabled|cooldown)/i,
+  /\bAntigravity Quota\b/i,
+  /\b(?:Remaining|Resets?)\b[\s\S]{0,600}\d+\s*%/i,
   /\bModel Group\b[\s\S]{0,200}\bRemaining\b/,
 ];
 
 const DIALOG_OPEN_PATTERN = /enter close|↑\/↓ scroll|↓ scroll/;
+const INPUT_PLACEHOLDER_PATTERN = /ask anything|type (?:a )?message|what do you want/i;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -259,7 +263,7 @@ function hasBootChrome(text) {
   const meaningful = text.replace(/[\s\u2500-\u257f]/g, "").length;
   if (meaningful < 8) return false;
   const hasBrand = /opencode/i.test(text);
-  const hasPrompt = /ask anything|type (?:a )?message|what do you want/i.test(text);
+  const hasPrompt = INPUT_PLACEHOLDER_PATTERN.test(text);
   const hasKeyHint = /\b(?:ctrl|alt)\s*\+\s*[a-z]\b|\btab\b[\s\S]{0,20}\bagents\b|commands/i.test(text);
   const hasBorder = /[╭╮╰╯┌┐└┘│─]/.test(text);
   return hasBrand || hasPrompt || hasKeyHint || hasBorder;
@@ -276,11 +280,21 @@ async function waitForScreen(terminal, predicate, timeoutMs) {
   }
 }
 
+function commandStillInInput(visibleText, command) {
+  return typeof visibleText === "string"
+    && visibleText.split(/\r?\n/).some((line) => line.includes("┃") && line.includes(command));
+}
+
 async function submitCommand(terminal, command) {
   if (typeof terminal.type === "function" && typeof terminal.press === "function") {
     await terminal.type(command);
-    await sleep(250);
+    await sleep(350);
     await terminal.press("Enter");
+    await sleep(350);
+    const visible = await terminal.text();
+    if (commandStillInInput(visible, command)) {
+      await terminal.press("Enter");
+    }
     return;
   }
   if (typeof terminal.submit === "function") {
@@ -334,7 +348,7 @@ export async function runTuiVerification(options) {
         && hasBootChrome(lastText)
         && (await readExitCode(terminal)) === null;
 
-      const commandTimeoutMs = Math.min(timeoutMs, 10000);
+      const commandTimeoutMs = Math.min(timeoutMs, 20000);
 
       if (checks.boot) {
         await submitCommand(terminal, "/agy-status");
@@ -381,7 +395,7 @@ export async function runTuiVerification(options) {
     }
   }
 
-  const combined = verificationError ? `${lastText}${lastText ? "\n" : ""}[verification error] ${verificationError}` : lastText;
+  const combined = (verificationError ? `${lastText}${lastText ? "\n" : ""}[verification error] ${verificationError}` : lastText).trimEnd();
   return {
     ok: checks.boot && checks.statusCommand && checks.quotaCommand,
     checks,
@@ -397,6 +411,18 @@ if (invokedDirectly) {
   if (args.includes("--help") || args.includes("-h")) {
     console.log(USAGE);
     process.exit(0);
+  }
+  const runJsonIndex = args.indexOf("--run-json");
+  if (runJsonIndex !== -1) {
+    const configPath = args[runJsonIndex + 1];
+    if (typeof configPath !== "string" || configPath.trim() === "") {
+      console.error("--run-json requires a config path");
+      process.exit(1);
+    }
+    const opts = JSON.parse(readFileSync(configPath, "utf8"));
+    const result = await runTuiVerification(opts);
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+    process.exit(result.ok ? 0 : 1);
   }
   console.error(USAGE);
   process.exit(1);

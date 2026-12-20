@@ -180,8 +180,9 @@ export function extractAllModels(modelData) {
 
 export function extractAgyModelIds(modelData) {
   const list = extractList(modelData, ["data", "items", "models"]);
-  const models = extractAllModels(modelData).filter((entry) => entry.providerID === "agy-client");
-  return { totalReturned: list.length, ids: models.map((entry) => entry.id), models };
+  const allModels = extractAllModels(modelData);
+  const models = allModels.filter((entry) => entry.providerID === "agy-client");
+  return { totalReturned: list.length, ids: models.map((entry) => entry.id), models, allModels };
 }
 
 export function extractSubagentsState(statusRoot, statusOutput) {
@@ -708,7 +709,7 @@ export function createIsolatedHarness(options = {}) {
       isAlive();
       markLocationVisited(wsDirPosix);
       const res = await api("GET", modelPath);
-      if (!res.ok) return { res, totalReturned: 0, ids: [], models: [] };
+      if (!res.ok) return { res, totalReturned: 0, ids: [], models: [], allModels: [] };
       const extracted = extractAgyModelIds(res.data);
       return { res, ...extracted };
     };
@@ -727,7 +728,7 @@ export function createIsolatedHarness(options = {}) {
     return { ...modelFetch, retried };
   };
 
-  const createSession = async ({ title, model, agent, location } = {}) => {
+  const createSession = async ({ title, model, agent, location, permissions } = {}) => {
     const directory = markLocationVisited(location);
     isAlive();
     const payload = {
@@ -735,6 +736,7 @@ export function createIsolatedHarness(options = {}) {
       title: title ?? "[TEST] agy-client live verify",
       ...(model !== undefined ? { model } : {}),
       ...(agent !== undefined ? { agent } : {}),
+      ...(Array.isArray(permissions) && permissions.length > 0 ? { permissions } : {}),
     };
     const res = await api("POST", "/api/session", payload);
     if (!res.ok) {

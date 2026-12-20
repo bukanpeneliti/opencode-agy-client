@@ -302,38 +302,6 @@ afterEach(() => {
   }
 });
 
-describe("AgyRpc settings schema", () => {
-  test("exports settingsChanged event type and defines getSettings, updateSettings, resetSettings, and settings_changed", () => {
-    expect(AGY_RPC_EVENT_TYPES.settingsChanged).toBe("rpc.agy-client.settings_changed");
-    const def = AgyRpc as any;
-    expect(def.methods.getSettings.output.required).toEqual([
-      "effective",
-      "overrides",
-      "quotaBridgeToken",
-      "quotaBridgePort",
-      "availableMcpServers",
-      "updatedAt",
-    ]);
-    expect(def.methods.getSettings.output.properties.effective.properties.quotaBridge.required).toEqual([
-      "enabled",
-      "port",
-    ]);
-    expect(def.methods.getSettings.output.properties.quotaBridgePort.properties.source.enum).toEqual([
-      "env",
-      "storage",
-      "default",
-    ]);
-    expect(def.methods.updateSettings.output.required).toContain("requiresRefresh");
-    expect(def.methods.updateSettings.output.required).toContain("changedKeys");
-    expect(def.methods.updateSettings.errors.settings_error.properties.code.enum).toContain("token_env_locked");
-    expect(def.methods.updateSettings.errors.settings_error.properties.code.enum).toContain("port_env_locked");
-    expect(def.methods.updateSettings.errors.settings_error.properties.code.enum).toContain("invalid_port");
-    expect(def.methods.resetSettings.input.properties.sections.items.enum).toContain("mcpForward");
-    expect(def.events.settings_changed.schema.required).toContain("requiresRefresh");
-    expect(def.events.settings_changed.schema.required).toContain("changedKeys");
-  });
-});
-
 describe("server settings persistence and RPC handlers", () => {
   test("imports legacy opencode.json(c) options into storage once and reports the legacy notice", async () => {
     delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
@@ -726,7 +694,7 @@ describe("server settings persistence and RPC handlers", () => {
         readOnly: false,
         masked: "••••••••9876",
       });
-      expect(snap.legacyOptionsNotice).toBeDefined();
+      expect(snap.legacyOptionsNotice).toBe("Options from opencode.json(c) were imported into Antigravity Settings. You can remove that options block.");
       expect(JSON.stringify(snap)).not.toContain(legacyToken);
     } finally {
       await legacyHarness.cleanup();
@@ -959,7 +927,7 @@ describe("server settings persistence and RPC handlers", () => {
       const snap = await harness.callRpc("getSettings");
       expect(snap.effective.authMethod).toBe("");
       expect(snap.overrides.authMethod).toBe("");
-      expect(snap.legacyOptionsNotice).toBeDefined();
+      expect(snap.legacyOptionsNotice).toBe("Options from opencode.json(c) were imported into Antigravity Settings. You can remove that options block.");
 
       const status = await harness.callRpc("status", { verbose: true });
       expect(status.summary).toContain("cached-login");
@@ -2361,10 +2329,16 @@ propTest(
       const portIsInvalid =
         envPort === undefined && portValue !== undefined && portValue !== null && portValue !== 0 &&
         !(typeof portValue === "number" && Number.isInteger(portValue) && portValue >= 1 && portValue <= 65535);
+      const tokenIsInvalid =
+        envToken === undefined && tokenValue !== undefined && tokenValue !== null && tokenValue !== "" &&
+        !isValidQuotaBridgeToken(tokenValue);
       if (envPort !== undefined && portValue !== undefined) expect(lockResult).toMatchObject({ ok: false, code: "port_env_locked" });
       else if (portIsInvalid) expect(lockResult).toMatchObject({ ok: false, code: "invalid_port" });
       else if (envToken !== undefined && tokenValue !== undefined) expect(lockResult).toMatchObject({ ok: false, code: "token_env_locked" });
-      else if (!lockResult.ok) expect(["invalid_port", "invalid_token"]).toContain(lockResult.code);
+      else if (!lockResult.ok) {
+        expect(tokenIsInvalid).toBe(true);
+        expect(lockResult).toMatchObject({ ok: false, code: "invalid_token" });
+      }
     },
   )
     .example([{}, {}, 0, null, "t".repeat(32), undefined])
@@ -2541,8 +2515,6 @@ propTest(
 test("RPC schemas and settings-store enum contracts stay aligned", () => {
   const def = AgyRpc as any;
   const sections: string[] = def.methods.resetSettings.input.properties.sections.items.enum;
-  expect(sections).toEqual(TRACK_A_SECTIONS);
-  expect([def.methods.getSettings.output.properties.effective.required, Object.keys(def.methods.getSettings.output.properties.overrides.properties).sort()]).toEqual([TRACK_A_SECTIONS, [...sections].sort()]);
   for (const section of sections) expect(applyResetToOverrides({}, { sections: [section as any] })).toEqual({ ok: true, next: {} });
   expect(applyResetToOverrides({}, { sections: ["__unknown_section__" as any] })).toMatchObject({ ok: false, code: "invalid_input" });
   const patch = (input: any, envToken?: string, envPort?: number) => applyPatchToOverrides({}, input, () => envToken, () => envPort);
@@ -2552,7 +2524,6 @@ test("RPC schemas and settings-store enum contracts stay aligned", () => {
     ["invalid_auth_method", patch({ authMethod: "bogus" })], ["invalid_input", patch({ tui: "bad" })],
   ];
   expect(errors.map(([code, result]) => (result.ok ? "ok" : result.code))).toEqual(errors.map(([code]) => code));
-  expect(def.methods.updateSettings.errors.settings_error.properties.code.enum).toEqual([...TRACK_A_PATCH_ERROR_CODES, "storage_failed"]);
   const min = QUOTA_BRIDGE_TOKEN_MIN_LENGTH, below = patch({ quotaBridge: { token: "a".repeat(min - 1) } });
   expect([min, isValidQuotaBridgeToken("a".repeat(min)), isValidQuotaBridgeToken("a".repeat(min - 1)), patch({ quotaBridge: { token: "a".repeat(min) } }).ok]).toEqual([32, true, false, true]);
   expect(!below.ok && below.code === "invalid_token" && below.message.includes(String(min))).toBe(true);

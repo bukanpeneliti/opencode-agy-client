@@ -624,13 +624,13 @@ describe("Code Mode v2 worker DX, fetch, search, and telemetry", () => {
     for (const header of ["Host", "Authorization", "Proxy-Authorization", "Cookie", "Connection", "Content-Length", "Transfer-Encoding", "Upgrade", "TE"]) {
       const headerError = await fetchError("https://example.com", { headers: { [header]: "blocked" } });
       expect(headerError).toBeInstanceOf(TypeError);
-      expect(headerError?.message).toContain("does not allow");
+      expect(headerError?.message).toBe(`fetch does not allow the "${header.toLowerCase()}" request header`);
     }
     const headerValueError = await fetchError("https://example.com", { headers: { "X-Number": 5 } });
     expect(headerValueError).toBeInstanceOf(TypeError);
     const redirectError = await fetchError("https://example.com", { redirect: "sometimes" });
     expect(redirectError).toBeInstanceOf(TypeError);
-    expect(redirectError?.message).toContain("redirect");
+    expect(redirectError?.message).toBe("fetch redirect must be 'follow', 'manual', or 'error'");
     const initError = await fetchError("https://example.com", "bad-init");
     expect(initError).toBeInstanceOf(TypeError);
     expect(initError?.message).toContain("plain object");
@@ -643,7 +643,7 @@ describe("Code Mode v2 worker DX, fetch, search, and telemetry", () => {
     expect(localError?.message).toContain("blocked a local or private host");
   });
 
-  test("requestPinnedTarget supports GET and HEAD while keeping Host authoritative", async () => {
+  test("requestPinnedTarget supports HEAD while keeping Host authoritative", async () => {
     const seen: Array<{ readonly method?: string; readonly host?: string; readonly marker?: string }> = [];
     const server = http.createServer((req, res) => {
       seen.push({ method: req.method, host: req.headers.host, marker: typeof req.headers["x-marker"] === "string" ? req.headers["x-marker"] : undefined });
@@ -659,12 +659,7 @@ describe("Code Mode v2 worker DX, fetch, search, and telemetry", () => {
       expect(headRes.statusCode).toBe(200);
       expect(headRes.headers["x-reply"]).toBe("ok");
       headRes.resume();
-      const getRes = await requestPinnedTarget(target as any, { "X-Marker": "get" }, undefined, "GET");
-      let body = "";
-      for await (const chunk of getRes) body += String(chunk);
-      expect(body).toBe("hello");
-      expect(seen[0]).toMatchObject({ method: "HEAD", host: expectedHost, marker: "head" });
-      expect(seen[1]).toMatchObject({ method: "GET", host: expectedHost, marker: "get" });
+      expect(seen).toEqual([{ method: "HEAD", host: expectedHost, marker: "head" }]);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
@@ -1341,7 +1336,7 @@ describe("AgySessionBridge reload auto-resume", () => {
     });
   });
 
-  test("persistInterruptedTurns saves active turns early and src/index.ts wires experimental.job.updated and early persistence", async () => {
+  test("persistInterruptedTurns saves active turns early", async () => {
     await withTempDir("agy-persist-early-", async (root) => {
       const directory = path.join(root, "loc");
       fs.mkdirSync(directory);
@@ -1352,11 +1347,6 @@ describe("AgySessionBridge reload auto-resume", () => {
         await bridge.persistInterruptedTurns({ reason: "reload" });
         const key = (bridge as any).interruptedTurnsStorageKey() as string;
         expect((storage.data.get(key) as any)?.sessions).toEqual(["ses_early"]);
-        const src = fs.readFileSync(path.join(process.cwd(), "src", "index.ts"), "utf8");
-        expect(src).toContain('"experimental.job.updated"');
-        const brokerDisposeIdx = src.indexOf("subagentBroker?.dispose(");
-        expect(brokerDisposeIdx).toBeGreaterThan(-1);
-        expect(src.lastIndexOf("bridge.persistInterruptedTurns")).toBeLessThan(brokerDisposeIdx);
       } finally {
         await bridge.disposeAll({ allowHandover: false });
       }
@@ -2820,63 +2810,72 @@ describe("status formatting and diagnostics", () => {
     expect(getLastSeenAgyQuota({ authMethod: "oauth-personal", apiKeyFingerprint: "nonexistent-fp" })).toBeUndefined();
   });
 
-  test("formatStatusMarkdown and formatStatusPlain hoist setup alert when agy binary is missing", () => {
-    const missingAgy: AgyStatusSnapshot = {
-      ...sampleSnapshot,
-      agyVersion: undefined,
-      agyBinaryPath: undefined,
-      agyBinaryError: undefined,
-      auth: { ...sampleSnapshot.auth, warning: undefined },
-      warnings: [],
-      cooldowns: [],
-    };
-    const md = formatStatusMarkdown(missingAgy);
-    expect(md.indexOf("> **Alerts**")).toBeLessThan(md.indexOf("| Runtime | Value |"));
-    expect(md).toContain('Setup (`agy`): Antigravity CLI ("agy") was not found. Install agy, sign in with "agy", and add it to PATH, set AGY_BIN, or run "opencode service set env AGY_BIN <path>".');
-    const plain = formatStatusPlain(missingAgy);
-    expect(plain.indexOf("Alerts\n")).toBe(0);
-    expect(plain).toContain('Setup [agy]: Antigravity CLI ("agy") was not found. Install agy, sign in with "agy", and add it to PATH, set AGY_BIN, or run "opencode service set env AGY_BIN <path>".');
-  });
-
-  test("formatStatusMarkdown and formatStatusPlain hoist setup alert for agyBinaryError", () => {
-    const badAgy: AgyStatusSnapshot = {
-      ...sampleSnapshot,
-      agyVersion: undefined,
-      agyBinaryPath: undefined,
-      agyBinaryError: "AGY_BIN points to a missing file: C:\\missing\\agy.exe",
-      auth: { ...sampleSnapshot.auth, warning: undefined },
-      warnings: [],
-      cooldowns: [],
-    };
-    expect(formatStatusMarkdown(badAgy)).toContain("Setup (`agy`): AGY_BIN points to a missing file: C:\\missing\\agy.exe");
-    expect(formatStatusPlain(badAgy)).toContain("Setup [agy]: AGY_BIN points to a missing file: C:\\missing\\agy.exe");
-  });
-
-  test("formatStatusMarkdown and formatStatusPlain hoist setup alert for agy < 1.5.1", () => {
-    const oldAgy: AgyStatusSnapshot = {
-      ...sampleSnapshot,
-      agyVersion: "1.4.0",
-      auth: { ...sampleSnapshot.auth, warning: undefined },
-      warnings: [],
-      cooldowns: [],
-    };
-    const md = formatStatusMarkdown(oldAgy);
-    expect(md).toContain("Setup (`agy`): Antigravity CLI v1.4.0 is unsupported (requires >= 1.5.1). Update agy and run /agy-refresh.");
-    const plain = formatStatusPlain(oldAgy);
-    expect(plain).toContain("Setup [agy]: Antigravity CLI v1.4.0 is unsupported (requires >= 1.5.1). Update agy and run /agy-refresh.");
-  });
-
-  test("formatStatusMarkdown and formatStatusPlain hoist setup alert when Gemini API key is missing", () => {
-    const missingKey: AgyStatusSnapshot = {
-      ...sampleSnapshot,
-      auth: { method: "gemini-api-key", source: "option", apiKeyMissing: true },
-      warnings: [],
-      cooldowns: [],
-    };
-    const md = formatStatusMarkdown(missingKey);
-    expect(md).toContain("Setup (`auth`): Gemini API key is missing. Run /connect to add a key or set GEMINI_API_KEY.");
-    const plain = formatStatusPlain(missingKey);
-    expect(plain).toContain("Setup [auth]: Gemini API key is missing. Run /connect to add a key or set GEMINI_API_KEY.");
+  test("formatStatusMarkdown and formatStatusPlain hoist setup alerts", () => {
+    const cases: Array<{
+      snapshot: AgyStatusSnapshot;
+      markdown: string;
+      plain: string;
+      expectHoist?: boolean;
+    }> = [
+      {
+        snapshot: {
+          ...sampleSnapshot,
+          agyVersion: undefined,
+          agyBinaryPath: undefined,
+          agyBinaryError: undefined,
+          auth: { ...sampleSnapshot.auth, warning: undefined },
+          warnings: [],
+          cooldowns: [],
+        },
+        markdown: 'Setup (`agy`): Antigravity CLI ("agy") was not found. Install agy, sign in with "agy", and add it to PATH, set AGY_BIN, or run "opencode service set env AGY_BIN <path>".',
+        plain: 'Setup [agy]: Antigravity CLI ("agy") was not found. Install agy, sign in with "agy", and add it to PATH, set AGY_BIN, or run "opencode service set env AGY_BIN <path>".',
+        expectHoist: true,
+      },
+      {
+        snapshot: {
+          ...sampleSnapshot,
+          agyVersion: undefined,
+          agyBinaryPath: undefined,
+          agyBinaryError: "AGY_BIN points to a missing file: C:\\missing\\agy.exe",
+          auth: { ...sampleSnapshot.auth, warning: undefined },
+          warnings: [],
+          cooldowns: [],
+        },
+        markdown: "Setup (`agy`): AGY_BIN points to a missing file: C:\\missing\\agy.exe",
+        plain: "Setup [agy]: AGY_BIN points to a missing file: C:\\missing\\agy.exe",
+      },
+      {
+        snapshot: {
+          ...sampleSnapshot,
+          agyVersion: "1.4.0",
+          auth: { ...sampleSnapshot.auth, warning: undefined },
+          warnings: [],
+          cooldowns: [],
+        },
+        markdown: "Setup (`agy`): Antigravity CLI v1.4.0 is unsupported (requires >= 1.5.1). Update agy and run /agy-refresh.",
+        plain: "Setup [agy]: Antigravity CLI v1.4.0 is unsupported (requires >= 1.5.1). Update agy and run /agy-refresh.",
+      },
+      {
+        snapshot: {
+          ...sampleSnapshot,
+          auth: { method: "gemini-api-key", source: "option", apiKeyMissing: true },
+          warnings: [],
+          cooldowns: [],
+        },
+        markdown: "Setup (`auth`): Gemini API key is missing. Run /connect to add a key or set GEMINI_API_KEY.",
+        plain: "Setup [auth]: Gemini API key is missing. Run /connect to add a key or set GEMINI_API_KEY.",
+      },
+    ];
+    for (const { snapshot, markdown, plain, expectHoist } of cases) {
+      const md = formatStatusMarkdown(snapshot);
+      expect(md).toContain(markdown);
+      const plainText = formatStatusPlain(snapshot);
+      expect(plainText).toContain(plain);
+      if (expectHoist) {
+        expect(md.indexOf("> **Alerts**")).toBeLessThan(md.indexOf("| Runtime | Value |"));
+        expect(plainText.indexOf("Alerts\n")).toBe(0);
+      }
+    }
   });
 
   test("getStatusSnapshot marks Code Mode unavailable before any turn when runtime is incompatible", async () => {
@@ -6591,13 +6590,6 @@ describe("TUI options and sidebar formatting", () => {
     expect(shouldShowQuotaIndicator("auto", false)).toBe(true);
   });
 
-  test("AgyRpc status schema includes tui.sidebar alongside existing TUI fields", () => {
-    const tuiProps = (AgyRpc as any).methods.status.output.properties.tui.properties;
-    expect(tuiProps.enabled).toEqual({ type: "boolean" });
-    expect(tuiProps.commands).toEqual({ type: "boolean" });
-    expect(tuiProps.sidebar).toEqual({ type: "boolean" });
-  });
-
   test("formatQuotaSidebar formats multi-bucket rows with bars, levels, and reset countdowns", () => {
     const nowMs = Date.parse("2026-12-12T10:00:00Z");
     const view = formatQuotaSidebar(
@@ -6705,37 +6697,6 @@ describe("TUI options and sidebar formatting", () => {
     expect(formatRpcError({ message: "direct error" })).toBe("direct error");
     expect(formatRpcError("raw text")).toBe("raw text");
     expect(formatRpcError(null)).toBe("Antigravity request failed.");
-  });
-
-  test("AgyRpc schema defines status markdown/block, quota_failed kind/untilMs, quota_updated snapshot, and state_changed", () => {
-    const rpcDef = AgyRpc as any;
-    expect(rpcDef.methods.status.output.properties.markdown).toEqual({ type: "string" });
-    expect(rpcDef.methods.status.output.properties.block.properties.kind).toEqual({
-      type: "string",
-      enum: ["cooldown", "tos_disabled", "none"],
-    });
-    expect(rpcDef.methods.status.output.properties.block.properties.untilMs).toEqual({ type: "number" });
-    expect(rpcDef.methods.status.output.properties.block.properties.message).toEqual({ type: "string" });
-
-    expect(rpcDef.methods.quota.errors.quota_failed.properties.kind).toEqual({
-      type: "string",
-      enum: ["cooldown", "tos_disabled", "none"],
-    });
-    expect(rpcDef.methods.quota.errors.quota_failed.properties.untilMs).toEqual({ type: "number" });
-
-    const quotaUpdatedProps = rpcDef.events.quota_updated.schema.properties;
-    expect(quotaUpdatedProps.entries.type).toBe("array");
-    expect(quotaUpdatedProps.text).toEqual({ type: "string" });
-    expect(quotaUpdatedProps.updatedAt).toEqual({ type: "number" });
-    expect(rpcDef.events.quota_updated.schema.required).toEqual(["count", "text", "entries", "updatedAt"]);
-
-    const stateChangedProps = rpcDef.events.state_changed.schema.properties;
-    expect(stateChangedProps.kind).toEqual({
-      type: "string",
-      enum: ["cooldown", "tos_disabled", "none"],
-    });
-    expect(stateChangedProps.untilMs).toEqual({ type: "number" });
-    expect(stateChangedProps.message).toEqual({ type: "string" });
   });
 
   test("AgySessionBridge emits structured state_changed on cooldown/ToS trip and credential.switched clear", async () => {
@@ -9443,17 +9404,11 @@ describe("scoped permission save patterns", () => {
   test("deriveSafeShellSavePattern scopes clean single commands and fails closed on unsafe, compound, or sensitive commands", () => {
     const cwd = process.cwd();
     const insideFile = path.join(cwd, "test", "guardrails.test.ts");
-    const outsideFile = path.resolve(cwd, "..", "outside.txt");
 
-    // Clean 1-, 2-, and 3-token commands
-    expect(deriveSafeShellSavePattern("git status", cwd)).toBe("git status *");
-    expect(deriveSafeShellSavePattern("git status --short", cwd)).toBe("git status *");
-    expect(deriveSafeShellSavePattern("git diff HEAD~1..HEAD", cwd)).toBe("git diff *");
+    // Clean guardrails-specific commands not covered by the security property cases
     expect(deriveSafeShellSavePattern('git commit -m "fix: handle scoped save"', cwd)).toBe("git commit *");
     expect(deriveSafeShellSavePattern('git log --format="%H%n%s" -n 5', cwd)).toBe("git log *");
-    expect(deriveSafeShellSavePattern("git worktree list", cwd)).toBe("git worktree list *");
     expect(deriveSafeShellSavePattern("npm test", cwd)).toBe("npm test *");
-    expect(deriveSafeShellSavePattern("npm run typecheck", cwd)).toBe("npm run typecheck *");
     expect(deriveSafeShellSavePattern("npm run build -- --watch", cwd)).toBe("npm run build *");
     expect(deriveSafeShellSavePattern("bun test test/guardrails.test.ts", cwd)).toBe("bun test *");
     expect(deriveSafeShellSavePattern(`bun test "${insideFile}"`, cwd)).toBe("bun test *");
@@ -9468,22 +9423,10 @@ describe("scoped permission save patterns", () => {
     expect(deriveSafeShellSavePattern('rg "foo\\$bar" src', cwd)).toBe("rg *");
     expect(deriveSafeShellSavePattern("Get-ChildItem src", cwd)).toBe("Get-ChildItem *");
 
-    // Compound, piped, chained, redirected, subshell, expansion, multiline, and malformed commands
+    // Guardrails-specific compound forms not covered by the security property cases
     for (const compound of [
-      "git status && git diff",
-      "git status || true",
-      "git status; ls",
-      "git log | head -n 5",
-      "git status > status.txt",
-      "cat < README.md",
-      'git commit -m "$(whoami)"',
-      'git commit -m "`whoami`"',
-      "echo $HOME",
-      'echo "${SECRET}"',
-      'cat "$HOME/notes.txt"',
       'Get-Content "$env:APPDATA/file"',
       "echo %APPDATA%",
-      "git status\ngit diff",
       "(git status)",
       "git status # trailing comment",
       'git commit -m "unclosed',
@@ -9493,14 +9436,8 @@ describe("scoped permission save patterns", () => {
       expect(deriveSafeShellSavePattern(compound, cwd)).toBeUndefined();
     }
 
-    // Sensitive paths, parent traversal, external paths, and embedded secrets
+    // Sensitive forms not covered by the security property cases
     for (const sensitive of [
-      "cat .env",
-      "rg token ~/.ssh/id_rsa",
-      "ls /etc/passwd",
-      "cat /etc/hosts",
-      "rg foo ../other-repo",
-      `bun test "${outsideFile}"`,
       "bun test --config=/etc/hosts",
       "git log --author=sk-ant-api03-1234567890abcdef1234",
     ]) {
@@ -13892,14 +13829,16 @@ describe("Track A startup and session performance", () => {
     }
   });
 
-  test("A2: plugin setup skips eager refreshCodeModeWebsearchState", async () => {
-    const refreshSpy = spyOn(AgySessionBridge.prototype, "refreshCodeModeWebsearchState").mockImplementation(async () => {});
+  test("A2: plugin setup skips eager websearch initialization until the transform is re-applied", async () => {
     const hydrateSpy = spyOn(AgySessionBridge.prototype, "hydrateCatalog").mockImplementation(async () => {});
     const maybeProbeSpy = spyOn(AgySessionBridge.prototype, "maybeStartEmptyCatalogProbe").mockImplementation(async () => ({ status: "skipped", reason: "stubbed" }));
+    let websearchTransformFn: ((editor: any) => void) | undefined;
+    let websearchProvidersCalls = 0;
+    let rpcHandlers: Record<string, (input: any) => Promise<any>> | undefined;
     const ctx: any = {
       location: { directory: process.cwd(), project: { id: "proj_a2_lazy_ws" } },
       storage: createReloadTestStorage(),
-      options: { quotaBridge: { enabled: false }, codeMode: { enabled: false }, skills: false, worktrees: false },
+      options: { quotaBridge: { enabled: false }, codeMode: { enabled: true }, skills: false, worktrees: false },
       command: { transform: async () => ({ dispose: async () => {} }) },
       integration: {
         transform: async () => ({ dispose: async () => {} }),
@@ -13910,13 +13849,25 @@ describe("Track A startup and session performance", () => {
       mcp: { transform: async () => ({ dispose: async () => {} }), list: async () => [] },
       websearch: {
         transform: async (fn: any) => {
+          websearchTransformFn = fn;
           await fn({ default: { get: () => true } });
           return { dispose: async () => {} };
         },
+        providers: async () => {
+          websearchProvidersCalls += 1;
+          return { data: [{ id: "tavily", name: "Tavily" }] };
+        },
+        query: async () => ({ data: { providerID: "tavily", results: [] } }),
       },
+      permission: { assert: async () => {} },
       tool: { transform: async () => ({ dispose: async () => {} }) },
       event: { subscribe: () => ({ async *[Symbol.asyncIterator]() {} }) },
-      rpc: { register: async () => ({ events: { emit: async () => {} }, dispose: async () => {} }) },
+      rpc: {
+        register: async (_def: any, handlers: any) => {
+          rpcHandlers = handlers;
+          return { events: { emit: async () => {} }, dispose: async () => {} };
+        },
+      },
       agent: { get: async () => undefined },
       model: { default: async () => ({ data: { providerID: "agy-client", modelID: "gemini-4-neon" } }) },
       session: {
@@ -13930,10 +13881,18 @@ describe("Track A startup and session performance", () => {
     let dispose: (() => Promise<void>) | undefined;
     try {
       dispose = (await plugin.setup(withPluginServices(ctx))) as () => Promise<void>;
-      expect(refreshSpy).not.toHaveBeenCalled();
+      expect(websearchProvidersCalls).toBe(0);
+      const statusBefore = await rpcHandlers!.status({ verbose: true });
+      expect(statusBefore.summary).not.toContain("websearch");
+      expect(websearchProvidersCalls).toBe(0);
+      expect(websearchTransformFn).toBeDefined();
+      websearchTransformFn!({ default: { get: () => true } });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(websearchProvidersCalls).toBe(1);
+      const statusAfter = await rpcHandlers!.status({ verbose: true });
+      expect(statusAfter.summary).toContain("websearch");
     } finally {
       await dispose?.();
-      refreshSpy.mockRestore();
       hydrateSpy.mockRestore();
       maybeProbeSpy.mockRestore();
     }

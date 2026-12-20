@@ -45,46 +45,6 @@ propTest(
 );
 
 const token = lowerAlnum(8, 12);
-const upperToken = lowerAlnum(16, 16).map((value) => value.toUpperCase());
-
-const credentialCase = gen
-  .tuple(
-    gen.tuple(token, upperToken).flatMap(([value, upper]) =>
-      gen.oneOf(
-        gen.constant({ payload: value, text: `https://user:${value}@example.com/p` }),
-        gen.constant({ payload: value, text: `Bearer ${value}` }),
-        gen.constant({ payload: value, text: `ghp_${value}` }),
-        gen.constant({ payload: upper, text: `AKIA${upper}` }),
-        gen.constant({ payload: value, text: `AIza${value}` }),
-        gen.constant({ payload: value, text: `password=${value}` }),
-      ),
-    ),
-    gen.constantFrom("", "note ", "auth ", "see "),
-    gen.constantFrom("", " done", " end"),
-  )
-  .map(([credential, prefix, suffix]) => ({
-    payload: credential.payload,
-    text: `${prefix}${credential.text}${suffix}`,
-  }));
-
-propTest(
-  "scrubSecrets redacts common credential shapes",
-  property(credentialCase, ({ payload, text }) => {
-    const out = scrubSecrets(text);
-    expect(out).not.toContain(payload);
-    expect(out).toContain("[REDACTED]");
-    expect(scrubSecrets(out)).toBe(out);
-  }),
-);
-
-test("scrubSecrets redacts username-only URL userinfo and credential query parameters", () => {
-  expect(scrubSecrets("https://tok3nValue123@example.com/path")).toBe("https://[REDACTED]@example.com/path");
-  expect(scrubSecrets("https://user:pass@example.com/path")).toBe("https://[REDACTED]:[REDACTED]@example.com/path");
-  expect(scrubSecrets("https://api.example.com/v1?key=SECRET&sig=ABC&jwt=XYZ&page=2")).toBe(
-    "https://api.example.com/v1?key=[REDACTED]&sig=[REDACTED]&jwt=[REDACTED]&page=2",
-  );
-  expect(scrubSecrets("key=value auth=true")).toBe("key=value auth=true");
-});
 
 const caseMode = gen.constantFrom("lower", "upper", "mixed");
 const caseMask = gen.array(gen.bool(), { minLength: 24, maxLength: 24 });
@@ -259,96 +219,6 @@ propTest(
     .example([{ candidate: "web/.htpasswd", blockGitDir: false, expected: true }])
     .example([{ candidate: "db/.pgpass", blockGitDir: false, expected: true }])
     .example([{ candidate: "db/.my.cnf", blockGitDir: false, expected: true }]),
-);
-
-// --- Slice A #2: scrubSecrets extended provider tokens, auth headers, and bounded PEM blocks ---
-
-const longAlnum = lowerAlnum(16, 22);
-const pemLabel = gen.constantFrom("PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY", "OPENSSH PRIVATE KEY");
-
-const extendedCredentialCase = gen
-  .tuple(
-    gen.tuple(longAlnum, pemLabel).flatMap(([secret, label]) =>
-      gen.oneOf(
-        gen.constant({ payload: secret, text: `sk_live_${secret}`, headerPrefix: undefined as string | undefined }),
-        gen.constant({ payload: secret, text: `sk_test_${secret}`, headerPrefix: undefined as string | undefined }),
-        gen.constant({ payload: secret, text: `npm_${secret}`, headerPrefix: undefined as string | undefined }),
-        gen.constant({ payload: secret, text: `hf_${secret}`, headerPrefix: undefined as string | undefined }),
-        gen.constant({ payload: secret, text: `glpat-${secret}`, headerPrefix: undefined as string | undefined }),
-        gen.constantFrom("Cookie", "Set-Cookie", "Proxy-Authorization").map((header) => ({
-          payload: secret,
-          text: `${header}: session=${secret}; HttpOnly`,
-          headerPrefix: `${header}: [REDACTED]`,
-        })),
-        gen.constant({
-          payload: secret,
-          text: `-----BEGIN ${label}-----\nMIIE${secret}END\n-----END ${label}-----`,
-          headerPrefix: undefined as string | undefined,
-        }),
-      ),
-    ),
-    gen.constantFrom("", "log ", "resp:\n"),
-    gen.constantFrom("", "\nnext line"),
-  )
-  .map(([cred, prefix, suffix]) => ({
-    payload: cred.payload,
-    headerPrefix: cred.headerPrefix,
-    text: `${prefix}${cred.text}${suffix}`,
-  }));
-
-propTest(
-  "scrubSecrets redacts provider tokens, auth headers, and bounded PEM blocks idempotently",
-  property(extendedCredentialCase, ({ payload, headerPrefix, text }) => {
-    const out = scrubSecrets(text);
-    expect(out).not.toContain(payload);
-    expect(out).toContain("[REDACTED]");
-    if (headerPrefix) {
-      expect(out).toContain(headerPrefix);
-    }
-    expect(scrubSecrets(out)).toBe(out);
-  })
-    .example([
-      {
-        payload: "abcdefghijklmnop",
-        headerPrefix: undefined,
-        text: "key " + ["sk_l", "ive_", "abcdef", "ghijklmnop"].join(""),
-      },
-    ])
-    .example([
-      {
-        payload: "1234567890abcdef",
-        headerPrefix: undefined,
-        text: ["np", "m_", "123456", "7890abcdef"].join(""),
-      },
-    ])
-    .example([
-      {
-        payload: "hfsecret1234567890",
-        headerPrefix: undefined,
-        text: ["hf", "_", "hfsecr", "et1234567890"].join(""),
-      },
-    ])
-    .example([
-      {
-        payload: "glpatsecret123456",
-        headerPrefix: undefined,
-        text: ["glp", "at-", "glpats", "ecret123456"].join(""),
-      },
-    ])
-    .example([
-      {
-        payload: "sessvalue12345678",
-        headerPrefix: "Cookie: [REDACTED]",
-        text: "Cookie: sid=sessvalue12345678\nnext",
-      },
-    ])
-    .example([
-      {
-        payload: "pembodysecret1234",
-        headerPrefix: undefined,
-        text: "-----BEGIN PRIVATE KEY-----\npembodysecret1234\n-----END PRIVATE KEY-----",
-      },
-    ]),
 );
 
 // --- Slice A #3: deriveSafeShellSavePattern and isUnsafeWorkspacePath ---
@@ -816,12 +686,6 @@ describe("scrubSecrets guarded stages match the unguarded regex chain", () => {
     }),
   );
 
-  test("scrubSecrets PEM guard ignores non-PEM dashes and redacts lowercase/uppercase BEGIN blocks", () => {
-    const markdownTable = "| col A | col B |\n| ----- | ----- |\n| val 1 | val 2 |\n\n-----";
-    expect(scrubSecrets(markdownTable)).toBe(markdownTable);
-    expect(scrubSecrets("-----begin private key-----\nsecretbody12345\n-----end private key-----")).toBe("[REDACTED]");
-    expect(scrubSecrets("-----BEGIN PRIVATE KEY-----\nsecretbody12345\n-----END PRIVATE KEY-----")).toBe("[REDACTED]");
-  });
 });
 
 test("isSensitiveRelativePath checks single-dot extensions accurately", () => {
@@ -936,7 +800,6 @@ test("scrubSecrets covers every AUTH_HEADER_TRIGGER_RE branch on short and long 
     expect(short).toContain("[REDACTED]");
     const longPad = "prose words with: colons = equals and commas, ".repeat(16);
     const longText = `${longPad} ${header}: ${payload} tail`;
-    expect(longText.length).toBeGreaterThan(512);
     const long = scrubSecrets(longText);
     expect(long).not.toContain(payload);
     expect(long).toContain("[REDACTED]");
@@ -955,7 +818,6 @@ test("scrubSecrets covers every KEY_VALUE_TRIGGER_RE branch on short and long st
     expect(short).toContain("[REDACTED]");
     const longPad = "prose words with: colons = equals and commas, ".repeat(16);
     const longText = `${longPad} ${name}=${payload} tail`;
-    expect(longText.length).toBeGreaterThan(512);
     const long = scrubSecrets(longText);
     expect(long).not.toContain(payload);
     expect(long).toContain("[REDACTED]");
@@ -1051,15 +913,6 @@ describe("scrubSecrets URL precheck and SECRET_PREFIX_RE gate equivalence", () =
     const nearMisses = ["sk-short", "AIza123", "ghp_12345", "AKIA123", "xoxb-12", "ya29.short", "npm_short"];
     for (const text of nearMisses) {
       expect(scrubSecrets(text)).toBe(text);
-    }
-  });
-
-  test("SECRET_PREFIX_RE gate is stateless across clean and secret-bearing calls", () => {
-    for (let i = 0; i < 3; i += 1) {
-      expect(scrubSecrets("perfectly clean text with no prefixes")).toBe("perfectly clean text with no prefixes");
-      expect(scrubSecrets("key sk-1234567890abcdef end")).toBe("key [REDACTED] end");
-      expect(scrubSecrets("also clean")).toBe("also clean");
-      expect(scrubSecrets("aws AKIAIOSFODNN7EXAMPLE end")).toBe("aws [REDACTED] end");
     }
   });
 

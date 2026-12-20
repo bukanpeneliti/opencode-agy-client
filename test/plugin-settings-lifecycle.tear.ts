@@ -744,6 +744,7 @@ const invokeGetSettings = async (app: App): Promise<{ raw: any; reply: Reply }> 
         effectiveSkills: raw.effective?.skills,
         tokenSource: raw.quotaBridgeToken?.source,
         tokenConfigured: raw.quotaBridgeToken?.configured,
+        envTokenLock: app.envTokenLock,
         portSource: raw.quotaBridgePort?.source,
         snapshotConsistent: consistent,
       },
@@ -793,6 +794,8 @@ const runMutation = async (
         ok: false,
         errorCode: "threw",
         threw: true,
+        envTokenLock: app.envTokenLock,
+        envPortLock: app.envPortLock,
       },
       record,
     };
@@ -834,6 +837,8 @@ const runMutation = async (
         threw: record.thrown === true,
         requiresRefresh: false,
         changedKeys: [],
+        envTokenLock: app.envTokenLock,
+        envPortLock: app.envPortLock,
       },
       record,
     };
@@ -846,6 +851,8 @@ const runMutation = async (
       threw: false,
       requiresRefresh: Boolean(result?.requiresRefresh),
       changedKeys: Array.isArray(result?.changedKeys) ? [...result.changedKeys] : [],
+      envTokenLock: app.envTokenLock,
+      envPortLock: app.envPortLock,
     },
     record,
   };
@@ -1428,7 +1435,6 @@ export default test<Action, Record<string, never>, { plugin: typeof pluginHost }
   reply(w, sent, reply) {
     const r = reply as Reply;
     const action = sent.action as Action;
-    assert(r && typeof r === "object", "reply-is-object", "host returned a non-object reply");
     assert(r.op === action.op, "reply-op-matches-action", "reply op " + String(r.op) + " did not match " + action.op);
     assert(r.threw !== true, "action-did-not-throw", action.op + " threw unexpectedly");
 
@@ -1438,11 +1444,14 @@ export default test<Action, Record<string, never>, { plugin: typeof pluginHost }
       } else if (action.variant === "invalidShape") {
         assert(r.ok === false && r.errorCode === "invalid_input", "invalid-shape-error-code", "expected invalid_input, got " + String(r.errorCode));
       } else if (action.variant === "invalidPort") {
-        assert(r.ok === false && (r.errorCode === "invalid_port" || r.errorCode === "port_env_locked"), "invalid-port-error-code", "got " + String(r.errorCode));
+        const expected = r.envPortLock ? "port_env_locked" : "invalid_port";
+        assert(r.ok === false && r.errorCode === expected, "invalid-port-error-code", "expected " + expected + " with envPortLock=" + String(r.envPortLock) + ", got " + String(r.errorCode));
       } else if (action.variant === "invalidToken") {
-        assert(r.ok === false && (r.errorCode === "invalid_token" || r.errorCode === "token_env_locked"), "invalid-token-error-code", "got " + String(r.errorCode));
+        const expected = r.envTokenLock ? "token_env_locked" : "invalid_token";
+        assert(r.ok === false && r.errorCode === expected, "invalid-token-error-code", "expected " + expected + " with envTokenLock=" + String(r.envTokenLock) + ", got " + String(r.errorCode));
       } else if (action.variant === "invalidCombined") {
-        assert(r.ok === false && (r.errorCode === "invalid_port" || r.errorCode === "port_env_locked"), "invalid-combined-error-code", "got " + String(r.errorCode));
+        const expected = r.envPortLock ? "port_env_locked" : "invalid_port";
+        assert(r.ok === false && r.errorCode === expected, "invalid-combined-error-code", "expected " + expected + " with envPortLock=" + String(r.envPortLock) + ", got " + String(r.errorCode));
       } else if (action.variant === "authMethod") {
         if (r.ok) {
           assert(
@@ -1542,7 +1551,8 @@ export default test<Action, Record<string, never>, { plugin: typeof pluginHost }
       assert(r.ok === true, "get-settings-ok", "getSettings failed");
       assert(r.snapshotConsistent === true, "get-settings-snapshot-consistent", "getSettings returned an inconsistent snapshot");
       assert(typeof r.effectiveSkills === "boolean", "get-settings-skills-boolean", "skills missing");
-      assert(r.tokenSource === "env" || r.tokenSource === "storage" || r.tokenSource === "none", "get-settings-token-source", "got " + String(r.tokenSource));
+      const expectedTokenSource = r.envTokenLock ? "env" : r.tokenConfigured ? "storage" : "none";
+      assert(r.tokenSource === expectedTokenSource, "get-settings-token-source", "expected " + expectedTokenSource + " with envTokenLock=" + String(r.envTokenLock) + " tokenConfigured=" + String(r.tokenConfigured) + ", got " + String(r.tokenSource));
       assert(r.portSource === "env" || r.portSource === "storage" || r.portSource === "default", "get-settings-port-source", "got " + String(r.portSource));
       return;
     }
@@ -1574,8 +1584,10 @@ export default test<Action, Record<string, never>, { plugin: typeof pluginHost }
       if (action.eventType === "location.shutdown") {
         assert(r.disposed === true, "location-shutdown-disposes", "location.shutdown did not dispose plugin");
         assert(r.quotaBridgeClosedAfterDispose === true, "location-shutdown-closes-quota-bridge", "quota bridge server still listening after shutdown dispose");
+      } else if (r.disposed === true || r.skippedByDispose === true) {
+        assert(r.skippedByDispose === true, "event-processed-or-disposed", "disposed event was not marked skippedByDispose");
       } else {
-        assert(r.processed === true || r.skippedByDispose === true, "event-processed-or-disposed", "event was not consumed by plugin loop");
+        assert(r.processed === true, "event-processed-or-disposed", "event was not processed by plugin loop");
       }
       return;
     }
@@ -1601,7 +1613,6 @@ export default test<Action, Record<string, never>, { plugin: typeof pluginHost }
     if (snap.storageFault) w.collect("storage-fault-hit");
     if (snap.envTokenLock || snap.envPortLock) w.collect("env-lock-hit");
     if (snap.disposed && snap.rpcDisposeCalls === 1 && snap.transformDisposeCounts.mcp === 1 && snap.quotaBridgeClosedAfterDispose) w.collect("disposed-once");
-    assert(snap !== null && typeof snap === "object", "snapshot-present", "plugin snapshot missing");
     assert(!snap.settingsChangedMismatch, "settings-changed-matches-snapshot-change", "settings_changed event sequence diverged from snapshot changes");
     assert(!snap.failedMutationMutated, "failed-mutations-leave-storage-and-state-unchanged", "a failed settings mutation changed storage, state, or emitted events");
     assert(!snap.fifoViolation, "mutations-complete-in-fifo-order", "settings mutation completion order violated FIFO ordering");

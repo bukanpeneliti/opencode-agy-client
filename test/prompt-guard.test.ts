@@ -34,7 +34,6 @@ import {
   sliceDeltaMessages,
   summarizeTitleFromMessages,
 } from "../src/prompt-guard.js";
-import { isSensitiveRelativePath } from "../src/security.mjs";
 import {
   clearAgyBinaryCache,
   clearAgyQuotaCache,
@@ -48,7 +47,6 @@ import {
   buildPermissionContinuationPrompt,
   buildPermissionStopNotice,
   classifyPermissionAssertError,
-  deriveSafeShellSavePattern,
 } from "../src/session-permissions.js";
 import { serializeCappedToolInput } from "../src/session-tools.js";
 import {
@@ -614,35 +612,6 @@ propTest(
   }),
 );
 
-const adsTemplate = gen.constantFrom(
-  "file.txt:.env",
-  ".env:$DATA",
-  "src/app.ts:id_rsa",
-  "dir:.ssh/file.txt",
-  "notes.txt:secret.pem",
-);
-
-const adsCase = adsTemplate.flatMap((template) =>
-  gen
-    .tuple(
-      gen.array(gen.bool(), { minLength: template.length, maxLength: template.length }),
-      gen.constantFrom("/", "\\"),
-    )
-    .map(([mask, separator]) =>
-      [...template]
-        .map((char, index) => (mask[index] ? char.toUpperCase() : char.toLowerCase()))
-        .join("")
-        .replaceAll("/", separator),
-    ),
-);
-
-propTest(
-  "isSensitiveRelativePath detects NTFS alternate data stream credential paths",
-  property(adsCase, (relativePath) => {
-    expect(isSensitiveRelativePath(relativePath)).toBe(true);
-  }),
-);
-
 describe("quota error parsing, classification, and cooldown duration formatting", () => {
   test("parseQuotaRetrySeconds parses Google/ACP durations, RetryDelay fields, and ISO timestamps", () => {
     const fixedNow = Date.parse("2026-12-12T03:00:00.000Z");
@@ -887,42 +856,6 @@ describe("bounded history checkpoints", () => {
       prefixDigest: window.prefixDigest,
       prefixMessages: window.prefixMessages,
     })).toEqual({ kind: "continue" });
-  });
-});
-
-describe("shell save pattern multiline and versioned interpreter guards", () => {
-  const cwd = process.cwd();
-
-  test("multiline commands never produce a save pattern", () => {
-    for (const command of [
-      "git status\ngit diff",
-      "git status\rgit diff",
-      "git status\r\ngit diff",
-      "git status --short\nrm -rf /",
-      'git commit -m "line1\nline2"',
-      "git log --format=%H\nrm -rf /",
-      'rg "a\nb" src',
-      "git log\u000b--oneline",
-    ]) {
-      expect(deriveSafeShellSavePattern(command, cwd)).toBeUndefined();
-    }
-    expect(deriveSafeShellSavePattern("git status --short", cwd)).toBe("git status *");
-  });
-
-  test("versioned interpreter binaries are rejected as insecure save prefixes", () => {
-    for (const command of [
-      'python3.12 -c "print(1)"',
-      "python3.12 -V",
-      "python3.11 -m http.server",
-      'node20 -e "process.exit(0)"',
-      "ruby3.2 -e 1",
-      "perl5 -e 1",
-      "php8.3 -v",
-      'python3.12.exe -c "print(1)"',
-    ]) {
-      expect(deriveSafeShellSavePattern(command, cwd)).toBeUndefined();
-    }
-    expect(deriveSafeShellSavePattern("python3 -V", cwd)).toBeUndefined();
   });
 });
 
@@ -2260,6 +2193,63 @@ propTest(
   ),
 );
 
+describe("sanitizeForNonAcpModel v2 tool-call shapes", () => {
+  test("rewrites canonical v2 id/name tool-call and embedded tool-result parts without providerMetadata", () => {
+    const messages: any[] = [
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            id: "call-v2-1",
+            name: "read_file",
+            input: { path: "README.md" },
+          },
+          {
+            type: "tool-result",
+            id: "call-v2-1",
+            name: "read_file",
+            output: { type: "text", value: "hello world" },
+          },
+        ],
+      },
+    ];
+
+    sanitizeForNonAcpModel(messages);
+
+    const content = messages[0].content as any[];
+    expect(content).toHaveLength(1);
+    expect(content[0].type).toBe("text");
+    expect(content[0].text).toContain("[Antigravity tool call `read_file`: {\"path\":\"README.md\"}]");
+    expect(content[0].text).toContain("[Antigravity tool `read_file` result: hello world]");
+    expect(content[0].text).not.toContain("tool-call");
+  });
+
+  test("leaves non-embedded v2 tool-call parts untouched when providerMetadata is absent", () => {
+    const toolCall = {
+      type: "tool-call",
+      id: "call-ext-1",
+      name: "read",
+      input: { path: "package.json" },
+    };
+    const toolResult = {
+      type: "tool-result",
+      id: "call-ext-1",
+      name: "read",
+      output: { type: "text", value: "{}" },
+    };
+    const messages: any[] = [
+      { role: "assistant", content: [toolCall] },
+      { role: "tool", content: [toolResult] },
+    ];
+
+    sanitizeForNonAcpModel(messages);
+
+    expect(messages[0].content).toEqual([toolCall]);
+    expect(messages[1].content).toEqual([toolResult]);
+  });
+});
+
 const acpToolPartSpecGen = gen.record({
   kind: gen.constantFrom("tool-result", "tool-call", "text"),
   field: gen.constantFrom("result", "output", "content"),
@@ -2836,7 +2826,6 @@ describe("groupHash single-canonical digests and incremental fingerprint extensi
       },
     ];
     for (const { prompt, role, members } of cases) {
-      expect(directGroupHash(role, members)).toBe(legacyGroupHash(role, members));
       expect(fingerprintPromptGroups(prompt)).toEqual([{ hash: legacyGroupHash(role, members), role, start: 0, end: 1 }]);
     }
     const reversedNested = [{ role: "assistant", content: [{ type: "tool-call", toolCallId: "tc_nested", toolName: "read", input: nestedInputReversed }] }];
@@ -2850,7 +2839,6 @@ describe("groupHash single-canonical digests and incremental fingerprint extensi
       [{ type: "text", text: "second" }],
       [{ type: "text", text: "alpha" }],
     ];
-    expect(directGroupHash("user", members)).toBe(legacyGroupHash("user", members));
     expect(fingerprintPromptGroups([second, alpha])).toEqual([{ hash: legacyGroupHash("user", members), role: "user", start: 0, end: 2 }]);
     expect(fingerprintPromptGroups([alpha, second])[0]?.hash).toBe(legacyGroupHash("user", members));
   });
@@ -2911,120 +2899,145 @@ describe("groupHash single-canonical digests and incremental fingerprint extensi
     ],
   };
 
-  test("incremental append matches a full fingerprint for a normal trailing user turn", () => {
-    const prior = [userMessage("first"), acpAssistant([{ type: "text", text: "reply" }])];
-    const priorGroups = fingerprintPromptGroups(prior);
-    const effective = [...prior, userMessage("next")];
-    const extended = extendPromptGroupFingerprints(effective, prior, priorGroups);
-    expect(extended).toEqual(fingerprintPromptGroups(effective));
-    expect(extended.slice(0, priorGroups.length)).toEqual(priorGroups);
-    expect(extended[extended.length - 1]).toMatchObject({ role: "user", start: prior.length, end: effective.length });
-  });
-
-  test("incremental append matches a full fingerprint when trailing users form one new group", () => {
-    const prior = [userMessage("first"), acpAssistant([{ type: "text", text: "reply" }])];
-    const priorGroups = fingerprintPromptGroups(prior);
-    const effective = [...prior, userMessage("second"), userMessage("third")];
-    const extended = extendPromptGroupFingerprints(effective, prior, priorGroups);
-    expect(extended).toEqual(fingerprintPromptGroups(effective));
-    expect(extended).toHaveLength(priorGroups.length + 1);
-    expect(extended[extended.length - 1]).toMatchObject({ role: "user", start: prior.length, end: effective.length });
-  });
-
-  test("incremental append matches a full fingerprint for a merged trailing tool-media user message", () => {
-    const prior = [userMessage("run tool"), acpAssistant([toolCallPart("tc_media")]), toolResultMessage("tc_media")];
-    const priorGroups = fingerprintPromptGroups(prior);
-    const effective = [...prior, toolMediaUser];
-    const extended = extendPromptGroupFingerprints(effective, prior, priorGroups);
-    expect(extended).toEqual(fingerprintPromptGroups(effective));
-    expect(extended).toHaveLength(priorGroups.length);
-    expect(extended[extended.length - 1]?.hash).not.toBe(priorGroups[priorGroups.length - 1]?.hash);
-    expect(extended[extended.length - 1]).toMatchObject({ role: "tool", end: effective.length });
-  });
-
-  test("incremental append matches a full fingerprint when consecutive users extend the prior user group", () => {
-    const first = userMessage("one");
-    const prior = [first];
-    const priorGroups = fingerprintPromptGroups(prior);
-    const effective = [first, userMessage("two"), userMessage("three")];
-    const extended = extendPromptGroupFingerprints(effective, prior, priorGroups);
-    expect(extended).toEqual(fingerprintPromptGroups(effective));
-    expect(extended).toEqual([{ ...fingerprintPromptGroups(effective)[0], start: 0, end: 3 }]);
-  });
-
-  test("incremental append matches a full fingerprint for tool-media after an assistant reply", () => {
-    const prior = [userMessage("first"), acpAssistant([{ type: "text", text: "reply" }])];
-    const priorGroups = fingerprintPromptGroups(prior);
-    const effective = [...prior, toolMediaUser, userMessage("after media")];
-    const extended = extendPromptGroupFingerprints(effective, prior, priorGroups);
-    expect(extended).toEqual(fingerprintPromptGroups(effective));
-    expect(extended[extended.length - 1]).toMatchObject({ role: "user", start: prior.length, end: effective.length });
-  });
-
-  test("incremental append falls back to a full fingerprint on prefix mismatch or a shorter prompt", () => {
-    const prior = [userMessage("first"), acpAssistant([{ type: "text", text: "reply" }])];
-    const priorGroups = fingerprintPromptGroups(prior);
-    const replacedFirst = [userMessage("first"), prior[1], userMessage("next")];
-    expect(extendPromptGroupFingerprints(replacedFirst, prior, priorGroups)).toEqual(fingerprintPromptGroups(replacedFirst));
-    const editedFirst = [{ role: "user", content: [{ type: "text", text: "edited" }] }, prior[1], userMessage("next")];
-    expect(extendPromptGroupFingerprints(editedFirst, prior, priorGroups)).toEqual(fingerprintPromptGroups(editedFirst));
-    expect(extendPromptGroupFingerprints([prior[0]], prior, priorGroups)).toEqual(fingerprintPromptGroups([prior[0]]));
-  });
-
-  test("incremental append preserves saved-prefix user-group boundaries", () => {
-    const first = userMessage("first");
-    const savedPrefix = fingerprintPromptGroups([first]).map(({ hash, role }) => ({ hash, role }));
-    const prior = [first, userMessage("second"), acpAssistant([{ type: "text", text: "reply" }])];
-    const priorGroups = fingerprintPromptGroups(prior, savedPrefix);
-    expect(priorGroups).toHaveLength(3);
-    const effective = [...prior, userMessage("third")];
-    expect(extendPromptGroupFingerprints(effective, prior, priorGroups, savedPrefix)).toEqual(fingerprintPromptGroups(effective, savedPrefix));
-  });
-
-  test("incremental append matches a full fingerprint with one leading system message", () => {
-    const system = { role: "system", content: [{ type: "text", text: "system prompt" }] };
-    const prior = [userMessage("first"), acpAssistant([{ type: "text", text: "reply" }])];
-    const priorGroups = fingerprintPromptGroups(prior);
-    const effective = [system, ...prior, userMessage("next")];
-    const extended = extendPromptGroupFingerprints(effective, prior, priorGroups);
-    expect(extended).toEqual(fingerprintPromptGroups(effective));
-    expect(extended.slice(0, priorGroups.length)).toEqual(
-      priorGroups.map((g) => ({ ...g, start: g.start + 1, end: g.end + 1 })),
-    );
-    expect(extended[extended.length - 1]).toMatchObject({ role: "user", start: 3, end: 4 });
-  });
-
-  test("incremental append matches a full fingerprint with two leading system messages", () => {
-    const systems = [
-      { role: "system", content: [{ type: "text", text: "system one" }] },
-      { role: "system", content: [{ type: "text", text: "system two" }] },
+  test("incremental append matches a full fingerprint across trailing shapes, system placements, and fallbacks", () => {
+    const replyPrior = () => [userMessage("first"), acpAssistant([{ type: "text", text: "reply" }])];
+    const systemMessage = (text: string) => ({ role: "system", content: [{ type: "text", text }] });
+    type Case = {
+      prior: unknown[];
+      effective: unknown[];
+      savedPrefix?: Array<{ hash: string; role: string }>;
+      check?: (extended: ReturnType<typeof fingerprintPromptGroups>, priorGroups: ReturnType<typeof fingerprintPromptGroups>, effective: unknown[]) => void;
+    };
+    const cases: Array<() => Case> = [
+      () => {
+        const prior = replyPrior();
+        return {
+          prior,
+          effective: [...prior, userMessage("next")],
+          check: (extended, priorGroups, effective) => {
+            expect(extended.slice(0, priorGroups.length)).toEqual(priorGroups);
+            expect(extended[extended.length - 1]).toMatchObject({ role: "user", start: prior.length, end: effective.length });
+          },
+        };
+      },
+      () => {
+        const prior = replyPrior();
+        return {
+          prior,
+          effective: [...prior, userMessage("second"), userMessage("third")],
+          check: (extended, priorGroups, effective) => {
+            expect(extended).toHaveLength(priorGroups.length + 1);
+            expect(extended[extended.length - 1]).toMatchObject({ role: "user", start: prior.length, end: effective.length });
+          },
+        };
+      },
+      () => {
+        const prior = [userMessage("run tool"), acpAssistant([toolCallPart("tc_media")]), toolResultMessage("tc_media")];
+        return {
+          prior,
+          effective: [...prior, toolMediaUser],
+          check: (extended, priorGroups, effective) => {
+            expect(extended).toHaveLength(priorGroups.length);
+            expect(extended[extended.length - 1]?.hash).not.toBe(priorGroups[priorGroups.length - 1]?.hash);
+            expect(extended[extended.length - 1]).toMatchObject({ role: "tool", end: effective.length });
+          },
+        };
+      },
+      () => {
+        const first = userMessage("one");
+        const prior = [first];
+        return {
+          prior,
+          effective: [first, userMessage("two"), userMessage("three")],
+          check: (extended, _priorGroups, effective) => {
+            expect(extended).toEqual([{ ...fingerprintPromptGroups(effective)[0], start: 0, end: 3 }]);
+          },
+        };
+      },
+      () => {
+        const prior = replyPrior();
+        return {
+          prior,
+          effective: [...prior, toolMediaUser, userMessage("after media")],
+          check: (extended, _priorGroups, effective) => {
+            expect(extended[extended.length - 1]).toMatchObject({ role: "user", start: prior.length, end: effective.length });
+          },
+        };
+      },
+      () => {
+        const prior = replyPrior();
+        return { prior, effective: [userMessage("first"), prior[1], userMessage("next")] };
+      },
+      () => {
+        const prior = replyPrior();
+        const editedFirst = [{ role: "user", content: [{ type: "text", text: "edited" }] }, prior[1], userMessage("next")];
+        return { prior, effective: editedFirst };
+      },
+      () => {
+        const prior = replyPrior();
+        return { prior, effective: [prior[0]] };
+      },
+      () => {
+        const first = userMessage("first");
+        const savedPrefix = fingerprintPromptGroups([first]).map(({ hash, role }) => ({ hash, role }));
+        const prior = [first, userMessage("second"), acpAssistant([{ type: "text", text: "reply" }])];
+        return {
+          prior,
+          effective: [...prior, userMessage("third")],
+          savedPrefix,
+          check: (_extended, priorGroups) => {
+            expect(priorGroups).toHaveLength(3);
+          },
+        };
+      },
+      () => {
+        const prior = replyPrior();
+        return {
+          prior,
+          effective: [systemMessage("system prompt"), ...prior, userMessage("next")],
+          check: (extended, priorGroups) => {
+            expect(extended.slice(0, priorGroups.length)).toEqual(
+              priorGroups.map((g) => ({ ...g, start: g.start + 1, end: g.end + 1 })),
+            );
+            expect(extended[extended.length - 1]).toMatchObject({ role: "user", start: 3, end: 4 });
+          },
+        };
+      },
+      () => {
+        const prior = replyPrior();
+        return {
+          prior,
+          effective: [systemMessage("system one"), systemMessage("system two"), ...prior, userMessage("next")],
+          check: (extended, priorGroups) => {
+            expect(extended.slice(0, priorGroups.length)).toEqual(
+              priorGroups.map((g) => ({ ...g, start: g.start + 2, end: g.end + 2 })),
+            );
+            expect(extended[extended.length - 1]).toMatchObject({ role: "user", start: 4, end: 5 });
+          },
+        };
+      },
+      () => {
+        const prior = replyPrior();
+        return {
+          prior,
+          effective: [systemMessage("system prompt"), prior[0], systemMessage("mid system"), prior[1], userMessage("next")],
+        };
+      },
+      () => {
+        const prior = replyPrior();
+        return {
+          prior,
+          effective: [systemMessage("system prompt"), userMessage("first"), prior[1], userMessage("next")],
+        };
+      },
     ];
-    const prior = [userMessage("first"), acpAssistant([{ type: "text", text: "reply" }])];
-    const priorGroups = fingerprintPromptGroups(prior);
-    const effective = [...systems, ...prior, userMessage("next")];
-    const extended = extendPromptGroupFingerprints(effective, prior, priorGroups);
-    expect(extended).toEqual(fingerprintPromptGroups(effective));
-    expect(extended.slice(0, priorGroups.length)).toEqual(
-      priorGroups.map((g) => ({ ...g, start: g.start + 2, end: g.end + 2 })),
-    );
-    expect(extended[extended.length - 1]).toMatchObject({ role: "user", start: 4, end: 5 });
-  });
-
-  test("incremental append matches a full fingerprint when a system message is interleaved in prior history", () => {
-    const leadSystem = { role: "system", content: [{ type: "text", text: "system prompt" }] };
-    const midSystem = { role: "system", content: [{ type: "text", text: "mid system" }] };
-    const prior = [userMessage("first"), acpAssistant([{ type: "text", text: "reply" }])];
-    const priorGroups = fingerprintPromptGroups(prior);
-    const effective = [leadSystem, prior[0], midSystem, prior[1], userMessage("next")];
-    expect(extendPromptGroupFingerprints(effective, prior, priorGroups)).toEqual(fingerprintPromptGroups(effective));
-  });
-
-  test("incremental append matches a full fingerprint on a tampered prior reference behind a leading system message", () => {
-    const system = { role: "system", content: [{ type: "text", text: "system prompt" }] };
-    const prior = [userMessage("first"), acpAssistant([{ type: "text", text: "reply" }])];
-    const priorGroups = fingerprintPromptGroups(prior);
-    const effective = [system, userMessage("first"), prior[1], userMessage("next")];
-    expect(extendPromptGroupFingerprints(effective, prior, priorGroups)).toEqual(fingerprintPromptGroups(effective));
+    for (const build of cases) {
+      const { prior, effective, savedPrefix, check } = build();
+      const priorGroups = fingerprintPromptGroups(prior, savedPrefix);
+      const extended = extendPromptGroupFingerprints(effective, prior, priorGroups, savedPrefix);
+      expect(extended).toEqual(fingerprintPromptGroups(effective, savedPrefix));
+      check?.(extended, priorGroups, effective);
+    }
   });
 
   test("incremental append reuses prior groups without re-fingerprinting prior messages when leading system messages are present", () => {

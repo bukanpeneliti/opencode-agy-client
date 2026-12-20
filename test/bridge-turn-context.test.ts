@@ -608,144 +608,122 @@ describe("turn context option helpers", () => {
 });
 
 describe("buildUsage context accounting", () => {
-  test("scales cumulative multi-step usage into activeContextUsed without exceeding it", () => {
-    const usage = buildUsage(
-      {
-        inputTokens: 1_500_000,
-        cachedReadTokens: 1_100_000,
-        cachedWriteTokens: 100_000,
-        outputTokens: 1_017_447,
-        thoughtTokens: 244_944,
-      },
-      265_487,
-    );
-    const { noCache, cacheRead, cacheWrite, total: inputTotal } = usage.inputTokens;
-    const { total: outputTotal, text, reasoning } = usage.outputTokens;
-
-    expect(inputTotal).toBe(158_188);
-    expect(outputTotal).toBe(107_299);
-    expect(inputTotal! + outputTotal!).toBe(265_487);
-    expect((noCache ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0) + (text ?? 0) + (reasoning ?? 0)).toBe(265_487);
-    expect(inputTotal!).toBeLessThanOrEqual(265_487);
-    expect(outputTotal!).toBeLessThanOrEqual(265_487);
-    expect(usage).toEqual({
-      inputTokens: { total: 158_188, noCache: 31_637, cacheRead: 116_005, cacheWrite: 10_546 },
-      outputTokens: { total: 107_299, text: 81_467, reasoning: 25_832 },
-    });
-  });
-
-  test("preserves the exact split when raw input plus output equals activeContextUsed", () => {
-    expect(
-      buildUsage(
+  test("buildUsage and buildTokenUsage cover scaling, exact-fit, missing-field, and absent-active cases", () => {
+    const buildUsageCases: Array<readonly [ReturnType<typeof buildUsage>, ReturnType<typeof buildUsage>]> = [
+      [
+        buildUsage(
+          {
+            inputTokens: 1_500_000,
+            cachedReadTokens: 1_100_000,
+            cachedWriteTokens: 100_000,
+            outputTokens: 1_017_447,
+            thoughtTokens: 244_944,
+          },
+          265_487,
+        ),
         {
+          inputTokens: { total: 158_188, noCache: 31_637, cacheRead: 116_005, cacheWrite: 10_546 },
+          outputTokens: { total: 107_299, text: 81_467, reasoning: 25_832 },
+        },
+      ],
+      [
+        buildUsage(
+          { inputTokens: 1000, cachedReadTokens: 200, cachedWriteTokens: 100, outputTokens: 200, thoughtTokens: 50 },
+          1200,
+        ),
+        {
+          inputTokens: { total: 1000, noCache: 700, cacheRead: 200, cacheWrite: 100 },
+          outputTokens: { total: 200, text: 150, reasoning: 50 },
+        },
+      ],
+      [
+        buildUsage(undefined, 24_100),
+        {
+          inputTokens: { total: 24_100, noCache: 24_100, cacheRead: undefined, cacheWrite: undefined },
+          outputTokens: { total: undefined, text: undefined, reasoning: undefined },
+        },
+      ],
+      [
+        buildUsage({ outputTokens: 400, thoughtTokens: 100 }, 1000),
+        {
+          inputTokens: { total: 600, noCache: 600, cacheRead: undefined, cacheWrite: undefined },
+          outputTokens: { total: 400, text: 300, reasoning: 100 },
+        },
+      ],
+      [
+        buildUsage({ outputTokens: 1500, thoughtTokens: 100 }, 1000),
+        {
+          inputTokens: { total: 1000, noCache: 1000, cacheRead: undefined, cacheWrite: undefined },
+          outputTokens: { total: 0, text: 0, reasoning: 0 },
+        },
+      ],
+      [
+        buildUsage({ outputTokens: 1500 }, 1000),
+        {
+          inputTokens: { total: 1000, noCache: 1000, cacheRead: undefined, cacheWrite: undefined },
+          outputTokens: { total: 0, text: 0, reasoning: undefined },
+        },
+      ],
+      [
+        buildUsage({ inputTokens: 1000, cachedReadTokens: 200 }, 500),
+        {
+          inputTokens: { total: 500, noCache: 400, cacheRead: 100, cacheWrite: undefined },
+          outputTokens: { total: undefined, text: undefined, reasoning: undefined },
+        },
+      ],
+      [
+        buildUsage({ inputTokens: 1000, outputTokens: 0 }, 500),
+        {
+          inputTokens: { total: 500, noCache: 500, cacheRead: undefined, cacheWrite: undefined },
+          outputTokens: { total: 0, text: 0, reasoning: undefined },
+        },
+      ],
+      [
+        buildUsage({
           inputTokens: 1000,
           cachedReadTokens: 200,
           cachedWriteTokens: 100,
           outputTokens: 200,
           thoughtTokens: 50,
+        }),
+        {
+          inputTokens: { total: 1000, noCache: 700, cacheRead: 200, cacheWrite: 100 },
+          outputTokens: { total: 200, text: 150, reasoning: 50 },
         },
-        1200,
-      ),
-    ).toEqual({
-      inputTokens: { total: 1000, noCache: 700, cacheRead: 200, cacheWrite: 100 },
-      outputTokens: { total: 200, text: 150, reasoning: 50 },
-    });
-  });
+      ],
+      [
+        buildUsage({ inputTokens: 100, cachedReadTokens: 300, cachedWriteTokens: 50, outputTokens: 20 }),
+        {
+          inputTokens: { total: 450, noCache: 100, cacheRead: 300, cacheWrite: 50 },
+          outputTokens: { total: 20, text: 20, reasoning: undefined },
+        },
+      ],
+    ];
+    for (const [actual, expected] of buildUsageCases) expect(actual).toEqual(expected);
 
-  test("uses activeContextUsed for input when raw usage is missing", () => {
-    const usage = buildUsage(undefined, 24_100);
-    expect(usage.inputTokens.total).toBe(24_100);
-    expect(usage.inputTokens.noCache).toBe(24_100);
-    expect(usage.inputTokens.cacheRead).toBeUndefined();
-    expect(usage.inputTokens.cacheWrite).toBeUndefined();
-    expect(usage.outputTokens.total).toBeUndefined();
-    expect(usage.outputTokens.text).toBeUndefined();
-    expect(usage.outputTokens.reasoning).toBeUndefined();
-  });
-
-  test("fits output into activeContextUsed when raw input is missing", () => {
-    const withinCapacity = buildUsage({ outputTokens: 400, thoughtTokens: 100 }, 1000);
-    expect(withinCapacity).toEqual({
-      inputTokens: { total: 600, noCache: 600, cacheRead: undefined, cacheWrite: undefined },
-      outputTokens: { total: 400, text: 300, reasoning: 100 },
-    });
-    expect(withinCapacity.inputTokens.total! + withinCapacity.outputTokens.total!).toBe(1000);
-
-    const overCapacity = buildUsage({ outputTokens: 1500, thoughtTokens: 100 }, 1000);
-    expect(overCapacity).toEqual({
-      inputTokens: { total: 1000, noCache: 1000, cacheRead: undefined, cacheWrite: undefined },
-      outputTokens: { total: 0, text: 0, reasoning: 0 },
-    });
-    expect(overCapacity.inputTokens.total! + overCapacity.outputTokens.total!).toBe(1000);
-
-    const overCapacityNoReasoning = buildUsage({ outputTokens: 1500 }, 1000);
-    expect(overCapacityNoReasoning.inputTokens.total).toBe(1000);
-    expect(overCapacityNoReasoning.inputTokens.noCache).toBe(1000);
-    expect(overCapacityNoReasoning.outputTokens.total).toBe(0);
-    expect(overCapacityNoReasoning.outputTokens.text).toBe(0);
-    expect(overCapacityNoReasoning.outputTokens.reasoning).toBeUndefined();
-    expect(overCapacityNoReasoning.inputTokens.total! + overCapacityNoReasoning.outputTokens.total!).toBe(1000);
-  });
-
-  test("scales input into activeContextUsed when raw output is absent", () => {
-    expect(buildUsage({ inputTokens: 1000, cachedReadTokens: 200 }, 500)).toEqual({
-      inputTokens: { total: 500, noCache: 400, cacheRead: 100, cacheWrite: undefined },
-      outputTokens: { total: undefined, text: undefined, reasoning: undefined },
-    });
-    expect(buildUsage({ inputTokens: 1000, outputTokens: 0 }, 500)).toEqual({
-      inputTokens: { total: 500, noCache: 500, cacheRead: undefined, cacheWrite: undefined },
-      outputTokens: { total: 0, text: 0, reasoning: undefined },
-    });
-  });
-
-  test("keeps raw normalized counts when activeContextUsed is absent", () => {
-    expect(
-      buildUsage({
-        inputTokens: 1000,
-        cachedReadTokens: 200,
-        cachedWriteTokens: 100,
-        outputTokens: 200,
-        thoughtTokens: 50,
-      }),
-    ).toEqual({
-      inputTokens: { total: 1000, noCache: 700, cacheRead: 200, cacheWrite: 100 },
-      outputTokens: { total: 200, text: 150, reasoning: 50 },
-    });
-    expect(
-      buildUsage({ inputTokens: 100, cachedReadTokens: 300, cachedWriteTokens: 50, outputTokens: 20 }),
-    ).toEqual({
-      inputTokens: { total: 450, noCache: 100, cacheRead: 300, cacheWrite: 50 },
-      outputTokens: { total: 20, text: 20, reasoning: undefined },
-    });
-  });
-
-  test("buildTokenUsage maps the raw decomposition without active-context rescaling", () => {
-    expect(
-      buildTokenUsage({
-        inputTokens: 1000,
-        cachedReadTokens: 200,
-        cachedWriteTokens: 100,
-        outputTokens: 200,
-        thoughtTokens: 50,
-      }),
-    ).toEqual({ input: 700, output: 150, reasoning: 50, cache: { read: 200, write: 100 } });
-    expect(buildTokenUsage({ inputTokens: 100, cachedReadTokens: 300, cachedWriteTokens: 50, outputTokens: 20 })).toEqual({
-      input: 100,
-      output: 20,
-      reasoning: 0,
-      cache: { read: 300, write: 50 },
-    });
-    expect(buildTokenUsage({ outputTokens: 10, thoughtTokens: 50 })).toEqual({
-      input: 0,
-      output: 10,
-      reasoning: 50,
-      cache: { read: 0, write: 0 },
-    });
-  });
-
-  test("buildTokenUsage returns undefined when ACP omits all usage fields", () => {
-    expect(buildTokenUsage(undefined)).toBeUndefined();
-    expect(buildTokenUsage({})).toBeUndefined();
+    const buildTokenUsageCases: Array<readonly [ReturnType<typeof buildTokenUsage>, ReturnType<typeof buildTokenUsage>]> = [
+      [
+        buildTokenUsage({
+          inputTokens: 1000,
+          cachedReadTokens: 200,
+          cachedWriteTokens: 100,
+          outputTokens: 200,
+          thoughtTokens: 50,
+        }),
+        { input: 700, output: 150, reasoning: 50, cache: { read: 200, write: 100 } },
+      ],
+      [
+        buildTokenUsage({ inputTokens: 100, cachedReadTokens: 300, cachedWriteTokens: 50, outputTokens: 20 }),
+        { input: 100, output: 20, reasoning: 0, cache: { read: 300, write: 50 } },
+      ],
+      [
+        buildTokenUsage({ outputTokens: 10, thoughtTokens: 50 }),
+        { input: 0, output: 10, reasoning: 50, cache: { read: 0, write: 0 } },
+      ],
+      [buildTokenUsage(undefined), undefined],
+      [buildTokenUsage({}), undefined],
+    ];
+    for (const [actual, expected] of buildTokenUsageCases) expect(actual).toEqual(expected);
   });
 });
 
@@ -4264,9 +4242,7 @@ describe("summarized history checkpoint reuse in doStream", () => {
         expect(typeof cached.at).toBe("number");
         const third = bridge.getStatusSnapshot();
         expect((bridge as any).codeModeRuntimeDiagnosticPromise).toBeUndefined();
-        const rt = cached.diagnostic;
-        if (!rt.path && rt.error) expect(third.bridges.codeMode.state).toBe("unavailable");
-        else expect(third.bridges.codeMode.state).toBe("enabled");
+        expect(third.bridges.codeMode.state).toBe("enabled");
 
         (bridge as any).cachedCodeModeRuntimeDiagnostic = { diagnostic: cached.diagnostic, at: Date.now() - 61_000 };
         const fourth = bridge.getStatusSnapshot();

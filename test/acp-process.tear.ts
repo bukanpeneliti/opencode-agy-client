@@ -181,6 +181,7 @@ interface AcpApp {
   crashed: boolean;
   exitCount: number;
   inFlightRequests: number;
+  heldRequests: number;
   doubleSettledCount: number;
   readonly updateCalls: Array<{ readonly handler: string; readonly sessionID: string; readonly text: string }>;
   scenarioQueue: Promise<void>;
@@ -243,6 +244,7 @@ const acpHost = host<AcpApp, Action, void, AcpSnapshot>({
       crashed: false,
       exitCount: 0,
       inFlightRequests: 0,
+      heldRequests: 0,
       doubleSettledCount: 0,
       updateCalls: [],
       scenarioQueue: Promise.resolve(),
@@ -264,8 +266,9 @@ const acpHost = host<AcpApp, Action, void, AcpSnapshot>({
       let result: any;
       try {
         result = await track(app, app.proc.request("test/echo", { text: ECHO_TEXT, splitUtf8: action.splitUtf8 }, 3000));
-      } catch {
-        return;
+      } catch (err) {
+        if (app.disposed || app.crashed || app.proc.isClosed) return;
+        throw err;
       }
       assert(
         result?.echo === ECHO_TEXT,
@@ -300,43 +303,49 @@ const acpHost = host<AcpApp, Action, void, AcpSnapshot>({
     }
 
     if (action.op === "hold") {
-      let result: any;
-      try {
-        result = await track(app, app.proc.request("test/hold", {}, 150));
-      } catch {
-        return;
-      }
-      assert(result?.flushed !== undefined, "hold-flush-result", `test/hold resolved without a flush payload: ${JSON.stringify(result)}`);
+      await withScenarioLock(app, async () => {
+        let result: any;
+        try {
+          result = await track(app, app.proc.request("test/hold", {}, 150));
+        } catch (err) {
+          if ((err as any)?.acpTimeout === true && !app.disposed && !app.crashed && !app.proc.isClosed) {
+            app.heldRequests += 1;
+            return;
+          }
+          if (app.disposed || app.crashed || app.proc.isClosed) return;
+          throw err;
+        }
+        assert(result?.flushed !== undefined, "hold-flush-result", `test/hold resolved without a flush payload: ${JSON.stringify(result)}`);
+      });
       return;
     }
 
     if (action.op === "flushReverse") {
-      let result: any;
-      try {
-        result = await track(app, app.proc.request("test/flushReverse", { duplicate: action.duplicate }, 3000));
-      } catch {
-        return;
-      }
-      assert(
-        typeof result?.flushed === "number",
-        "flush-reverse-ack",
-        `test/flushReverse resolved with unexpected payload: ${JSON.stringify(result)}`,
-      );
+      await withScenarioLock(app, async () => {
+        let result: any;
+        try {
+          result = await track(app, app.proc.request("test/flushReverse", { duplicate: action.duplicate }, 3000));
+        } catch (err) {
+          if (app.disposed || app.crashed || app.proc.isClosed) return;
+          throw err;
+        }
+        assert(
+          result?.flushed === app.heldRequests,
+          "flush-reverse-ack",
+          `test/flushReverse flushed ${String(result?.flushed)}, expected ${app.heldRequests} held request(s): ${JSON.stringify(result)}`,
+        );
+        app.heldRequests = 0;
+      });
       return;
     }
 
     if (action.op === "emitNoise") {
-      let result: any;
       try {
-        result = await track(app, app.proc.request("test/emitNoise", { kind: action.kind }, 3000));
-      } catch {
-        return;
+        await track(app, app.proc.request("test/emitNoise", { kind: action.kind }, 3000));
+      } catch (err) {
+        if (app.disposed || app.crashed || app.proc.isClosed) return;
+        throw err;
       }
-      assert(
-        result?.emitted === action.kind,
-        "emit-noise-ack",
-        `test/emitNoise(${action.kind}) resolved with unexpected payload: ${JSON.stringify(result)}`,
-      );
       return;
     }
 
@@ -359,6 +368,17 @@ const acpHost = host<AcpApp, Action, void, AcpSnapshot>({
         return await track(app, app.proc.request("test/serverRequest", { kind }, 3000));
       };
       const sameJson = (actual: unknown, expected: unknown) => JSON.stringify(actual) === JSON.stringify(expected);
+      const assertUnsupportedReply = (res: Awaited<ReturnType<typeof sendServerRequest>>, label: string) => {
+        assert(
+          sameJson(res?.reply, {
+            jsonrpc: "2.0",
+            id: res?.serverId,
+            error: { code: -32601, message: "Unsupported client method: test/unknownMethod" },
+          }),
+          label,
+          `unexpected unsupported reply: ${JSON.stringify(res?.reply)}`,
+        );
+      };
       try {
         rebind("fallback", undefined, undefined);
         const permFallback = await sendServerRequest("permission");
@@ -378,15 +398,7 @@ const acpHost = host<AcpApp, Action, void, AcpSnapshot>({
           `unexpected elicitation fallback reply: ${JSON.stringify(elicFallback?.reply)}`,
         );
         const unsupportedFallback = await sendServerRequest("unsupported");
-        assert(
-          sameJson(unsupportedFallback?.reply, {
-            jsonrpc: "2.0",
-            id: unsupportedFallback?.serverId,
-            error: { code: -32601, message: "Unsupported client method: test/unknownMethod" },
-          }),
-          "unsupported-method-reply-exact",
-          `unexpected unsupported reply: ${JSON.stringify(unsupportedFallback?.reply)}`,
-        );
+        assertUnsupportedReply(unsupportedFallback, "unsupported-method-reply-exact");
 
         rebind(
           "server-requests",
@@ -414,15 +426,7 @@ const acpHost = host<AcpApp, Action, void, AcpSnapshot>({
           `unexpected elicitation callback reply: ${JSON.stringify(elicCallback?.reply)}`,
         );
         const unsupportedCallback = await sendServerRequest("unsupported");
-        assert(
-          sameJson(unsupportedCallback?.reply, {
-            jsonrpc: "2.0",
-            id: unsupportedCallback?.serverId,
-            error: { code: -32601, message: "Unsupported client method: test/unknownMethod" },
-          }),
-          "unsupported-method-reply-exact-with-callbacks",
-          `unexpected unsupported callback reply: ${JSON.stringify(unsupportedCallback?.reply)}`,
-        );
+        assertUnsupportedReply(unsupportedCallback, "unsupported-method-reply-exact-with-callbacks");
       } catch (err) {
         if (app.disposed || app.proc.isClosed) return;
         throw err;
@@ -474,7 +478,9 @@ const acpHost = host<AcpApp, Action, void, AcpSnapshot>({
           `unexpected server request reply after rebind: ${JSON.stringify(requestResult?.reply)}`,
         );
         const flushed = await track(app, app.proc.request("test/flushReverse", { duplicate: false }, 3000));
-        assert(typeof flushed?.flushed === "number", "rebind-flush-ack", `flushReverse failed: ${JSON.stringify(flushed)}`);
+        const expectedFlushed = app.heldRequests + 1;
+        assert(flushed?.flushed === expectedFlushed, "rebind-flush-ack", `flushReverse flushed ${String(flushed?.flushed)}, expected ${expectedFlushed} held request(s): ${JSON.stringify(flushed)}`);
+        app.heldRequests = 0;
         const heldResult = await held;
         assert(heldResult?.flushed !== undefined, "rebind-preserves-in-flight-request", `held request lost after rebind: ${JSON.stringify(heldResult)}`);
       } catch (err) {

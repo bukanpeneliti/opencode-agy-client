@@ -969,3 +969,110 @@ describe("scrubSecrets URL precheck and SECRET_PREFIX_RE gate equivalence", () =
     expect(out["https://[REDACTED]:[REDACTED]@example.com/key"]).toBe("value");
   });
 });
+
+describe("scrubSecrets query parameter scanner parity", () => {
+  const REF_SENSITIVE_QUERY_WORDS = new Set(["token", "secret", "password", "passwd", "pwd", "key", "signature", "sig", "credential", "credentials", "auth", "authorization", "apikey", "jwt", "bearer"]);
+  const refIsSensitiveQueryName = (name: string) =>
+    name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).some((w) => REF_SENSITIVE_QUERY_WORDS.has(w));
+
+  function referenceScrubSecrets(text: string, secrets?: readonly string[]): string {
+    if (!text) return text;
+    let scrubbed: string = text;
+    if (secrets) {
+      const sorted = [...secrets].filter((s) => typeof s === "string" && s.length > 0).sort((a, b) => b.length - a.length);
+      for (const v of sorted) scrubbed = scrubbed.split(v).join("[REDACTED]");
+    }
+    return scrubbed
+      .replace(/(?:\b[A-Za-z0-9_]*key["']?\s*[:=]\s*)?["']?\s*-----BEGIN[A-Z ]*-----[\s\S]{0,16384}?-----END [A-Z ]+-----["']?/gi, "[REDACTED]")
+      .replace(/([a-z][a-z0-9+.-]{0,31}:\/\/)([^/\s:@]+)(?::([^/\s@]+))?@/gi, (_m: string, scheme: string, _user: string, password?: string) =>
+        password === undefined ? `${scheme}[REDACTED]@` : `${scheme}[REDACTED]:[REDACTED]@`,
+      )
+      .replace(/([?&])([A-Za-z0-9_.-]+)=([^&#\s"']+)/g, (match: string, sep: string, name: string) =>
+        refIsSensitiveQueryName(name) ? `${sep}${name}=[REDACTED]` : match,
+      )
+      .replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]")
+      .replace(/\b(authorization|proxy-authorization|x-api-key|cookie|set-cookie)\s*:\s*([^\r\n]+)/gi, (_m: string, h: string) => `${h}: [REDACTED]`)
+      .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]")
+      .replace(/\bya29\.[A-Za-z0-9._-]{10,}\b/g, "[REDACTED]")
+      .replace(/\b1\/\/[A-Za-z0-9._-]{10,}\b/g, "[REDACTED]")
+      .replace(/\bsk-[A-Za-z0-9_-]{10,}/g, "[REDACTED]")
+      .replace(/\bAIza[0-9A-Za-z_-]{6,}/g, "[REDACTED]")
+      .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,}/g, "[REDACTED]")
+      .replace(/\bgithub_pat_[A-Za-z0-9_]{22,}/g, "[REDACTED]")
+      .replace(/\bsk_(?:live|test)_[A-Za-z0-9]{10,}\b/g, "[REDACTED]")
+      .replace(/\b(?:npm|hf)_[A-Za-z0-9]{16,}\b/g, "[REDACTED]")
+      .replace(/\bglpat-[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
+      .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED]")
+      .replace(/\bxox[baprs]-[A-Za-z0-9-]{4,}/g, "[REDACTED]")
+      .replace(
+        /\b(password|passwd|pwd|token|secret|api_key|apikey|access_key|private_key|client_secret|[A-Z0-9_]+_(?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]\s*("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|`(?:[^`\\\r\n]|\\.)*`|["'`][^\s]*|[^\s"'`{}()[\],;][^\s"'`]*)/gi,
+        (_m: string, name: string) => `${name}=[REDACTED]`,
+      );
+  }
+
+  test("redacts sensitive camelCase, dotted, hyphenated, and underscored query names", () => {
+    const cases: Array<[string, string]> = [
+      ["?accessToken=abc", "?accessToken=[REDACTED]"],
+      ["?apiKey=abc", "?apiKey=[REDACTED]"],
+      ["?clientSecret=abc", "?clientSecret=[REDACTED]"],
+      ["?authCode=abc", "?authCode=[REDACTED]"],
+      ["?auth.token=abc", "?auth.token=[REDACTED]"],
+      ["?x-api-key=abc", "?x-api-key=[REDACTED]"],
+      ["?user_password=abc", "?user_password=[REDACTED]"],
+      ["&token=a=b", "&token=[REDACTED]"],
+    ];
+    for (const [input, expected] of cases) {
+      expect(scrubSecrets(input)).toBe(expected);
+      expect(scrubSecrets(input)).toBe(referenceScrubSecrets(input));
+    }
+  });
+
+  test("leaves non-sensitive query parameters unchanged", () => {
+    const cases = [
+      "?page=1&sort=asc&q=hello",
+      "https://example.com/path?page=2&cursor=abc&monkey=banana",
+      "?page=a?sig=abc",
+      "?page=a&sign=abc",
+    ];
+    for (const input of cases) {
+      expect(scrubSecrets(input)).toBe(input);
+      expect(scrubSecrets(input)).toBe(referenceScrubSecrets(input));
+    }
+  });
+
+  test("handles empty values, fragments, quote boundaries, Unicode whitespace, and repeated separators", () => {
+    const cases: Array<[string, string]> = [
+      ["?sig=&next=1", "?sig=&next=1"],
+      ["?token=&next=1", "?token=[REDACTED]"],
+      ["?token=abc#frag", "?token=[REDACTED]#frag"],
+      ['"?token=abc"', '"?token=[REDACTED]"'],
+      ["'?token=abc'", "'?token=[REDACTED]'"],
+      ["?token=abc\u00a0tail", "?token=[REDACTED]\u00a0tail"],
+      ["?token=abc\u2028tail", "?token=[REDACTED]\u2028tail"],
+      ["?token=abc\ttail", "?token=[REDACTED]\ttail"],
+      ["??token=abc&&key=def", "??token=[REDACTED]&&key=[REDACTED]"],
+      ["?foo?token=abc", "?foo?token=[REDACTED]"],
+      ["?=abc&token=xyz", "?=abc&token=[REDACTED]"],
+      ["?token", "?token"],
+    ];
+    for (const [input, expected] of cases) {
+      expect(scrubSecrets(input)).toBe(expected);
+      expect(scrubSecrets(input)).toBe(referenceScrubSecrets(input));
+    }
+  });
+
+  test("matches the reference regex semantics on deterministic fuzz inputs", () => {
+    const pieces = ["?", "&", "=", "a", "K", "0", ".", "-", "_", "#", '"', "'", " ", "\t", "\n", "\u00a0", "\u2028", "\ufeff", "token", "key", "sig", "Api", "secret", "page", "??", "&&", "=="];
+    let state = 0x9e3779b9;
+    const next = () => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return state;
+    };
+    for (let index = 0; index < 500; index += 1) {
+      let text = "";
+      const length = 1 + (next() % 24);
+      for (let part = 0; part < length; part += 1) text += pieces[next() % pieces.length]!;
+      expect(scrubSecrets(text)).toBe(referenceScrubSecrets(text));
+    }
+  });
+});

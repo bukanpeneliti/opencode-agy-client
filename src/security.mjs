@@ -10,8 +10,16 @@ const SAFE_ENV_KEYS = Object.freeze(
 );
 const SAFE_ENV_KEYS_LOWER = new Set([...SAFE_ENV_KEYS].map((k) => k.toLowerCase()));
 const SENSITIVE_QUERY_WORDS = new Set(["token", "secret", "password", "passwd", "pwd", "key", "signature", "sig", "credential", "credentials", "auth", "authorization", "apikey", "jwt", "bearer"]);
-const isSensitiveQueryName = (name) =>
-  name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).some((w) => SENSITIVE_QUERY_WORDS.has(w));
+const SENSITIVE_QUERY_NAME_CACHE_LIMIT = 2048;
+const sensitiveQueryNameCache = new Map();
+const isSensitiveQueryName = (name) => {
+  const cached = sensitiveQueryNameCache.get(name);
+  if (cached !== undefined) return cached;
+  const result = name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).some((w) => SENSITIVE_QUERY_WORDS.has(w));
+  if (sensitiveQueryNameCache.size >= SENSITIVE_QUERY_NAME_CACHE_LIMIT) sensitiveQueryNameCache.clear();
+  sensitiveQueryNameCache.set(name, result);
+  return result;
+};
 const SHELL_PORT_VAR_URL_RE =
   /^(https?:\/\/(?:\[[0-9a-f:]+\]|[a-z0-9.-]+)):(?:\$(?:\{(?:env:)?([a-z_][a-z0-9_]*)\}|(?:env:)?([a-z_][a-z0-9_]*))|%([a-z_][a-z0-9_]*)%)(?=$|[/?#])/i;
 
@@ -121,6 +129,47 @@ export function utf8SafeSuffixStart(buffer, maxBytes) {
   return start;
 }
 
+function redactSensitiveQueryParams(text) {
+  let out = null;
+  let last = 0;
+  let i = 0;
+  while (i < text.length) {
+    const sep = text.charCodeAt(i);
+    if (sep !== 63 && sep !== 38) {
+      i += 1;
+      continue;
+    }
+    let j = i + 1;
+    while (j < text.length) {
+      const c = text.charCodeAt(j);
+      if (!((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 46 || c === 45)) break;
+      j += 1;
+    }
+    if (j === i + 1 || text.charCodeAt(j) !== 61) {
+      i = j;
+      continue;
+    }
+    const valueStart = j + 1;
+    let k = valueStart;
+    while (k < text.length) {
+      const c = text.charCodeAt(k);
+      const valueChar = c > 32 && c < 127
+        ? c !== 34 && c !== 35 && c !== 38 && c !== 39
+        : c <= 32
+          ? !(c === 32 || (c >= 9 && c <= 13))
+          : !/\s/.test(text[k]);
+      if (!valueChar) break;
+      k += 1;
+    }
+    if (k > valueStart && isSensitiveQueryName(text.slice(i + 1, j))) {
+      out = (out ?? "") + text.slice(last, valueStart) + "[REDACTED]";
+      last = k;
+    }
+    i = k;
+  }
+  return out === null ? text : out + text.slice(last);
+}
+
 function scrubDeepWithSorted(value, sorted) {
   if (typeof value === "string") return scrubSecretsWithSorted(value, sorted);
   if (Array.isArray(value)) return value.map((item) => scrubDeepWithSorted(item, sorted));
@@ -167,9 +216,7 @@ function scrubSecretsWithSorted(text, sorted) {
     );
   }
   if (scrubbed.includes("?") || scrubbed.includes("&")) {
-    scrubbed = scrubbed.replace(/([?&])([A-Za-z0-9_.-]+)=([^&#\s"']+)/g, (match, sep, name) =>
-      isSensitiveQueryName(name) ? `${sep}${name}=[REDACTED]` : match,
-    );
+    scrubbed = redactSensitiveQueryParams(scrubbed);
   }
   if (BEARER_TRIGGER_RE.test(scrubbed)) {
     scrubbed = scrubbed.replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]");

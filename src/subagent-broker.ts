@@ -189,8 +189,11 @@ const nonEmpty = (v: unknown): string => (typeof v === "string" ? v.trim() : "")
 const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const formatModel = (m: SubagentModel) => `${m.providerID}/${m.id}${m.variant ? `#${m.variant}` : ""}`;
 const agentDriftMessage = (expected: string, actual: string) => `OpenCode subagent child switched from "${expected}" to "${actual || "none"}"`;
+const stripTerminalText = (text: string, maxChars = 1_000_000) =>
+  text.slice(0, maxChars).replace(/\u001b\][^\u0007]*(?:\u0007|\u001b\\)|\u001b\[[0-?]*[ -/]*[@-~]|\u001b[@-_]/g, "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, "").replace(/\r\n?/g, "\n");
 const sanitizeText = (text: string, secrets: string[] = [], maxChars = MAX_ERROR_CHARS) =>
-  scrubSecrets(text.slice(0, 1_000_000).replace(/\u001b\][^\u0007]*(?:\u0007|\u001b\\)|\u001b\[[0-?]*[ -/]*[@-~]|\u001b[@-_]/g, "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, "").replace(/\r\n?/g, "\n"), secrets).trim().slice(0, maxChars);
+  scrubSecrets(stripTerminalText(text), secrets).trim().slice(0, maxChars);
+const hasVisibleText = (text: string, maxChars = 1_000_000): boolean => stripTerminalText(text, maxChars).trim().length > 0;
 
 function errorText(error: unknown): string {
   if (typeof error === "string") return error;
@@ -1290,11 +1293,11 @@ export class SubagentBroker {
     return { ...target, model: expectedModel };
   }
 
-  private async completeBackgroundRun(run: SubagentRun, childSessionID: string, priorAssistantCount: number, token: string, initialLastText = ""): Promise<void> {
+  private async completeBackgroundRun(run: SubagentRun, childSessionID: string, priorAssistantCount: number, _token: string, initialLastText = ""): Promise<void> {
     let status: "completed" | "failed" | "cancelled" = "failed";
     try {
       const text = await this.waitForChild(run, childSessionID, priorAssistantCount, initialLastText);
-      if (!sanitizeText(text, token ? [token] : [], 1_000_000).trim()) throw new SubagentFailure("EMPTY_RESPONSE", "OpenCode subagent child returned no text");
+      if (!hasVisibleText(text, 1_000_000)) throw new SubagentFailure("EMPTY_RESPONSE", "OpenCode subagent child returned no text");
       this.throwIfAborted(run);
       run.childSettled = run.succeeded = true;
       status = "completed";

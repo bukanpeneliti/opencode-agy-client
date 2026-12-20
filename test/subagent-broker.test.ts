@@ -759,6 +759,52 @@ describe("SubagentBroker node tests", () => {
     }
   });
 
+  test("completeBackgroundRun marks whitespace-only and ANSI/control-only output as failed and visible or secret-only output as completed", async () => {
+    const harness = createHarness();
+    try {
+      const broker: any = harness.broker;
+      const cases: ReadonlyArray<{ readonly name: string; readonly text: string; readonly expectedStatus: string; readonly expectedSucceeded: boolean }> = [
+        { name: "whitespace", text: "  \n\t\r\n  ", expectedStatus: "failed", expectedSucceeded: false },
+        { name: "ansi-control", text: "\u001b[31m\u0000\u0007\u001b]title\u0007\u001b[0m \u001f\u007f", expectedStatus: "failed", expectedSucceeded: false },
+        { name: "visible", text: "visible result", expectedStatus: "completed", expectedSucceeded: true },
+        { name: "secret-only", text: "secret-token-value", expectedStatus: "completed", expectedSucceeded: true },
+      ];
+      for (const item of cases) {
+        const childID = `empty-check-${item.name}`;
+        broker.waitForChild = async () => item.text;
+        const run: any = {
+          runID: `empty-check-run-${item.name}`,
+          parentSessionID: "p1",
+          parentAgent: "build",
+          parentCwd: process.cwd(),
+          description: "empty check task",
+          agent: "explore",
+          model: { providerID: "openai", id: "gpt-5.4" },
+          readOnly: true,
+          autoAllowedByParentAgent: false,
+          controller: new AbortController(),
+          backgroundJobs: new Map(),
+          activeJobs: new Map(),
+          persistentShellIds: new Set(),
+          awaitingBackground: false,
+          detached: false,
+          succeeded: false,
+          childSettled: true,
+          childSessionID: childID,
+        };
+        await broker.completeBackgroundRun(run, childID, 0, "secret-token-value");
+        expect(run.succeeded).toBe(item.expectedSucceeded);
+        expect(broker.completedRuns.get(childID)?.status).toBe(item.expectedStatus);
+      }
+      const outward = broker.formatMcpErrorResult("EMPTY_RESPONSE", "failed with secret-token-value inside", "secret-token-value");
+      const outwardText = (outward.content as Array<{ text?: string }>).map((part) => part.text ?? "").join("\n");
+      expect(outwardText).not.toContain("secret-token-value");
+      expect(outwardText).toContain("[REDACTED]");
+    } finally {
+      await harness.broker.dispose();
+    }
+  });
+
   test("beforeTool blocks read-only permission options and wildcard secret globs", async () => {
     const harness = createHarness();
     let releaseGate = () => {};

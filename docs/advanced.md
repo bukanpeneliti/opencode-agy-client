@@ -45,7 +45,7 @@ Sidebar quota and alert panel behavior:
 
 ## Rune Desktop GUI entrypoint (`./gui-experimental`, `src/rune/`)
 
-The `./gui-experimental` export in `package.json` points directly to `./src/rune/plugin.toml`. OpenCode Desktop (Rune) discovers and loads it automatically from its local sidecar server for plugins configured in global `opencode.json(c)` (including npm packages and local paths) or under `~/.config/opencode/plugins/`, prompting for trust on first run with no separate install step:
+The `./gui-experimental` export in `package.json` points directly to `./src/rune/plugin.toml`. OpenCode Desktop (Rune) and OpenCode Web (v2.6.6+) discover and load it automatically from local sidecar and remote `opencode serve` instances for plugins configured in global `opencode.json(c)` (including npm packages and local paths) or under `~/.config/opencode/plugins/`, prompting for trust on first run with no separate install step:
 
 - `src/rune/plugin.toml` is the Rune Desktop plugin manifest (`contract = "1.22"`, `id = "opencode-agy-client"`, `name = "Antigravity"`, `entry = "init.js"`, a global `update-prefs` store, and 18 `[[settings_search]]` entries); `src/rune/icons/antigravity.svg` supplies the icon shown beside the `Antigravity` SettingsPage.
 - `src/rune/init.js` (`defineWindow`, checked with strict `@ts-check` via `src/rune/tsconfig.json`) registers the always-on `Antigravity` `SettingsPage`, the `quota` `ComposerPill` (displaying pace-aware bucket rows, compact pace sublines, hover `help` tooltips, and an in-place `Refresh quota` action with `Updated HH:MM` confirmation), `Models.SetBadges` quota badges (with automatic quota refresh on model-picker open), the titlebar update pill, six commands (status, verbose status, quota, refresh, update check, and automatic update toggle), and Status and Quota dialogs. It calls `AgyRpc`, subscribes to `rpc.agy-client.*` events, isolates state across multi-server and routed-session switches, persists quota and alert state across reloads in `Store.Memory`, pauses timers and fetches during active cooldown or ToS block state, and runs 24-hour update checks over `/api/plugin`, `/api/plugin/check`, and `/api/plugin/update`.
@@ -53,7 +53,7 @@ The `./gui-experimental` export in `package.json` points directly to `./src/rune
 
 ### Local checkout and Rune Desktop testing
 
-To load the plugin from a local checkout, add `{ "package": "./plugins/opencode-agy-client" }` (or an absolute path) to `"plugins"` in global `opencode.jsonc`. Rune discovers `./src/rune/plugin.toml` through `./gui-experimental` automatically when connected to its local sidecar server.
+To load the plugin from a local checkout, add `{ "package": "./plugins/opencode-agy-client" }` (or an absolute path) to `"plugins"` in global `opencode.jsonc`. Rune and OpenCode Web (v2.6.6+) discover `./src/rune/plugin.toml` through `./gui-experimental` automatically when connected to a local sidecar or remote `opencode serve` instance.
 
 To try a working tree in Rune directly, pass `--plugin-dir <path>/src/rune`.
 

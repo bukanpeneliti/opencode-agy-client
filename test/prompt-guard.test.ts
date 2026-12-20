@@ -3055,6 +3055,193 @@ describe("groupHash single-canonical digests and incremental fingerprint extensi
     );
     expect(extended).toEqual(fingerprintPromptGroups(effective));
   });
+
+  test("fresh structuredClone objects reuse prior groups without recomputing prefix hashes", () => {
+    const prior = [
+      userMessage("first"),
+      {
+        role: "assistant",
+        content: [{ type: "tool-call", toolCallId: "tc_clone", toolName: "read", input: { path: "a.ts", flags: { b: 2, a: 1 } } }],
+      },
+      toolResultMessage("tc_clone"),
+      acpAssistant([{ type: "text", text: "reply" }]),
+    ];
+    const priorGroups = fingerprintPromptGroups(prior);
+    const tamperedHash = "f".repeat(64);
+    const tamperedGroups = priorGroups.map((g, i) => (i === 0 ? { ...g, hash: tamperedHash } : g));
+    // structuredClone simulates OpenCode reconstructing fresh message/part objects from the database on every turn.
+    const effective = [...structuredClone(prior), userMessage("next")];
+    const extended = extendPromptGroupFingerprints(effective, prior, tamperedGroups);
+    // The tampered prefix hash survives only when the structural-equivalence path reuses priorGroups.
+    expect(extended[0]?.hash).toBe(tamperedHash);
+    expect(extended.slice(1)).toEqual(fingerprintPromptGroups(effective).slice(1));
+    expect(extendPromptGroupFingerprints(effective, prior, priorGroups)).toEqual(fingerprintPromptGroups(effective));
+  });
+
+  test("structuredClone equivalence ignores providerOptions-only diffs and reordered keys but detects single-field and tool-result edits", () => {
+    const prior = [
+      userMessage("first"),
+      {
+        role: "assistant",
+        content: [{
+          type: "tool-call",
+          toolCallId: "tc_diff",
+          toolName: "read",
+          input: { path: "a.ts", providerOptions: { opt: 1 }, nested: { b: 2, a: 1 } },
+        }],
+      },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: "tc_diff", toolName: "read", output: { status: "ok", providerOptions: { opt: 1 } } }] },
+      acpAssistant([{ type: "text", text: "reply" }]),
+    ];
+    const priorGroups = fingerprintPromptGroups(prior);
+    const tamperedHash = "e".repeat(64);
+    const tamperedGroups = priorGroups.map((g, i) => (i === 0 ? { ...g, hash: tamperedHash } : g));
+
+    const providerOnly = structuredClone(prior);
+    providerOnly[1].content[0].input.providerOptions = { opt: 999 };
+    providerOnly[1].content[0].input.nested = { a: 1, b: 2 };
+    (providerOnly[2].content[0].output as any).providerOptions = { opt: 999 };
+    (providerOnly[1].content[0] as any).providerOptions = { anything: true };
+    const reused = extendPromptGroupFingerprints([...providerOnly, userMessage("next")], prior, tamperedGroups);
+    expect(reused[0]?.hash).toBe(tamperedHash);
+    expect(reused).toEqual(fingerprintPromptGroups([...providerOnly, userMessage("next")]).map((g, i) => (i === 0 ? { ...g, hash: tamperedHash } : g)));
+
+    const editedText = structuredClone(prior);
+    editedText[0].content[0].text = "first edited";
+    const textEffective = [...editedText, userMessage("next")];
+    expect(extendPromptGroupFingerprints(textEffective, prior, tamperedGroups)).toEqual(fingerprintPromptGroups(textEffective));
+
+    const editedToolResult = structuredClone(prior);
+    editedToolResult[2].content[0].output = { status: "changed", providerOptions: { opt: 1 } };
+    const toolEffective = [...editedToolResult, userMessage("next")];
+    expect(extendPromptGroupFingerprints(toolEffective, prior, tamperedGroups)).toEqual(fingerprintPromptGroups(toolEffective));
+  });
+
+  test("fresh-object equivalence handles Date, URL, byte, bigint, and non-finite values and falls back on cyclic inputs", () => {
+    const priorInput: any = {
+      when: new Date("2026-01-02T03:04:05.000Z"),
+      link: new URL("https://example.com/a?b=1"),
+      bytes: new Uint8Array([1, 2, 3]),
+      big: 42n,
+      ratio: NaN,
+      limit: Infinity,
+      signedZero: -0,
+    };
+    const prior = [
+      userMessage("first"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: "tc_vals", toolName: "read", input: priorInput }] },
+    ];
+    const priorGroups = fingerprintPromptGroups(prior);
+    const tamperedHash = "d".repeat(64);
+    const tamperedGroups = priorGroups.map((g, i) => (i === priorGroups.length - 1 ? { ...g, hash: tamperedHash } : g));
+    const freshInput: any = {
+      signedZero: 0,
+      limit: -Infinity,
+      ratio: NaN,
+      big: 42n,
+      bytes: new Uint8Array([1, 2, 3]),
+      link: new URL("https://example.com/a?b=1"),
+      when: new Date("2026-01-02T03:04:05.000Z"),
+    };
+    const effective = [
+      structuredClone(prior[0]),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: "tc_vals", toolName: "read", input: freshInput }] },
+      userMessage("next"),
+    ];
+    const extended = extendPromptGroupFingerprints(effective, prior, tamperedGroups);
+    expect(extended[extended.length - 2]?.hash).toBe(tamperedHash);
+    expect(extendPromptGroupFingerprints(effective, prior, priorGroups)).toEqual(fingerprintPromptGroups(effective));
+
+    const cyclicInput: any = { path: "a.ts" };
+    cyclicInput.self = cyclicInput;
+    const cyclicPrior = [
+      userMessage("first"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: "tc_cyc", toolName: "read", input: cyclicInput }] },
+    ];
+    const cyclicGroups = fingerprintPromptGroups(cyclicPrior);
+    const cyclicFreshInput: any = { path: "a.ts" };
+    cyclicFreshInput.self = cyclicFreshInput;
+    const cyclicEffective = [
+      userMessage("first"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: "tc_cyc", toolName: "read", input: cyclicFreshInput }] },
+      userMessage("next"),
+    ];
+    expect(extendPromptGroupFingerprints(cyclicEffective, cyclicPrior, cyclicGroups)).toEqual(fingerprintPromptGroups(cyclicEffective));
+  });
+});
+
+describe("buildPlainTextHandoffBlock backward assembly", () => {
+  const FULL_HEADER = "[Conversation handoff from earlier turns in this OpenCode session (plain text only)]";
+  const FULL_FOOTER = "[End conversation handoff]";
+  const FULL_MARKER = "[... earlier turns omitted to stay within handoff budget ...]";
+  const DELTA_HEADER = "[Context from external-provider turns since your last Antigravity reply (plain text only)]";
+  const DELTA_FOOTER = "[End external-provider context]";
+  const DELTA_MARKER = "[... earlier external turns omitted to stay within handoff budget ...]";
+
+  test("fits-all output is unchanged", () => {
+    const block = buildPlainTextHandoffBlock(
+      [userMessage("hello"), acpAssistant([{ type: "text", text: "hi there" }])],
+      { mode: "full" },
+    ) as { text: string };
+    expect(block.text).toBe(`${FULL_HEADER}\n[Historical user]: hello\n[Historical assistant]: hi there\n${FULL_FOOTER}`);
+  });
+
+  test("single-entry overflow truncates the sole entry to the budget", () => {
+    const maxChars = 200;
+    const budget = maxChars - (DELTA_HEADER.length + DELTA_FOOTER.length + 2);
+    const entry = `[Historical user]: ${"a".repeat(500)}`;
+    const block = buildPlainTextHandoffBlock([userMessage("a".repeat(500))], { mode: "delta", maxChars }) as { text: string };
+    expect(block.text).toBe(`${DELTA_HEADER}\n${entry.slice(0, budget - "... [truncated]".length)}... [truncated]\n${DELTA_FOOTER}`);
+  });
+
+  test("full mode keeps the head entry and the fitting tail with the omission marker", () => {
+    const headEntry = "[Historical user]: HEAD";
+    const middleText = "m".repeat(80);
+    const tailEntry = "[Historical user]: TAIL";
+    const messages = [userMessage("HEAD"), acpAssistant([{ type: "text", text: middleText }]), acpAssistant([{ type: "text", text: middleText }]), userMessage("TAIL")];
+    const block = buildPlainTextHandoffBlock(messages, { mode: "full", maxChars: FULL_HEADER.length + FULL_FOOTER.length + 2 + 160 }) as { text: string };
+    expect(block.text).toBe(`${FULL_HEADER}\n${[headEntry, FULL_MARKER, tailEntry].join("\n")}\n${FULL_FOOTER}`);
+  });
+
+  test("delta mode keeps only the fitting tail with the omission marker", () => {
+    const tailEntry = "[Historical user]: TAIL";
+    const messages = [userMessage("OLD"), acpAssistant([{ type: "text", text: "m".repeat(80) }]), userMessage("TAIL")];
+    const block = buildPlainTextHandoffBlock(messages, { mode: "delta", maxChars: DELTA_HEADER.length + DELTA_FOOTER.length + 2 + 140 }) as { text: string };
+    expect(block.text).toBe(`${DELTA_HEADER}\n${[DELTA_MARKER, tailEntry].join("\n")}\n${DELTA_FOOTER}`);
+  });
+
+  test("tb <= 20 falls back to truncating the last entry to the whole budget", () => {
+    const lastEntry = `[Historical assistant]: ${"L".repeat(100)}`;
+    const messages = [userMessage("first entry"), acpAssistant([{ type: "text", text: "L".repeat(100) }])];
+    const expectedBody = `${lastEntry.slice(0, 48 - "... [truncated]".length)}... [truncated]`;
+    const full = buildPlainTextHandoffBlock(messages, { mode: "full", maxChars: FULL_HEADER.length + FULL_FOOTER.length + 50 }) as { text: string };
+    expect(full.text).toBe(`${FULL_HEADER}\n${expectedBody}\n${FULL_FOOTER}`);
+    const delta = buildPlainTextHandoffBlock(messages, { mode: "delta", maxChars: DELTA_HEADER.length + DELTA_FOOTER.length + 50 }) as { text: string };
+    expect(delta.text).toBe(`${DELTA_HEADER}\n${expectedBody}\n${DELTA_FOOTER}`);
+  });
+
+  test("huge histories do not render discarded middle messages", () => {
+    const reads = new Array<number>(200).fill(0);
+    const messages = Array.from({ length: 200 }, (_, i) => {
+      const message: any = { role: "user" };
+      Object.defineProperty(message, "content", {
+        enumerable: true,
+        get: () => {
+          reads[i] += 1;
+          return `message-${i} ${"x".repeat(40)}`;
+        },
+      });
+      return message;
+    });
+    const block = buildPlainTextHandoffBlock(messages, { mode: "full", maxChars: FULL_HEADER.length + FULL_FOOTER.length + 2 + 300 }) as { text: string };
+    expect(reads[0]).toBeGreaterThan(0);
+    expect(reads[199]).toBeGreaterThan(0);
+    expect(reads[100]).toBe(0);
+    expect(block.text).toContain("message-0");
+    expect(block.text).toContain("message-199");
+    expect(block.text).toContain(FULL_MARKER);
+    expect(block.text).not.toContain("message-100");
+  });
 });
 
 describe("summarized history checkpoint prefix reuse", () => {

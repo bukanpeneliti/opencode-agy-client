@@ -542,6 +542,85 @@ export function fingerprintPromptGroups(prompt: readonly any[], prefix: readonly
   return groups.map(({ hash, role, start, end }) => ({ hash, role, start, end }));
 }
 
+const isUndefinedCanonicalValue = (value: unknown) => value === undefined || typeof value === "function" || typeof value === "symbol";
+const isPlainCanonicalObject = (value: object) => { const proto = Object.getPrototypeOf(value); return proto === Object.prototype || proto === null; };
+const arrayCanonicalValue = (value: unknown) => isUndefinedCanonicalValue(value) || (typeof value === "number" && !Number.isFinite(value)) ? null : value;
+
+function areCanonicalValuesEquivalent(a: unknown, b: unknown, omitProviderOptions: boolean, seenA: Set<unknown>, seenB: Set<unknown>): boolean {
+  if (Object.is(a, b)) return true;
+  if (isUndefinedCanonicalValue(a) || isUndefinedCanonicalValue(b)) return isUndefinedCanonicalValue(a) && isUndefinedCanonicalValue(b);
+  if (typeof a === "number" || typeof b === "number") {
+    if (typeof a !== "number" || typeof b !== "number") return false;
+    return (!Number.isFinite(a) && !Number.isFinite(b)) || a === b;
+  }
+  if (typeof a !== typeof b) return false;
+  if (a === null || b === null) return a === b;
+  if (typeof a !== "object") return a === b;
+  if (a instanceof Date || b instanceof Date) {
+    if (!(a instanceof Date) || !(b instanceof Date)) return false;
+    const aTime = a.getTime(), bTime = b.getTime();
+    return Number.isFinite(aTime) && aTime === bTime;
+  }
+  if (a instanceof URL || b instanceof URL) return a instanceof URL && b instanceof URL && a.href === b.href;
+  const aBytes = a instanceof Uint8Array || a instanceof ArrayBuffer;
+  const bBytes = b instanceof Uint8Array || b instanceof ArrayBuffer;
+  if (aBytes || bBytes) {
+    if (!aBytes || !bBytes) return false;
+    const aView = a instanceof Uint8Array ? a : new Uint8Array(a as ArrayBuffer), bView = b instanceof Uint8Array ? b : new Uint8Array(b as ArrayBuffer);
+    if (aView.length !== bView.length) return false;
+    for (let i = 0; i < aView.length; i++) if (aView[i] !== bView[i]) return false;
+    return true;
+  }
+  if (ArrayBuffer.isView(a) || ArrayBuffer.isView(b)) {
+    if (!ArrayBuffer.isView(a) || !ArrayBuffer.isView(b) || a.constructor !== b.constructor || a instanceof DataView || b instanceof DataView) return false;
+    const aList = a as unknown as readonly unknown[], bList = b as unknown as readonly unknown[];
+    if (aList.length !== bList.length) return false;
+    for (let i = 0; i < aList.length; i++) {
+      const aValue = aList[i], bValue = bList[i];
+      if (!(typeof aValue === "number" && typeof bValue === "number" && !Number.isFinite(aValue) && !Number.isFinite(bValue)) && aValue !== bValue) return false;
+    }
+    return true;
+  }
+  const aIsArray = Array.isArray(a), bIsArray = Array.isArray(b);
+  if (aIsArray || bIsArray) {
+    if (!aIsArray || !bIsArray || a.length !== b.length || seenA.has(a) || seenB.has(b)) return false;
+    seenA.add(a); seenB.add(b);
+    try {
+      for (let i = 0; i < a.length; i++) {
+        if (!areCanonicalValuesEquivalent(arrayCanonicalValue(a[i]), arrayCanonicalValue(b[i]), omitProviderOptions, seenA, seenB)) return false;
+      }
+      return true;
+    } finally { seenA.delete(a); seenB.delete(b); }
+  }
+  if (!isPlainCanonicalObject(a as object) || !isPlainCanonicalObject(b as object) || seenA.has(a) || seenB.has(b)) return false;
+  const skipProviderOptions = omitProviderOptions;
+  seenA.add(a); seenB.add(b);
+  try {
+    const aRecord = a as Record<string, unknown>, bRecord = b as Record<string, unknown>;
+    const aKeys = Object.keys(aRecord).filter((k) => !(skipProviderOptions && k === "providerOptions") && !isUndefinedCanonicalValue(aRecord[k]));
+    const bKeys = Object.keys(bRecord).filter((k) => !(skipProviderOptions && k === "providerOptions") && !isUndefinedCanonicalValue(bRecord[k]));
+    if (aKeys.length !== bKeys.length) return false;
+    for (const k of aKeys) {
+      if (!Object.prototype.hasOwnProperty.call(bRecord, k)) return false;
+      if (!areCanonicalValuesEquivalent(aRecord[k], bRecord[k], skipProviderOptions, seenA, seenB)) return false;
+    }
+    return true;
+  } finally { seenA.delete(a); seenB.delete(b); }
+}
+
+function arePromptMessagesEquivalent(a: any, b: any): boolean {
+  if (a === b) return true;
+  try {
+    const aSkipped = isSkippedHistoryMsg(a), bSkipped = isSkippedHistoryMsg(b);
+    if (aSkipped || bSkipped) return aSkipped && bSkipped;
+    if (a?.role !== b?.role) return false;
+    if (isToolMediaMessage(a) !== isToolMediaMessage(b)) return false;
+    const aParts = visibleMessageParts(a), bParts = visibleMessageParts(b);
+    if (aParts.length !== bParts.length) return false;
+    return areCanonicalValuesEquivalent(aParts, bParts, true, new Set(), new Set());
+  } catch { return false; }
+}
+
 /** Reuses `priorGroups` for a reference-equal prior prefix and fingerprints only the appended tail. Falls back to a full fingerprint when the tail would merge into the last prior group. */
 export function extendPromptGroupFingerprints(
   effectivePrompt: readonly any[],
@@ -554,7 +633,9 @@ export function extendPromptGroupFingerprints(
   while (offset < effectivePrompt.length && effectivePrompt[offset]?.role === "system") offset++;
   if (effectivePrompt.length < offset + priorPrompt.length) return fingerprintPromptGroups(effectivePrompt, savedPrefix);
   for (let i = 0; i < priorPrompt.length; i++) {
-    if (effectivePrompt[offset + i] !== priorPrompt[i]) return fingerprintPromptGroups(effectivePrompt, savedPrefix);
+    const effectiveMsg = effectivePrompt[offset + i];
+    if (effectiveMsg === priorPrompt[i]) continue;
+    if (!arePromptMessagesEquivalent(effectiveMsg, priorPrompt[i])) return fingerprintPromptGroups(effectivePrompt, savedPrefix);
   }
   if (priorGroups.some((g) => g.start < 0 || g.end < g.start || g.end > priorPrompt.length)) return fingerprintPromptGroups(effectivePrompt, savedPrefix);
   const tailStart = offset + priorPrompt.length;
@@ -790,44 +871,108 @@ function fitTailEntries(entries: readonly string[], start: number, budget: numbe
 
 /** Formats prior user and assistant text turns into a capped plain-text ACP handoff block. */
 export function buildPlainTextHandoffBlock(messages: readonly any[], options: { readonly mode: "delta" | "full"; readonly maxChars?: number }): AcpContentBlock | undefined {
-  const entries = messages.map((m) => {
-    if (!m || (m.role !== "user" && m.role !== "assistant" && m.role !== "tool") || isLocalStatusMessage(m)) return "";
-    let text = "";
-    if (typeof m.content === "string") text = scrubSecrets(m.content).trim();
-    else if (Array.isArray(m.content)) {
-      text = scrubSecrets(m.content.flatMap((p: any) => {
-        if (p?.type === "text" && typeof p.text === "string" && p.text) return [p.text];
-        if (p?.type === "tool-result") {
-          const summary = summarizeToolResultValue(toolResultPayload(p), 1200).trim();
-          return [`[${toolResultStatus(p)}] tool \`${String(p?.toolName ?? p?.name ?? "tool")}\`${summary ? `: ${summary}` : ""}`];
-        }
-        return m.role === "user" && p?.type === "file" ? [`[Attached file: ${String(p.filename ?? "file")}]`] : [];
-      }).join("\n")).trim();
-    }
-    return text ? `[${m.role === "user" ? "Historical user" : m.role === "tool" ? "Historical tool" : "Historical assistant"}]: ${text}` : "";
-  }).filter(Boolean);
-  if (entries.length === 0) return undefined;
-
   const isDelta = options.mode === "delta";
   const header = isDelta
     ? "[Context from external-provider turns since your last Antigravity reply (plain text only)]"
     : "[Conversation handoff from earlier turns in this OpenCode session (plain text only)]";
   const footer = isDelta ? "[End external-provider context]" : "[End conversation handoff]";
   const budget = Math.max(header.length + footer.length + 32, Math.floor(options.maxChars ?? DEFAULT_HANDOFF_MAX_CHARS)) - (header.length + footer.length + 2);
-  const fullBody = entries.join("\n");
+  const rendered = new Map<number, string>();
+  const renderEntry = (index: number): string => {
+    const cached = rendered.get(index);
+    if (cached !== undefined) return cached;
+    const m = messages[index];
+    let entry = "";
+    if (m && (m.role === "user" || m.role === "assistant" || m.role === "tool") && !isLocalStatusMessage(m)) {
+      let text = "";
+      if (typeof m.content === "string") text = scrubSecrets(m.content).trim();
+      else if (Array.isArray(m.content)) {
+        text = scrubSecrets(m.content.flatMap((p: any) => {
+          if (p?.type === "text" && typeof p.text === "string" && p.text) return [p.text];
+          if (p?.type === "tool-result") {
+            const summary = summarizeToolResultValue(toolResultPayload(p), 1200).trim();
+            return [`[${toolResultStatus(p)}] tool \`${String(p?.toolName ?? p?.name ?? "tool")}\`${summary ? `: ${summary}` : ""}`];
+          }
+          return m.role === "user" && p?.type === "file" ? [`[Attached file: ${String(p.filename ?? "file")}]`] : [];
+        }).join("\n")).trim();
+      }
+      entry = text ? `[${m.role === "user" ? "Historical user" : m.role === "tool" ? "Historical tool" : "Historical assistant"}]: ${text}` : "";
+    }
+    rendered.set(index, entry);
+    return entry;
+  };
+  const findFirstNonEmpty = (): { index: number; text: string } | undefined => {
+    for (let i = 0; i < messages.length; i++) {
+      const text = renderEntry(i);
+      if (text) return { index: i, text };
+    }
+    return undefined;
+  };
+  const fitSuffixEntries = (texts: readonly string[], tailBudget: number) => {
+    const tail: string[] = [];
+    let len = 0, truncatedLast = false;
+    for (let i = texts.length - 1; i >= 0; i--) {
+      const add = (tail.length > 0 ? 1 : 0) + texts[i].length;
+      if (len + add <= tailBudget) { tail.unshift(texts[i]); len += add; }
+      else { if (tail.length === 0) { tail.unshift(truncateHandoff(texts[i], tailBudget)); truncatedLast = true; } break; }
+    }
+    return { tail, truncatedLast };
+  };
+
+  const suffix: Array<{ index: number; text: string }> = [];
+  let suffixLength = 0, stoppedEarly = false;
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const text = renderEntry(index);
+    if (!text) continue;
+    suffixLength += (suffix.length > 0 ? 1 : 0) + text.length;
+    suffix.push({ index, text });
+    if (suffixLength > budget) { stoppedEarly = true; break; }
+  }
+  suffix.reverse();
+  if (suffix.length === 0) return undefined;
+  const lastText = suffix[suffix.length - 1].text;
   let body: string;
-  if (fullBody.length <= budget) body = fullBody;
-  else if (entries.length === 1) body = truncateHandoff(entries[0], budget);
-  else {
-    const marker = isDelta
-      ? "[... earlier external turns omitted to stay within handoff budget ...]"
-      : "[... earlier turns omitted to stay within handoff budget ...]";
-    const head = isDelta ? "" : truncateHandoff(entries[0], Math.max(1, Math.floor(budget * 0.25)));
-    const tb = budget - (isDelta ? marker.length + 1 : head.length + marker.length + 2);
-    if (tb <= 20) body = truncateHandoff(entries[entries.length - 1], budget);
-    else {
-      const { tail, omitted } = fitTailEntries(entries, isDelta ? 0 : 1, tb);
-      body = (isDelta ? (omitted ? [marker, ...tail] : tail) : (omitted ? [head, marker, ...tail] : [head, ...tail])).join("\n");
+  if (!stoppedEarly) {
+    body = suffix.map((entry) => entry.text).join("\n");
+  } else if (isDelta) {
+    const marker = "[... earlier external turns omitted to stay within handoff budget ...]";
+    if (suffix.length === 1) {
+      const first = findFirstNonEmpty();
+      if (first && first.index === suffix[0].index) body = truncateHandoff(suffix[0].text, budget);
+      else {
+        const tb = budget - (marker.length + 1);
+        body = tb <= 20 ? truncateHandoff(lastText, budget) : [marker, ...fitSuffixEntries(suffix.map((entry) => entry.text), tb).tail].join("\n");
+      }
+    } else {
+      const tb = budget - (marker.length + 1);
+      body = tb <= 20 ? truncateHandoff(lastText, budget) : [marker, ...fitSuffixEntries(suffix.map((entry) => entry.text), tb).tail].join("\n");
+    }
+  } else {
+    const first = findFirstNonEmpty();
+    if (!first) return undefined;
+    if (suffix.length === 1 && first.index === suffix[0].index) {
+      body = truncateHandoff(suffix[0].text, budget);
+    } else {
+      const marker = "[... earlier turns omitted to stay within handoff budget ...]";
+      const head = truncateHandoff(first.text, Math.max(1, Math.floor(budget * 0.25)));
+      const tb = budget - (head.length + marker.length + 2);
+      if (tb <= 20) {
+        body = truncateHandoff(lastText, budget);
+      } else if (first.index === suffix[0].index) {
+        const { tail, omitted } = fitTailEntries(suffix.map((entry) => entry.text), 1, tb);
+        body = (omitted ? [head, marker, ...tail] : [head, ...tail]).join("\n");
+      } else {
+        const texts = suffix.map((entry) => entry.text);
+        const { tail, truncatedLast } = fitSuffixEntries(texts, tb);
+        let omitted = true;
+        if (truncatedLast && texts.length === 1) {
+          omitted = false;
+          for (let i = suffix[0].index - 1; i > first.index; i--) {
+            if (renderEntry(i)) { omitted = true; break; }
+          }
+        }
+        body = (omitted ? [head, marker, ...tail] : [head, ...tail]).join("\n");
+      }
     }
   }
   return { type: "text", text: `${header}\n${body}\n${footer}` };

@@ -10,7 +10,7 @@ import {
   type AcpPermissionRequestParams, type AcpProcessOptions, type AcpPromptResult, type AcpSessionUpdate,
 } from "./acp-client.js";
 import { AgyNotFoundError, getLastSeenAgyQuota, hasEnvGeminiApiKey, isKnownAcpAuthMethod, resolveAgyBinaryDiagnostic, resolveAuthMethodDetailed, scrubSecrets, type AgyBinaryDiagnostic } from "./binary.js";
-import { buildForwardedMcpServers, normalizeCodeModeOptions, resolveCodeModeRuntimeDiagnostic, type AcpMcpServer, type CodeModeOptions, type CodeModeRuntimeDiagnostic, type McpForwardOptions } from "./code-mode-config.js";
+import { buildForwardedMcpServers, normalizeCodeModeOptions, resolveCodeModeRuntimeDiagnostic, resolveCodeModeRuntimeDiagnosticAsync, type AcpMcpServer, type CodeModeOptions, type CodeModeRuntimeDiagnostic, type McpForwardOptions } from "./code-mode-config.js";
 import { CodeModeHost } from "./code-mode-host.js";
 import { normalizePathKey } from "./mcp-http.js";
 import { isPathInsideRoot, isSensitiveResource, utf8SafePrefixEnd } from "./security.mjs";
@@ -1361,6 +1361,9 @@ export class AgySessionBridge {
   private createProcFn: (options: AcpProcessOptions) => AcpProcess;
   private readonly resolveBinaryDiagnosticFn: () => AgyBinaryDiagnostic;
   private readonly resolveCodeModeRuntimeFn: () => CodeModeRuntimeDiagnostic;
+  private readonly hasInjectedResolveCodeModeRuntimeDiagnostic: boolean;
+  private cachedCodeModeRuntimeDiagnostic?: { readonly diagnostic: CodeModeRuntimeDiagnostic; readonly at: number };
+  private codeModeRuntimeDiagnosticPromise?: Promise<void>;
 
   constructor(
     private readonly ctx: BridgeContext,
@@ -1387,6 +1390,7 @@ export class AgySessionBridge {
     this.createProcFn = options?.createProc ?? ((opts) => new AcpProcess(opts));
     this.resolveBinaryDiagnosticFn = options?.resolveBinaryDiagnostic ?? (() => resolveAgyBinaryDiagnostic());
     this.resolveCodeModeRuntimeFn = options?.resolveCodeModeRuntimeDiagnostic ?? (() => resolveCodeModeRuntimeDiagnostic());
+    this.hasInjectedResolveCodeModeRuntimeDiagnostic = options?.resolveCodeModeRuntimeDiagnostic !== undefined;
     this.reaperTimer = setInterval(() => void this.reapIdleSessions(), Math.min(SESSION_IDLE_TIMEOUT_MS, 60_000));
     this.reaperTimer.unref?.();
     if (options?.disableHandover !== true) this.adoptHandoverProcesses();
@@ -2294,6 +2298,14 @@ export class AgySessionBridge {
     return { servers, eagerServerNames: eagerServerNames as readonly string[], subagentWarning, subagentServerAttached, skillServerAttached, worktreeServerAttached, hasPluginHostedMcp };
   }
 
+  private refreshCodeModeRuntimeDiagnosticAsync(): Promise<void> {
+    this.codeModeRuntimeDiagnosticPromise ??= resolveCodeModeRuntimeDiagnosticAsync()
+      .then((diagnostic) => { this.cachedCodeModeRuntimeDiagnostic = { diagnostic, at: Date.now() }; })
+      .catch(() => {})
+      .finally(() => { this.codeModeRuntimeDiagnosticPromise = undefined; });
+    return this.codeModeRuntimeDiagnosticPromise;
+  }
+
   getStatusSnapshot(sessionID?: string): AgyStatusSnapshot {
     const now = Date.now(), diag = this.codeModeEnabled ? this.codeModeHost?.getDiagnostics() : undefined;
     let codeMode: AgyStatusSnapshot["bridges"]["codeMode"];
@@ -2303,12 +2315,21 @@ export class AgySessionBridge {
       codeMode = { state: "unavailable", warning: scrubSecrets(this.codeModeWarning) };
     } else {
       const runtimeError = !this.codeModeHost.nodeBinary ? (() => {
-        try {
-          const rt = this.resolveCodeModeRuntimeFn();
-          return !rt.path && rt.error ? scrubSecrets(rt.error) : undefined;
-        } catch (err) {
-          return scrubSecrets(err instanceof Error ? err.message : String(err));
+        if (this.hasInjectedResolveCodeModeRuntimeDiagnostic) {
+          try {
+            const rt = this.resolveCodeModeRuntimeFn();
+            return !rt.path && rt.error ? scrubSecrets(rt.error) : undefined;
+          } catch (err) {
+            return scrubSecrets(err instanceof Error ? err.message : String(err));
+          }
         }
+        const cached = this.cachedCodeModeRuntimeDiagnostic;
+        if (cached && Date.now() - cached.at < 60_000) {
+          const rt = cached.diagnostic;
+          return !rt.path && rt.error ? scrubSecrets(rt.error) : undefined;
+        }
+        void this.refreshCodeModeRuntimeDiagnosticAsync();
+        return undefined;
       })() : undefined;
       codeMode = runtimeError
         ? { state: "unavailable", warning: runtimeError }

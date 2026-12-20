@@ -4195,6 +4195,124 @@ describe("summarized history checkpoint reuse in doStream", () => {
     });
   });
 
+  test("fresh-object cross-turn prompts reuse captured prior groups without resetting", async () => {
+    await withTempDir("agy-fresh-object-prior-groups-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge, newSessionCalls } = harness;
+      const sid = "ses_fresh_object_prior_groups";
+      try {
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const sys = { role: "system", content: "System instructions" };
+        const u1 = { role: "user", content: [{ type: "text", text: "turn 1" }] };
+        const a1 = { role: "assistant", providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } }, content: [{ type: "text", text: "reply 1" }] };
+        const u2 = { role: "user", content: [{ type: "text", text: "turn 2" }] };
+        const a2 = { role: "assistant", providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } }, content: [{ type: "text", text: "reply 2" }] };
+        const u3 = { role: "user", content: [{ type: "text", text: "turn 3" }] };
+
+        const first = await model.doStream({ prompt: [sys, u1], headers: primaryHeaders(sid, "build") } as any);
+        await drainStream(first.stream);
+        expect(newSessionCalls).toHaveLength(1);
+        const session = (bridge as any).sessions.get(sid);
+        expect(session.capturedPriorGroups).toBeDefined();
+
+        // Every prior message on later turns is a fresh structuredClone, as OpenCode rebuilds objects from SQLite.
+        const p2 = [structuredClone(sys), structuredClone(u1), structuredClone(a1), structuredClone(u2)];
+        const second = await model.doStream({ prompt: p2, headers: primaryHeaders(sid, "build") } as any);
+        await drainStream(second.stream);
+        expect(newSessionCalls).toHaveLength(1);
+        expect(session.capturedPriorGroups.groups).toEqual(fingerprintPromptGroups([u1, a1, u2], []));
+        expect((await (bridge as any).loadHistoryCheckpoints(session)).checkpoints).toEqual(buildHistoryCheckpointWindow(p2).checkpoints);
+
+        const p3 = [...structuredClone(p2), structuredClone(a2), structuredClone(u3)];
+        const third = await model.doStream({ prompt: p3, headers: primaryHeaders(sid, "build") } as any);
+        await drainStream(third.stream);
+        expect(newSessionCalls).toHaveLength(1);
+        expect(session.capturedPriorGroups.groups).toEqual(fingerprintPromptGroups([u1, a1, u2, a2, u3], []));
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("getStatusSnapshot without an injected runtime diagnostic uses the async cache and never probes synchronously", async () => {
+    await withTempDir("agy-status-async-diag-", async (directory) => {
+      const bridge = new AgySessionBridge(
+        { location: { directory, project: { id: "proj_status_async" } }, storage: createStorage() } as any,
+        directory,
+        {
+          disableHandover: true,
+          codeMode: { enabled: true },
+          skills: false,
+          worktrees: false,
+          resolveBinaryDiagnostic: () => ({ path: "C:\\tools\\agy.exe", error: null }),
+        } as any,
+      );
+      try {
+        expect((bridge as any).codeModeHost.nodeBinary).toBeFalsy();
+        const first = bridge.getStatusSnapshot();
+        expect(first.bridges.codeMode.state).toBe("enabled");
+        expect((bridge as any).cachedCodeModeRuntimeDiagnostic).toBeUndefined();
+        const promise = (bridge as any).codeModeRuntimeDiagnosticPromise;
+        expect(promise).toBeInstanceOf(Promise);
+        const second = bridge.getStatusSnapshot();
+        expect(second.bridges.codeMode.state).toBe("enabled");
+        expect((bridge as any).codeModeRuntimeDiagnosticPromise).toBe(promise);
+
+        await promise;
+        const cached = (bridge as any).cachedCodeModeRuntimeDiagnostic;
+        expect(cached.diagnostic).toBeDefined();
+        expect(typeof cached.at).toBe("number");
+        const third = bridge.getStatusSnapshot();
+        expect((bridge as any).codeModeRuntimeDiagnosticPromise).toBeUndefined();
+        const rt = cached.diagnostic;
+        if (!rt.path && rt.error) expect(third.bridges.codeMode.state).toBe("unavailable");
+        else expect(third.bridges.codeMode.state).toBe("enabled");
+
+        (bridge as any).cachedCodeModeRuntimeDiagnostic = { diagnostic: cached.diagnostic, at: Date.now() - 61_000 };
+        const fourth = bridge.getStatusSnapshot();
+        expect(fourth.bridges.codeMode.state).toBe("enabled");
+        expect((bridge as any).codeModeRuntimeDiagnosticPromise).toBeInstanceOf(Promise);
+        await (bridge as any).codeModeRuntimeDiagnosticPromise;
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("getStatusSnapshot honors an explicitly injected synchronous runtime diagnostic", async () => {
+    await withTempDir("agy-status-injected-diag-", async (directory) => {
+      const runtimeError = "Node.js v22.12.0 at C:\\node\\node.exe is below the required version (Node.js 24+ or Bun 1.4+). Install Node.js 24+ or Bun 1.4+, set OPENCODE_AGY_CLIENT_NODE_BIN, or turn off Code Mode in Antigravity Settings.";
+      let calls = 0;
+      const bridge = new AgySessionBridge(
+        { location: { directory, project: { id: "proj_status_injected" } }, storage: createStorage() } as any,
+        directory,
+        {
+          disableHandover: true,
+          codeMode: { enabled: true },
+          skills: false,
+          worktrees: false,
+          resolveBinaryDiagnostic: () => ({ path: "C:\\tools\\agy.exe", error: null }),
+          resolveCodeModeRuntimeDiagnostic: () => {
+            calls += 1;
+            return { path: null, runtime: "node", version: "22.12.0", error: runtimeError };
+          },
+        } as any,
+      );
+      try {
+        expect((bridge as any).codeModeHost.nodeBinary).toBeFalsy();
+        const snap = bridge.getStatusSnapshot();
+        expect(snap.bridges.codeMode).toEqual({ state: "unavailable", warning: runtimeError });
+        expect(calls).toBe(1);
+        expect((bridge as any).cachedCodeModeRuntimeDiagnostic).toBeUndefined();
+        expect((bridge as any).codeModeRuntimeDiagnosticPromise).toBeUndefined();
+        bridge.getStatusSnapshot();
+        expect(calls).toBe(2);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
   test("extractOpenCodeInstructionsAsync scans native rules and section hashes asynchronously without sync FS calls", async () => {
     clearInstructionRuleCache();
     await withTempDir("agy-async-rules-", async (root) => {

@@ -11,9 +11,9 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { preflightGeminiApi, runGeminiDecide } from "./check-copy.mjs";
 
-export const VISUAL_NOUL_PASS_THRESHOLD = 0.8;
-export const VISUAL_SCORE_PASS_THRESHOLD = 1.5;
-export const VISUAL_CONFIDENCE_MIN_THRESHOLD = 0.7;
+const VISUAL_NOUL_PASS_THRESHOLD = 0.8;
+const VISUAL_SCORE_PASS_THRESHOLD = 1.5;
+const VISUAL_CONFIDENCE_MIN_THRESHOLD = 0.7;
 
 export const SURFACE_REQUIRED_QUESTIONS = {
   default: ["no_overlap_or_clipping", "clean_layout_render", "contrast_and_legibility"],
@@ -273,7 +273,7 @@ function formatDecisionLine(item) {
   return `  [${tag}/${status}] ${item.key} (${item.type}=${valText}, conf=${item.confidence.toFixed(2)})`;
 }
 
-export async function main(argv = process.argv.slice(2)) {
+async function main(argv = process.argv.slice(2)) {
   const scriptDir = path.dirname(fileURLToPath(import.meta.url));
   const repoRoot = path.resolve(scriptDir, "..");
   const opts = parseVisualArgs(argv, process.env, repoRoot);

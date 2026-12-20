@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -3647,6 +3647,137 @@ describe("Code Mode runtime validation", () => {
       expect(again).toEqual(first);
     } finally {
       clearCodeModeRuntimeCache();
+    }
+  });
+
+  test("async resolution lazily stats candidates and stops at the first passing runtime", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-runtime-lazy-"));
+    try {
+      clearCodeModeRuntimeCache();
+      const makeStub = (sub: string, name: string): string => {
+        const dir = path.join(root, sub);
+        fs.mkdirSync(dir, { recursive: true });
+        const file = path.join(dir, name);
+        fs.writeFileSync(file, "stub", { mode: 0o755 });
+        return file;
+      };
+      const firstBin = makeStub("dir1", nodeName);
+      const secondBin = makeStub("dir2", bunName);
+      const emptyDir = path.join(root, "empty");
+      fs.mkdirSync(emptyDir, { recursive: true });
+      const env: NodeJS.ProcessEnv = {
+        PATH: [path.dirname(firstBin), path.dirname(secondBin)].join(path.delimiter),
+        HOME: emptyDir,
+        USERPROFILE: emptyDir,
+        ProgramFiles: emptyDir,
+        LOCALAPPDATA: emptyDir,
+      };
+      const statPaths: string[] = [];
+      const realStat = fs.promises.stat.bind(fs.promises);
+      const statSpy = spyOn(fs.promises, "stat").mockImplementation(((p: fs.PathLike, opts?: any) => {
+        statPaths.push(String(p));
+        return realStat(p, opts);
+      }) as typeof fs.promises.stat);
+      try {
+        const res = await resolveCodeModeRuntimeDiagnosticAsync(env, process.platform, async () => ({
+          runtime: "node",
+          version: "24.0.0",
+          ok: true,
+        }));
+        expect(res).toEqual({ path: firstBin, runtime: "node", version: "24.0.0" });
+      } finally {
+        statSpy.mockRestore();
+      }
+      expect(statPaths).toContain(firstBin);
+      expect(statPaths).not.toContain(secondBin);
+    } finally {
+      clearCodeModeRuntimeCache();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("async override check uses fs.promises.stat", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-runtime-override-"));
+    try {
+      clearCodeModeRuntimeCache();
+      const overrideBin = path.join(root, nodeName);
+      fs.writeFileSync(overrideBin, "stub", { mode: 0o755 });
+      const env: NodeJS.ProcessEnv = { OPENCODE_AGY_CLIENT_NODE_BIN: overrideBin };
+      const statPaths: string[] = [];
+      const realStat = fs.promises.stat.bind(fs.promises);
+      const statSpy = spyOn(fs.promises, "stat").mockImplementation(((p: fs.PathLike, opts?: any) => {
+        statPaths.push(String(p));
+        return realStat(p, opts);
+      }) as typeof fs.promises.stat);
+      try {
+        const res = await resolveCodeModeRuntimeDiagnosticAsync(env, process.platform, async () => ({
+          runtime: "node",
+          version: "24.0.0",
+          ok: true,
+        }));
+        expect(res).toEqual({ path: path.resolve(overrideBin), runtime: "node", version: "24.0.0" });
+      } finally {
+        statSpy.mockRestore();
+      }
+      expect(statPaths).toContain(path.resolve(overrideBin));
+    } finally {
+      clearCodeModeRuntimeCache();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("CodeModeHost registered tool list signature cache", () => {
+  test("reuses cached per-tool signatures and array snapshot across refreshes", async () => {
+    const toolA = { id: "sig-test-a", name: "a", description: "first", options: { namespace: "ns" }, input: { type: "object" } };
+    const toolB = { id: "sig-test-b", name: "b", description: "second", options: { namespace: "ns" }, input: { type: "object" } };
+    const toolC = { id: "sig-test-c", name: "c", description: "third", options: { namespace: "ns" }, input: { type: "object" } };
+    let currentTools: any[] = [toolA, toolB];
+    const openCodeCtx = { tool: { list: async () => currentTools } } as any;
+    const host = new CodeModeHost(process.cwd(), { enabled: true }, () => [], openCodeCtx, () => "build");
+    try {
+      const expireCache = () => {
+        (host as any).openCodeToolListCache = undefined;
+      };
+      const originalStringify = JSON.stringify;
+      let stringifyCalls = 0;
+      const stringifySpy = spyOn(JSON, "stringify").mockImplementation(((...args: Parameters<typeof JSON.stringify>) => {
+        stringifyCalls += 1;
+        return originalStringify(...args);
+      }) as typeof JSON.stringify);
+      let firstCalls = 0;
+      let sameArrayCalls = 0;
+      let newArraySameRefsCalls = 0;
+      let replacedOneCalls = 0;
+      try {
+        await (host as any).getOpenCodeRegisteredTools();
+        firstCalls = stringifyCalls;
+
+        expireCache();
+        stringifyCalls = 0;
+        await (host as any).getOpenCodeRegisteredTools();
+        sameArrayCalls = stringifyCalls;
+
+        expireCache();
+        currentTools = [toolA, toolB];
+        stringifyCalls = 0;
+        await (host as any).getOpenCodeRegisteredTools();
+        newArraySameRefsCalls = stringifyCalls;
+
+        expireCache();
+        currentTools = [toolA, toolC];
+        stringifyCalls = 0;
+        await (host as any).getOpenCodeRegisteredTools();
+        replacedOneCalls = stringifyCalls;
+      } finally {
+        stringifySpy.mockRestore();
+      }
+      expect(firstCalls).toBe(2);
+      expect(sameArrayCalls).toBe(0);
+      expect(newArraySameRefsCalls).toBe(0);
+      expect(replacedOneCalls).toBe(1);
+    } finally {
+      await host.dispose();
     }
   });
 });

@@ -292,14 +292,24 @@ function rememberRuntimeDiagnostic(probeFn: object, key: string, diagnostic: Cod
   });
 }
 
-function collectRuntimeCandidates(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
+async function isExecutableFileAsync(filePath: string, isWin = process.platform === "win32"): Promise<boolean> {
+  try {
+    if (!(await fs.promises.stat(filePath)).isFile()) return false;
+    if (!isWin) await fs.promises.access(filePath, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function collectRuntimeCandidatePaths(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
   const isWin = platform === "win32";
   const seen = new Set<string>();
   const candidates: string[] = [];
   const addCandidate = (p: string | undefined) => {
     if (!p) return;
     const key = isWin ? path.resolve(p).toLowerCase() : path.resolve(p);
-    if (seen.has(key) || !isExecutableFile(p, isWin)) return;
+    if (seen.has(key)) return;
     seen.add(key);
     candidates.push(p);
   };
@@ -323,6 +333,11 @@ function collectRuntimeCandidates(env: NodeJS.ProcessEnv, platform: NodeJS.Platf
   }
 
   return candidates;
+}
+
+function collectRuntimeCandidates(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
+  const isWin = platform === "win32";
+  return collectRuntimeCandidatePaths(env, platform).filter((candidate) => isExecutableFile(candidate, isWin));
 }
 
 function overrideRuntimeDiagnostic(override: string, probe: CodeModeRuntimeProbeResult): CodeModeRuntimeDiagnostic {
@@ -414,7 +429,7 @@ export async function resolveCodeModeRuntimeDiagnosticAsync(
   let diagnostic: CodeModeRuntimeDiagnostic;
   if (override) {
     const resolved = path.resolve(override);
-    if (!isExecutableFile(resolved, isWin)) {
+    if (!(await isExecutableFileAsync(resolved, isWin))) {
       diagnostic = { path: null, error: `OPENCODE_AGY_CLIENT_NODE_BIN does not point to a Node.js or Bun executable: ${resolved}` };
     } else {
       diagnostic = overrideRuntimeDiagnostic(override, await probeFn(resolved));
@@ -422,7 +437,8 @@ export async function resolveCodeModeRuntimeDiagnosticAsync(
   } else {
     let firstFailure: CodeModeRuntimeProbeResult | undefined;
     diagnostic = { ...NO_RUNTIME_DIAGNOSTIC };
-    for (const candidate of collectRuntimeCandidates(env, platform)) {
+    for (const candidate of collectRuntimeCandidatePaths(env, platform)) {
+      if (!(await isExecutableFileAsync(candidate, isWin))) continue;
       const probe = await probeFn(candidate);
       if (probe.ok) {
         diagnostic = { path: candidate, runtime: probe.runtime, ...(probe.version ? { version: probe.version } : {}) };

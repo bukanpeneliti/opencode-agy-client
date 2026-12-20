@@ -11,7 +11,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import ts from "typescript";
 
-export const PRIMARY_COPY_FILES = [
+const PRIMARY_COPY_FILES = [
   "src/tui-helpers.ts",
   "src/gui-helpers.ts",
   "src/rune-helpers-entry.ts",
@@ -20,7 +20,7 @@ export const PRIMARY_COPY_FILES = [
   "src/rune/plugin.toml",
 ];
 
-export const SECONDARY_COPY_FILES = [
+const SECONDARY_COPY_FILES = [
   "src/index.ts",
   "src/session-status.ts",
   "src/binary.ts",
@@ -32,15 +32,15 @@ export const ALL_COPY_FILES = [...PRIMARY_COPY_FILES, ...SECONDARY_COPY_FILES];
 export const EXCLUDED_FILES = new Set(["src/rune/helpers.js"]);
 
 export const COPY_BATCH_SIZE = 30;
-export const MIN_COPY_BATCH_SIZE = 20;
-export const MAX_COPY_BATCH_SIZE = 50;
+const MIN_COPY_BATCH_SIZE = 20;
+const MAX_COPY_BATCH_SIZE = 50;
 export const DRIFT_BATCH_SIZE = 16;
 
-export const JARGON_FLAG_THRESHOLD = 0.5;
-export const CLARITY_FLAG_THRESHOLD = 1.5;
-export const DRIFT_FLAG_THRESHOLD = 0.5;
-export const CONFIDENCE_MIN_THRESHOLD = 0.7;
-export const MIN_GEMINI_API_VERSION = [0, 8, 0];
+const JARGON_FLAG_THRESHOLD = 0.5;
+const CLARITY_FLAG_THRESHOLD = 1.5;
+const DRIFT_FLAG_THRESHOLD = 0.5;
+const CONFIDENCE_MIN_THRESHOLD = 0.7;
+const MIN_GEMINI_API_VERSION = [0, 8, 0];
 
 const UI_PROP_KEYS = new Set([
   "title",
@@ -138,7 +138,7 @@ const SKIP_JSX_ATTRS = new Set([
   "style",
 ]);
 
-export function normalizeRelPath(filePath) {
+function normalizeRelPath(filePath) {
   return String(filePath).replaceAll("\\", "/").replace(/^\.\//, "");
 }
 
@@ -609,7 +609,7 @@ export function parseChangedLinesByFile(diffText) {
   return byFile;
 }
 
-export function getChangedLinesVsBase(repoRoot, baseRef, files, execFn = defaultExec) {
+function getChangedLinesVsBase(repoRoot, baseRef, files, execFn = defaultExec) {
   let resolvedRef = baseRef;
   try {
     execFn("git", ["rev-parse", "--verify", resolvedRef], { cwd: repoRoot });
@@ -825,7 +825,7 @@ export function evaluateDriftPair(pair, driftAnswer) {
   };
 }
 
-export function parseCopyCliArgs(argv) {
+function parseCopyCliArgs(argv) {
   const opts = {
     changed: false,
     dryRun: false,
@@ -903,7 +903,7 @@ function formatDriftFinding(res) {
   );
 }
 
-export function collectCopyCheckWork(repoRoot, opts) {
+function collectCopyCheckWork(repoRoot, opts) {
   let changedByFile = null;
   let resolvedRef = null;
   if (opts.changed) {
@@ -951,7 +951,7 @@ export function collectCopyCheckWork(repoRoot, opts) {
   return { resolvedRef, items, fileCounts, driftPairs };
 }
 
-export async function main(argv = process.argv.slice(2)) {
+async function main(argv = process.argv.slice(2)) {
   const opts = parseCopyCliArgs(argv);
   if (opts.help) {
     console.log("Usage: node scripts/check-copy.mjs [--changed] [--base <ref>] [--batch-size 20..50] [--dry-run]");

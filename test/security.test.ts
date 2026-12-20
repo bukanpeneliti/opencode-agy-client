@@ -3,7 +3,7 @@ import http from "node:http";
 import path from "node:path";
 import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
-import { isPathInsideRoot, isSensitiveRelativePath, isSensitiveResource, scrubSecrets } from "../src/security.mjs";
+import { isPathInsideRoot, isSensitiveRelativePath, isSensitiveResource, mightContainSecret, scrubSecrets, utf8SafePrefixEnd } from "../src/security.mjs";
 import { deriveSafeShellSavePattern, isUnsafeWorkspacePath } from "../src/session-permissions.js";
 import { requestPinnedTarget, resolvePinnedTarget } from "../src/code-mode-mcp.mjs";
 
@@ -833,4 +833,55 @@ test("isSensitiveRelativePath checks single-dot extensions accurately", () => {
     expect(isSensitiveRelativePath(`certs/item${ext}.bak`)).toBe(false);
     expect(isSensitiveRelativePath(`certs/${ext.slice(1)}`)).toBe(false);
   }
+});
+
+test("mightContainSecret matches benign text as false and secret triggers as true", () => {
+  expect(mightContainSecret("")).toBe(false);
+  expect(mightContainSecret("plain line one\nplain line two\n| a | b |\n| ----- | ----- |")).toBe(false);
+  const triggers = [
+    "-----BEGIN RSA PRIVATE KEY-----\nbody\n-----END RSA PRIVATE KEY-----",
+    "https://user:pass@example.com/path",
+    "https://example.com/?page=2",
+    "https://example.com/a&b=1",
+    "Bearer tok123",
+    "Authorization: value",
+    "X-Api-Key: value",
+    "password=value",
+    "MY_TOKEN: value",
+    "eyJabcdefghijk.lmnopqrstu.vwxyz01234",
+    "ya29.abcdefghijk",
+    "1//abcdefghijk",
+    "sk-abcdefghijk",
+    "AIza123456",
+    "ghp_123456",
+    "github_pat_1234567890123456789012",
+    "sk_live_1234567890",
+    "npm_1234567890123456",
+    "glpat-1234567890123456",
+    "AKIA0123456789ABCDEF",
+    "xoxb-1234",
+  ];
+  for (const sample of triggers) {
+    expect(mightContainSecret(sample)).toBe(true);
+  }
+});
+
+test("utf8SafePrefixEnd never splits multi-byte UTF-8 sequences", () => {
+  expect(utf8SafePrefixEnd(Buffer.from(""), 10)).toBe(0);
+  expect(utf8SafePrefixEnd(Buffer.from("hello"), 0)).toBe(0);
+  expect(utf8SafePrefixEnd(Buffer.from("hello"), -5)).toBe(0);
+  expect(utf8SafePrefixEnd(Buffer.from("hello"), 10)).toBe(5);
+  // "a" (1 byte) + "é" (2 bytes) + "中" (3 bytes) + "😀" (4 bytes) = 10 bytes
+  const buf = Buffer.from("aé中😀", "utf8");
+  expect(buf.byteLength).toBe(10);
+  expect(utf8SafePrefixEnd(buf, 1)).toBe(1);
+  expect(utf8SafePrefixEnd(buf, 2)).toBe(1);
+  expect(utf8SafePrefixEnd(buf, 3)).toBe(3);
+  expect(utf8SafePrefixEnd(buf, 4)).toBe(3);
+  expect(utf8SafePrefixEnd(buf, 5)).toBe(3);
+  expect(utf8SafePrefixEnd(buf, 6)).toBe(6);
+  expect(utf8SafePrefixEnd(buf, 7)).toBe(6);
+  expect(utf8SafePrefixEnd(buf, 8)).toBe(6);
+  expect(utf8SafePrefixEnd(buf, 9)).toBe(6);
+  expect(utf8SafePrefixEnd(buf, 10)).toBe(10);
 });

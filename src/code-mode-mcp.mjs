@@ -8,7 +8,7 @@ import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import nodeModule from "node:module";
 import { Host, Runtime } from "psychoscript";
-import { isPathInsideRoot, isSensitiveRelativePath, sanitizeProcessEnv, scrubSecrets } from "./security.mjs";
+import { isPathInsideRoot, isSensitiveRelativePath, mightContainSecret, sanitizeProcessEnv, scrubSecrets, utf8SafePrefixEnd } from "./security.mjs";
 
 const stripTypeScriptTypes = typeof nodeModule?.stripTypeScriptTypes === "function" ? nodeModule.stripTypeScriptTypes : undefined;
 const TS_STRIP_PREFIX = "async function __codeModeScriptBody() {\n";
@@ -234,28 +234,6 @@ const MULTILINE_REDACTED_LINES = (block) => Array.from({ length: block.split(/\r
 
 const PEM_TRIGGER_RE = /-----BEGIN/i;
 
-function utf8SafePrefixEnd(buf, maxBytes) {
-  let end = Math.min(Math.max(0, maxBytes), buf.byteLength);
-  if (end === 0) return 0;
-  if (end < buf.byteLength) {
-    while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1;
-  }
-  if (end === 0) return 0;
-  let seqStart = end - 1;
-  while (seqStart >= 0 && seqStart >= end - 4 && (buf[seqStart] & 0xc0) === 0x80) seqStart -= 1;
-  if (seqStart >= 0) {
-    const lead = buf[seqStart];
-    const expectedLen =
-      lead < 0x80 ? 1
-      : (lead & 0xe0) === 0xc0 ? 2
-      : (lead & 0xf0) === 0xe0 ? 3
-      : (lead & 0xf8) === 0xf0 ? 4
-      : 0;
-    if (expectedLen > 0 && seqStart + expectedLen > end) end = seqStart;
-  }
-  return end;
-}
-
 function redactMultilineSecrets(rawText) {
   const replaced = PEM_TRIGGER_RE.test(rawText)
     ? rawText.replace(
@@ -263,6 +241,9 @@ function redactMultilineSecrets(rawText) {
       (match, lead) => lead + MULTILINE_REDACTED_LINES(match.slice(lead.length)),
     )
     : rawText;
+  if (!mightContainSecret(replaced)) {
+    return replaced.includes("\r") ? replaced.replace(/\r\n/g, "\n") : replaced;
+  }
   return replaced.split(/\r?\n/).map((line) => scrubSecrets(line)).join("\n");
 }
 

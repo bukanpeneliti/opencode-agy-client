@@ -1576,6 +1576,51 @@ describe("code-mode-mcp worker subprocess", () => {
   );
 
   test(
+    "read preserves exact line counts on clean CRLF/LF files via fast path and on newline-split secret triggers",
+    async () => {
+      await withWorkerFixture(async (worker, root) => {
+        const cleanLines = ["alpha line", "beta line", "gamma line", "| col1 | col2 |", "| ----- | ----- |"];
+        const secretEdgeLines = [
+          "before",
+          "Bearer",
+          "next-line-after-bearer",
+          "Authorization:",
+          "next-line-after-auth",
+          "password=",
+          "next-line-after-pw",
+          "after",
+        ];
+        fs.writeFileSync(path.join(root, "clean-lf.txt"), cleanLines.join("\n"), "utf8");
+        fs.writeFileSync(path.join(root, "clean-crlf.txt"), cleanLines.join("\r\n"), "utf8");
+        fs.writeFileSync(path.join(root, "edge.txt"), secretEdgeLines.join("\r\n"), "utf8");
+        const code = [
+          'const cleanLf = await tools.read({ path: "clean-lf.txt", lineNumbers: true });',
+          'const cleanCrlf = await tools.read({ path: "clean-crlf.txt", lineNumbers: true });',
+          'const edge = await tools.read({ path: "edge.txt", lineNumbers: true });',
+          "return { cleanLf, cleanCrlf, edge };",
+        ].join("\n");
+        worker.send({ type: "run", code });
+        const done = await worker.next((message) => message.type === "done");
+        const exit = await worker.exited;
+        expect(exit.timedOut).toBe(false);
+        expect(exit.code).toBe(0);
+        expect(done.ok).toBe(true);
+        const { cleanLf, cleanCrlf, edge } = done.output.result;
+        expect(cleanLf.totalLines).toBe(5);
+        expect(cleanCrlf.totalLines).toBe(5);
+        expect(cleanCrlf.content).toBe(cleanLf.content);
+        expect(cleanCrlf.content).not.toContain("\r");
+        expect(edge.totalLines).toBe(8);
+        expect(edge.content.split("\n")).toHaveLength(8);
+        expect(edge.content.split("\n")[2]).toBe("3: next-line-after-bearer");
+        expect(edge.content.split("\n")[4]).toBe("5: next-line-after-auth");
+        expect(edge.content.split("\n")[6]).toBe("7: next-line-after-pw");
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
     "erasable TypeScript syntax executes",
     async () => {
       await withWorkerFixture(async (worker) => {

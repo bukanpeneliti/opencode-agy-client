@@ -60,6 +60,56 @@ const PEM_TRIGGER_RE = /-----BEGIN/i;
 const BEARER_TRIGGER_RE = /\bBearer\s/i;
 const AUTH_HEADER_TRIGGER_RE = /\b(?:authorization|proxy-authorization|x-api-key|cookie|set-cookie)\s*:/i;
 const KEY_VALUE_TRIGGER_RE = /\b(?:password|passwd|pwd|token|secret|api_key|apikey|access_key|private_key|client_secret|[A-Z0-9_]+_(?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]/i;
+const SECRET_PREFIXES = [
+  "eyJ", "ya29.", "1//", "sk-", "AIza",
+  "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+  "github_pat_", "sk_live_", "sk_test_", "npm_", "hf_",
+  "glpat-", "AKIA", "ASIA",
+  "xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-",
+];
+
+/** Returns true if `text` matches any built-in secret trigger checked by `scrubSecrets`. */
+export function mightContainSecret(text) {
+  if (!text) return false;
+  if (
+    PEM_TRIGGER_RE.test(text) ||
+    (text.includes("://") && text.includes("@")) ||
+    text.includes("?") ||
+    text.includes("&") ||
+    BEARER_TRIGGER_RE.test(text) ||
+    AUTH_HEADER_TRIGGER_RE.test(text) ||
+    KEY_VALUE_TRIGGER_RE.test(text)
+  ) {
+    return true;
+  }
+  for (const prefix of SECRET_PREFIXES) {
+    if (text.includes(prefix)) return true;
+  }
+  return false;
+}
+
+/** Returns the largest byte offset `<= maxBytes` that does not split a UTF-8 sequence in `buffer`. */
+export function utf8SafePrefixEnd(buffer, maxBytes) {
+  let end = Math.min(Math.max(0, maxBytes), buffer.byteLength);
+  if (end === 0) return 0;
+  if (end < buffer.byteLength) {
+    while (end > 0 && (buffer[end] & 0xc0) === 0x80) end -= 1;
+  }
+  if (end === 0) return 0;
+  let seqStart = end - 1;
+  while (seqStart >= 0 && seqStart >= end - 4 && (buffer[seqStart] & 0xc0) === 0x80) seqStart -= 1;
+  if (seqStart >= 0) {
+    const lead = buffer[seqStart];
+    const expectedLen =
+      lead < 0x80 ? 1
+      : (lead & 0xe0) === 0xc0 ? 2
+      : (lead & 0xf0) === 0xe0 ? 3
+      : (lead & 0xf8) === 0xf0 ? 4
+      : 0;
+    if (expectedLen > 0 && seqStart + expectedLen > end) end = seqStart;
+  }
+  return end;
+}
 
 export function scrubSecrets(text, secrets) {
   if (!text) return text;

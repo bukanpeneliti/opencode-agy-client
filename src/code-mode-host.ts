@@ -17,12 +17,13 @@ import {
   dispatchMcpRpc, mcpObjectSchema, mcpTextResult, normalizePathKey, revokeSessionCapability, type McpSessionCapability,
 } from "./mcp-http.js";
 import { ACP_PROVIDER_ID } from "./prompt-guard.js";
-import { buildSanitizedEnv, isPathInsideRoot, scrubSecrets } from "./security.mjs";
+import { buildSanitizedEnv, isPathInsideRoot, scrubSecrets, utf8SafePrefixEnd } from "./security.mjs";
 import { isVirtualSkillPath } from "./skill-bridge.js";
 import { buildCodeModeInstructionBlock } from "./session-tools.js";
 import { normalizeRecordedWorktrees } from "./worktree-bridge.js";
 
 const WORKER_PATH = fileURLToPath(new URL("./code-mode-mcp.mjs", import.meta.url));
+const WORKER_PATH_EXISTS = fs.existsSync(WORKER_PATH);
 const OPENCODE_NAMESPACE = "opencode", MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024, MAX_CONCURRENT_EXECUTIONS = 6, MAX_SEARCH_RESULTS = 50;
 const WARM_WORKER_IDLE_MS = 60_000, MAX_WARM_WORKERS = 4, MAX_WARM_DEPTH = 2, CLEAN_WORKER_EXIT_GRACE_MS = 75;
 const BUILTIN_NAMESPACE = "builtin";
@@ -147,27 +148,6 @@ const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v ===
 const isFiniteNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 const nonEmptyStr = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
 const formatError = (error: unknown, secrets?: Iterable<string>) => scrubSecrets(error instanceof Error ? error.message : String(error), secrets).slice(0, 4_000);
-function utf8SafePrefixEnd(buffer: Buffer, maxBytes: number): number {
-  let end = Math.min(Math.max(0, maxBytes), buffer.byteLength);
-  if (end === 0) return 0;
-  if (end < buffer.byteLength) {
-    while (end > 0 && (buffer[end] & 0xc0) === 0x80) end -= 1;
-  }
-  if (end === 0) return 0;
-  let seqStart = end - 1;
-  while (seqStart >= 0 && seqStart >= end - 4 && (buffer[seqStart] & 0xc0) === 0x80) seqStart -= 1;
-  if (seqStart >= 0) {
-    const lead = buffer[seqStart];
-    const expectedLen =
-      lead < 0x80 ? 1
-      : (lead & 0xe0) === 0xc0 ? 2
-      : (lead & 0xf0) === 0xe0 ? 3
-      : (lead & 0xf8) === 0xf0 ? 4
-      : 0;
-    if (expectedLen > 0 && seqStart + expectedLen > end) end = seqStart;
-  }
-  return end;
-}
 
 function utf8SafeSuffixStart(buffer: Buffer, maxBytes: number): number {
   let start = Math.max(0, buffer.byteLength - Math.max(0, maxBytes));
@@ -487,15 +467,35 @@ function collectSchemaPropertyNames(schema: unknown, depth = 0, out: string[] = 
   return out;
 }
 
+const toolSignatureCache = new WeakMap<object, string>();
+let lastToolListSnapshot: readonly RegisteredOpenCodeTool[] | undefined;
+let lastToolListSignature: string | undefined;
+
 function registeredToolListSignature(tools: readonly RegisteredOpenCodeTool[]): string | undefined {
+  if (
+    lastToolListSnapshot !== undefined &&
+    lastToolListSignature !== undefined &&
+    tools.length === lastToolListSnapshot.length &&
+    tools.every((tool, idx) => tool === lastToolListSnapshot![idx])
+  ) {
+    return lastToolListSignature;
+  }
   try {
     const parts: string[] = [];
     for (const tool of tools) {
-      const record = tool as unknown as Record<string, unknown>;
-      const options = isPlainObject(record.options) ? record.options : {};
-      parts.push(JSON.stringify([record.id ?? null, record.name ?? null, record.description ?? null, record.title ?? null, options.namespace ?? null, options.codemode ?? null, options.permission ?? null, record.input ?? null, record.annotations ?? null]));
+      let cached = toolSignatureCache.get(tool as unknown as object);
+      if (cached === undefined) {
+        const record = tool as unknown as Record<string, unknown>;
+        const options = isPlainObject(record.options) ? record.options : {};
+        cached = JSON.stringify([record.id ?? null, record.name ?? null, record.description ?? null, record.title ?? null, options.namespace ?? null, options.codemode ?? null, options.permission ?? null, record.input ?? null, record.annotations ?? null]);
+        toolSignatureCache.set(tool as unknown as object, cached);
+      }
+      parts.push(cached);
     }
-    return parts.join("\n");
+    const signature = parts.join("\n");
+    lastToolListSnapshot = tools.slice();
+    lastToolListSignature = signature;
+    return signature;
   } catch {
     return undefined;
   }
@@ -972,7 +972,7 @@ export class CodeModeHost {
   async buildMcpServer(sessionID: string, cwd: string): Promise<AcpHttpMcpServer | undefined> {
     if (!this.limits.enabled) return undefined;
     if (this.server.disposed) throw new Error("Code Mode server has been shut down");
-    if (!fs.existsSync(WORKER_PATH)) throw new Error(`opencode-agy-client Code Mode worker is missing: ${WORKER_PATH}`);
+    if (!WORKER_PATH_EXISTS) throw new Error(`opencode-agy-client Code Mode worker is missing: ${WORKER_PATH}`);
     const resolvedRoot = path.resolve(this.defaultCwd), resolvedCwd = path.resolve(cwd);
     if (!isPathInsideRoot(resolvedRoot, resolvedCwd) || !isPathInsideRoot(canonicalizePath(resolvedRoot), canonicalizePath(resolvedCwd))) {
       throw new Error(`Code Mode working directory is outside the workspace root: ${cwd}`);

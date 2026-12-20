@@ -473,6 +473,11 @@ export default test<Action>({
   id: "cooldown-circuit-breaker",
   maxSteps: 12,
   concurrency: 2,
+  cover: {
+    "tos-latch-active": 5,
+    "tos-latch-past-60s": 2,
+    "session-429-bucket": 5,
+  },
   hosts: { bridge: cooldownHost },
   choices(w): Choice<Action>[] {
     const snap = w.snapshots.bridge;
@@ -510,6 +515,11 @@ export default test<Action>({
   },
   check(w) {
     const snap = w.snapshots.bridge;
+    w.collect(snap.activeCooldownBucket, "cooldown-bucket");
+    w.collect(snap.activeConnId, "conn-id");
+    if (snap.tosLatchedForConn !== null) w.collect("tos-latch-active");
+    if (snap.tosLatchedForConn !== null && snap.activeCooldownBucket === "none") w.collect("tos-latch-past-60s");
+    if (snap.quota429Bucket !== "none" && snap.activeCooldownBucket === "none") w.collect("session-429-bucket");
     assert(
       snap.bypassedRequests === 0,
       "cooldown-blocks-all-covered-requests",

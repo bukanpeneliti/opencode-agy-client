@@ -392,6 +392,10 @@ export default test<Act, Record<string, never>, { lifecycleHost: typeof lifecycl
   id: "bridge-handover-retire",
   maxSteps: 8,
   concurrency: 2,
+  cover: {
+    "parked-proc-live": 10,
+    "shutdown-clean": 5,
+  },
   hosts: { lifecycleHost },
   state: () => ({}),
   choices(w): Choice<Act>[] {
@@ -414,6 +418,9 @@ export default test<Act, Record<string, never>, { lifecycleHost: typeof lifecycl
   },
   check(w) {
     const snap = w.snapshots.lifecycleHost;
+    w.collect(String(snap.liveProcCount), "live-procs");
+    if (!snap.shutDown && snap.liveProcCount > 0) w.collect("parked-proc-live");
+    if (snap.shutDown && snap.liveProcCount === 0) w.collect("shutdown-clean");
     assert(
       snap.spawnedAfterDispose === null,
       "no-spawn-after-dispose",

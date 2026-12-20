@@ -712,6 +712,13 @@ export default test<Action>({
   id: "bridge-lifecycle",
   maxSteps: 18,
   concurrency: 3,
+  cover: {
+    "prompt-during-replacement-survived": 5,
+    "serialized-proc-per-session": 10,
+    "serialized-fork": 5,
+    "multi-session-live": 10,
+    "disposed-clean": 5,
+  },
   hosts: { bridge: lifecycleHost },
   choices(w): Choice<Action>[] {
     const snap = w.snapshots.bridge;
@@ -753,6 +760,12 @@ export default test<Action>({
   },
   check(w) {
     const snap = w.snapshots.bridge;
+    w.collect(String(snap.liveCount), "live-count");
+    if (snap.promptDuringCrashFinish === "end_turn") w.collect("prompt-during-replacement-survived");
+    if (snap.maxConcurrentProcsPerSession === 1) w.collect("serialized-proc-per-session");
+    if (snap.maxConcurrentForks === 1) w.collect("serialized-fork");
+    if (snap.liveCount >= 2) w.collect("multi-session-live");
+    if (snap.disposed && snap.liveCount === 0) w.collect("disposed-clean");
     assert(
       snap.maxConcurrentProcsPerSession <= 1,
       "at-most-one-proc-per-session",

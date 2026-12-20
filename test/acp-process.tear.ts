@@ -520,6 +520,10 @@ export default test<Action>({
   id: "acp-process",
   maxSteps: 10,
   concurrency: 3,
+  cover: {
+    "crash-notified-once": 5,
+    "disposed-drained": 5,
+  },
   hosts: { acp: acpHost },
   choices(w): Choice<Action>[] {
     const snap = w.snapshots.acp;
@@ -547,6 +551,10 @@ export default test<Action>({
   },
   check(w) {
     const snap = w.snapshots.acp;
+    w.collect(String(snap.exitCount), "exit-count");
+    if (snap.crashed && snap.isClosed && snap.exitCount === 1) w.collect("crash-notified-once");
+    if (snap.crashed && snap.disposed) w.collect("crash-and-disposed");
+    if (snap.disposed && snap.isClosed && snap.pendingSize === 0) w.collect("disposed-drained");
     assert(
       snap.inFlightRequests === 0 && snap.pendingSize === 0,
       "no-pending-at-rest",

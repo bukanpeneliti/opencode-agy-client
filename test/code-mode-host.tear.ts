@@ -537,6 +537,10 @@ export default test<Act, Record<string, never>, { cmHost: typeof cmHost }>({
   id: "code-mode-host",
   maxSteps: 3,
   concurrency: 2,
+  cover: {
+    "live-proxied-cap": 5,
+    "disposed-drained": 5,
+  },
   hosts: { cmHost },
   state: () => ({}),
   choices(w): Choice<Act>[] {
@@ -594,6 +598,10 @@ export default test<Act, Record<string, never>, { cmHost: typeof cmHost }>({
   },
   check(w) {
     const snap = w.snapshots.cmHost;
+    if (snap.executionWaiters > 0) w.collect("execution-waiter-queued");
+    if (snap.completedJobCount > 0 || snap.activeJobCount > 0) w.collect("wait-job-exercised");
+    if (snap.capCount > 0 && snap.proxiedClientCount > 0) w.collect("live-proxied-cap");
+    if (snap.disposedFinished && snap.capCount === 0 && snap.activeWorkerCount === 0 && snap.activeExecutions === 0 && snap.executionWaiters === 0) w.collect("disposed-drained");
     assert(
       !snap.workerSpawnedForRevoked,
       "revoked-session-spawns-no-worker",

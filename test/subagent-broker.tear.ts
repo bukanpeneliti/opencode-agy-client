@@ -802,6 +802,11 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
   id: "subagent-broker",
   maxSteps: 16,
   concurrency: 3,
+  cover: {
+    "two-children-known": 5,
+    "serialized-child-prompts": 10,
+    "disposed-drained": 5,
+  },
   hosts: { broker: brokerHost },
   choices(w): Choice<Action>[] {
     const snap = w.snapshots.broker;
@@ -906,6 +911,10 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
   },
   check(w) {
     const snap = w.snapshots.broker;
+    if (snap.knownChildrenCount >= 2) w.collect("two-children-known");
+    if (snap.maxConcurrentPromptsPerChild === 1) w.collect("serialized-child-prompts");
+    if (snap.childRunsSize > 0 && snap.parentRunsSize > 0) w.collect("active-parent-child-runs");
+    if (snap.disposed && snap.runsSize === 0 && snap.childRunsSize === 0 && snap.parentRunsSize === 0 && snap.capabilitiesSize === 0 && snap.hooksRegistered === 0) w.collect("disposed-drained");
     assert(
       snap.unexpectedRunError === null,
       "run-new-resolves-configured-subagent",

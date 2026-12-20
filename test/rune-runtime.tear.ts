@@ -1034,6 +1034,10 @@ export default test<Act, Record<string, never>, { rune: typeof runeHost }>({
   id: "rune-runtime",
   maxSteps: 12,
   concurrency: 2,
+  cover: {
+    "blocked-pill-active": 5,
+    "disposed-drained": 5,
+  },
   hosts: { rune: runeHost },
   state: () => ({}),
   choices(w): Choice<Act>[] {
@@ -1341,6 +1345,11 @@ export default test<Act, Record<string, never>, { rune: typeof runeHost }>({
   },
   check(w) {
     const s = w.snapshots.rune;
+    w.collect(s.pillBlocked, "pill-blocked");
+    if (s.pendingQuotaCount >= 2) w.collect("overlapping-quota-generations");
+    if (s.pillBlocked !== "none") w.collect("blocked-pill-active");
+    if (s.pillBlocked !== "none" && s.pendingRetryTimers > 0) w.collect("blocked-with-retry-timers");
+    if (s.disposed && s.activeTaskHandles === 0 && s.pendingRetryTimers === 0 && !s.pendingAutoTimer && s.totalListeners === 0) w.collect("disposed-drained");
     assert(s.pendingQuotaCount >= 0, "quota-pending-non-negative", "pending quota count " + String(s.pendingQuotaCount));
     assert(s.settingsSwitchChecked !== null && s.prefsAutoCheck === s.settingsSwitchChecked, "settings-store-matches-view", "prefs=" + String(s.prefsAutoCheck) + " view=" + String(s.settingsSwitchChecked));
     assert(

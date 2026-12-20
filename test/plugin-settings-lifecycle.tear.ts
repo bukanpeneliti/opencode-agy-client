@@ -1358,6 +1358,11 @@ export default test<Action, Record<string, never>, { plugin: typeof pluginHost }
   id: "plugin-settings-lifecycle",
   maxSteps: 14,
   concurrency: 2,
+  cover: {
+    "storage-fault-hit": 5,
+    "env-lock-hit": 5,
+    "disposed-once": 5,
+  },
   hosts: { plugin: pluginHost },
   state: () => ({}),
   choices(w): Choice<Action>[] {
@@ -1590,6 +1595,12 @@ export default test<Action, Record<string, never>, { plugin: typeof pluginHost }
   },
   check(w) {
     const snap = w.snapshots.plugin;
+    w.collect(snap.quotaBridgeStatus, "quota-bridge-status");
+    w.collect(snap.providerActivation, "provider-activation");
+    if (snap.mutationsPending) w.collect("mutations-pending");
+    if (snap.storageFault) w.collect("storage-fault-hit");
+    if (snap.envTokenLock || snap.envPortLock) w.collect("env-lock-hit");
+    if (snap.disposed && snap.rpcDisposeCalls === 1 && snap.transformDisposeCounts.mcp === 1 && snap.quotaBridgeClosedAfterDispose) w.collect("disposed-once");
     assert(snap !== null && typeof snap === "object", "snapshot-present", "plugin snapshot missing");
     assert(!snap.settingsChangedMismatch, "settings-changed-matches-snapshot-change", "settings_changed event sequence diverged from snapshot changes");
     assert(!snap.failedMutationMutated, "failed-mutations-leave-storage-and-state-unchanged", "a failed settings mutation changed storage, state, or emitted events");

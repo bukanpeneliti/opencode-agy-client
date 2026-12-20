@@ -188,6 +188,12 @@ async function* iterateSafeFiles(root, start, pattern, options) {
     return;
   }
   if (!startStat.isDirectory()) return;
+  const globTail = globPrecheck && pattern.startsWith("**/") ? pattern.slice(3) : undefined;
+  const globIsExt = globTail?.startsWith("*.") === true;
+  const globIsExact = globTail !== undefined && !globIsExt;
+  const globExtSuffix = globIsExt ? `.${globTail.slice(2)}` : undefined;
+  const startRel = path.relative(root, start);
+  const startPrefixPosix = startRel ? `${startRel.split(path.sep).join("/")}/` : "";
   const queue = [start];
   while (queue.length > 0) {
     const batchDirs = queue.splice(0, WALK_CONCURRENCY);
@@ -203,11 +209,15 @@ async function* iterateSafeFiles(root, start, pattern, options) {
     for (const result of batchResults) {
       if (!result) continue;
       const { dir, dirReal, entries } = result;
+      const dirRel = path.relative(root, dir);
+      const dirRelPosix = dirRel ? dirRel.split(path.sep).join("/") : "";
+      const dirIsCanonical = dirReal === dir;
       for (const entry of entries) {
         if (entry.isSymbolicLink()) continue;
         if (IGNORED_BASENAMES.has(entry.name)) continue;
         const full = path.join(dir, entry.name);
-        const relative = path.relative(root, full);
+        const relative = dirRel ? `${dirRel}${path.sep}${entry.name}` : entry.name;
+        const relPosix = dirRelPosix ? `${dirRelPosix}/${entry.name}` : entry.name;
         if (entry.isDirectory()) {
           if (isSensitiveRelativePath(relative, { blockGitDir: true })) continue;
           queue.push(full);
@@ -215,13 +225,25 @@ async function* iterateSafeFiles(root, start, pattern, options) {
         }
         if (!entry.isFile()) continue;
         if (globPrecheck && !globPrecheck(entry.name)) continue;
-        const relToStart = path.relative(start, full).split(path.sep).join("/");
-        if (!path.matchesGlob(relToStart, pattern)) continue;
+        const relToStart = startPrefixPosix ? relPosix.slice(startPrefixPosix.length) : relPosix;
+        let globMatched;
+        if (globIsExt && entry.name.endsWith(globExtSuffix) && !relToStart.startsWith(".") && !relToStart.includes("/.")) {
+          globMatched = true;
+        } else if (globIsExact && entry.name === globTail) {
+          const slash = relToStart.lastIndexOf("/");
+          const dirPart = slash >= 0 ? relToStart.slice(0, slash) : "";
+          globMatched = !dirPart.startsWith(".") && !dirPart.includes("/.") ? true : path.matchesGlob(relToStart, pattern);
+        } else {
+          globMatched = path.matchesGlob(relToStart, pattern);
+        }
+        if (!globMatched) continue;
         if (isSensitiveRelativePath(relative, { blockGitDir: true })) continue;
-        const real = path.join(dirReal, entry.name);
-        if (!isPathInsideRoot(root, real) || isSensitiveRelativePath(path.relative(root, real), { blockGitDir: true })) continue;
+        if (!dirIsCanonical) {
+          const real = path.join(dirReal, entry.name);
+          if (!isPathInsideRoot(root, real) || isSensitiveRelativePath(path.relative(root, real), { blockGitDir: true })) continue;
+        }
         if (skipBinaryExtensions && BINARY_EXTENSIONS.has(path.extname(full).toLowerCase())) { onSkipped?.(); continue; }
-        candidates.push({ full, rel: relative.split(path.sep).join("/") });
+        candidates.push({ full, rel: relPosix });
       }
     }
     if (!needStats) {

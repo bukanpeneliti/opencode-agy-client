@@ -127,12 +127,13 @@ function scrubDeepWithSorted(value, sorted) {
   if (typeof value !== "object" || value === null) return value;
   const out = {};
   for (const key of Object.keys(value)) {
-    Object.defineProperty(out, scrubSecretsWithSorted(key, sorted), {
-      value: scrubDeepWithSorted(value[key], sorted),
-      enumerable: true,
-      writable: true,
-      configurable: true,
-    });
+    const scrubbedKey = scrubSecretsWithSorted(key, sorted);
+    const scrubbedVal = scrubDeepWithSorted(value[key], sorted);
+    if (scrubbedKey === "__proto__") {
+      Object.defineProperty(out, scrubbedKey, { value: scrubbedVal, enumerable: true, writable: true, configurable: true });
+    } else {
+      out[scrubbedKey] = scrubbedVal;
+    }
   }
   return out;
 }

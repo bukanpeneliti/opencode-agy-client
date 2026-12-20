@@ -839,6 +839,39 @@ test("scrubDeepValue preserves __proto__ as an own property without prototype po
   expect(out.arr).toEqual(["[REDACTED]"]);
 });
 
+test("scrubDeepValue fast path preserves __proto__, constructor, and prototype keys without pollution", () => {
+  const secret = "fastpath_secret_456";
+  const input = JSON.parse(
+    `{"__proto__": {"polluted": "yes", "leak": "val_${secret}"}, "constructor": {"prototype": {"polluted": "ctor"}}, "prototype": ["${secret}", {"__proto__": "nested_${secret}"}], "__proto__${secret}": "near_${secret}", "nested": [{"constructor": "${secret}"}, "plain"]}`,
+  ) as Record<string, any>;
+  const out = scrubDeepValue(input, [secret]) as Record<string, any>;
+  expect(Object.getPrototypeOf(out)).toBe(Object.prototype);
+  expect(Object.prototype.hasOwnProperty.call(out, "__proto__")).toBe(true);
+  expect(Object.getOwnPropertyDescriptor(out, "__proto__")).toMatchObject({ enumerable: true, writable: true, configurable: true });
+  expect(out["__proto__"]).toEqual({ polluted: "yes", leak: "val_[REDACTED]" });
+  expect(Object.prototype.hasOwnProperty.call(out, "constructor")).toBe(true);
+  expect(out["constructor"]).toEqual({ prototype: { polluted: "ctor" } });
+  expect(Object.getPrototypeOf(out["constructor"])).toBe(Object.prototype);
+  expect(out["prototype"]).toEqual(["[REDACTED]", JSON.parse('{"__proto__": "nested_[REDACTED]"}')]);
+  expect(Object.getPrototypeOf(out["prototype"][1])).toBe(Object.prototype);
+  expect(Object.prototype.hasOwnProperty.call(out["prototype"][1], "__proto__")).toBe(true);
+  // A raw key differing from "__proto__" scrubs to "__proto__[REDACTED]": every scrub replacement inserts
+  // "[REDACTED]", so no differing raw key collapses to exactly "__proto__". The fast path keys on the
+  // scrubbed key, so this near-miss takes plain assignment and must stay an ordinary own property.
+  expect(Object.prototype.hasOwnProperty.call(out, "__proto__[REDACTED]")).toBe(true);
+  expect(out["__proto__[REDACTED]"]).toBe("near_[REDACTED]");
+  expect(out.nested).toEqual([{ constructor: "[REDACTED]" }, "plain"]);
+  expect(({} as Record<string, unknown>)["polluted"]).toBeUndefined();
+  expect((Object.prototype as Record<string, unknown>)["polluted"]).toBeUndefined();
+  expect(JSON.stringify(out)).toBe(
+    '{"__proto__":{"polluted":"yes","leak":"val_[REDACTED]"},"constructor":{"prototype":{"polluted":"ctor"}},"prototype":["[REDACTED]",{"__proto__":"nested_[REDACTED]"}],"__proto__[REDACTED]":"near_[REDACTED]","nested":[{"constructor":"[REDACTED]"},"plain"]}',
+  );
+  const literalProto = scrubDeepValue(JSON.parse('{"__proto__": 7}') as Record<string, any>, [secret]) as Record<string, any>;
+  expect(Object.getPrototypeOf(literalProto)).toBe(Object.prototype);
+  expect(Object.prototype.hasOwnProperty.call(literalProto, "__proto__")).toBe(true);
+  expect(literalProto["__proto__"]).toBe(7);
+});
+
 test("scrubDeepValue scrubs nested secrets with Set and one-shot iterable secrets", () => {
   const secret = "iterable_secret_777";
   const withSet = scrubDeepValue({ a: [secret, { b: `x_${secret}` }] }, new Set([secret])) as Record<string, any>;

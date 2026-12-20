@@ -1697,6 +1697,117 @@ describe("code-mode-mcp worker subprocess", () => {
   );
 });
 
+describe("iterateSafeFiles fast path parity for glob and grep", () => {
+  test(
+    "glob and grep match matchesGlob semantics across starts, case, dot segments, sensitive paths, and symlinked dirs",
+    async () => {
+      await withWorkerFixture(
+        async (worker, root) => {
+          const write = (rel: string, content: string) => {
+            const target = path.join(root, ...rel.split("/"));
+            fs.mkdirSync(path.dirname(target), { recursive: true });
+            fs.writeFileSync(target, content, "utf8");
+          };
+          write("top.ts", "needle top\n");
+          write("sub/lower.ts", "needle lower\n");
+          write("sub/Upper.TS", "needle upper\n");
+          write("sub/nested/deep.Ts", "needle deep\n");
+          write("sub/.hidden.ts", "needle hiddenfile\n");
+          write(".hidden.ts", "needle roothidden\n");
+          write(".ts", "needle dotonly\n");
+          write(".hiddenDir/inside.ts", "needle hiddendir\n");
+          write("sub/.hiddenDir/inner.ts", "needle subhiddendir\n");
+          write("sub/.env.ts", "needle envts\n");
+          write(".git/config.ts", "needle gitconfig\n");
+          write("sub/secret.key", "needle keyfile\n");
+          write("sub/ExactName", "needle exact\n");
+          write("ExactName", "needle rootexact\n");
+          write("other/exactname", "needle exactlower\n");
+          const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "code-mode-escape-"));
+          let linked = false;
+          const linkPath = path.join(root, "linkout");
+          try {
+            fs.writeFileSync(path.join(outsideDir, "escape.ts"), "needle escape\n", "utf8");
+            fs.symlinkSync(outsideDir, linkPath, "junction");
+            linked = true;
+          } catch {
+            linked = false;
+          }
+          try {
+            const code = [
+              "const paths = (r) => r.files.map((f) => (typeof f === 'string' ? f : f.path));",
+              "const mpaths = (r) => r.matches.map((m) => m.path);",
+              "return {",
+              '  rootTs: paths(await tools.glob({ pattern: "**/*.ts" })),',
+              '  rootTsUpperPattern: paths(await tools.glob({ pattern: "**/*.TS" })),',
+              '  nestedTs: paths(await tools.glob({ pattern: "*.ts", path: "sub" })),',
+              '  hiddenStartTs: paths(await tools.glob({ pattern: "*.ts", path: ".hiddenDir" })),',
+              '  exactRoot: paths(await tools.glob({ pattern: "ExactName" })),',
+              '  exactNested: paths(await tools.glob({ pattern: "ExactName", path: "sub" })),',
+              '  exactLowerOnSub: paths(await tools.glob({ pattern: "exactname", path: "sub" })),',
+              '  exactLowerOnOther: paths(await tools.glob({ pattern: "exactname", path: "other" })),',
+              '  keyGlob: paths(await tools.glob({ pattern: "*.key" })),',
+              '  grepRootTs: mpaths(await tools.grep({ pattern: "needle", include: "*.ts" })),',
+              '  grepNestedTs: mpaths(await tools.grep({ pattern: "needle", path: "sub", include: "*.ts" })),',
+              '  grepExact: mpaths(await tools.grep({ pattern: "needle exact", include: "ExactName" })),',
+              '  grepKey: mpaths(await tools.grep({ pattern: "needle", include: "*.key" })),',
+              "};",
+            ].join("\n");
+            worker.send({ type: "run", code });
+            const done = await worker.next((message) => message.type === "done");
+            const exit = await worker.exited;
+            expect(exit.timedOut).toBe(false);
+            expect(exit.code).toBe(0);
+            expect(done.ok).toBe(true);
+            const result = done.output.result;
+            const sorted = (values: string[]) => [...values].sort();
+            // Node and Bun path.matchesGlob differ on dot segments and extension case. Parity means the
+            // fast path returns exactly what path.matchesGlob returns on the worker runtime, so derive
+            // the expected sets from it. Sensitive (.env.ts), .git, and symlinked candidates never match.
+            const tsCandidates = ["top.ts", "sub/Upper.TS", "sub/lower.ts", "sub/nested/deep.Ts", "sub/.hidden.ts", ".hidden.ts", ".ts", ".hiddenDir/inside.ts", "sub/.hiddenDir/inner.ts"];
+            const rootTs = tsCandidates.filter((rel) => path.matchesGlob(rel, "**/*.ts"));
+            const rootTsUpper = tsCandidates.filter((rel) => path.matchesGlob(rel, "**/*.TS"));
+            const nestedTs = tsCandidates.filter((rel) => rel.startsWith("sub/") && path.matchesGlob(rel.slice("sub/".length), "**/*.ts"));
+            expect(sorted(result.rootTs)).toEqual(sorted(rootTs));
+            expect(sorted(result.rootTsUpperPattern)).toEqual(sorted(rootTsUpper));
+            expect(sorted(result.nestedTs)).toEqual(sorted(nestedTs));
+            expect(result.hiddenStartTs).toEqual([".hiddenDir/inside.ts"]);
+            expect(sorted(result.exactRoot)).toEqual(sorted(["ExactName", "sub/ExactName"]));
+            expect(result.exactNested).toEqual(["sub/ExactName"]);
+            expect(result.exactLowerOnSub).toEqual([]);
+            expect(result.exactLowerOnOther).toEqual(["other/exactname"]);
+            expect(result.keyGlob).toEqual([]);
+            expect(sorted(result.grepRootTs)).toEqual(sorted(rootTs));
+            expect(sorted(result.grepNestedTs)).toEqual(sorted(nestedTs));
+            expect(result.grepExact).toEqual(["sub/ExactName"]);
+            expect(result.grepKey).toEqual([]);
+            if (linked) {
+              expect(result.rootTs.some((p: string) => p.includes("linkout"))).toBe(false);
+              expect(result.grepRootTs.some((p: string) => p.includes("linkout"))).toBe(false);
+            }
+          } finally {
+            if (linked) {
+              try {
+                fs.unlinkSync(linkPath);
+              } catch {
+                try {
+                  fs.rmdirSync(linkPath);
+                } catch {}
+              }
+            }
+            fs.rmSync(outsideDir, { recursive: true, force: true });
+          }
+        },
+        {
+          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: "65536",
+          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "4096",
+        },
+      );
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+});
+
 describe("code-mode-mcp polish: search shorthand, read/glob/grep, and warnings", () => {
   test(
     "search(string) shorthand and tools.search alias forward a query object to the host",

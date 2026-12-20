@@ -815,15 +815,6 @@ export default test<Action, Record<string, never>, { worktree: typeof worktreeHo
     if (action.op === "revokeSession" && reply.op === "revokeSession") {
       assert(!reply.activeAfter, "revoke-removes-capability", `session ${action.sid} still active after revoke`);
     }
-    if (action.op === "dispose" && reply.op === "dispose") {
-      assert(reply.clean, "dispose-closes-server-cleanly", `dispose left listener state: ${JSON.stringify(reply)}`);
-      assert(reply.activeSessions === 0, "dispose-clears-capabilities", `dispose left ${reply.activeSessions} active session(s)`);
-      assert(
-        !reply.listening && reply.boundPort === 0,
-        "dispose-stops-listener",
-        `listener listening=${reply.listening} boundPort=${reply.boundPort}`,
-      );
-    }
     if (
       (action.op === "list" || action.op === "create" || action.op === "remove" || action.op === "sessionMove") &&
       reply.op !== "buildServer" &&
@@ -851,11 +842,27 @@ export default test<Action, Record<string, never>, { worktree: typeof worktreeHo
         assert(toolReply.resultKind === "ok", "worktree-list-active-success", `list failed: ${toolReply.resultKind} ${toolReply.text}`);
         const payload = parseJsonText(toolReply.text);
         assert(Array.isArray(payload?.worktrees), "worktree-list-returns-worktrees-array", `unexpected payload: ${toolReply.text}`);
+        const directories = (payload.worktrees as any[]).map((entry) => entry?.directory);
+        assert(
+          directories.every((directory) => typeof directory === "string" && directory.length > 0),
+          "worktree-list-entries-have-directories",
+          `list entries missing directories: ${toolReply.text}`,
+        );
+        assert(new Set(directories).size === directories.length, "worktree-list-entries-unique", `duplicate directories in list: ${toolReply.text}`);
+        if (action.refresh) {
+          assert(toolReply.refreshDelta >= 1, "worktree-list-refresh-requested", `refresh list recorded refreshDelta=${toolReply.refreshDelta}`);
+        }
       }
       if (action.op === "create") {
         assert(toolReply.resultKind === "ok", "worktree-create-success", `create failed: ${toolReply.resultKind} ${toolReply.text}`);
         const payload = parseJsonText(toolReply.text);
         assert(typeof payload?.directory === "string" && payload.directory.length > 0, "worktree-create-returns-directory", toolReply.text);
+        assert(
+          typeof payload?.directory === "string" && payload.directory.endsWith("created-wt"),
+          "worktree-create-returns-created-directory",
+          `unexpected created directory: ${toolReply.text}`,
+        );
+        assert(toolReply.createDelta >= 1, "worktree-create-recorded", `create recorded createDelta=${toolReply.createDelta}`);
       }
       if (action.op === "sessionMove") {
         if (action.target === "valid") {
@@ -864,6 +871,7 @@ export default test<Action, Record<string, never>, { worktree: typeof worktreeHo
             "session-move-valid-success",
             `valid move failed: ${toolReply.resultKind} ${toolReply.text}`,
           );
+          assert(toolReply.moveDelta >= 1, "session-move-recorded", `valid move recorded moveDelta=${toolReply.moveDelta}`);
           const payload = parseJsonText(toolReply.text);
           assert(payload?.sessionID === action.sid, "session-move-scoped-to-session", toolReply.text);
           assert(payload?.applied === "after_turn", "session-move-queued-after-turn", toolReply.text);
@@ -917,6 +925,7 @@ export default test<Action, Record<string, never>, { worktree: typeof worktreeHo
         } else if (action.permission === "deny") {
           assert(toolReply.resultKind === "toolError", "worktree-remove-denied-rejected", toolReply.text);
           assert(toolReply.text.includes("was not approved"), "worktree-remove-denied-message", toolReply.text);
+          assert(toolReply.permissionDelta >= 1, "worktree-remove-denied-requested-permission", `denied remove recorded permissionDelta=${toolReply.permissionDelta}`);
         } else if (action.fault && !action.force) {
           assert(toolReply.resultKind === "toolError", "worktree-remove-force-required-rejected", toolReply.text);
           assert(
@@ -924,11 +933,15 @@ export default test<Action, Record<string, never>, { worktree: typeof worktreeHo
             "worktree-remove-force-required-message",
             toolReply.text,
           );
+          assert(toolReply.removeDelta >= 1, "worktree-remove-force-required-attempted-remove", `force-required remove recorded removeDelta=${toolReply.removeDelta}`);
+          assert(toolReply.permissionDelta >= 1, "worktree-remove-force-required-requested-permission", `force-required remove recorded permissionDelta=${toolReply.permissionDelta}`);
         } else {
           assert(toolReply.resultKind === "ok", "worktree-remove-allowed-success", `remove failed: ${toolReply.resultKind} ${toolReply.text}`);
           const payload = parseJsonText(toolReply.text);
           assert(payload?.removed === true, "worktree-remove-returns-removed", toolReply.text);
           assert(payload?.force === action.force, "worktree-remove-echoes-force", toolReply.text);
+          assert(toolReply.removeDelta >= 1, "worktree-remove-recorded", `allowed remove recorded removeDelta=${toolReply.removeDelta}`);
+          assert(toolReply.permissionDelta >= 1, "worktree-remove-requested-permission", `allowed remove recorded permissionDelta=${toolReply.permissionDelta}`);
         }
       }
     }

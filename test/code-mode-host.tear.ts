@@ -185,7 +185,7 @@ async function settleRace(promise: Promise<unknown>, ms: number): Promise<"settl
   }
 }
 
-const interferenceError = (error: string | null | undefined): boolean => /unauthorized|revoked|disposed|shut down|err:/i.test(String(error ?? ""));
+const interferenceError = (error: string | null | undefined): boolean => /unauthorized|revoked|disposed|shut down/i.test(String(error ?? ""));
 
 function sessionInterfered(h: any, target: { readonly url: string; readonly auth: string }): boolean {
   const current = h.server.capabilities?.get("s1");
@@ -248,7 +248,7 @@ const cmHost = host<App, Act, Reply, Snap>({
       try {
         const res = await app.host.buildMcpServer("s1", app.cwd);
         if (res) app.serverInfo = { url: res.url, auth: res.headers?.[0]?.value ?? "" };
-        return { op: "build", ok: true };
+        return { op: "build", ok: Boolean(res) };
       } catch (err) {
         return { op: "build", ok: false, error: err instanceof Error ? err.message : String(err) };
       }
@@ -535,7 +535,7 @@ const cmHost = host<App, Act, Reply, Snap>({
 
 export default test<Act, Record<string, never>, { cmHost: typeof cmHost }>({
   id: "code-mode-host",
-  maxSteps: 3,
+  maxSteps: 6,
   concurrency: 2,
   cover: {
     "live-proxied-cap": 5,
@@ -568,8 +568,15 @@ export default test<Act, Record<string, never>, { cmHost: typeof cmHost }>({
     w.hosts.cmHost.send(a);
   },
   reply(_w, sent, reply) {
+    if (sent.action.op === "build" && reply.op === "build") {
+      assert(
+        reply.ok || _w.snapshots.cmHost.disposedFinished,
+        "build-fails-only-when-disposed",
+        `buildMcpServer returned no server without disposal: error=${reply.error ?? "undefined"}`,
+      );
+    }
     if (sent.action.op === "probeReadOnlyCatalog" && reply.op === "probeReadOnlyCatalog") {
-      if (!reply.ok && (reply.error === "no-server" || reply.error === "revoked-during-probe" || /^(?:err:)/i.test(String(reply.error ?? "")) || /unauthorized|revoked|disposed/i.test(String(reply.error ?? "")))) return;
+      if (!reply.ok && (reply.error === "no-server" || reply.error === "revoked-during-probe" || /unauthorized|revoked|disposed/i.test(String(reply.error ?? "")))) return;
       assert(reply.ok, "read-only-catalog-probe-succeeds", `read-only catalog probe failed: ${reply.error}`);
       assert(
         JSON.stringify([...reply.tools].sort()) === JSON.stringify(ALLOWED_PROXIED_TOOLS),
@@ -580,7 +587,7 @@ export default test<Act, Record<string, never>, { cmHost: typeof cmHost }>({
     if (sent.action.op === "websearchThenRevoke" && reply.op === "websearchThenRevoke") {
       if (reply.error === "no-capability" || reply.error === "disposed") return;
       assert(
-        /revoked|disposed/i.test(String(reply.error ?? "")),
+        /revoked|disposed|shut down/i.test(String(reply.error ?? "")),
         "websearch-rejected-after-capability-revoked",
         `expected a revoked-capability error, got ${JSON.stringify(reply.error)}`,
       );

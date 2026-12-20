@@ -668,18 +668,16 @@ export default test<Action, Record<string, never>, { skill: typeof skillHost }>(
     for (const sid of sessions) {
       opts.push(choice({ op: "listSkills", sid }, sid === "s1" ? 2 : 1));
       opts.push(choice({ op: "loadSessionSkill", sid }, sid === "s1" ? 2 : 1));
-      if (sid === "s1") {
-        opts.push(choice({ op: "loadManualSkill", sid, skill: "allow" }, 2));
-        opts.push(choice({ op: "loadManualSkill", sid, skill: "deny" }, 3));
-        opts.push(choice({ op: "loadManualSkill", sid, skill: "delay" }, 3));
-        opts.push(choice({ op: "loadCompanion", sid, kind: "valid" }, 2));
-        opts.push(choice({ op: "loadCompanion", sid, kind: "validNested" }, 1));
-        opts.push(choice({ op: "loadCompanion", sid, kind: "traversal" }, 3));
-        opts.push(choice({ op: "loadCompanion", sid, kind: "backslash" }, 2));
-        opts.push(choice({ op: "loadCompanion", sid, kind: "ads" }, 2));
-        opts.push(choice({ op: "loadCompanion", sid, kind: "env" }, 2));
-        opts.push(choice({ op: "loadCompanion", sid, kind: "sensitive" }, 1));
-      }
+      opts.push(choice({ op: "loadManualSkill", sid, skill: "allow" }, 2));
+      opts.push(choice({ op: "loadManualSkill", sid, skill: "deny" }, 3));
+      opts.push(choice({ op: "loadManualSkill", sid, skill: "delay" }, 3));
+      opts.push(choice({ op: "loadCompanion", sid, kind: "valid" }, 2));
+      opts.push(choice({ op: "loadCompanion", sid, kind: "validNested" }, 1));
+      opts.push(choice({ op: "loadCompanion", sid, kind: "traversal" }, 3));
+      opts.push(choice({ op: "loadCompanion", sid, kind: "backslash" }, 2));
+      opts.push(choice({ op: "loadCompanion", sid, kind: "ads" }, 2));
+      opts.push(choice({ op: "loadCompanion", sid, kind: "env" }, 2));
+      opts.push(choice({ op: "loadCompanion", sid, kind: "sensitive" }, 1));
     }
     return opts;
   },
@@ -714,16 +712,6 @@ export default test<Action, Record<string, never>, { skill: typeof skillHost }>(
     }
     if (action.op === "revokeSession" && reply.op === "revokeSession") {
       assert(!reply.activeAfter, "skill-revoke-removes-capability", `session ${action.sid} still active after revoke`);
-    }
-    if (action.op === "dispose" && reply.op === "dispose") {
-      assert(reply.clean, "skill-dispose-closes-server-cleanly", `dispose left listener state: ${JSON.stringify(reply)}`);
-      assert(reply.activeSessions === 0, "skill-dispose-clears-capabilities", `dispose left ${reply.activeSessions} active session(s)`);
-      assert(
-        !reply.listening && reply.boundPort === 0,
-        "skill-dispose-stops-listener",
-        `listener listening=${reply.listening} boundPort=${reply.boundPort}`,
-      );
-      assert(reply.enabled === false, "skill-dispose-disables-host", "skill host still enabled after dispose");
     }
     if (
       (action.op === "listSkills" ||

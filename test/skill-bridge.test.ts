@@ -470,34 +470,6 @@ describe("SkillBridgeHost loopback HTTP MCP server", () => {
     }
   });
 
-  test("caps <skill_files> listing at 30 entries and marks it sampled", async () => {
-    await withTempDir("agy-skill-cap-", async (root) => {
-      const skillDir = path.join(root, ".opencode", "skills", "many-files");
-      const refsDir = path.join(skillDir, "references");
-      fs.mkdirSync(refsDir, { recursive: true });
-      const skillMd = path.join(skillDir, "SKILL.md");
-      fs.writeFileSync(skillMd, "# Many files\n", "utf8");
-      for (let i = 1; i <= 35; i += 1) {
-        fs.writeFileSync(path.join(refsDir, `doc-${String(i).padStart(2, "0")}.md`), `doc ${i}\n`, "utf8");
-      }
-
-      const host = new SkillBridgeHost(() => [
-        { id: "many-files", description: "Many companion files", path: skillMd, content: "# Many files\n" },
-      ]);
-      try {
-        const server = await host.buildMcpServer("ses_cap", root);
-        const token = server!.headers[0].value.replace(/^Bearer /, "");
-        const res = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "many-files" } });
-        const text: string = res.body.result.content[0].text;
-        const fileTags = [...text.matchAll(/<file>([^<]+)<\/file>/g)].map((m) => m[1]);
-        expect(fileTags.length).toBe(30);
-        expect(text).toContain("Note: companion file list sampled (first 30 files).");
-      } finally {
-        await host.dispose();
-      }
-    });
-  });
-
   test("sorts companion files across assets/ and references/ before slicing to 30 and marks truncated", async () => {
     await withTempDir("agy-skill-sorted-", async (root) => {
       const skillDir = path.join(root, ".opencode", "skills", "sorted-files");
@@ -507,21 +479,46 @@ describe("SkillBridgeHost loopback HTTP MCP server", () => {
       fs.mkdirSync(refsDir, { recursive: true });
       const skillMd = path.join(skillDir, "SKILL.md");
       fs.writeFileSync(skillMd, "# Sorted files\n", "utf8");
-      const allFiles: string[] = [];
       for (let i = 1; i <= 20; i += 1) {
         const name = `a-${String(i).padStart(2, "0")}.txt`;
         fs.writeFileSync(path.join(assetsDir, name), `asset ${i}\n`, "utf8");
-        allFiles.push(`assets/${name}`);
       }
       for (let i = 1; i <= 20; i += 1) {
         const name = `r-${String(i).padStart(2, "0")}.md`;
         fs.writeFileSync(path.join(refsDir, name), `ref ${i}\n`, "utf8");
-        allFiles.push(`references/${name}`);
       }
-      const expected = [...allFiles].sort((a, b) => a.localeCompare(b)).slice(0, 30);
-      expect(expected.length).toBe(30);
-      expect(expected[0]).toBe("assets/a-01.txt");
-      expect(expected.at(-1)).toBe("references/r-10.md");
+      const expected = [
+        "assets/a-01.txt",
+        "assets/a-02.txt",
+        "assets/a-03.txt",
+        "assets/a-04.txt",
+        "assets/a-05.txt",
+        "assets/a-06.txt",
+        "assets/a-07.txt",
+        "assets/a-08.txt",
+        "assets/a-09.txt",
+        "assets/a-10.txt",
+        "assets/a-11.txt",
+        "assets/a-12.txt",
+        "assets/a-13.txt",
+        "assets/a-14.txt",
+        "assets/a-15.txt",
+        "assets/a-16.txt",
+        "assets/a-17.txt",
+        "assets/a-18.txt",
+        "assets/a-19.txt",
+        "assets/a-20.txt",
+        "references/r-01.md",
+        "references/r-02.md",
+        "references/r-03.md",
+        "references/r-04.md",
+        "references/r-05.md",
+        "references/r-06.md",
+        "references/r-07.md",
+        "references/r-08.md",
+        "references/r-09.md",
+        "references/r-10.md",
+      ];
 
       const host = new SkillBridgeHost(() => [
         { id: "sorted-files", description: "Sorted companion files", path: skillMd, content: "# Sorted files\n" },

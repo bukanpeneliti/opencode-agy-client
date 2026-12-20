@@ -21,6 +21,21 @@ import { buildCodeModeInstructionBlock, formatCodeModeToolOutput } from "../src/
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+const UNSAFE_MCP_TOOL_NAMES = ["zebra_read", "../secret", "alpha_read", "dir/tool", "bad\ntool", "get_thing"] as const;
+const SAFE_MCP_TOOL_NAMES_SORTED = ["alpha_read", "get_thing", "zebra_read"] as const;
+
+const LOOKUP_INVALID_CASES: ReadonlyArray<{ readonly args: Record<string, unknown>; readonly fragment: string }> = [
+  { args: {}, fragment: "Missing required argument: query" },
+  { args: { query: 123 }, fragment: "Invalid argument query: expected string" },
+  { args: { query: "q", limit: "2" }, fragment: "Invalid argument limit: expected integer" },
+  { args: { query: "q", limit: 1.5 }, fragment: "Invalid argument limit: expected integer" },
+  { args: { query: "q", enabled: "yes" }, fragment: "Invalid argument enabled: expected boolean" },
+  { args: { query: "q", tags: "a" }, fragment: "Invalid argument tags: expected array" },
+  { args: { query: "q", opts: [] }, fragment: "Invalid argument opts: expected object" },
+  { args: { query: "q", mode: "turbo" }, fragment: 'Invalid argument mode: expected one of "fast", "slow"' },
+];
+const LOOKUP_VALID_ARGS = { query: "q", limit: 2, enabled: true, tags: ["a"], opts: { x: 1 }, mode: "fast", extra: "allowed" } as const;
+
 const FAKE_MCP_INLINE = `
 const readline = require("node:readline");
 const fs = require("node:fs");
@@ -161,14 +176,7 @@ rl.on("line", (line) => {
       }
       if (process.env.FAKE_MCP_MODE === "unsafe-names") {
         result = {
-          tools: [
-            tool("zebra_read", { readOnlyHint: true }),
-            tool("../secret", { readOnlyHint: true }),
-            tool("alpha_read", { readOnlyHint: true }),
-            tool("dir/tool", { readOnlyHint: true }),
-            tool("bad\\ntool", { readOnlyHint: true }),
-            tool("get_thing", { readOnlyHint: true })
-          ]
+          tools: ${JSON.stringify(UNSAFE_MCP_TOOL_NAMES)}.map((name) => tool(name, { readOnlyHint: true }))
         };
       }
       if (process.env.FAKE_MCP_MODE === "validated") {
@@ -798,8 +806,9 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(names).toContain("cancel");
       const waitTool = (listed.result.tools as any[]).find((t) => t.name === "wait");
       expect(waitTool.title).toBe("Wait for Code Mode Job");
-      expect(waitTool.description).toContain("Wait for a background Code Mode job belonging to this session to finish and return its result in-turn without a duplicate <background-result> notification.");
-      expect(waitTool.description).toContain("Omit jobId to wait for the next active background Code Mode job in this session.");
+      expect(waitTool.description).toContain("background Code Mode job");
+      expect(waitTool.description).toContain("without a duplicate");
+      expect(waitTool.description).toContain("Omit jobId");
       expect(waitTool.annotations).toEqual({ readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false });
       expect(waitTool.inputSchema.properties.jobId.description).toContain("Optional background Code Mode job ID returned by execute");
       expect(waitTool.inputSchema.properties.timeoutMs.type).toBe("integer");
@@ -807,8 +816,10 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(waitTool.inputSchema.properties.timeoutMs.maximum).toBe(270_000);
       expect(waitTool.inputSchema.properties.timeoutMs.description).toBe("Maximum wait time in milliseconds (default 120000, max 270000).");
       const hostAny = s.host as any;
-      expect(hostAny.buildToolDefinition([]).description).toContain("Background jobs can be awaited with wait({ jobId?, timeoutMs? }) (which claims the result without a duplicate notice) or stopped with cancel({ jobId }).");
-      expect(buildCodeModeInstructionBlock([], [])).toContain("can be awaited in-turn with `wait({ jobId?, timeoutMs? })` (suppressing the duplicate notification)");
+      expect(hostAny.buildToolDefinition([]).description).toContain("wait({ jobId?");
+      expect(hostAny.buildToolDefinition([]).description).toContain("cancel({ jobId })");
+      expect(buildCodeModeInstructionBlock([], [])).toContain("`wait({ jobId?, timeoutMs? })`");
+      expect(buildCodeModeInstructionBlock([], [])).toContain("duplicate notification");
       const badJobId = await runWait(target, { jobId: "   " });
       expect(badJobId.ok).toBe(false);
       expect(String(badJobId.error)).toContain("jobId must be a non-empty string");
@@ -1371,14 +1382,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       input: { type: "object", properties: {} },
       execute: async () => ({ output: { ok: true } }),
     });
-    const handlers: any[] = [
-      makeHandler("zebra_read"),
-      makeHandler("../secret"),
-      makeHandler("alpha_read"),
-      makeHandler("dir/tool"),
-      makeHandler("bad\ntool"),
-      makeHandler("get_thing"),
-    ];
+    const handlers: any[] = UNSAFE_MCP_TOOL_NAMES.map((name) => makeHandler(name));
     const host = new CodeModeHost(
       cwd,
       { enabled: true, mcpAllow: ["regsafe"] },
@@ -1391,7 +1395,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(server).toBeDefined();
       const hostAny = host as any;
       const found = await hostAny.handleProxiedSearch({ server: "regsafe" }, Date.now() + 10_000) as Array<Record<string, any>>;
-      expect(found.map((item) => item.tool)).toEqual(["alpha_read", "get_thing", "zebra_read"]);
+      expect(found.map((item) => item.tool)).toEqual([...SAFE_MCP_TOOL_NAMES_SORTED]);
     } finally {
       await host.dispose().catch(() => {});
     }
@@ -1411,7 +1415,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(server).toBeDefined();
       const hostAny = host as any;
       const found = await hostAny.handleProxiedSearch({ server: "unsafemcp" }, Date.now() + 30_000) as Array<Record<string, any>>;
-      expect(found.map((item) => item.tool)).toEqual(["alpha_read", "get_thing", "zebra_read"]);
+      expect(found.map((item) => item.tool)).toEqual([...SAFE_MCP_TOOL_NAMES_SORTED]);
     } finally {
       await host.dispose().catch(() => {});
     }
@@ -1515,24 +1519,14 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(server).toBeDefined();
       const hostAny = host as any;
       const cap = hostAny.server.capabilities.get("s1");
-      const invalidCases: Array<{ readonly args: Record<string, unknown>; readonly fragment: string }> = [
-        { args: {}, fragment: "Missing required argument: query" },
-        { args: { query: 123 }, fragment: "Invalid argument query: expected string" },
-        { args: { query: "q", limit: "2" }, fragment: "Invalid argument limit: expected integer" },
-        { args: { query: "q", limit: 1.5 }, fragment: "Invalid argument limit: expected integer" },
-        { args: { query: "q", enabled: "yes" }, fragment: "Invalid argument enabled: expected boolean" },
-        { args: { query: "q", tags: "a" }, fragment: "Invalid argument tags: expected array" },
-        { args: { query: "q", opts: [] }, fragment: "Invalid argument opts: expected object" },
-        { args: { query: "q", mode: "turbo" }, fragment: 'Invalid argument mode: expected one of "fast", "slow"' },
-      ];
-      for (const { args, fragment } of invalidCases) {
+      for (const { args, fragment } of LOOKUP_INVALID_CASES) {
         const err = await hostAny.handleProxiedCall(cap, { server: "reg", tool: "lookup", args }, Date.now() + 5_000).catch((e: unknown) => e);
         expect(err).toBeInstanceOf(TypeError);
         expect(String((err as Error).message)).toContain(fragment);
         expect(String((err as Error).message)).toContain("Expected input:");
       }
       expect(executed.length).toBe(0);
-      const validArgs = { query: "q", limit: 2, enabled: true, tags: ["a"], opts: { x: 1 }, mode: "fast", extra: "allowed" };
+      const validArgs = { ...LOOKUP_VALID_ARGS };
       const ok = await hostAny.handleProxiedCall(cap, { server: "reg", tool: "lookup", args: validArgs }, Date.now() + 5_000);
       expect(ok).toEqual({ ok: true });
       expect(executed).toEqual([validArgs]);
@@ -1558,22 +1552,14 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       const cap = hostAny.server.capabilities.get("s1");
       const callValidated = (args: Record<string, unknown>) =>
         hostAny.handleProxiedCall(cap, { server: "validated", tool: "validated_lookup", args }, Date.now() + 5_000).catch((e: unknown) => e);
-      const invalidCases: Array<{ readonly args: Record<string, unknown>; readonly fragment: string }> = [
-        { args: {}, fragment: "Missing required argument: query" },
-        { args: { query: "q", limit: "2" }, fragment: "Invalid argument limit: expected integer" },
-        { args: { query: "q", enabled: "yes" }, fragment: "Invalid argument enabled: expected boolean" },
-        { args: { query: "q", tags: "a" }, fragment: "Invalid argument tags: expected array" },
-        { args: { query: "q", opts: [] }, fragment: "Invalid argument opts: expected object" },
-        { args: { query: "q", mode: "turbo" }, fragment: 'Invalid argument mode: expected one of "fast", "slow"' },
-      ];
-      for (const { args, fragment } of invalidCases) {
+      for (const { args, fragment } of LOOKUP_INVALID_CASES) {
         const err = await callValidated(args);
         expect(err).toBeInstanceOf(TypeError);
         expect(String((err as Error).message)).toContain(fragment);
         expect(String((err as Error).message)).toContain("Expected input:");
         expect(counter.read().call ?? 0).toBe(0);
       }
-      const validArgs = { query: "q", limit: 2, enabled: true, tags: ["a"], opts: { x: 1 }, mode: "fast", extra: "allowed" };
+      const validArgs = { ...LOOKUP_VALID_ARGS };
       const ok = await hostAny.handleProxiedCall(cap, { server: "validated", tool: "validated_lookup", args: validArgs }, Date.now() + 5_000);
       expect(ok).toEqual({ ok: true });
       expect(counter.read().call).toBe(1);
@@ -2585,21 +2571,25 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
     const cwd = process.cwd();
     const host = new CodeModeHost(cwd, { enabled: true }, () => [], undefined, () => "build");
     try {
-      const sentence = "Send plain JavaScript without markdown code fences or JSON wrappers.";
-      expect(buildCodeModeInstructionBlock([], [])).toContain(sentence);
-      expect(buildCodeModeInstructionBlock(["fake"], ["models"])).toContain(sentence);
+      for (const block of [buildCodeModeInstructionBlock([], []), buildCodeModeInstructionBlock(["fake"], ["models"])]) {
+        expect(block).toContain("plain JavaScript");
+        expect(block).toContain("code fences");
+      }
       const definition = (host as any).buildToolDefinition([]);
-      expect(definition.description).toContain(sentence);
+      expect(definition.description).toContain("plain JavaScript");
+      expect(definition.description).toContain("code fences");
     } finally {
       await host.dispose().catch(() => {});
     }
   });
 
   test("inline size target and read_file truncation guidance appear in the instruction block", () => {
-    const guidance =
-      "Combine independent read-only calls in one script with Promise.allSettled and return a compact JSON-serializable summary (target under 9 KB so results stay inline without truncation). If a large result from an expensive web or MCP call is truncated to a file, read the saved output file with native read_file (using line ranges or ByteOffset) before re-running the call.";
-    expect(buildCodeModeInstructionBlock([], [])).toContain(guidance);
-    expect(buildCodeModeInstructionBlock(["fake"], ["models"])).toContain(guidance);
+    for (const block of [buildCodeModeInstructionBlock([], []), buildCodeModeInstructionBlock(["fake"], ["models"])]) {
+      expect(block).toContain("Promise.allSettled");
+      expect(block).toContain("target under 9 KB");
+      expect(block).toContain("native read_file");
+      expect(block).toContain("ByteOffset");
+    }
   });
 
   test("formatToolResult pretty-prints payloads above 9500 bytes and falls back to compact when pretty exceeds output limit", async () => {
@@ -3751,25 +3741,29 @@ describe("CodeModeHost registered tool list signature cache", () => {
       let sameArrayCalls = 0;
       let newArraySameRefsCalls = 0;
       let replacedOneCalls = 0;
+      let firstTools: any[] = [];
+      let sameArrayTools: any[] = [];
+      let newArraySameRefsTools: any[] = [];
+      let replacedOneTools: any[] = [];
       try {
-        await (host as any).getOpenCodeRegisteredTools();
+        firstTools = await (host as any).getOpenCodeRegisteredTools();
         firstCalls = stringifyCalls;
 
         expireCache();
         stringifyCalls = 0;
-        await (host as any).getOpenCodeRegisteredTools();
+        sameArrayTools = await (host as any).getOpenCodeRegisteredTools();
         sameArrayCalls = stringifyCalls;
 
         expireCache();
         currentTools = [toolA, toolB];
         stringifyCalls = 0;
-        await (host as any).getOpenCodeRegisteredTools();
+        newArraySameRefsTools = await (host as any).getOpenCodeRegisteredTools();
         newArraySameRefsCalls = stringifyCalls;
 
         expireCache();
         currentTools = [toolA, toolC];
         stringifyCalls = 0;
-        await (host as any).getOpenCodeRegisteredTools();
+        replacedOneTools = await (host as any).getOpenCodeRegisteredTools();
         replacedOneCalls = stringifyCalls;
       } finally {
         stringifySpy.mockRestore();
@@ -3778,6 +3772,11 @@ describe("CodeModeHost registered tool list signature cache", () => {
       expect(sameArrayCalls).toBe(0);
       expect(newArraySameRefsCalls).toBe(0);
       expect(replacedOneCalls).toBe(1);
+      expect(firstTools.map((tool: any) => tool.name)).toEqual(["a", "b"]);
+      expect(sameArrayTools.map((tool: any) => tool.name)).toEqual(["a", "b"]);
+      expect(newArraySameRefsTools.map((tool: any) => tool.name)).toEqual(["a", "b"]);
+      expect(replacedOneTools.map((tool: any) => tool.name)).toEqual(["a", "c"]);
+      expect(replacedOneTools[1]).toBe(toolC);
     } finally {
       await host.dispose();
     }

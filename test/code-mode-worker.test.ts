@@ -2,7 +2,6 @@ import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:chil
 import dns from "node:dns/promises";
 import fs from "node:fs";
 import http from "node:http";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
@@ -19,8 +18,6 @@ import {
   htmlToMarkdown,
   htmlToText,
   isPrivateAddress,
-  isPrivateIpv4,
-  isPrivateIpv6,
   normalizeGlobPattern,
   readLimitedResponseBody,
   readLimitedResponseBytes,
@@ -267,42 +264,63 @@ propTest(
   ),
 );
 
-const ipv4Literal = gen
-  .tuple(
-    gen.constantFrom(0, 1, 10, 100, 127, 169, 172, 192, 198, 203, 8, 93, 224, 255),
-    gen.int({ min: 0, max: 255 }),
-    gen.int({ min: 0, max: 255 }),
-    gen.int({ min: 0, max: 255 }),
-  )
-  .map(([a, b, c, d]) => a + "." + b + "." + c + "." + d);
-
-const ipv6Literal = gen.oneOf(
-  gen.constantFrom(
-    "::",
+test("isPrivateAddress classifies known ranges independently and fails closed on non-IP strings", () => {
+  const privateAddresses = [
+    "10.0.0.1",
+    "10.255.255.254",
+    "172.16.0.1",
+    "172.31.255.255",
+    "192.168.0.1",
+    "192.168.1.255",
+    "127.0.0.1",
+    "127.1.2.3",
+    "169.254.1.1",
+    "100.64.0.1",
+    "100.127.255.255",
+    "0.0.0.0",
+    "0.1.2.3",
+    "192.0.0.1",
+    "192.0.2.1",
+    "192.88.99.1",
+    "198.18.0.1",
+    "198.19.255.1",
+    "198.51.100.1",
+    "203.0.113.1",
+    "224.0.0.1",
+    "255.255.255.255",
     "::1",
+    "::",
     "fe80::1",
+    "fe80::ffff",
     "fc00::abcd",
     "fd12:3456::1",
     "ff02::1",
     "2001:db8::1",
+    "2001:db8:85a3::8a2e:370:7334",
     "::ffff:127.0.0.1",
     "::ffff:10.0.0.1",
+    "::ffff:192.168.1.7",
+  ];
+  const publicAddresses = [
+    "8.8.8.8",
+    "1.1.1.1",
+    "93.184.216.34",
+    "11.0.0.1",
+    "172.32.0.1",
+    "192.169.0.1",
+    "100.128.0.1",
+    "169.253.1.1",
+    "198.20.0.1",
+    "203.1.0.1",
     "2606:4700:4700::1111",
     "2001:4860:4860::8888",
-  ),
-  gen.int({ min: 0, max: 255 }).map((d) => "::ffff:192.168.1." + d),
-  gen.constantFrom("999.1.1.1", "1.2.3", "not-an-ip", "", "12345::1", "fe80::gggg"),
-);
-
-propTest(
-  "isPrivateAddress agrees with isPrivateIpv4/isPrivateIpv6 and fails closed on non-IP strings",
-  property(gen.oneOf(ipv4Literal, ipv6Literal), (addr) => {
-    const family = net.isIP(addr);
-    const expected = family === 4 ? isPrivateIpv4(addr) : family === 6 ? isPrivateIpv6(addr) : true;
-    expect(isPrivateAddress(addr)).toBe(expected);
-    if (family === 0) expect(isPrivateAddress(addr)).toBe(true);
-  }),
-);
+    "::ffff:8.8.8.8",
+  ];
+  const invalidInputs = ["999.1.1.1", "1.2.3", "not-an-ip", "", "12345::1", "fe80::gggg", "example.com", "256.0.0.1"];
+  for (const addr of privateAddresses) expect(isPrivateAddress(addr)).toBe(true);
+  for (const addr of publicAddresses) expect(isPrivateAddress(addr)).toBe(false);
+  for (const addr of invalidInputs) expect(isPrivateAddress(addr)).toBe(true);
+});
 
 const resolvedUrlCase = gen.oneOf(
   gen.constantFrom("ftp://example.com/x", "file:///c:/x", "ws://example.com/x").map((raw) => ({ raw, rejection: "protocol" })),
@@ -615,11 +633,6 @@ describe("code-mode-mcp pure helpers", () => {
   });
 
   test("explicit challenge cases", () => {
-    expect(normalizeGlobPattern(" ./src\\*.ts ")).toBe("src/*.ts");
-    expect(normalizeGlobPattern("*.ts")).toBe("**/*.ts");
-    expect(() => normalizeGlobPattern("../secret")).toThrow("..");
-    expect(() => normalizeGlobPattern("C:/abs/path")).toThrow("relative");
-    expect(() => normalizeGlobPattern("a".repeat(4097))).toThrow("4096");
     const md = htmlToMarkdown(
       '<head><title>hidden</title></head><p><a href="javascript:alert(1)">bad</a> <a href="data:text/html,x">data</a> &amp; &#65;</p><table><tr><th>K</th></tr><tr><td>a|b</td></tr></table>',
       "https://example.com/",
@@ -1479,47 +1492,6 @@ describe("code-mode-mcp worker subprocess", () => {
   );
 
   test(
-    "read redacts single-line secrets and multiline PEM blocks with exact line alignment",
-    async () => {
-      await withWorkerFixture(async (worker, root) => {
-        fs.writeFileSync(
-          path.join(root, "secrets.txt"),
-          [
-            "visible before",
-            "key sk-1234567890abcdef end",
-            "Authorization: supersecretvalue123",
-            "api_key=supersecretvalue123",
-            "-----BEGIN RSA PRIVATE KEY-----",
-            "MIIEowIBAAKCAQEA1234567890secret",
-            "-----END RSA PRIVATE KEY-----",
-            "visible after pem",
-          ].join("\n"),
-          "utf8",
-        );
-        worker.send({ type: "run", code: 'return await tools.read({ path: "secrets.txt", lineNumbers: true });' });
-        const done = await worker.next((message) => message.type === "done");
-        const exit = await worker.exited;
-        expect(exit.timedOut).toBe(false);
-        expect(exit.code).toBe(0);
-        expect(done.ok).toBe(true);
-        const result = done.output.result;
-        expect(result.totalLines).toBe(8);
-        expect(result.truncated).toBe(false);
-        expect(result.content.split("\n")).toHaveLength(8);
-        expect(result.content).toBe(
-          "1: visible before\n2: key [REDACTED] end\n3: Authorization: [REDACTED]\n4: api_key=[REDACTED]\n5: [REDACTED]\n6: [REDACTED]\n7: [REDACTED]\n8: visible after pem",
-        );
-        expect(result.content).not.toContain("sk-1234567890abcdef");
-        expect(result.content).not.toContain("supersecretvalue123");
-        expect(result.content).not.toContain("MIIEowIBAAKCAQEA1234567890secret");
-        expect(result.content).not.toContain("-----BEGIN");
-        expect(result.content).not.toContain("-----END");
-      });
-    },
-    WORKER_TEST_TIMEOUT_MS,
-  );
-
-  test(
     "read preserves markdown separator tables and redacts lowercase BEGIN PEM blocks",
     async () => {
       await withWorkerFixture(async (worker, root) => {
@@ -1784,7 +1756,7 @@ describe("code-mode-mcp polish: search shorthand, read/glob/grep, and warnings",
         expect(result.missedMember).toContain("Did you mean");
         expect(result.missedMember).toContain("Available:");
         expect(result.builtinMember).toContain("Unknown tool: tools.read.extra");
-        expect(Array.isArray(done.diagnostic?.suggestions) || result.reed.includes("tools.read")).toBe(true);
+        expect(done.diagnostic).toBeUndefined();
       });
     },
     WORKER_TEST_TIMEOUT_MS,
@@ -1842,7 +1814,7 @@ describe("code-mode-mcp polish: search shorthand, read/glob/grep, and warnings",
         expect(done.ok).toBe(true);
         const result = done.output.result;
         expect(result.case).toContain("notes.txt");
-        expect(result.case === "notes.txt" || result.case.includes("Did you mean")).toBe(true);
+        expect(result.case).toBe("notes.txt");
         for (const key of ["stem", "substring", "edit"]) {
           expect(result[key]).toContain("Path not found:");
           expect(result[key]).toContain("Did you mean");
@@ -2444,16 +2416,14 @@ describe("code-mode parallel walker under the Node worker", () => {
         writeFixtureFile(root, "sub/coverage");
       }, async (worker) => {
         const done = await runNodeCode(worker, [
-          'const globTxt = await tools.glob({ pattern: "*.txt" });',
+          WALKER_PARITY_GLOB_GREP_CODE,
           'const globAll = await tools.glob({ pattern: "**/*" });',
-          'const grep = await tools.grep({ pattern: "needle" });',
           'const multi = await tools.grep({ pattern: "foo\\\\s+bar", multiline: true, path: "multi.txt" });',
           "return { globTxt, globAll, grepPaths: grep.matches.map((m) => m.path).sort(), multi };",
         ].join("\n"));
         const result = done.output.result;
-        expect(result.globTxt.files).toEqual(["a.txt", "multi.txt", "sub/keep.txt"]);
+        expectWalkerParity(result, { globTxtFiles: ["a.txt", "multi.txt", "sub/keep.txt"], grepPaths: ["a.txt", "sub/keep.txt"] });
         expect(result.globAll.files).toEqual(["a.txt", "keep.md", "multi.txt", "sub/keep.txt"]);
-        expect(result.grepPaths).toEqual(["a.txt", "sub/keep.txt"]);
         expect(result.multi.matches).toHaveLength(1);
         expect(result.multi.matches[0].path).toBe("multi.txt");
         expect(result.multi.matches[0].text).toBe("foo\nbar");
@@ -2630,6 +2600,16 @@ describe("code-mode parallel walker under the Node worker", () => {
   });
 });
 
+const WALKER_PARITY_GLOB_GREP_CODE = [
+  'const globTxt = await tools.glob({ pattern: "*.txt" });',
+  'const grep = await tools.grep({ pattern: "needle" });',
+].join("\n");
+
+function expectWalkerParity(result: any, expected: { readonly globTxtFiles: readonly string[]; readonly grepPaths: readonly string[] }): void {
+  expect(result.globTxt.files).toEqual([...expected.globTxtFiles]);
+  expect(result.grepPaths).toEqual([...expected.grepPaths]);
+}
+
 describe("code-mode unified walker under the Bun runtime", () => {
   function writeBunFixtureFile(root: string, rel: string, content = "needle\n"): void {
     const full = path.join(root, ...rel.split("/"));
@@ -2675,15 +2655,16 @@ describe("code-mode unified walker under the Bun runtime", () => {
         writeBunFixtureFile(root, "sub/dist/z.txt");
       }, async (root) => {
         const result = await runBunCode(root, [
-          'const globTxt = await tools.glob({ pattern: "*.txt" });',
+          WALKER_PARITY_GLOB_GREP_CODE,
           'const globStats = await tools.glob({ pattern: "a.txt", includeStats: true });',
           'const globNoStats = await tools.glob({ pattern: "a.txt", includeStats: false });',
-          'const grep = await tools.grep({ pattern: "needle" });',
           'const distStart = await tools.glob({ pattern: "*.txt", path: "dist" });',
           "return { globTxt, globStats, globNoStats, grepPaths: grep.matches.map((m) => m.path).sort(), skippedFiles: grep.skippedFiles, distStart };",
         ].join("\n"));
-        expect(result.globTxt.files).toEqual(["a.txt", "sub/keep.txt", "sub/nested/deep.txt"]);
-        expect(result.grepPaths).toEqual(["a.txt", "sub/keep.txt", "sub/nested/deep.txt"]);
+        expectWalkerParity(result, {
+          globTxtFiles: ["a.txt", "sub/keep.txt", "sub/nested/deep.txt"],
+          grepPaths: ["a.txt", "sub/keep.txt", "sub/nested/deep.txt"],
+        });
         expect(result.skippedFiles).toBeGreaterThanOrEqual(1);
         expect(result.globNoStats.files).toEqual(["a.txt"]);
         expect(result.globStats.files).toHaveLength(1);

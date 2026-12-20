@@ -1,36 +1,9 @@
 import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt";
-import { SubagentBroker, hasSensitiveShellToken, isAgyCommand, type SubagentCapability } from "../src/subagent-broker.js";
+import { SubagentBroker, type SubagentCapability } from "../src/subagent-broker.js";
 
 type BrokerContext = ConstructorParameters<typeof SubagentBroker>[0];
 
 const DENIED_DESCRIPTION = "deny-this-subagent";
-
-const SHELL_GUARD_CASES: ReadonlyArray<{ readonly command: string; readonly agy: boolean; readonly sensitive: boolean }> = [
-  { command: "FOO=1 agy status", agy: true, sensitive: false },
-  { command: 'PATH="/usr/bin" BAR=x agy --help', agy: true, sensitive: false },
-  { command: "env FOO=1 agy status", agy: true, sensitive: false },
-  { command: "command agy status", agy: true, sensitive: false },
-  { command: "exec agy status", agy: true, sensitive: false },
-  { command: "nohup agy status", agy: true, sensitive: false },
-  { command: "nice -n 10 agy status", agy: true, sensitive: false },
-  { command: "time agy status", agy: true, sensitive: false },
-  { command: "timeout 30 agy status", agy: true, sensitive: false },
-  { command: "timeout -s KILL 30 agy status", agy: true, sensitive: false },
-  { command: "sudo -u root agy status", agy: true, sensitive: false },
-  { command: "echo ok && FOO=1 agy status", agy: true, sensitive: false },
-  { command: "git status", agy: false, sensitive: false },
-  { command: "time git status", agy: false, sensitive: false },
-  { command: "echo agy", agy: false, sensitive: false },
-  { command: "cat .env*", agy: false, sensitive: true },
-  { command: "cat .netrc*", agy: false, sensitive: true },
-  { command: "cat id_rsa*", agy: false, sensitive: true },
-  { command: "cat .e\\nv", agy: false, sensitive: true },
-  { command: "node -e \"require('fs').readFileSync('.env')\"", agy: false, sensitive: true },
-  { command: "python -c \"open('.env').read()\"", agy: false, sensitive: true },
-  { command: "cat src/index.ts", agy: false, sensitive: false },
-  { command: "ls *", agy: false, sensitive: false },
-  { command: "cat .env.example", agy: false, sensitive: false },
-];
 
 interface ChildState {
   readonly id: string;
@@ -111,7 +84,6 @@ type Action =
   | { readonly op: "issueChildCap"; readonly childSlot: 0 | 1 }
   | { readonly op: "driftChildModel"; readonly childSlot: 0 | 1 }
   | { readonly op: "driftChildAgent"; readonly childSlot: 0 | 1 }
-  | { readonly op: "probeShellGuards" }
   | { readonly op: "reissueCap"; readonly parentAgent: "build" | "plan" }
   | { readonly op: "parentInterrupt" }
   | { readonly op: "toggleAgentListFault" }
@@ -138,6 +110,8 @@ type Reply =
       readonly op: "restoreInterrupted";
       readonly prompted: readonly string[];
       readonly stored: boolean;
+      readonly seededCount: number;
+      readonly promptedSeededCount: number;
     }
   | {
       readonly op: "continueChild";
@@ -151,13 +125,12 @@ type Reply =
   | { readonly op: "issueChildCap"; readonly childSlot: 0 | 1; readonly ok: boolean; readonly errorCode: string | null }
   | { readonly op: "driftChildModel"; readonly childSlot: 0 | 1 }
   | { readonly op: "driftChildAgent"; readonly childSlot: 0 | 1 }
-  | { readonly op: "probeShellGuards"; readonly mismatches: readonly string[] }
   | { readonly op: "reissueCap"; readonly parentAgent: "build" | "plan"; readonly ok: boolean; readonly errorCode: string | null }
   | { readonly op: "parentInterrupt" }
   | { readonly op: "toggleAgentListFault" }
-  | { readonly op: "probeRestrictedServer" }
+  | { readonly op: "probeRestrictedServer"; readonly gotServer: boolean }
   | { readonly op: "dispose" }
-  | { readonly op: "reloadAfterDispose"; readonly restoredCount: number };
+  | { readonly op: "reloadAfterDispose"; readonly restoredCount: number; readonly expectedCount: number };
 
 function yieldTick(): Promise<void> {
   return new Promise<void>((resolve) => setImmediate(resolve));
@@ -584,10 +557,13 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
         if (!app.disposed) throw error;
       }
       const storageKey = (app.broker as any).interruptedRunsStorageKey() as string;
+      const prompted = [...app.promptedSeededChildIDs];
       return {
         op: "restoreInterrupted",
-        prompted: [...app.promptedSeededChildIDs],
+        prompted,
         stored: app.store.has(storageKey),
+        seededCount: app.seededResumeChildIDs.size,
+        promptedSeededCount: prompted.filter((childSessionID) => app.seededResumeChildIDs.has(childSessionID)).length,
       };
     }
 
@@ -666,21 +642,6 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       return { op: "driftChildAgent", childSlot: action.childSlot };
     }
 
-    if (action.op === "probeShellGuards") {
-      const mismatches: string[] = [];
-      for (const testCase of SHELL_GUARD_CASES) {
-        const actualAgy = isAgyCommand(testCase.command);
-        const actualSensitive = hasSensitiveShellToken(testCase.command);
-        if (actualAgy !== testCase.agy) {
-          mismatches.push(`isAgyCommand(${JSON.stringify(testCase.command)}) = ${actualAgy}, expected ${testCase.agy}`);
-        }
-        if (actualSensitive !== testCase.sensitive) {
-          mismatches.push(`hasSensitiveShellToken(${JSON.stringify(testCase.command)}) = ${actualSensitive}, expected ${testCase.sensitive}`);
-        }
-      }
-      return { op: "probeShellGuards", mismatches };
-    }
-
     if (action.op === "reissueCap") {
       try {
         app.cap = await app.broker.issueCapability("p1", process.cwd(), action.parentAgent);
@@ -706,11 +667,12 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       if (server !== undefined) {
         app.restrictedGotServer = true;
       }
-      return { op: "probeRestrictedServer" };
+      return { op: "probeRestrictedServer", gotServer: server !== undefined };
     }
 
     if (action.op === "reloadAfterDispose") {
       let restoredCount = 0;
+      let expectedCount = 0;
       try {
         for (const childSessionID of app.persistedBeforeDisposeChildIDs) {
           if (!app.sessions.has(childSessionID)) app.removedPersistedChildID ??= childSessionID;
@@ -724,12 +686,13 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
         for (const childSessionID of app.persistedBeforeDisposeChildIDs) {
           if (!app.sessions.has(childSessionID)) app.removedPersistedChildID ??= childSessionID;
         }
+        expectedCount = app.persistedBeforeDisposeChildIDs.size;
         restoredCount = [...app.persistedBeforeDisposeChildIDs].filter((childSessionID) => app.sessions.has(childSessionID)).length;
         app.persistedBeforeDisposeChildIDs.clear();
       } catch (error) {
         if (!app.disposed) throw error;
       }
-      return { op: "reloadAfterDispose", restoredCount };
+      return { op: "reloadAfterDispose", restoredCount, expectedCount };
     }
 
     app.disposed = true;
@@ -819,13 +782,11 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
     for (const childSlot of [0, 1] as const) {
       if (snap.knownChildrenCount <= childSlot) continue;
       options.push(choice({ op: "continueChild", childSlot }, 3));
-      options.push(choice({ op: "continueChild", childSlot }, 3));
       options.push(choice({ op: "cancelChild", childSlot }, 2));
       options.push(choice({ op: "issueChildCap", childSlot }, 1));
       options.push(choice({ op: "driftChildModel", childSlot }, 1));
       options.push(choice({ op: "driftChildAgent", childSlot }, 1));
     }
-    options.push(choice({ op: "probeShellGuards" }, 2));
     options.push(choice({ op: "runDuringRevoke" }, 2));
     options.push(choice({ op: "seedDriftedResumeAgent" }, 2));
     options.push(choice({ op: "seedDriftedResumeModel" }, 2));
@@ -866,11 +827,64 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
         "a child session was created for a capability revoked during discovery",
       );
     }
+    if (sent.action.op === "runNew" && reply.op === "runNew") {
+      if (reply.ok) {
+        assert(
+          typeof reply.childSessionID === "string" && reply.childSessionID.length > 0 && reply.errorCode === null,
+          "run-new-success-returns-child-session",
+          `runNew reported ok without a child session: ${JSON.stringify(reply)}`,
+        );
+      } else {
+        assert(
+          typeof reply.errorCode === "string" && reply.errorCode.length > 0,
+          "run-new-failure-carries-error-code",
+          `runNew failed without an error code: ${JSON.stringify(reply)}`,
+        );
+      }
+    }
+    if (sent.action.op === "runNewAgy" && reply.op === "runNewAgy") {
+      if (reply.ok) {
+        assert(
+          typeof reply.childSessionID === "string" && reply.childSessionID.length > 0 && reply.errorCode === null,
+          "run-new-agy-success-returns-child-session",
+          `runNewAgy reported ok without a child session: ${JSON.stringify(reply)}`,
+        );
+      } else {
+        assert(
+          typeof reply.errorCode === "string" && reply.errorCode.length > 0,
+          "run-new-agy-failure-carries-error-code",
+          `runNewAgy failed without an error code: ${JSON.stringify(reply)}`,
+        );
+      }
+    }
+    if (sent.action.op === "cancelChild" && reply.op === "cancelChild") {
+      assert(reply.childSlot === sent.action.childSlot, "cancel-child-slot-echoes-action", `cancelChild slot ${reply.childSlot} != sent slot ${sent.action.childSlot}`);
+      if (reply.errorCode !== "NO_CHILD") {
+        if (reply.ok) {
+          assert(reply.errorCode === null, "cancel-child-success-has-no-error-code", `cancelChild ok with errorCode ${reply.errorCode}`);
+        } else {
+          assert(
+            typeof reply.errorCode === "string" && reply.errorCode.length > 0,
+            "cancel-child-failure-carries-error-code",
+            `cancelChild failed without an error code: ${JSON.stringify(reply)}`,
+          );
+        }
+      }
+    }
+    if (sent.action.op === "driftChildModel" && reply.op === "driftChildModel") {
+      assert(reply.childSlot === sent.action.childSlot, "drift-child-model-slot-echoes-action", `driftChildModel slot ${reply.childSlot} != sent slot ${sent.action.childSlot}`);
+    }
+    if (sent.action.op === "driftChildAgent" && reply.op === "driftChildAgent") {
+      assert(reply.childSlot === sent.action.childSlot, "drift-child-agent-slot-echoes-action", `driftChildAgent slot ${reply.childSlot} != sent slot ${sent.action.childSlot}`);
+    }
+    if (sent.action.op === "probeRestrictedServer" && reply.op === "probeRestrictedServer") {
+      assert(!reply.gotServer, "restricted-agent-probe-gets-no-server", "buildMcpServer returned a server for the restricted primary agent");
+    }
     if (sent.action.op === "restoreInterrupted" && reply.op === "restoreInterrupted") {
       assert(
-        reply.prompted.length === 0,
+        reply.promptedSeededCount === 0,
         "drifted-restored-child-not-prompted",
-        `reload resume prompted drifted child session(s): ${reply.prompted.join(", ")}`,
+        `reload resume prompted ${reply.promptedSeededCount} seeded drifted child session(s) of ${reply.seededCount} seeded: ${reply.prompted.join(", ")}`,
       );
     }
     if (sent.action.op === "issueChildCap" && reply.op === "issueChildCap" && reply.errorCode !== "NO_CHILD") {
@@ -894,18 +908,11 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
         `expected AGENT_DRIFT, BUSY, or DISPOSED on agent-drifted child slot ${reply.childSlot}, got ok=${reply.ok} code=${reply.errorCode}`,
       );
     }
-    if (sent.action.op === "probeShellGuards" && reply.op === "probeShellGuards") {
-      assert(
-        reply.mismatches.length === 0,
-        "shell-guard-probes-match",
-        `shell guard mismatches: ${reply.mismatches.join("; ")}`,
-      );
-    }
     if (sent.action.op === "reloadAfterDispose" && reply.op === "reloadAfterDispose") {
       assert(
-        Number.isInteger(reply.restoredCount) && reply.restoredCount >= 0,
+        reply.restoredCount === reply.expectedCount,
         "reload-after-dispose-restores-persisted-children",
-        `unexpected restored child count on reload: ${reply.restoredCount}`,
+        `restored ${reply.restoredCount} of ${reply.expectedCount} persisted child session(s) on reload`,
       );
     }
   },

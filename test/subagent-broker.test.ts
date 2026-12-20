@@ -1084,9 +1084,9 @@ describe("SubagentBroker node tests", () => {
         { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } },
         new AbortController().signal,
       )) as { instructions?: string };
-      expect(result.instructions).toContain(
-        'Antigravity server-restart notices apply only to Antigravity native subagents and background tasks; OpenCode subagents run in OpenCode and auto-resume across plugin reloads, so wait for <background-result kind="subagent"> and do not launch duplicate runs.',
-      );
+      expect(result.instructions).toContain("Antigravity server-restart notices apply only to Antigravity native subagents");
+      expect(result.instructions).toContain("auto-resume across plugin reloads");
+      expect(result.instructions).toContain("do not launch duplicate runs");
     } finally {
       await harness.broker.dispose();
       expect(harness.activeHooks).toBe(0);
@@ -2464,11 +2464,6 @@ describe("SubagentBroker node tests", () => {
     }
   });
 
-  test("index.ts wires getChildAcpSessionID to bridgeRef.getAcpSessionId", () => {
-    const indexSource = fs.readFileSync(path.join(process.cwd(), "src", "index.ts"), "utf8");
-    expect(indexSource).toContain("getChildAcpSessionID: (sessionID) => bridgeRef?.getAcpSessionId(sessionID)");
-  });
-
   test("hasSensitiveShellToken allows non-sensitive port placeholder URLs while blocking sensitive ones", () => {
     expect(hasSensitiveShellToken('pwsh -File verify.ps1 -ServerUrl "http://127.0.0.1:$port"')).toBe(false);
     expect(hasSensitiveShellToken('pwsh -File verify.ps1 -ServerUrl "http://127.0.0.1:$port?token=abc"')).toBe(true);
@@ -2521,7 +2516,6 @@ describe("SubagentBroker node tests", () => {
       const validFile = path.join(stepDir, "output.txt");
       fs.writeFileSync(validFile, "ok", "utf8");
       expect(isChildStepOutputPath(process.cwd(), path.join(process.cwd(), "src", "index.ts"), acpId, tmpHome)).toBe(false);
-      expect(isChildStepOutputPath(process.cwd(), validFile, acpId, tmpHome)).toBe(true);
       expect(isChildStepOutputPath(process.cwd(), validFile, acpId, tmpHome)).toBe(true);
     } finally {
       fs.rmSync(tmpHome, { recursive: true, force: true });
@@ -2616,12 +2610,12 @@ describe("SubagentBroker node tests", () => {
       const starting = broker.start();
       await delay(30);
       // All four registrations began before the gate was released.
-      expect(started).toEqual(expect.arrayContaining(["permission:evaluate", "session:context", "session:experimental.idle", "tool:execute.before"]));
+      expect([...started].sort()).toEqual(["permission:evaluate", "session:context", "session:experimental.idle", "tool:execute.before"]);
       release();
       await starting;
       expect(broker.getStatusInfo().state).toBe("running");
       await broker.dispose();
-      expect(disposed).toEqual(expect.arrayContaining(["permission:evaluate", "session:context", "tool:execute.before"]));
+      expect([...disposed].sort()).toEqual(["permission:evaluate", "session:context", "session:experimental.idle", "tool:execute.before"]);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

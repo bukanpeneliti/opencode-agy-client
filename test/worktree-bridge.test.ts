@@ -1494,7 +1494,7 @@ propTest(
         Object.defineProperty(error, field, { get: explode, configurable: true });
       }
       const outcome = await callRemoveWithThrownError(() => error, false);
-      expect(outcome.threw || outcome.isError).toBe(true);
+      expect(outcome.threw).toBe(true);
       if (outcome.threw) {
         expect(outcome.message).toContain("getter exploded");
       }
@@ -1714,7 +1714,10 @@ describe("worktree_remove hardening regressions", () => {
       const existing = path.join(root, "existing");
       fs.mkdirSync(existing);
       const missingLeaf = path.join(existing, "does-not-exist", "leaf.txt");
+      const realExisting = fs.realpathSync.native(existing);
+      expect(await canonicalizePathAsync(existing)).toBe(realExisting);
       expect(await canonicalizePathAsync(existing)).toBe(canonicalizePath(existing));
+      expect(await canonicalizePathAsync(missingLeaf)).toBe(path.join(realExisting, "does-not-exist", "leaf.txt"));
       expect(await canonicalizePathAsync(missingLeaf)).toBe(canonicalizePath(missingLeaf));
     });
   });

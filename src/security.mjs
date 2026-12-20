@@ -56,6 +56,7 @@ function sortedSecretsFor(secrets) {
   return [...secrets].filter((s) => typeof s === "string" && s.length > 0).sort((a, b) => b.length - a.length);
 }
 
+const PEM_TRIGGER_RE = /-----BEGIN/i;
 const BEARER_TRIGGER_RE = /\bBearer\s/i;
 const AUTH_HEADER_TRIGGER_RE = /\b(?:authorization|proxy-authorization|x-api-key|cookie|set-cookie)\s*:/i;
 const KEY_VALUE_TRIGGER_RE = /\b(?:password|passwd|pwd|token|secret|api_key|apikey|access_key|private_key|client_secret|[A-Z0-9_]+_(?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]/i;
@@ -69,7 +70,7 @@ export function scrubSecrets(text, secrets) {
       if (scrubbed.includes(v)) scrubbed = scrubbed.split(v).join("[REDACTED]");
     }
   }
-  if (scrubbed.includes("-----")) {
+  if (PEM_TRIGGER_RE.test(scrubbed)) {
     scrubbed = scrubbed.replace(/(?:\b[A-Za-z0-9_]*key["']?\s*[:=]\s*)?["']?\s*-----BEGIN[A-Z ]*-----[\s\S]{0,16384}?-----END [A-Z ]+-----["']?/gi, "[REDACTED]");
   }
   if (scrubbed.includes("://") && scrubbed.includes("@")) {
@@ -153,12 +154,13 @@ export function isSensitiveRelativePath(relativePath, options = {}) {
   const last = segments[segments.length - 1];
   for (const part of last.includes(":") ? last.split(":").filter(Boolean) : [last]) {
     const base = part.replace(/[. ]+$/, "");
+    const dot = base.lastIndexOf(".");
     if (
       SENSITIVE_BASENAMES.has(base) ||
       /^terraform\.tfstate(?:\.|$)/i.test(base) ||
       /^(?:service[-_]?account|token).+\.json$/i.test(base) ||
       base === "token.json" ||
-      [...SENSITIVE_EXTENSIONS].some((ext) => base.endsWith(ext))
+      (dot >= 0 && SENSITIVE_EXTENSIONS.has(base.slice(dot)))
     ) {
       return true;
     }

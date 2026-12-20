@@ -215,11 +215,37 @@ async function readTextFile(root, absolute, maxFileBytes, knownStat) {
 
 const MULTILINE_REDACTED_LINES = (block) => Array.from({ length: block.split(/\r?\n/).length }, () => "[REDACTED]").join("\n");
 
+const PEM_TRIGGER_RE = /-----BEGIN/i;
+
+function utf8SafePrefixEnd(buf, maxBytes) {
+  let end = Math.min(Math.max(0, maxBytes), buf.byteLength);
+  if (end === 0) return 0;
+  if (end < buf.byteLength) {
+    while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1;
+  }
+  if (end === 0) return 0;
+  let seqStart = end - 1;
+  while (seqStart >= 0 && seqStart >= end - 4 && (buf[seqStart] & 0xc0) === 0x80) seqStart -= 1;
+  if (seqStart >= 0) {
+    const lead = buf[seqStart];
+    const expectedLen =
+      lead < 0x80 ? 1
+      : (lead & 0xe0) === 0xc0 ? 2
+      : (lead & 0xf0) === 0xe0 ? 3
+      : (lead & 0xf8) === 0xf0 ? 4
+      : 0;
+    if (expectedLen > 0 && seqStart + expectedLen > end) end = seqStart;
+  }
+  return end;
+}
+
 function redactMultilineSecrets(rawText) {
-  const replaced = rawText.replace(
-    /(^|\r?\n)[ \t]*(?:(?:[A-Za-z0-9_]*key["']?[ \t]*[:=][ \t]*)?["']?[ \t]*)?-----BEGIN[A-Z ]*-----[\s\S]{0,16384}?-----END [A-Z ]+-----["']?[ \t]*(?=\r?\n|$)/gi,
-    (match, lead) => lead + MULTILINE_REDACTED_LINES(match.slice(lead.length)),
-  );
+  const replaced = PEM_TRIGGER_RE.test(rawText)
+    ? rawText.replace(
+      /(^|\r?\n)[ \t]*(?:(?:[A-Za-z0-9_]*key["']?[ \t]*[:=][ \t]*)?["']?[ \t]*)?-----BEGIN[A-Z ]*-----[\s\S]{0,16384}?-----END [A-Z ]+-----["']?[ \t]*(?=\r?\n|$)/gi,
+      (match, lead) => lead + MULTILINE_REDACTED_LINES(match.slice(lead.length)),
+    )
+    : rawText;
   return replaced.split(/\r?\n/).map((line) => scrubSecrets(line)).join("\n");
 }
 
@@ -900,7 +926,11 @@ export async function webfetchTool(input, limits) {
   }
   content = scrubSecrets(content);
   if (maxChars !== undefined && content.length > maxChars) { content = content.slice(0, maxChars); truncated = true; }
-  if (Buffer.byteLength(content, "utf8") > limits.maxOutputBytes) { content = Buffer.from(content, "utf8").subarray(0, limits.maxOutputBytes).toString("utf8"); truncated = true; }
+  const contentBuf = Buffer.from(content, "utf8");
+  if (contentBuf.byteLength > limits.maxOutputBytes) {
+    content = contentBuf.subarray(0, utf8SafePrefixEnd(contentBuf, limits.maxOutputBytes)).toString("utf8");
+    truncated = true;
+  }
   return { url: target.url.href, status, contentType, content, truncated };
 }
 
@@ -977,8 +1007,16 @@ export async function fetchTool(rawUrl, init, limits) {
     if (value === undefined) continue;
     scrubbedHeaders[name.toLowerCase()] = scrubSecrets(Array.isArray(value) ? value.join(", ") : String(value));
   }
-  const rawText = method === "HEAD" ? "" : rawBytes.toString("utf8");
-  const bodyText = scrubSecrets(rawText);
+  let rawTextCache;
+  let bodyTextCache;
+  const getRawText = () => {
+    if (rawTextCache === undefined) rawTextCache = method === "HEAD" ? "" : rawBytes.toString("utf8");
+    return rawTextCache;
+  };
+  const getBodyText = () => {
+    if (bodyTextCache === undefined) bodyTextCache = method === "HEAD" ? "" : scrubSecrets(getRawText());
+    return bodyTextCache;
+  };
   return {
     ok: status >= 200 && status < 300,
     status,
@@ -987,8 +1025,8 @@ export async function fetchTool(rawUrl, init, limits) {
     redirected: redirectCount > 0,
     headers: scrubbedHeaders,
     truncated: truncated === true,
-    text: Host.fn(async () => bodyText, { type: "async" }),
-    json: Host.fn(async () => scrubJsonValue(rawText), { type: "async" }),
+    text: Host.fn(async () => getBodyText(), { type: "async" }),
+    json: Host.fn(async () => scrubJsonValue(getRawText()), { type: "async" }),
     arrayBuffer: Host.fn(async () => { const buf = Buffer.from(rawBytes); return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength); }, { type: "async" }),
   };
 }

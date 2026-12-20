@@ -684,6 +684,73 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
     }
   });
 
+  test("buildBackgroundResultText keeps head and tail with UTF-8 safety so trailing logs and completedCalls survive", () => {
+    const s = makeScenarioHost();
+    try {
+      const hostAny = s.host as any;
+      const headPrefix = '{"result":"HEAD_START_';
+      const filler = "€😀".repeat(120_000);
+      const tailSuffix = '","logs":["final-log-entry"],"completedCalls":[{"tool":"fake.ok"}]}';
+      const body = `${headPrefix}${filler}${tailSuffix}`;
+      const text = hostAny.buildBackgroundResultText("cm-utf8", body) as string;
+      expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(512 * 1024);
+      expect(text).not.toContain("\uFFFD");
+      expect(text).toContain(headPrefix);
+      expect(text).toContain("truncated: background result exceeds");
+      expect(text).toContain("final-log-entry");
+      expect(text).toContain('"completedCalls":[{"tool":"fake.ok"}]');
+      expect(text.endsWith("</background-result>")).toBe(true);
+    } finally {
+      void s.host.dispose().catch(() => {});
+    }
+  });
+
+  test("invalidateProxiedToolList and reconcileProxiedClients preserve unrelated OpenCode list caches while updateOptions and dispose clear them", async () => {
+    const s = makeScenarioHost();
+    try {
+      const hostAny = s.host as any;
+      const future = Date.now() + 60_000;
+      hostAny.openCodeModelsListCache.set("k", { expiresAt: future, promise: Promise.resolve({}) });
+      hostAny.openCodeReferencesListCache.set("k", { expiresAt: future, promise: Promise.resolve([]) });
+      hostAny.openCodeSkillsListCache.set("k", { expiresAt: future, promise: Promise.resolve([]) });
+      hostAny.openCodeAgentsListCache.set("k", { expiresAt: future, promise: Promise.resolve([]) });
+      hostAny.searchCatalogCache.set("k", {});
+
+      hostAny.invalidateProxiedToolList("fake");
+      expect(hostAny.searchCatalogCache.size).toBe(0);
+      expect(hostAny.openCodeModelsListCache.size).toBe(1);
+      expect(hostAny.openCodeReferencesListCache.size).toBe(1);
+      expect(hostAny.openCodeSkillsListCache.size).toBe(1);
+      expect(hostAny.openCodeAgentsListCache.size).toBe(1);
+
+      hostAny.searchCatalogCache.set("k2", {});
+      await s.host.reconcileProxiedClients();
+      expect(hostAny.searchCatalogCache.size).toBe(0);
+      expect(hostAny.openCodeModelsListCache.size).toBe(1);
+      expect(hostAny.openCodeReferencesListCache.size).toBe(1);
+      expect(hostAny.openCodeSkillsListCache.size).toBe(1);
+      expect(hostAny.openCodeAgentsListCache.size).toBe(1);
+
+      s.host.updateOptions({});
+      expect(hostAny.openCodeModelsListCache.size).toBe(0);
+      expect(hostAny.openCodeReferencesListCache.size).toBe(0);
+      expect(hostAny.openCodeSkillsListCache.size).toBe(0);
+      expect(hostAny.openCodeAgentsListCache.size).toBe(0);
+
+      hostAny.openCodeModelsListCache.set("k", { expiresAt: future, promise: Promise.resolve({}) });
+      hostAny.openCodeReferencesListCache.set("k", { expiresAt: future, promise: Promise.resolve([]) });
+      hostAny.openCodeSkillsListCache.set("k", { expiresAt: future, promise: Promise.resolve([]) });
+      hostAny.openCodeAgentsListCache.set("k", { expiresAt: future, promise: Promise.resolve([]) });
+      await s.host.dispose();
+      expect(hostAny.openCodeModelsListCache.size).toBe(0);
+      expect(hostAny.openCodeReferencesListCache.size).toBe(0);
+      expect(hostAny.openCodeSkillsListCache.size).toBe(0);
+      expect(hostAny.openCodeAgentsListCache.size).toBe(0);
+    } finally {
+      await s.host.dispose().catch(() => {});
+    }
+  });
+
   test("cancel terminates an active background job, suppresses its notice, and rejects cross-session cancel", async () => {
     const s = makeScenarioHost();
     try {
@@ -3212,10 +3279,14 @@ describe("Code Mode host perf caches", () => {
       expect(agentCalls).toBe(2);
       hostAny.invalidateProxiedToolList();
       await hostAny.executeOpenCodeSkills(cwd, {});
+      expect(skillCalls).toBe(1);
+      await hostAny.executeOpenCodeModels(cwd, {});
+      expect(modelCalls).toBe(3);
+      hostAny.updateOptions({ enabled: true });
+      await hostAny.executeOpenCodeSkills(cwd, {});
       expect(skillCalls).toBe(2);
       await hostAny.executeOpenCodeModels(cwd, {});
       expect(modelCalls).toBe(4);
-      hostAny.updateOptions({ enabled: true });
       await hostAny.executeOpenCodeAgents(cwd, {});
       expect(agentCalls).toBe(3);
     } finally {

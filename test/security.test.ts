@@ -815,4 +815,22 @@ describe("scrubSecrets guarded stages match the unguarded regex chain", () => {
       expect(scrubSecrets(text)).toBe(unguardedScrubSecrets(text));
     }),
   );
+
+  test("scrubSecrets PEM guard ignores non-PEM dashes and redacts lowercase/uppercase BEGIN blocks", () => {
+    const markdownTable = "| col A | col B |\n| ----- | ----- |\n| val 1 | val 2 |\n\n-----";
+    expect(scrubSecrets(markdownTable)).toBe(markdownTable);
+    expect(scrubSecrets("-----begin private key-----\nsecretbody12345\n-----end private key-----")).toBe("[REDACTED]");
+    expect(scrubSecrets("-----BEGIN PRIVATE KEY-----\nsecretbody12345\n-----END PRIVATE KEY-----")).toBe("[REDACTED]");
+  });
+});
+
+test("isSensitiveRelativePath checks single-dot extensions accurately", () => {
+  const exts = [".jks", ".kdbx", ".key", ".keystore", ".mobileconfig", ".ovpn", ".p12", ".p8", ".pem", ".pfx", ".ppk", ".tfvars"];
+  for (const ext of exts) {
+    expect(isSensitiveRelativePath(`certs/item${ext}`)).toBe(true);
+    expect(isSensitiveRelativePath(`certs/archive.tar${ext}`)).toBe(true);
+    expect(isSensitiveRelativePath(ext)).toBe(true);
+    expect(isSensitiveRelativePath(`certs/item${ext}.bak`)).toBe(false);
+    expect(isSensitiveRelativePath(`certs/${ext.slice(1)}`)).toBe(false);
+  }
 });

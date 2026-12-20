@@ -147,12 +147,48 @@ const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v ===
 const isFiniteNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 const nonEmptyStr = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
 const formatError = (error: unknown, secrets?: Iterable<string>) => scrubSecrets(error instanceof Error ? error.message : String(error), secrets).slice(0, 4_000);
-function truncateUtf8(text: string, maxBytes: number): string {
+function utf8SafePrefixEnd(buffer: Buffer, maxBytes: number): number {
+  let end = Math.min(Math.max(0, maxBytes), buffer.byteLength);
+  if (end === 0) return 0;
+  if (end < buffer.byteLength) {
+    while (end > 0 && (buffer[end] & 0xc0) === 0x80) end -= 1;
+  }
+  if (end === 0) return 0;
+  let seqStart = end - 1;
+  while (seqStart >= 0 && seqStart >= end - 4 && (buffer[seqStart] & 0xc0) === 0x80) seqStart -= 1;
+  if (seqStart >= 0) {
+    const lead = buffer[seqStart];
+    const expectedLen =
+      lead < 0x80 ? 1
+      : (lead & 0xe0) === 0xc0 ? 2
+      : (lead & 0xf0) === 0xe0 ? 3
+      : (lead & 0xf8) === 0xf0 ? 4
+      : 0;
+    if (expectedLen > 0 && seqStart + expectedLen > end) end = seqStart;
+  }
+  return end;
+}
+
+function utf8SafeSuffixStart(buffer: Buffer, maxBytes: number): number {
+  let start = Math.max(0, buffer.byteLength - Math.max(0, maxBytes));
+  while (start < buffer.byteLength && (buffer[start] & 0xc0) === 0x80) start += 1;
+  return start;
+}
+
+function truncateUtf8(text: string, maxBytes: number, marker = "\n...[truncated middle]...\n"): string {
   const buffer = Buffer.from(text, "utf8");
-  if (buffer.byteLength <= maxBytes) return text;
-  let end = Math.max(0, maxBytes);
-  while (end > 0 && end < buffer.byteLength && (buffer[end] & 0xc0) === 0x80) end -= 1;
-  return buffer.subarray(0, end).toString("utf8");
+  const limit = Math.max(0, maxBytes);
+  if (buffer.byteLength <= limit) return text;
+  const markerBytes = Buffer.byteLength(marker, "utf8");
+  if (limit <= markerBytes) return buffer.subarray(0, utf8SafePrefixEnd(buffer, limit)).toString("utf8");
+  const contentBudget = limit - markerBytes;
+  const headBudget = Math.ceil(contentBudget / 2);
+  const tailBudget = contentBudget - headBudget;
+  const headEnd = utf8SafePrefixEnd(buffer, headBudget);
+  const tailStart = Math.max(headEnd, utf8SafeSuffixStart(buffer, tailBudget));
+  const head = buffer.subarray(0, headEnd).toString("utf8");
+  const tail = buffer.subarray(tailStart).toString("utf8");
+  return `${head}${marker}${tail}`;
 }
 const unwrapOpenCodeApiData = (raw: unknown): unknown => (isPlainObject(raw) && "data" in raw ? raw.data : raw);
 
@@ -281,16 +317,31 @@ function sanitizeMcpAnnotations(raw: unknown): McpToolAnnotations | undefined {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+type WordSegmenter = { segment: (text: string) => Iterable<{ readonly segment: string; readonly isWordLike?: boolean }> };
+let cachedWordSegmenter: WordSegmenter | null | undefined;
+function getWordSegmenter(): WordSegmenter | undefined {
+  if (cachedWordSegmenter !== undefined) return cachedWordSegmenter ?? undefined;
+  if (typeof Intl !== "undefined" && typeof (Intl as unknown as { Segmenter?: unknown }).Segmenter === "function") {
+    const SegmenterCtor = (Intl as unknown as { Segmenter: new (locale?: string, options?: { granularity: string }) => WordSegmenter }).Segmenter;
+    cachedWordSegmenter = new SegmenterCtor(undefined, { granularity: "word" });
+  } else {
+    cachedWordSegmenter = null;
+  }
+  return cachedWordSegmenter ?? undefined;
+}
+
 function splitToolWords(text: string): string[] {
   const normalized = text.normalize("NFC");
   const chunks: string[] = [];
   if (/^[\x00-\x7f]*$/.test(normalized)) {
     chunks.push(normalized);
-  } else if (typeof Intl !== "undefined" && typeof (Intl as unknown as { Segmenter?: unknown }).Segmenter === "function") {
-    const SegmenterCtor = (Intl as unknown as { Segmenter: new (locale?: string, options?: { granularity: string }) => { segment: (text: string) => Iterable<{ readonly segment: string; readonly isWordLike?: boolean }> } }).Segmenter;
-    for (const part of new SegmenterCtor(undefined, { granularity: "word" }).segment(normalized)) if (part.isWordLike) chunks.push(part.segment);
   } else {
-    chunks.push(...normalized.split(/[^\p{L}\p{N}]+/u));
+    const segmenter = getWordSegmenter();
+    if (segmenter) {
+      for (const part of segmenter.segment(normalized)) if (part.isWordLike) chunks.push(part.segment);
+    } else {
+      chunks.push(...normalized.split(/[^\p{L}\p{N}]+/u));
+    }
   }
   const words: string[] = [];
   for (const chunk of chunks) {
@@ -992,7 +1043,7 @@ export class CodeModeHost {
     const serverDispose = this.server.dispose(), allWorkers = [...this.activeWorkers.values()].flatMap((set) => [...set]), warmChildren = this.evictAllWarmWorkers(), clients = [...this.proxiedClients.values()];
     const pendingConnects: Promise<StdioMcpProxyClient>[] = [];
     for (const lock of this.proxiedConnectLocks.values()) { lock.stale = true; lock.controller.abort(); pendingConnects.push(lock.promise); }
-    this.activeWorkers.clear(); this.activeWorkspaceExecutions.clear(); this.activeJobs.clear(); this.proxiedClients.clear(); this.proxiedCatalogCache.clear(); this.searchCatalogCache.clear(); this.activeCallsByExecution.clear(); this.invalidateOpenCodeToolListCache(); this.proxiedConnectLocks.clear();
+    this.activeWorkers.clear(); this.activeWorkspaceExecutions.clear(); this.activeJobs.clear(); this.proxiedClients.clear(); this.proxiedCatalogCache.clear(); this.searchCatalogCache.clear(); this.activeCallsByExecution.clear(); this.invalidateOpenCodeToolListCache(); this.clearOpenCodeListCaches(); this.proxiedConnectLocks.clear();
     this.disposePromise = Promise.allSettled([...allWorkers.map((w) => terminateProcessTree(w, 0)), ...warmChildren.map((w) => terminateProcessTree(w, 0)), ...this.pendingTerminations, ...clients.map((c) => c.close()), ...pendingConnects, serverDispose]).then(() => undefined);
     return this.disposePromise;
   }
@@ -1109,7 +1160,6 @@ export class CodeModeHost {
   invalidateProxiedToolList(serverName?: string): void {
     this.invalidateOpenCodeToolListCache();
     this.searchCatalogOptionsVersion += 1;
-    this.searchCatalogCache.clear();
     const trimmed = nonEmptyStr(serverName);
     if (trimmed) { this.proxiedClients.get(trimmed)?.invalidateTools(); return; }
     for (const c of this.proxiedClients.values()) c.invalidateTools();
@@ -1123,7 +1173,6 @@ export class CodeModeHost {
     this.proxiedTargetsCache = undefined;
     this.registeredMcpToolsCache.clear();
     this.searchCatalogCache.clear();
-    this.clearOpenCodeListCaches();
   }
 
   private getOpenCodeRegisteredTools(): Promise<readonly RegisteredOpenCodeTool[]> {
@@ -1808,10 +1857,9 @@ export class CodeModeHost {
     const close = "</background-result>";
     const full = `${open}\n${body}\n${close}`;
     if (Buffer.byteLength(full, "utf8") <= CODE_MODE_MAX_OUTPUT_BYTES) return full;
-    const marker = `\n...[truncated: background result exceeds the ${CODE_MODE_MAX_OUTPUT_BYTES}-byte output limit]`;
-    const suffix = `${marker}\n${close}`;
-    const budget = Math.max(0, CODE_MODE_MAX_OUTPUT_BYTES - Buffer.byteLength(open + "\n", "utf8") - Buffer.byteLength(suffix, "utf8"));
-    return `${open}\n${truncateUtf8(body, budget)}${suffix}`;
+    const marker = `\n...[truncated: background result exceeds the ${CODE_MODE_MAX_OUTPUT_BYTES}-byte output limit]...\n`;
+    const budget = Math.max(0, CODE_MODE_MAX_OUTPUT_BYTES - Buffer.byteLength(`${open}\n`, "utf8") - Buffer.byteLength(`\n${close}`, "utf8"));
+    return `${open}\n${truncateUtf8(body, budget, marker)}\n${close}`;
   }
 
   private deliverBackgroundResult(cap: SessionCapability, jobId: string, err: Error | undefined, value: unknown, cachedSecrets?: readonly string[]): boolean {

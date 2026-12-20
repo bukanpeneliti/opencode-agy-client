@@ -659,6 +659,67 @@ describe("code-mode-mcp pure helpers", () => {
       });
     });
   });
+
+  test("webfetch truncates multi-byte UTF-8 at maxOutputBytes without emitting U+FFFD", async () => {
+    const body = "€".repeat(20) + "😀".repeat(20);
+    await withWebfetchFixture(body, "text/plain; charset=utf-8", async (url, limits) => {
+      for (const maxOutputBytes of [1, 2, 3, 4, 5, 61, 62, 63, 64]) {
+        const result = await webfetchTool({ url, format: "raw" }, { ...limits, maxOutputBytes });
+        expect(result.truncated).toBe(true);
+        expect(result.content).not.toContain("\uFFFD");
+        expect(Buffer.byteLength(result.content, "utf8")).toBeLessThanOrEqual(maxOutputBytes);
+      }
+    });
+  });
+
+  test("fetchTool decodes and scrubs lazily across arrayBuffer(), text(), json(), and HEAD", async () => {
+    const jsonPayload = JSON.stringify({ token: "keep-key", api_key: "sk-ant-api03-lazyjson123456", note: "Bearer lazybearer123456" });
+    await withWebfetchFixture(jsonPayload, "application/json", async (url, limits) => {
+      const runtime = Runtime.make({
+        limits: { timeoutMs: 5_000, maxOutputBytes: 4_096 },
+        typescript: true,
+        translate: { functions: "drop", promises: "await", arrayBuffers: "preserve" },
+        globals: () => ({
+          fetch: Host.fn(async ([rawUrl, init]: any[]) => fetchTool(rawUrl, init, limits), { type: "async" }),
+        }),
+      });
+      const code = `const r = await fetch(${JSON.stringify(url)}, { method: "GET" }); const b = await r.arrayBuffer(); const parsed = await r.json(); const t1 = await r.text(); const t2 = await r.text(); return { status: r.status, ok: r.ok, byteLength: b.byteLength, bytes: Array.from(new Uint8Array(b)), parsed, sameText: t1 === t2, hasKey: t1.includes("sk-ant-api03-lazyjson123456"), hasBearer: t1.includes("lazybearer123456"), hasRedacted: t1.includes("[REDACTED]") };`;
+      const outcome = await runtime.execute(code);
+      expect(outcome.ok).toBe(true);
+      if (!outcome.ok) throw new Error(JSON.stringify(outcome.error));
+      expect(outcome.value).toEqual({
+        status: 200,
+        ok: true,
+        byteLength: Buffer.byteLength(jsonPayload, "utf8"),
+        bytes: [...Buffer.from(jsonPayload, "utf8")],
+        parsed: {
+          token: "keep-key",
+          api_key: "[REDACTED]",
+          note: "Bearer [REDACTED]",
+        },
+        sameText: true,
+        hasKey: false,
+        hasBearer: false,
+        hasRedacted: true,
+      });
+    });
+
+    await withWebfetchFixture("unused", "text/plain", async (url, limits) => {
+      const runtime = Runtime.make({
+        limits: { timeoutMs: 5_000, maxOutputBytes: 4_096 },
+        typescript: true,
+        translate: { functions: "drop", promises: "await", arrayBuffers: "preserve" },
+        globals: () => ({
+          fetch: Host.fn(async ([rawUrl, init]: any[]) => fetchTool(rawUrl, init, limits), { type: "async" }),
+        }),
+      });
+      const code = `const r = await fetch(${JSON.stringify(url)}, { method: "HEAD" }); return { status: r.status, text: await r.text(), byteLength: (await r.arrayBuffer()).byteLength };`;
+      const outcome = await runtime.execute(code);
+      expect(outcome.ok).toBe(true);
+      if (!outcome.ok) throw new Error(JSON.stringify(outcome.error));
+      expect(outcome.value).toEqual({ status: 200, text: "", byteLength: 0 });
+    });
+  });
 });
 
 const WORKER_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "code-mode-mcp.mjs");
@@ -1382,6 +1443,40 @@ describe("code-mode-mcp worker subprocess", () => {
         expect(result.content).not.toContain("MIIEowIBAAKCAQEA1234567890secret");
         expect(result.content).not.toContain("-----BEGIN");
         expect(result.content).not.toContain("-----END");
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "read preserves markdown separator tables and redacts lowercase BEGIN PEM blocks",
+    async () => {
+      await withWorkerFixture(async (worker, root) => {
+        fs.writeFileSync(
+          path.join(root, "mixed-pem.md"),
+          [
+            "| col A | col B |",
+            "| ----- | ----- |",
+            "| val 1 | val 2 |",
+            "-----begin private key-----",
+            "lowercasepemsecret123456",
+            "-----end private key-----",
+            "after table",
+          ].join("\r\n"),
+          "utf8",
+        );
+        worker.send({ type: "run", code: 'return await tools.read({ path: "mixed-pem.md", lineNumbers: true });' });
+        const done = await worker.next((message) => message.type === "done");
+        const exit = await worker.exited;
+        expect(exit.timedOut).toBe(false);
+        expect(exit.code).toBe(0);
+        expect(done.ok).toBe(true);
+        const result = done.output.result;
+        expect(result.totalLines).toBe(7);
+        expect(result.content).toBe(
+          "1: | col A | col B |\n2: | ----- | ----- |\n3: | val 1 | val 2 |\n4: [REDACTED]\n5: [REDACTED]\n6: [REDACTED]\n7: after table",
+        );
+        expect(result.content).not.toContain("lowercasepemsecret123456");
       });
     },
     WORKER_TEST_TIMEOUT_MS,

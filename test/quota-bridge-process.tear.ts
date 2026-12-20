@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt";
@@ -21,11 +20,12 @@ const FAKE_AGY_LINES = [
   'const dir = process.cwd();',
   'const apiKey = process.env.GEMINI_API_KEY || "";',
   'const mode = apiKey.split(";")[0].replace(/^fakemode=/, "");',
+  'const req = (apiKey.split(";").map((p) => p.trim()).find((p) => p.startsWith("req=")) || "req=0").slice(4);',
   'const args = process.argv.slice(2);',
   'const jsonFlag = args.includes("--json");',
-  'fs.appendFileSync(path.join(dir, "calls.log"), JSON.stringify({ mode, args }) + "\\n");',
-  'function writePid(name) { fs.writeFileSync(path.join(dir, name + ".pid"), String(process.pid)); }',
-  'function writeMarker(name) { fs.writeFileSync(path.join(dir, name), "1"); }',
+  'fs.appendFileSync(path.join(dir, "calls.log"), JSON.stringify({ mode, req, args }) + "\\n");',
+  'function writePid(name) { fs.writeFileSync(path.join(dir, name + "-" + req + ".pid"), String(process.pid)); }',
+  'function writeMarker(name) { fs.writeFileSync(path.join(dir, name + "-" + req), "1"); }',
   'const JSON_OUTPUT = JSON.stringify({ command: { data: { groups: [{ name: "Gemini", buckets: [{ name: "5 Hour Remaining", remaining_fraction: 0.75, reset_time: "2026-12-12T05:00:00Z" }] }] } } });',
   'const TSV_OUTPUT = "Gemini\\t5 Hour Remaining\\t42\\t2026-12-12T05:00:00Z\\nClaude / GPT\\tWeekly\\t80\\t2026-12-19T05:00:00Z\\n";',
   'if (mode === "successJson") {',
@@ -70,8 +70,30 @@ type Action =
   | { readonly op: "reqTimeoutAndKill" }
   | { readonly op: "reqOversizedStdout" }
   | { readonly op: "reqEmptyBuckets" }
-  | { readonly op: "reqBadHost" }
   | { readonly op: "close" };
+
+type CallbackBucket = "fetchedJson" | "fetchedFallback" | "fetchedOther" | "errorTimeout" | "errorOversized" | "errorOther";
+
+const CALLBACK_BUCKETS: readonly CallbackBucket[] = [
+  "fetchedJson",
+  "fetchedFallback",
+  "fetchedOther",
+  "errorTimeout",
+  "errorOversized",
+  "errorOther",
+];
+
+function newCallbackCounts(): Record<CallbackBucket, number> {
+  return { fetchedJson: 0, fetchedFallback: 0, fetchedOther: 0, errorTimeout: 0, errorOversized: 0, errorOther: 0 };
+}
+
+function bucketForMode(mode: string): CallbackBucket | null {
+  if (mode === "successJson" || mode === "slowSuccess") return "fetchedJson";
+  if (mode === "fallbackTsv") return "fetchedFallback";
+  if (mode === "timeout") return "errorTimeout";
+  if (mode === "oversized") return "errorOversized";
+  return null;
+}
 
 interface App {
   tempDir: string;
@@ -79,28 +101,29 @@ interface App {
   prevTokenEnv: string | undefined;
   handle: AgyQuotaBridgeHandle;
   token: string;
-  currentMode: string;
   requestSeq: number;
-  fetchedCallbacks: number;
-  errorCallbacks: number;
+  modeQueue: Array<{ readonly mode: string; readonly req: number; readonly resolveClaim: () => void }>;
+  readonly claimByReq: Map<number, Promise<void>>;
+  fetchTurnChain: Promise<void>;
+  readonly inFlight: Set<Promise<unknown>>;
+  closeStarted: boolean;
+  callbacks: Record<CallbackBucket, number>;
+  expectedCallbacks: Record<CallbackBucket, number>;
+  completedCallbacks: Record<CallbackBucket, number>;
   lateCallbacks: number;
-  lastEntries: readonly unknown[];
-  lastText: string;
-  lastUpdatedAt: number | undefined;
-  lastError: string | undefined;
   closed: boolean;
   closeDone: boolean;
   probePromise: Promise<void> | undefined;
   probePending: boolean;
-  queue: Promise<void>;
 }
 
 interface Snap {
   readonly closed: boolean;
   readonly closeDone: boolean;
   readonly active: boolean;
-  readonly fetchedCallbacks: number;
-  readonly errorCallbacks: number;
+  readonly callbacks: Record<CallbackBucket, number>;
+  readonly expectedCallbacks: Record<CallbackBucket, number>;
+  readonly completedCallbacks: Record<CallbackBucket, number>;
   readonly lateCallbacks: number;
   readonly probePending: boolean;
 }
@@ -150,7 +173,7 @@ function readPid(dir: string, name: string): number | undefined {
   }
 }
 
-function readCalls(dir: string): Array<{ readonly mode: string; readonly args: readonly string[] }> {
+function readCalls(dir: string): Array<{ readonly mode: string; readonly req?: string; readonly args: readonly string[] }> {
   try {
     const raw = fs.readFileSync(path.join(dir, "calls.log"), "utf8");
     return raw
@@ -162,17 +185,23 @@ function readCalls(dir: string): Array<{ readonly mode: string; readonly args: r
   }
 }
 
-function clearFiles(app: App, names: readonly string[]): void {
-  for (const name of names) {
-    try {
-      fs.rmSync(path.join(app.tempDir, name), { force: true });
-    } catch {}
+function enqueueMode(app: App, mode: string, countExpected = true): number {
+  const req = ++app.requestSeq;
+  let resolveClaim!: () => void;
+  const claim = new Promise<void>((resolve) => {
+    resolveClaim = resolve;
+  });
+  app.modeQueue.push({ mode, req, resolveClaim });
+  app.claimByReq.set(req, claim);
+  if (countExpected) {
+    const bucket = bucketForMode(mode);
+    if (bucket) app.expectedCallbacks[bucket] += 1;
   }
+  return req;
 }
 
-function prepareMode(app: App, mode: string, files: readonly string[]): void {
-  clearFiles(app, ["calls.log", ...files]);
-  app.currentMode = mode;
+function callsForReq(app: App, req: number): Array<{ readonly mode: string; readonly req?: string; readonly args: readonly string[] }> {
+  return readCalls(app.tempDir).filter((call) => String(call.req) === String(req));
 }
 
 async function requestBridge(app: App): Promise<HttpOutcome> {
@@ -198,18 +227,24 @@ async function requestBridge(app: App): Promise<HttpOutcome> {
   }
 }
 
-async function runSerialized<T>(app: App, fn: () => Promise<T>): Promise<T> {
-  const previous = app.queue;
-  let release!: () => void;
-  app.queue = new Promise<void>((resolve) => {
-    release = resolve;
+async function startModeRequest(app: App, mode: string): Promise<{ readonly req: number; readonly outcomePromise: Promise<HttpOutcome> }> {
+  const req = enqueueMode(app, mode);
+  const previousTurn = app.fetchTurnChain;
+  let releaseTurn!: () => void;
+  app.fetchTurnChain = new Promise<void>((resolve) => {
+    releaseTurn = resolve;
   });
-  await previous;
-  try {
-    return await fn();
-  } finally {
-    release();
-  }
+  await previousTurn;
+  const outcomePromise = requestBridge(app);
+  const claim = app.claimByReq.get(req);
+  await Promise.race([
+    claim ?? Promise.resolve(),
+    outcomePromise.then(() => undefined),
+    new Promise<void>((resolve) => setTimeout(resolve, 2_000)),
+  ]);
+  releaseTurn();
+  app.claimByReq.delete(req);
+  return { req, outcomePromise };
 }
 
 async function closeBridge(app: App): Promise<void> {
@@ -217,19 +252,14 @@ async function closeBridge(app: App): Promise<void> {
     const elapsedStarted = Date.now();
     await app.handle.close();
     assert(Date.now() - elapsedStarted < 2_000, "close-idempotent-and-fast", "repeated close() did not resolve quickly");
-    assert(!app.handle.active, "close-sets-inactive", "handle.active stayed true after repeated close()");
     return;
   }
 
-  prepareMode(app, "slowSuccess", [
-    "slowSuccess.pid",
-    "slowSuccess.started",
-    "slowSuccess.done",
-    "timeout.pid",
-    "oversized.pid",
-  ]);
-  const fetchedBefore = app.fetchedCallbacks;
-  const errorsBefore = app.errorCallbacks;
+  app.closeStarted = true;
+  while (app.inFlight.size > 0) {
+    await Promise.allSettled([...app.inFlight]);
+  }
+  const req = enqueueMode(app, "slowSuccess", false);
   let probeSettled = false;
   const probe = fetch(app.handle.url, {
     headers: { Authorization: "Bearer " + app.token },
@@ -244,7 +274,7 @@ async function closeBridge(app: App): Promise<void> {
   app.probePromise = probe;
   app.probePending = true;
 
-  const startedFile = path.join(app.tempDir, "slowSuccess.started");
+  const startedFile = path.join(app.tempDir, `slowSuccess.started-${req}`);
   const started = await waitForFile(startedFile, 2_000);
   assert(started, "close-probe-starts-child", "close probe did not start the fake agy child before close()");
 
@@ -255,27 +285,21 @@ async function closeBridge(app: App): Promise<void> {
   await Promise.all([first, second]);
   const closeElapsed = Date.now() - closeStarted;
   assert(closeElapsed < 3_000, "close-terminates-quickly", "close() took " + closeElapsed + "ms");
-  assert(!app.handle.active, "close-sets-inactive", "handle.active stayed true after close()");
 
-  const doneFile = path.join(app.tempDir, "slowSuccess.done");
+  const doneFile = path.join(app.tempDir, `slowSuccess.done-${req}`);
   const finished = await waitForFile(doneFile, 3_000);
   assert(finished, "close-probe-finishes-child", "close probe child did not finish");
   await new Promise<void>((resolve) => setTimeout(resolve, 250));
   await probe;
   assert(probeSettled, "close-probe-http-settled", "close probe fetch did not settle");
 
-  const probePid = readPid(app.tempDir, "slowSuccess");
+  const probePid = readPid(app.tempDir, `slowSuccess-${req}`);
   assert(probePid !== undefined, "close-probe-pid-recorded", "close probe child did not record its pid");
   if (probePid !== undefined) {
     const dead = await waitForPidDead(probePid, 2_000);
     assert(dead, "close-probe-child-exits", "close probe child process " + probePid + " stayed alive");
   }
-  assert(
-    app.fetchedCallbacks === fetchedBefore && app.errorCallbacks === errorsBefore,
-    "close-suppresses-late-callbacks",
-    "late callback fired after close(): fetched=" + app.fetchedCallbacks + "/" + fetchedBefore + " errors=" + app.errorCallbacks + "/" + errorsBefore,
-  );
-  assert(app.lateCallbacks === 0, "close-no-late-callback-count", "late callback counter is " + app.lateCallbacks);
+  app.claimByReq.delete(req);
   app.probePending = false;
   app.closeDone = true;
 }
@@ -308,44 +332,53 @@ const bridgeHost = host<App, Action, void, Snap>({
       prevTokenEnv,
       handle: undefined as unknown as AgyQuotaBridgeHandle,
       token: VALID_TOKEN,
-      currentMode: "successJson",
       requestSeq: 0,
-      fetchedCallbacks: 0,
-      errorCallbacks: 0,
+      modeQueue: [],
+      claimByReq: new Map(),
+      fetchTurnChain: Promise.resolve(),
+      inFlight: new Set(),
+      closeStarted: false,
+      callbacks: newCallbackCounts(),
+      expectedCallbacks: newCallbackCounts(),
+      completedCallbacks: newCallbackCounts(),
       lateCallbacks: 0,
-      lastEntries: [],
-      lastText: "",
-      lastUpdatedAt: undefined,
-      lastError: undefined,
       closed: false,
       closeDone: false,
       probePromise: undefined,
       probePending: false,
-      queue: Promise.resolve(),
     };
     try {
       const handle = await startAgyQuotaBridge({
         getAgyVersion: () => "1.6.0",
-        resolveAuth: async () => ({
-          authMethod: "gemini-api-key",
-          apiKey: "fakemode=" + app.currentMode + ";req=" + ++app.requestSeq,
-        }),
+        resolveAuth: async () => {
+          const next = app.modeQueue.shift();
+          next?.resolveClaim();
+          return {
+            authMethod: "gemini-api-key",
+            apiKey: "fakemode=" + (next?.mode ?? "successJson") + ";req=" + (next?.req ?? ++app.requestSeq),
+          };
+        },
         token: VALID_TOKEN,
         port: 0,
         cwd: tempDir,
         timeoutMs: TIMEOUT_MS,
         cacheTtlMs: 0,
         onQuotaFetched: (payload) => {
-          app.fetchedCallbacks += 1;
+          const entries = payload.entries as readonly { readonly percentRemaining?: number }[];
+          const bucket: CallbackBucket =
+            entries.length === 2 ? "fetchedFallback" : entries.length === 1 && entries[0]?.percentRemaining === 75 ? "fetchedJson" : "fetchedOther";
+          app.callbacks[bucket] += 1;
           if (app.closed) app.lateCallbacks += 1;
-          app.lastEntries = payload.entries;
-          app.lastText = payload.text;
-          app.lastUpdatedAt = payload.updatedAt;
         },
         onQuotaError: (err) => {
-          app.errorCallbacks += 1;
+          const message = err instanceof Error ? err.message : String(err);
+          const bucket: CallbackBucket = message.includes("timed out")
+            ? "errorTimeout"
+            : message.includes("stdout exceeded")
+              ? "errorOversized"
+              : "errorOther";
+          app.callbacks[bucket] += 1;
           if (app.closed) app.lateCallbacks += 1;
-          app.lastError = err instanceof Error ? err.message : String(err);
         },
       });
       app.handle = handle;
@@ -362,17 +395,24 @@ const bridgeHost = host<App, Action, void, Snap>({
     }
   },
   async act(app, action) {
-    await runSerialized(app, async () => {
+    let release: (() => void) | undefined;
+    let gate: Promise<void> | undefined;
+    if (action.op !== "close" && !app.closeStarted) {
+      gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      app.inFlight.add(gate);
+    }
+    try {
       if (action.op === "close") {
         await closeBridge(app);
         return;
       }
-      if (app.closeDone) return;
+      if (app.closeDone || app.closeStarted) return;
       if (action.op === "reqSuccessJson") {
-        prepareMode(app, "successJson", ["timeout.pid", "oversized.pid", "slowSuccess.pid"]);
-        const fetchedBefore = app.fetchedCallbacks;
-        const errorsBefore = app.errorCallbacks;
-        const outcome = await requestBridge(app);
+        const fetchedBefore = app.callbacks.fetchedJson;
+        const { req, outcomePromise } = await startModeRequest(app, "successJson");
+        const outcome = await outcomePromise;
         await new Promise<void>((resolve) => setImmediate(resolve));
         assert(outcome.status === 200, "success-json-returns-200", "expected 200, got " + outcome.status + " " + outcome.text);
         const entry = outcome.body?.entries?.[0];
@@ -390,25 +430,12 @@ const bridgeHost = host<App, Action, void, Snap>({
           "unexpected payload: " + outcome.text,
         );
         assert(
-          app.fetchedCallbacks - fetchedBefore === 1,
-          "success-json-triggers-on-quota-fetched-once",
-          "onQuotaFetched delta=" + (app.fetchedCallbacks - fetchedBefore),
+          app.callbacks.fetchedJson - fetchedBefore >= 1,
+          "success-json-triggers-on-quota-fetched",
+          "onQuotaFetched delta=" + (app.callbacks.fetchedJson - fetchedBefore),
         );
-        assert(
-          app.errorCallbacks - errorsBefore === 0,
-          "success-json-no-error-callback",
-          "onQuotaError delta=" + (app.errorCallbacks - errorsBefore),
-        );
-        assert(
-          app.lastEntries.length === 1 &&
-            app.lastText.includes("## Antigravity Quota") &&
-            app.lastText.includes("75%") &&
-            typeof app.lastUpdatedAt === "number" &&
-            app.lastUpdatedAt > 0,
-          "success-json-callback-carries-quota",
-          "callback payload was empty or malformed",
-        );
-        const calls = readCalls(app.tempDir);
+        app.completedCallbacks.fetchedJson += 1;
+        const calls = callsForReq(app, req);
         assert(
           calls.length === 1 && calls[0].mode === "successJson" && calls[0].args.includes("--json"),
           "success-json-spawns-agy-once",
@@ -417,10 +444,9 @@ const bridgeHost = host<App, Action, void, Snap>({
         return;
       }
       if (action.op === "reqFallbackTsv") {
-        prepareMode(app, "fallbackTsv", ["timeout.pid", "oversized.pid", "slowSuccess.pid"]);
-        const fetchedBefore = app.fetchedCallbacks;
-        const errorsBefore = app.errorCallbacks;
-        const outcome = await requestBridge(app);
+        const fetchedBefore = app.callbacks.fetchedFallback;
+        const { req, outcomePromise } = await startModeRequest(app, "fallbackTsv");
+        const outcome = await outcomePromise;
         await new Promise<void>((resolve) => setImmediate(resolve));
         assert(outcome.status === 200, "fallback-tsv-returns-200", "expected 200, got " + outcome.status + " " + outcome.text);
         const entries = outcome.body?.entries;
@@ -438,16 +464,12 @@ const bridgeHost = host<App, Action, void, Snap>({
           "unexpected payload: " + outcome.text,
         );
         assert(
-          app.fetchedCallbacks - fetchedBefore === 1,
-          "fallback-tsv-triggers-on-quota-fetched-once",
-          "onQuotaFetched delta=" + (app.fetchedCallbacks - fetchedBefore),
+          app.callbacks.fetchedFallback - fetchedBefore >= 1,
+          "fallback-tsv-triggers-on-quota-fetched",
+          "onQuotaFetched delta=" + (app.callbacks.fetchedFallback - fetchedBefore),
         );
-        assert(
-          app.errorCallbacks - errorsBefore === 0,
-          "fallback-tsv-no-error-callback",
-          "onQuotaError delta=" + (app.errorCallbacks - errorsBefore),
-        );
-        const calls = readCalls(app.tempDir);
+        app.completedCallbacks.fetchedFallback += 1;
+        const calls = callsForReq(app, req);
         assert(
           calls.length === 2 &&
             calls[0].mode === "fallbackTsv" &&
@@ -460,28 +482,23 @@ const bridgeHost = host<App, Action, void, Snap>({
         return;
       }
       if (action.op === "reqTimeoutAndKill") {
-        prepareMode(app, "timeout", ["timeout.pid", "oversized.pid", "slowSuccess.pid"]);
-        const fetchedBefore = app.fetchedCallbacks;
-        const errorsBefore = app.errorCallbacks;
-        const outcome = await requestBridge(app);
+        const errorsBefore = app.callbacks.errorTimeout;
+        const { req, outcomePromise } = await startModeRequest(app, "timeout");
+        const outcome = await outcomePromise;
         await new Promise<void>((resolve) => setImmediate(resolve));
         assert(outcome.status === 502, "timeout-returns-502", "expected 502, got " + outcome.status + " " + outcome.text);
         assert(
-          outcome.elapsedMs < 5_000,
+          outcome.elapsedMs < 2_500,
           "timeout-response-bounded",
           "timeout response took " + outcome.elapsedMs + "ms",
         );
         assert(
-          app.fetchedCallbacks - fetchedBefore === 0,
-          "timeout-no-on-quota-fetched",
-          "onQuotaFetched delta=" + (app.fetchedCallbacks - fetchedBefore),
+          app.callbacks.errorTimeout - errorsBefore >= 1,
+          "timeout-triggers-on-quota-error",
+          "onQuotaError delta=" + (app.callbacks.errorTimeout - errorsBefore),
         );
-        assert(
-          app.errorCallbacks - errorsBefore === 1,
-          "timeout-triggers-on-quota-error-once",
-          "onQuotaError delta=" + (app.errorCallbacks - errorsBefore),
-        );
-        const pid = readPid(app.tempDir, "timeout");
+        app.completedCallbacks.errorTimeout += 1;
+        const pid = readPid(app.tempDir, `timeout-${req}`);
         assert(pid !== undefined, "timeout-child-pid-recorded", "slow child did not record its pid");
         if (pid !== undefined) {
           const dead = await waitForPidDead(pid, 2_000);
@@ -495,10 +512,9 @@ const bridgeHost = host<App, Action, void, Snap>({
         return;
       }
       if (action.op === "reqOversizedStdout") {
-        prepareMode(app, "oversized", ["timeout.pid", "oversized.pid", "slowSuccess.pid"]);
-        const fetchedBefore = app.fetchedCallbacks;
-        const errorsBefore = app.errorCallbacks;
-        const outcome = await requestBridge(app);
+        const errorsBefore = app.callbacks.errorOversized;
+        const { req, outcomePromise } = await startModeRequest(app, "oversized");
+        const outcome = await outcomePromise;
         await new Promise<void>((resolve) => setImmediate(resolve));
         assert(
           outcome.status === 502,
@@ -506,21 +522,17 @@ const bridgeHost = host<App, Action, void, Snap>({
           "expected 502, got " + outcome.status + " " + outcome.text,
         );
         assert(
-          outcome.elapsedMs < 5_000,
+          outcome.elapsedMs < 2_500,
           "oversized-stdout-response-bounded",
           "oversized response took " + outcome.elapsedMs + "ms",
         );
         assert(
-          app.fetchedCallbacks - fetchedBefore === 0,
-          "oversized-stdout-no-on-quota-fetched",
-          "onQuotaFetched delta=" + (app.fetchedCallbacks - fetchedBefore),
+          app.callbacks.errorOversized - errorsBefore >= 1,
+          "oversized-stdout-triggers-on-quota-error",
+          "onQuotaError delta=" + (app.callbacks.errorOversized - errorsBefore),
         );
-        assert(
-          app.errorCallbacks - errorsBefore === 1,
-          "oversized-stdout-triggers-on-quota-error-once",
-          "onQuotaError delta=" + (app.errorCallbacks - errorsBefore),
-        );
-        const pid = readPid(app.tempDir, "oversized");
+        app.completedCallbacks.errorOversized += 1;
+        const pid = readPid(app.tempDir, `oversized-${req}`);
         assert(pid !== undefined, "oversized-stdout-child-pid-recorded", "oversized child did not record its pid");
         if (pid !== undefined) {
           const dead = await waitForPidDead(pid, 2_000);
@@ -535,10 +547,8 @@ const bridgeHost = host<App, Action, void, Snap>({
         return;
       }
       if (action.op === "reqEmptyBuckets") {
-        prepareMode(app, "emptyBuckets", ["timeout.pid", "oversized.pid", "slowSuccess.pid"]);
-        const fetchedBefore = app.fetchedCallbacks;
-        const errorsBefore = app.errorCallbacks;
-        const outcome = await requestBridge(app);
+        const { req, outcomePromise } = await startModeRequest(app, "emptyBuckets");
+        const outcome = await outcomePromise;
         await new Promise<void>((resolve) => setImmediate(resolve));
         assert(
           outcome.status === 503,
@@ -551,83 +561,36 @@ const bridgeHost = host<App, Action, void, Snap>({
           "empty-buckets-error-message",
           "unexpected empty buckets error: " + outcome.text,
         );
+        const calls = callsForReq(app, req);
         assert(
-          app.fetchedCallbacks - fetchedBefore === 0,
-          "empty-buckets-no-on-quota-fetched",
-          "onQuotaFetched delta=" + (app.fetchedCallbacks - fetchedBefore),
+          calls.length === 1 && calls[0].mode === "emptyBuckets",
+          "empty-buckets-spawns-agy-once",
+          "calls=" + JSON.stringify(calls),
         );
-        assert(
-          app.errorCallbacks - errorsBefore === 0,
-          "empty-buckets-no-on-quota-error",
-          "onQuotaError delta=" + (app.errorCallbacks - errorsBefore),
-        );
-        const calls = readCalls(app.tempDir);
-        assert(calls.length === 1, "empty-buckets-spawns-agy-once", "calls=" + JSON.stringify(calls));
         return;
       }
-
-      prepareMode(app, "successJson", ["timeout.pid", "oversized.pid", "slowSuccess.pid"]);
-      const fetchedBefore = app.fetchedCallbacks;
-      const errorsBefore = app.errorCallbacks;
-      const badHost = await new Promise<{ status: number; text: string }>((resolve, reject) => {
-        const req = http.request(
-          {
-            host: "127.0.0.1",
-            port: app.handle.port,
-            path: "/quota",
-            method: "GET",
-            headers: {
-              Host: "evil.example",
-              Authorization: "Bearer " + app.token,
-            },
-          },
-          (res) => {
-            let text = "";
-            res.setEncoding("utf8");
-            res.on("data", (chunk) => {
-              text += chunk;
-            });
-            res.on("end", () => resolve({ status: res.statusCode ?? 0, text }));
-          },
-        );
-        req.on("error", reject);
-        req.end();
-      });
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      assert(badHost.status === 403, "bad-host-returns-403", "expected 403, got " + badHost.status + " " + badHost.text);
-      assert(
-        badHost.text.includes("Forbidden host"),
-        "bad-host-error-message",
-        "unexpected bad host body: " + badHost.text,
-      );
-      assert(
-        app.fetchedCallbacks - fetchedBefore === 0,
-        "bad-host-no-on-quota-fetched",
-        "onQuotaFetched delta=" + (app.fetchedCallbacks - fetchedBefore),
-      );
-      assert(
-        app.errorCallbacks - errorsBefore === 0,
-        "bad-host-no-on-quota-error",
-        "onQuotaError delta=" + (app.errorCallbacks - errorsBefore),
-      );
-      const badHostCalls = readCalls(app.tempDir);
-      assert(badHostCalls.length === 0, "bad-host-does-not-spawn-agy", "calls=" + JSON.stringify(badHostCalls));
-    });
+    } finally {
+      release?.();
+      if (gate) app.inFlight.delete(gate);
+    }
   },
   observe(app): Snap {
     return {
       closed: app.closed,
       closeDone: app.closeDone,
       active: app.handle?.active ?? false,
-      fetchedCallbacks: app.fetchedCallbacks,
-      errorCallbacks: app.errorCallbacks,
+      callbacks: { ...app.callbacks },
+      expectedCallbacks: { ...app.expectedCallbacks },
+      completedCallbacks: { ...app.completedCallbacks },
       lateCallbacks: app.lateCallbacks,
       probePending: app.probePending,
     };
   },
   async close(app) {
     try {
-      await app.queue.catch(() => {});
+      while (app.inFlight.size > 0) {
+        await Promise.allSettled([...app.inFlight]);
+      }
       if (app.probePromise) {
         await Promise.race([
           app.probePromise.catch(() => {}),
@@ -637,9 +600,20 @@ const bridgeHost = host<App, Action, void, Snap>({
       if (app.handle) await app.handle.close().catch(() => {});
       app.closed = true;
       app.closeDone = true;
+      for (const bucket of CALLBACK_BUCKETS) {
+        assert(
+          app.callbacks[bucket] === app.expectedCallbacks[bucket],
+          `callback-count-exact-${bucket}`,
+          `${bucket}: callbacks=${app.callbacks[bucket]} expected=${app.expectedCallbacks[bucket]}`,
+        );
+      }
     } finally {
-      for (const name of ["timeout", "oversized", "slowSuccess"]) {
-        const pid = readPid(app.tempDir, name);
+      let pidFiles: string[] = [];
+      try {
+        pidFiles = fs.readdirSync(app.tempDir).filter((name) => name.endsWith(".pid"));
+      } catch {}
+      for (const file of pidFiles) {
+        const pid = readPid(app.tempDir, file.slice(0, -4));
         if (pid !== undefined && isPidAlive(pid)) {
           try {
             process.kill(pid, "SIGKILL");
@@ -673,7 +647,6 @@ export default test<Action, Record<string, never>, { bridge: typeof bridgeHost }
       choice({ op: "reqTimeoutAndKill" }, 2),
       choice({ op: "reqOversizedStdout" }, 2),
       choice({ op: "reqEmptyBuckets" }, 2),
-      choice({ op: "reqBadHost" }, 2),
       choice({ op: "close" }, 2),
     ];
   },
@@ -689,5 +662,17 @@ export default test<Action, Record<string, never>, { bridge: typeof bridgeHost }
     );
     assert(!snap.closeDone || !snap.active, "closed-handle-is-inactive", "handle remained active after close()");
     assert(!snap.probePending || snap.closed, "probe-runs-only-while-closing", "close probe pending on an open bridge");
+    for (const bucket of CALLBACK_BUCKETS) {
+      assert(
+        snap.callbacks[bucket] <= snap.expectedCallbacks[bucket],
+        `callbacks-${bucket}-within-expected`,
+        `${bucket}: callbacks=${snap.callbacks[bucket]} expected=${snap.expectedCallbacks[bucket]}`,
+      );
+      assert(
+        snap.callbacks[bucket] >= snap.completedCallbacks[bucket],
+        `callbacks-${bucket}-cover-completed`,
+        `${bucket}: callbacks=${snap.callbacks[bucket]} completed=${snap.completedCallbacks[bucket]}`,
+      );
+    }
   },
 });

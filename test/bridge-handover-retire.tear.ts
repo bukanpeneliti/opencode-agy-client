@@ -14,7 +14,8 @@ interface FakeProc {
   readonly bridgeId: number;
   isClosed: boolean;
   disposed: boolean;
-  staleMcpEpoch: boolean;
+  mcpServersJson?: string;
+  mcpReconfigured: boolean;
 }
 
 interface BridgeApp {
@@ -29,6 +30,7 @@ interface BridgeApp {
   readonly disposedBridgeIds: Set<number>;
   spawnedAfterDispose: number | null;
   retireKilledPrompt: string | null;
+  retireFailure: string | null;
   reusedStaleMcpProc: number | null;
   expectedResumeAcpId: string | null;
   missedResumeAfterMcpRotation: boolean;
@@ -39,9 +41,11 @@ interface BridgeApp {
 interface Snap {
   readonly shutDown: boolean;
   readonly liveProcCount: number;
+  readonly adoptedParkedProcCount: number;
   readonly orphanProcCount: number;
   readonly spawnedAfterDispose: number | null;
   readonly retireKilledPrompt: string | null;
+  readonly retireFailure: string | null;
   readonly reusedStaleMcpProc: number | null;
   readonly missedResumeAfterMcpRotation: boolean;
 }
@@ -59,7 +63,7 @@ type Reply = { readonly op: string; readonly detail?: string };
 
 const SESSION_STORAGE_KEY_S1 = "opencode-agy-client:session:s1";
 
-function makeCtx(app: BridgeApp, sessionDelayMs = 0): BridgeContext {
+function makeCtx(app: BridgeApp, sessionDelayMs = 0, onSessionGetStart?: () => void): BridgeContext {
   return {
     location: { directory: app.cwd },
     storage: {
@@ -76,6 +80,7 @@ function makeCtx(app: BridgeApp, sessionDelayMs = 0): BridgeContext {
     },
     session: {
       async get(input: { readonly sessionID: string }): Promise<unknown> {
+        onSessionGetStart?.();
         if (sessionDelayMs > 0) await sleep(sessionDelayMs);
         else await yieldTick();
         return { id: input.sessionID, parentID: "parent-root", location: { directory: app.cwd } };
@@ -103,7 +108,7 @@ function makeCreateProc(app: BridgeApp, ownerBridgeId: number, promptDelayMs = 0
       bridgeId: ownerBridgeId,
       isClosed: false,
       disposed: false,
-      staleMcpEpoch: false,
+      mcpReconfigured: false,
       agentVersion: "1.6.0",
       supportsEmbeddedContext: () => true,
       supportsImage: () => true,
@@ -149,7 +154,7 @@ function makeCreateProc(app: BridgeApp, ownerBridgeId: number, promptDelayMs = 0
       async setConfigOption() { await yieldTick(); return { configOptions: [] }; },
       async setModel() { await yieldTick(); return {}; },
       async prompt(sessionId: string) {
-        if (proc.staleMcpEpoch) {
+        if (proc.mcpReconfigured) {
           app.reusedStaleMcpProc = proc.id;
         }
         if (promptDelayMs > 0) await sleep(promptDelayMs);
@@ -161,7 +166,14 @@ function makeCreateProc(app: BridgeApp, ownerBridgeId: number, promptDelayMs = 0
       notifyCancel() {},
       async closeSession() { await yieldTick(); },
       rebindHandlers(next: any) { Object.assign(handlers, next); },
-      setMcpServers() {},
+      setMcpServers(servers: readonly unknown[]) {
+        const json = JSON.stringify(servers);
+        if (proc.mcpServersJson !== undefined && proc.mcpServersJson !== json) {
+          proc.mcpReconfigured = true;
+        }
+        proc.mcpServersJson = json;
+        proc.mcpServers = servers;
+      },
       async dispose() {
         if (proc.disposed) return;
         proc.isClosed = true;
@@ -177,7 +189,16 @@ function makeCreateProc(app: BridgeApp, ownerBridgeId: number, promptDelayMs = 0
 
 function createBridge(
   app: BridgeApp,
-  opts?: { sessionDelayMs?: number; promptDelayMs?: number; slowRevokeBroker?: boolean; disableHandover?: boolean; mcpEpoch?: number },
+  opts?: {
+    sessionDelayMs?: number;
+    promptDelayMs?: number;
+    slowRevokeBroker?: boolean;
+    disableHandover?: boolean;
+    mcpEpoch?: number;
+    rotatedMcp?: boolean;
+    onRevokeStart?: () => void;
+    onSessionGetStart?: () => void;
+  },
 ): { readonly bridge: AgySessionBridge; readonly id: number } {
   const id = ++app.nextBridgeId;
   const epoch = opts?.mcpEpoch ?? app.mcpEpoch;
@@ -196,7 +217,10 @@ function createBridge(
             headers: [{ name: "Authorization", value: `Bearer tok-${epoch}` }],
           };
         },
-        async revokeSession() { await sleep(30); },
+        async revokeSession() {
+          opts?.onRevokeStart?.();
+          await sleep(30);
+        },
       }
     : {
         isEnabled: true,
@@ -214,8 +238,8 @@ function createBridge(
         },
         async revokeSession() {},
       };
-  const bridge = new AgySessionBridge(makeCtx(app, opts?.sessionDelayMs), app.cwd, {
-    codeMode: false,
+  const bridge = new AgySessionBridge(makeCtx(app, opts?.sessionDelayMs, opts?.onSessionGetStart), app.cwd, {
+    codeMode: opts?.rotatedMcp ? false : { enabled: false },
     skills: false,
     ...(opts?.disableHandover ? { disableHandover: true } : {}),
     subagentBroker: fakeBroker as any,
@@ -251,6 +275,13 @@ async function runPrompt(bridge: AgySessionBridge, sessionID: string, historyTur
   return finish;
 }
 
+function isAcceptablePromptDetail(detail: string | undefined, allowEndTurn: boolean): boolean {
+  if (!detail) return false;
+  if (allowEndTurn && detail === "end_turn") return true;
+  if (/^(cancelled|aborted|none)$/.test(detail)) return true;
+  return /cancel|abort|dispos|delet|closed/i.test(detail);
+}
+
 const lifecycleHost = host<BridgeApp, Act, Reply, Snap>({
   async open() {
     await clearReloadHandoverRegistry();
@@ -266,6 +297,7 @@ const lifecycleHost = host<BridgeApp, Act, Reply, Snap>({
       disposedBridgeIds: new Set(),
       spawnedAfterDispose: null,
       retireKilledPrompt: null,
+      retireFailure: null,
       reusedStaleMcpProc: null,
       expectedResumeAcpId: null,
       missedResumeAfterMcpRotation: false,
@@ -307,18 +339,13 @@ const lifecycleHost = host<BridgeApp, Act, Reply, Snap>({
       const oldId = app.mainBridgeId;
       const savedAcpId = app.store.get(SESSION_STORAGE_KEY_S1);
       app.disposedBridgeIds.add(oldId);
-      for (const p of app.procs.values()) {
-        if (p.bridgeId === oldId && !p.disposed) {
-          p.staleMcpEpoch = true;
-        }
-      }
       app.mcpEpoch += 1;
       await oldBridge.disposeAll({ allowHandover: true });
       if (app.bridge === oldBridge) {
         if (typeof savedAcpId === "string" && savedAcpId && app.store.get(SESSION_STORAGE_KEY_S1) === savedAcpId) {
           app.expectedResumeAcpId = savedAcpId;
         }
-        const next = createBridge(app, { mcpEpoch: app.mcpEpoch });
+        const next = createBridge(app, { mcpEpoch: app.mcpEpoch, rotatedMcp: true });
         app.bridge = next.bridge;
         app.mainBridgeId = next.id;
         app.shutDown = false;
@@ -336,23 +363,58 @@ const lifecycleHost = host<BridgeApp, Act, Reply, Snap>({
     }
     if (a.op === "promptMidStartDispose") {
       // Isolated bridge with slow session.get so disposeAll lands between resolveAuth and createProcFn
-      const { bridge: slowBridge, id: slowId } = createBridge(app, { sessionDelayMs: 25, disableHandover: true });
+      let resolveSessionGet!: () => void;
+      const sessionGetStarted = new Promise<void>((resolve) => {
+        resolveSessionGet = resolve;
+      });
+      const { bridge: slowBridge, id: slowId } = createBridge(app, {
+        sessionDelayMs: 25,
+        disableHandover: true,
+        onSessionGetStart: () => resolveSessionGet(),
+      });
       const p = runPrompt(slowBridge, "s2", 0).catch((e) => `err:${e}`);
-      await sleep(8);
+      await Promise.race([sessionGetStarted, sleep(2_000)]);
       app.disposedBridgeIds.add(slowId);
       await slowBridge.disposeAll({ allowHandover: false });
       const res = await p;
       return { op: a.op, detail: res };
     }
     // retireVsLivePrompt: isolated bridge with slow revokeSessionCapabilities racing a 2nd-turn prompt
-    const { bridge: b, id: bId } = createBridge(app, { promptDelayMs: 50, slowRevokeBroker: true, disableHandover: true });
-    await runPrompt(b, "s1", 0);
-    const retireP = b.retireIdleChildSession("s1", 0);
-    await sleep(8);
-    const promptP = runPrompt(b, "s1", 1);
-    const [retired, finish] = await Promise.all([retireP, promptP]);
-    if (retired && finish !== "end_turn") {
-      app.retireKilledPrompt = finish;
+    let resolveRevokeStarted!: () => void;
+    const revokeStarted = new Promise<void>((resolve) => {
+      resolveRevokeStarted = resolve;
+    });
+    const { bridge: b, id: bId } = createBridge(app, {
+      promptDelayMs: 50,
+      slowRevokeBroker: true,
+      disableHandover: true,
+      onRevokeStart: () => resolveRevokeStarted(),
+    });
+    const firstFinish = await runPrompt(b, "s1", 0).catch((e) => `err:${e}`);
+    if (firstFinish !== "end_turn") {
+      app.retireFailure ??= `setup prompt finished ${firstFinish}`;
+    }
+    const retireP = b
+      .retireIdleChildSession("s1", 0)
+      .then((retired) => ({ retired }))
+      .catch((e) => ({ error: e instanceof Error ? e.message : String(e) }));
+    const gate = await Promise.race([
+      revokeStarted.then(() => "started" as const),
+      sleep(2_000).then(() => "timeout" as const),
+    ]);
+    if (gate === "timeout") {
+      app.retireFailure ??= "retire did not enter revokeSession";
+    }
+    const promptP = runPrompt(b, "s1", 1).catch((e) => `err:${e}`);
+    const [retireRes, finish] = await Promise.all([retireP, promptP]);
+    let retired = false;
+    if ("error" in retireRes) {
+      app.retireFailure ??= `retireIdleChildSession rejected: ${retireRes.error}`;
+    } else {
+      retired = retireRes.retired;
+      if (retired && finish !== "end_turn") {
+        app.retireKilledPrompt = finish;
+      }
     }
     app.disposedBridgeIds.add(bId);
     await b.disposeAll({ allowHandover: false });
@@ -366,18 +428,22 @@ const lifecycleHost = host<BridgeApp, Act, Reply, Snap>({
     }
     let liveProcCount = 0;
     let orphanProcCount = 0;
+    let adoptedParkedProcCount = 0;
     for (const p of app.procs.values()) {
       if (!p.disposed) {
         liveProcCount += 1;
         if (!sessionProcs.has(p)) orphanProcCount += 1;
+        else if (p.bridgeId !== app.mainBridgeId) adoptedParkedProcCount += 1;
       }
     }
     return {
       shutDown: app.shutDown,
       liveProcCount,
+      adoptedParkedProcCount,
       orphanProcCount,
       spawnedAfterDispose: app.spawnedAfterDispose,
       retireKilledPrompt: app.retireKilledPrompt,
+      retireFailure: app.retireFailure,
       reusedStaleMcpProc: app.reusedStaleMcpProc,
       missedResumeAfterMcpRotation: app.missedResumeAfterMcpRotation,
     };
@@ -416,10 +482,30 @@ export default test<Act, Record<string, never>, { lifecycleHost: typeof lifecycl
   act(w, a) {
     w.hosts.lifecycleHost.send(a);
   },
+  reply(w, sent, reply) {
+    if (sent.action.op === "prompt") {
+      assert(
+        isAcceptablePromptDetail(reply.detail, true),
+        "prompt-finishes-cleanly-or-aborts",
+        `unexpected prompt outcome: ${reply.detail}`,
+      );
+    }
+    if (sent.action.op === "promptMidStartDispose") {
+      assert(
+        reply.detail !== "end_turn" && isAcceptablePromptDetail(reply.detail, false),
+        "mid-start-dispose-aborts-prompt",
+        `prompt racing mid-start dispose finished unexpectedly: ${reply.detail}`,
+      );
+    }
+    if (sent.action.op === "retireVsLivePrompt") {
+      const snap = w.snapshots.lifecycleHost;
+      assert(snap.retireFailure === null, "retire-vs-live-prompt-clean", snap.retireFailure ?? "");
+    }
+  },
   check(w) {
     const snap = w.snapshots.lifecycleHost;
     w.collect(String(snap.liveProcCount), "live-procs");
-    if (!snap.shutDown && snap.liveProcCount > 0) w.collect("parked-proc-live");
+    if (!snap.shutDown && snap.adoptedParkedProcCount > 0) w.collect("parked-proc-live");
     if (snap.shutDown && snap.liveProcCount === 0) w.collect("shutdown-clean");
     assert(
       snap.spawnedAfterDispose === null,
@@ -430,6 +516,11 @@ export default test<Act, Record<string, never>, { lifecycleHost: typeof lifecycl
       snap.retireKilledPrompt === null,
       "retire-never-kills-active-turn",
       `retireIdleChildSession killed a concurrently started active turn: ${snap.retireKilledPrompt}`,
+    );
+    assert(
+      snap.retireFailure === null,
+      "retire-vs-live-prompt-clean",
+      `retireVsLivePrompt setup failed: ${snap.retireFailure ?? ""}`,
     );
     assert(
       snap.reusedStaleMcpProc === null,

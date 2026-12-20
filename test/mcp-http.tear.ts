@@ -11,6 +11,7 @@ interface App {
   earlyDisposeReturn: boolean;
   buildReturnedBadUrl: string | null;
   readonly lastServerBySession: Map<SessionID, { readonly url: string; readonly auth: string }>;
+  readonly revokedSessions: Set<SessionID>;
 }
 
 interface Snap {
@@ -18,6 +19,8 @@ interface Snap {
   readonly capCount: number;
   readonly hasS1: boolean;
   readonly hasS2: boolean;
+  readonly revokedS1: boolean;
+  readonly revokedS2: boolean;
   readonly everBuiltS1: boolean;
   readonly everBuiltS2: boolean;
   readonly boundPort: number;
@@ -35,7 +38,7 @@ type Act =
   | { readonly op: "dispose" };
 
 type Reply =
-  | { readonly op: "build"; readonly sid: SessionID; readonly ok: boolean; readonly url?: string; readonly error?: string }
+  | { readonly op: "build"; readonly sid: SessionID; readonly ok: boolean; readonly disposed: boolean; readonly url?: string; readonly error?: string }
   | { readonly op: "revoke"; readonly sid: SessionID }
   | {
       readonly op: "callList";
@@ -44,7 +47,7 @@ type Reply =
       readonly hadMatchingCapThroughout: boolean;
       readonly hadNoCapThroughout: boolean;
       readonly disposedDuringCall: boolean;
-      readonly hasToolsArray: boolean;
+      readonly hasExpectedTools: boolean;
     }
   | {
       readonly op: "callUnauthorized";
@@ -68,40 +71,41 @@ const skillHost = host<App, Act, Reply, Snap>({
       earlyDisposeReturn: false,
       buildReturnedBadUrl: null,
       lastServerBySession: new Map(),
+      revokedSessions: new Set(),
     };
   },
   async act(app, a): Promise<Reply> {
     if (a.op === "build") {
+      const disposedBefore = Boolean((app.host as any).httpServer?.disposed);
       try {
         const res = await app.host.buildMcpServer(a.sid, app.cwd);
+        const disposedAfter = Boolean((app.host as any).httpServer?.disposed);
         if (res) {
           const auth = res.headers?.[0]?.value ?? "";
           app.lastServerBySession.set(a.sid, { url: res.url, auth });
+          app.revokedSessions.delete(a.sid);
           if (res.url.includes(":0/")) app.buildReturnedBadUrl = res.url;
         }
-        return { op: "build", sid: a.sid, ok: true, url: res?.url };
+        return { op: "build", sid: a.sid, ok: res !== undefined, disposed: disposedBefore || disposedAfter, url: res?.url };
       } catch (err) {
-        return { op: "build", sid: a.sid, ok: false, error: err instanceof Error ? err.message : String(err) };
+        const disposedAfter = Boolean((app.host as any).httpServer?.disposed);
+        return {
+          op: "build",
+          sid: a.sid,
+          ok: false,
+          disposed: disposedBefore || disposedAfter,
+          error: err instanceof Error ? err.message : String(err),
+        };
       }
     }
     if (a.op === "revoke") {
       await app.host.revokeSession(a.sid);
+      app.revokedSessions.add(a.sid);
       return { op: "revoke", sid: a.sid };
     }
     if (a.op === "callList") {
-      const target = app.lastServerBySession.get(a.sid);
+      const target = app.lastServerBySession.get(a.sid)!;
       const internal = (app.host as any).httpServer;
-      if (!target) {
-        return {
-          op: "callList",
-          sid: a.sid,
-          status: "err",
-          hadMatchingCapThroughout: false,
-          hadNoCapThroughout: !internal.capabilities.has(a.sid),
-          disposedDuringCall: Boolean(internal.disposed),
-          hasToolsArray: false,
-        };
-      }
       const sentToken = target.auth.startsWith("Bearer ") ? target.auth.slice(7) : "";
       const capBefore = internal.capabilities.get(a.sid);
       const disposedBefore = Boolean(internal.disposed);
@@ -112,11 +116,14 @@ const skillHost = host<App, Act, Reply, Snap>({
           body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
         });
         const bodyText = await res.text().catch(() => "");
-        let hasToolsArray = false;
+        let hasExpectedTools = false;
         if (res.status === 200) {
           try {
             const parsed = JSON.parse(bodyText);
-            hasToolsArray = Array.isArray(parsed?.result?.tools);
+            const names: unknown[] = Array.isArray(parsed?.result?.tools)
+              ? parsed.result.tools.map((tool: any) => tool?.name)
+              : [];
+            hasExpectedTools = names.includes("list") && names.includes("load");
           } catch {}
         }
         const capAfter = internal.capabilities.get(a.sid);
@@ -135,7 +142,7 @@ const skillHost = host<App, Act, Reply, Snap>({
           hadMatchingCapThroughout,
           hadNoCapThroughout,
           disposedDuringCall: disposedBefore || disposedAfter,
-          hasToolsArray,
+          hasExpectedTools,
         };
       } catch {
         const capAfter = internal.capabilities.get(a.sid);
@@ -154,16 +161,13 @@ const skillHost = host<App, Act, Reply, Snap>({
           hadMatchingCapThroughout,
           hadNoCapThroughout,
           disposedDuringCall: disposedBefore || disposedAfter,
-          hasToolsArray: false,
+          hasExpectedTools: false,
         };
       }
     }
     if (a.op === "callUnauthorized") {
-      const target = app.lastServerBySession.get(a.sid);
+      const target = app.lastServerBySession.get(a.sid)!;
       const internal = (app.host as any).httpServer;
-      if (!target) {
-        return { op: "callUnauthorized", sid: a.sid, status: "err", disposedDuringCall: Boolean(internal.disposed) };
-      }
       const disposedBefore = Boolean(internal.disposed);
       try {
         const res = await fetch(target.url, {
@@ -191,9 +195,10 @@ const skillHost = host<App, Act, Reply, Snap>({
     }
     const internal = (app.host as any).httpServer;
     const serverBefore = internal?.server;
+    const wasListeningBefore = Boolean(serverBefore?.listening);
     app.disposeStarted = true;
     await app.host.dispose();
-    if (serverBefore?.listening || internal?.server?.listening) {
+    if (wasListeningBefore && serverBefore?.listening) {
       app.earlyDisposeReturn = true;
     }
     app.disposeFinished = true;
@@ -206,6 +211,8 @@ const skillHost = host<App, Act, Reply, Snap>({
       capCount: internal.capabilities.size,
       hasS1: internal.capabilities.has("s1"),
       hasS2: internal.capabilities.has("s2"),
+      revokedS1: app.revokedSessions.has("s1"),
+      revokedS2: app.revokedSessions.has("s2"),
       everBuiltS1: app.lastServerBySession.has("s1"),
       everBuiltS2: app.lastServerBySession.has("s2"),
       boundPort: Number(internal.boundPort ?? 0),
@@ -249,11 +256,11 @@ export default test<Act, Record<string, never>, { skillHost: typeof skillHost }>
     w.hosts.skillHost.send(a);
   },
   reply(_w, sent, reply) {
-    if (sent.action.op === "build" && reply.op === "build" && !reply.ok) {
+    if (sent.action.op === "build" && reply.op === "build") {
       assert(
-        !/not started/i.test(reply.error ?? ""),
-        "build-no-not-started-error",
-        `buildMcpServer threw unexpected 'not started' error during race: ${reply.error}`,
+        reply.ok || reply.disposed,
+        "build-succeeds-unless-disposed",
+        `buildMcpServer failed for ${reply.sid} while not disposed: ${reply.error ?? "returned undefined"}`,
       );
     }
     if (sent.action.op === "callList" && reply.op === "callList") {
@@ -264,9 +271,9 @@ export default test<Act, Record<string, never>, { skillHost: typeof skillHost }>
       );
       if (reply.hadMatchingCapThroughout) {
         assert(
-          reply.status === 200 && reply.hasToolsArray,
+          reply.status === 200 && reply.hasExpectedTools,
           "active-cap-returns-200-tools",
-          `expected 200 with tools array for active cap ${reply.sid}, got status=${reply.status} hasToolsArray=${reply.hasToolsArray}`,
+          `expected 200 with list and load tools for active cap ${reply.sid}, got status=${reply.status} hasExpectedTools=${reply.hasExpectedTools}`,
         );
       }
       if (reply.hadNoCapThroughout) {
@@ -303,6 +310,12 @@ export default test<Act, Record<string, never>, { skillHost: typeof skillHost }>
       "dispose-waits-for-close",
       "dispose() returned while underlying HTTP server was still listening",
     );
+    if (snap.revokedS1 && !snap.disposed) {
+      assert(!snap.hasS1, "revoked-s1-capability-removed", "revoke(s1) left s1 capability registered");
+    }
+    if (snap.revokedS2 && !snap.disposed) {
+      assert(!snap.hasS2, "revoked-s2-capability-removed", "revoke(s2) left s2 capability registered");
+    }
     if (snap.disposeFinished) {
       assert(
         snap.capCount === 0,

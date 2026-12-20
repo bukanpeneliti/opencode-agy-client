@@ -21,12 +21,15 @@ interface CooldownApp {
   establish429InFlight: number;
   quota429Bucket: CooldownBucket;
   session429Untripped: number;
+  tosUntripped: number;
   session429Bypassed: number;
   session429Spawns: number;
   usageFailureMismatch: string | null;
   procSpawns: number;
   procSpawnsDuringCooldown: number;
   procSpawnsDuringTos: number;
+  backgroundProbeSpawnsDuringCooldown: number;
+  backgroundProbeSpawnsDuringTos: number;
   bypassedRequests: number;
   tosBypassedRequests: number;
   tosClearedWithoutIdentityChange: boolean;
@@ -41,11 +44,16 @@ interface CooldownSnapshot {
   readonly tosLatchedForConn: ConnID | null;
   readonly quota429Bucket: CooldownBucket;
   readonly session429Untripped: number;
+  readonly tosUntripped: number;
   readonly session429Bypassed: number;
   readonly session429Spawns: number;
   readonly usageFailureMismatch: string | null;
   readonly procSpawnsDuringCooldown: number;
   readonly procSpawnsDuringTos: number;
+  readonly backgroundProbeSpawnsDuringCooldown: number;
+  readonly backgroundProbeSpawnsDuringTos: number;
+  readonly liveTosDisabled: boolean;
+  readonly liveBlockKind: string;
   readonly bypassedRequests: number;
   readonly tosBypassedRequests: number;
   readonly tosClearedWithoutIdentityChange: boolean;
@@ -64,7 +72,14 @@ type Action =
 
 type Reply =
   | { readonly op: "seedAndReload"; readonly bucket: "gemini" | "global" }
-  | { readonly op: "sendPrompt"; readonly sessionID: SessionID; readonly modelID: ModelID; readonly rawFinish: string }
+  | {
+      readonly op: "sendPrompt";
+      readonly sessionID: SessionID;
+      readonly modelID: ModelID;
+      readonly rawFinish: string;
+      readonly errorStatusCode?: number;
+      readonly errorIsRetryable?: boolean;
+    }
   | { readonly op: "clearCooldown" }
   | { readonly op: "triggerTosDisable"; readonly sessionID: SessionID; readonly modelID: ModelID; readonly rawFinish: string }
   | { readonly op: "expireCooldownPast60s"; readonly blockKind: string }
@@ -125,7 +140,9 @@ function fakeCreateProc(app: CooldownApp) {
   return (options: { readonly env?: NodeJS.ProcessEnv }): any => {
     const sessionID = options?.env?.OPENCODE_SESSION_ID ?? "";
     if (!sessionID) {
-      // Background catalog probe spawned by handleCredentialChanged — keep benign and silent.
+      const liveBlockKind = app.bridge?.getGlobalBlockState?.().kind;
+      if (liveBlockKind === "cooldown") app.backgroundProbeSpawnsDuringCooldown += 1;
+      if (app.bridge?.getTosDisabledState?.()) app.backgroundProbeSpawnsDuringTos += 1;
       return {
         isClosed: true,
         dispose: async () => {},
@@ -200,12 +217,15 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
       establish429InFlight: 0,
       quota429Bucket: "none",
       session429Untripped: 0,
+      tosUntripped: 0,
       session429Bypassed: 0,
       session429Spawns: 0,
       usageFailureMismatch: null,
       procSpawns: 0,
       procSpawnsDuringCooldown: 0,
       procSpawnsDuringTos: 0,
+      backgroundProbeSpawnsDuringCooldown: 0,
+      backgroundProbeSpawnsDuringTos: 0,
       bypassedRequests: 0,
       tosBypassedRequests: 0,
       tosClearedWithoutIdentityChange: false,
@@ -299,11 +319,12 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
     }
 
     if (action.op === "triggerTosDisable") {
+      const bridge = app.bridge;
       const connAtStart = app.activeConnId;
       app.tosTriggerInFlight += 1;
       let rawFinish = "missing_finish";
       try {
-        const result = await app.bridge.createLanguageModel(action.modelID).doStream({
+        const result = await bridge.createLanguageModel(action.modelID).doStream({
           prompt: [{ role: "user", content: [{ type: "text", text: "ping" }] }],
           headers: {
             "x-opencode-request-kind": "primary",
@@ -315,15 +336,28 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
           const { done, value } = await reader.read();
           if (done) break;
           if (value?.type === "finish") rawFinish = String(value.finishReason?.raw ?? "unknown");
+          if (value?.type === "error") {
+            const status = (value.error as { readonly statusCode?: unknown })?.statusCode;
+            rawFinish = typeof status === "number" ? `api_error_${status}` : "error";
+          }
         }
-      } catch {
-        rawFinish = "error";
+      } catch (err) {
+        const status = (err as { readonly statusCode?: unknown })?.statusCode;
+        rawFinish = typeof status === "number" ? `api_error_${status}` : "error";
       } finally {
         app.tosTriggerInFlight -= 1;
       }
-      if (app.bridge.getTosDisabledState() && app.activeConnId === connAtStart) {
+      if (app.bridge === bridge && bridge.getTosDisabledState() && app.activeConnId === connAtStart) {
         app.tosLatchedForConn = connAtStart;
         app.activeCooldownBucket = "global";
+      } else if (
+        app.bridge === bridge &&
+        app.activeConnId === connAtStart &&
+        (bridge as any).disposed !== true &&
+        !bridge.getTosDisabledState() &&
+        (rawFinish === "api_error_403" || rawFinish === "error")
+      ) {
+        app.tosUntripped += 1;
       }
       return { op: "triggerTosDisable", sessionID: action.sessionID, modelID: action.modelID, rawFinish };
     }
@@ -384,6 +418,15 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
       );
     }
     let rawFinish = "missing_finish";
+    let errorStatusCode: number | undefined;
+    let errorIsRetryable: boolean | undefined;
+    const captureError = (err: unknown) => {
+      const status = (err as { readonly statusCode?: unknown })?.statusCode;
+      const retryable = (err as { readonly isRetryable?: unknown })?.isRetryable;
+      errorStatusCode = typeof status === "number" ? status : undefined;
+      errorIsRetryable = typeof retryable === "boolean" ? retryable : undefined;
+      rawFinish = errorStatusCode !== undefined ? `api_error_${errorStatusCode}` : "error";
+    };
     try {
       const result = await app.bridge.createLanguageModel(action.modelID).doStream({
         prompt: [{ role: "user", content: [{ type: "text", text: "ping" }] }],
@@ -397,9 +440,10 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
         const { done, value } = await reader.read();
         if (done) break;
         if (value?.type === "finish") rawFinish = String(value.finishReason?.raw ?? "unknown");
+        if (value?.type === "error") captureError(value.error);
       }
-    } catch {
-      rawFinish = "error";
+    } catch (err) {
+      captureError(err);
     } finally {
       if (!coveredAtStart) {
         const remaining = (app.inFlightUncoveredBySession.get(action.sessionID) ?? 0) - 1;
@@ -420,31 +464,24 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
     }
     const coveredAtEnd = cooldownCovers(app.activeCooldownBucket, action.modelID);
     const tosActiveAtEnd = app.tosLatchedForConn === app.activeConnId;
-    if (
-      coveredAtStart &&
-      coveredAtEnd &&
-      rawFinish !== "circuit_open" &&
-      rawFinish !== "tos_disabled" &&
-      rawFinish !== "plugin_disposed"
-    ) {
+    const blockedFinish =
+      rawFinish === "circuit_open" ||
+      rawFinish === "tos_disabled" ||
+      rawFinish === "plugin_disposed" ||
+      (errorStatusCode !== undefined && errorIsRetryable === false);
+    if (coveredAtStart && coveredAtEnd && !blockedFinish) {
       app.bypassedRequests += 1;
     }
-    if (
-      tosActiveAtStart &&
-      tosActiveAtEnd &&
-      rawFinish !== "tos_disabled" &&
-      rawFinish !== "circuit_open" &&
-      rawFinish !== "plugin_disposed"
-    ) {
+    if (tosActiveAtStart && tosActiveAtEnd && !blockedFinish) {
       app.tosBypassedRequests += 1;
     }
     if (quota429CoveredAtStart && app.quota429Bucket !== "none") {
-      if (rawFinish !== "circuit_open" && rawFinish !== "tos_disabled" && rawFinish !== "plugin_disposed") {
+      if (!blockedFinish) {
         app.session429Bypassed += 1;
       }
       if (app.procSpawns > spawnsBefore) app.session429Spawns += 1;
     }
-    return { op: "sendPrompt", sessionID: action.sessionID, modelID: action.modelID, rawFinish };
+    return { op: "sendPrompt", sessionID: action.sessionID, modelID: action.modelID, rawFinish, errorStatusCode, errorIsRetryable };
   },
   observe(app): CooldownSnapshot {
     return {
@@ -453,11 +490,16 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
       tosLatchedForConn: app.tosLatchedForConn,
       quota429Bucket: app.quota429Bucket,
       session429Untripped: app.session429Untripped,
+      tosUntripped: app.tosUntripped,
       session429Bypassed: app.session429Bypassed,
       session429Spawns: app.session429Spawns,
       usageFailureMismatch: app.usageFailureMismatch,
       procSpawnsDuringCooldown: app.procSpawnsDuringCooldown,
       procSpawnsDuringTos: app.procSpawnsDuringTos,
+      backgroundProbeSpawnsDuringCooldown: app.backgroundProbeSpawnsDuringCooldown,
+      backgroundProbeSpawnsDuringTos: app.backgroundProbeSpawnsDuringTos,
+      liveTosDisabled: app.bridge?.getTosDisabledState?.() !== undefined,
+      liveBlockKind: app.bridge?.getGlobalBlockState?.().kind ?? "none",
       bypassedRequests: app.bypassedRequests,
       tosBypassedRequests: app.tosBypassedRequests,
       tosClearedWithoutIdentityChange: app.tosClearedWithoutIdentityChange,
@@ -505,6 +547,7 @@ export default test<Action>({
       options.push(choice({ op: "expireCooldownPast60s" }, 3));
       const otherConn: ConnID = snap.activeConnId === "conn-a" ? "conn-b" : "conn-a";
       options.push(choice({ op: "switchCredential", target: snap.activeConnId, integrationID: "other-provider" }, 2));
+      options.push(choice({ op: "switchCredential", target: snap.activeConnId, integrationID: "agy-client" }, 1));
       options.push(choice({ op: "switchCredential", target: otherConn, integrationID: "agy-client" }, 2));
     }
     options.push(choice({ op: "clearCooldown" }, 1));
@@ -513,11 +556,25 @@ export default test<Action>({
   async act(w, action) {
     w.hosts.bridge.send(action);
   },
+  reply(_w, sent, reply) {
+    if (sent.action.op === "sendPrompt" && reply.op === "sendPrompt" && reply.errorStatusCode !== undefined) {
+      assert(
+        reply.errorIsRetryable === false,
+        "blocked-errors-non-retryable",
+        `blocked sendPrompt error ${reply.errorStatusCode} was retryable=${String(reply.errorIsRetryable)}`,
+      );
+    }
+  },
   check(w) {
     const snap = w.snapshots.bridge;
     w.collect(snap.activeCooldownBucket, "cooldown-bucket");
     w.collect(snap.activeConnId, "conn-id");
     if (snap.tosLatchedForConn !== null) w.collect("tos-latch-active");
+    if (snap.liveTosDisabled) w.collect("tos-latch-active");
+    if (snap.tosLatchedForConn === snap.activeConnId) {
+      assert(snap.liveTosDisabled, "live-tos-latch-matches-harness", "harness ToS latch active but live bridge has no ToS disable state");
+      assert(snap.liveBlockKind === "tos_disabled", "live-block-kind-is-tos", `live block kind was ${snap.liveBlockKind} while harness ToS latch active`);
+    }
     if (snap.tosLatchedForConn !== null && snap.activeCooldownBucket === "none") w.collect("tos-latch-past-60s");
     if (snap.quota429Bucket !== "none" && snap.activeCooldownBucket === "none") w.collect("session-429-bucket");
     assert(
@@ -569,6 +626,21 @@ export default test<Action>({
       snap.usageFailureMismatch === null,
       "record-usage-failure-classifies-403-429",
       `recordUsageFailure returned an unexpected block state: ${snap.usageFailureMismatch ?? ""}`,
+    );
+    assert(
+      snap.tosUntripped === 0,
+      "tos-disable-trips-latch",
+      `${snap.tosUntripped} ToS disable failure(s) did not trip the live ToS latch`,
+    );
+    assert(
+      snap.backgroundProbeSpawnsDuringCooldown === 0,
+      "no-background-probe-during-cooldown",
+      `${snap.backgroundProbeSpawnsDuringCooldown} background probe spawn(s) started during a live global cooldown`,
+    );
+    assert(
+      snap.backgroundProbeSpawnsDuringTos === 0,
+      "no-background-probe-during-tos-latch",
+      `${snap.backgroundProbeSpawnsDuringTos} background probe spawn(s) started during a live ToS latch`,
     );
   },
 });

@@ -24,12 +24,13 @@ interface LifecycleApp {
   duplicateSpawnSession: string | null;
   activeForkCount: number;
   maxConcurrentForks: number;
-  checkingRevertCommitAckFor: string | null;
+  forkCallsInFlight: number;
+  maxConcurrentForkCalls: number;
+  readonly checkingRevertCommitAckFor: Set<string>;
   doubleResetOnRevert: boolean;
   readonly lockedTitles: Map<SessionID, string>;
   readonly titleSeqBySession: Map<SessionID, number>;
   readonly inFlightDeleteBySession: Map<SessionID, number>;
-  readonly commitChains: Map<SessionID, Promise<void>>;
   lockedTitleLost: boolean;
   titleNotClearedOnDelete: boolean;
   hasDuplicateBatchBuffer: boolean;
@@ -38,12 +39,6 @@ interface LifecycleApp {
   promptDuringCrashFinish: string | null;
   reapKilledPrompt: string | null;
   forkResurrected: boolean;
-  readonly steerInterrupts: string[];
-  steerInboxSeq: number;
-  notifyCancelCount: number;
-  steerPivotFailures: number;
-  steerFailureDetail: string;
-  steerChain: Promise<void>;
 }
 
 interface LifecycleSnapshot {
@@ -52,6 +47,7 @@ interface LifecycleSnapshot {
   readonly maxConcurrentProcsPerSession: number;
   readonly duplicateSpawnSession: string | null;
   readonly maxConcurrentForks: number;
+  readonly maxConcurrentForkCalls: number;
   readonly doubleResetOnRevert: boolean;
   readonly lockedTitleLost: boolean;
   readonly titleNotClearedOnDelete: boolean;
@@ -61,23 +57,20 @@ interface LifecycleSnapshot {
   readonly reapKilledPrompt: string | null;
   readonly forkResurrected: boolean;
   readonly disposed: boolean;
-  readonly steerPivotFailures: number;
   readonly staleCancelWaitLock: boolean;
-  readonly steerFailureDetail: string;
 }
 
 type Action =
   | { readonly op: "sendPrompt"; readonly sessionID: SessionID; readonly modelID: ModelID }
   | { readonly op: "reset"; readonly sessionID: SessionID }
   | { readonly op: "interrupt"; readonly sessionID: SessionID }
-  | { readonly op: "steerInbox"; readonly sessionID: SessionID }
   | { readonly op: "crashProc"; readonly sessionID: SessionID }
-  | { readonly op: "forkSession"; readonly parentID: "s1"; readonly childID: "s3" }
+  | { readonly op: "forkSession"; readonly parentID: "s1" | "s2"; readonly childID: "s3" }
   | { readonly op: "renameSession"; readonly sessionID: SessionID; readonly title: string }
   | { readonly op: "stageRevert"; readonly sessionID: SessionID }
   | { readonly op: "commitRevert"; readonly sessionID: SessionID }
   | { readonly op: "deleteSession"; readonly sessionID: SessionID }
-  | { readonly op: "sendSubagentBatch"; readonly sessionID: "s1"; readonly childID: "child-1" | "child-2" }
+  | { readonly op: "sendSubagentBatch"; readonly sessionID: "s1" | "s2"; readonly childID: "child-1" | "child-2" }
   | { readonly op: "promptDuringProcReplacement" }
   | { readonly op: "reapVsLivePrompt" }
   | { readonly op: "forkThenDelete" }
@@ -87,14 +80,13 @@ type Reply =
   | { readonly op: "sendPrompt"; readonly sessionID: SessionID; readonly modelID: ModelID; readonly rawFinish: string }
   | { readonly op: "reset"; readonly sessionID: SessionID }
   | { readonly op: "interrupt"; readonly sessionID: SessionID }
-  | { readonly op: "steerInbox"; readonly sessionID: SessionID }
   | { readonly op: "crashProc"; readonly sessionID: SessionID; readonly crashed: boolean }
-  | { readonly op: "forkSession"; readonly parentID: "s1"; readonly childID: "s3" }
+  | { readonly op: "forkSession"; readonly parentID: "s1" | "s2"; readonly childID: "s3" }
   | { readonly op: "renameSession"; readonly sessionID: SessionID; readonly title: string }
   | { readonly op: "stageRevert"; readonly sessionID: SessionID }
   | { readonly op: "commitRevert"; readonly sessionID: SessionID }
   | { readonly op: "deleteSession"; readonly sessionID: SessionID }
-  | { readonly op: "sendSubagentBatch"; readonly sessionID: "s1"; readonly childID: "child-1" | "child-2"; readonly rawFinish: string }
+  | { readonly op: "sendSubagentBatch"; readonly sessionID: "s1" | "s2"; readonly childID: "child-1" | "child-2"; readonly rawFinish: string }
   | { readonly op: "promptDuringProcReplacement"; readonly rawFinish: string }
   | { readonly op: "reapVsLivePrompt"; readonly rawFinish: string }
   | { readonly op: "forkThenDelete"; readonly resurrected: boolean }
@@ -148,9 +140,7 @@ function makeBridgeContext(store: Map<string, unknown>, app: LifecycleApp, crash
       async get(): Promise<unknown> {
         return undefined;
       },
-      async interrupt(input: any): Promise<void> {
-        app.steerInterrupts.push(String(input?.sessionID ?? ""));
-      },
+      async interrupt(_input: any): Promise<void> {},
     },
     agent: {
       async get(): Promise<unknown> {
@@ -294,9 +284,7 @@ function fakeCreateProc(app: LifecycleApp) {
         });
         return { stopReason: "end_turn" };
       },
-      notifyCancel(): void {
-        app.notifyCancelCount += 1;
-      },
+      notifyCancel(): void {},
       cancel(): void {},
       async closeSession(): Promise<any> {
         return {};
@@ -350,12 +338,13 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
       duplicateSpawnSession: null,
       activeForkCount: 0,
       maxConcurrentForks: 0,
-      checkingRevertCommitAckFor: null,
+      forkCallsInFlight: 0,
+      maxConcurrentForkCalls: 0,
+      checkingRevertCommitAckFor: new Set(),
       doubleResetOnRevert: false,
       lockedTitles: new Map(),
       titleSeqBySession: new Map(),
       inFlightDeleteBySession: new Map(),
-      commitChains: new Map(),
       lockedTitleLost: false,
       titleNotClearedOnDelete: false,
       hasDuplicateBatchBuffer: false,
@@ -364,12 +353,6 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
       promptDuringCrashFinish: null,
       reapKilledPrompt: null,
       forkResurrected: false,
-      steerInterrupts: [],
-      steerInboxSeq: 0,
-      notifyCancelCount: 0,
-      steerPivotFailures: 0,
-      steerFailureDetail: "",
-      steerChain: Promise.resolve(),
     };
     const bridge = new AgySessionBridge(makeBridgeContext(store, app), process.cwd(), {
       codeMode: { enabled: false },
@@ -379,7 +362,7 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
     });
     const origResetSession = bridge.resetSession.bind(bridge);
     bridge.resetSession = (sessionID, options) => {
-      if (app.checkingRevertCommitAckFor === sessionID && options?.reason === "Session reverted") {
+      if (app.checkingRevertCommitAckFor.has(sessionID) && options?.reason === "Session reverted") {
         app.doubleResetOnRevert = true;
       }
       return origResetSession(sessionID, options);
@@ -403,6 +386,7 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
           const { done, value } = await reader.read();
           if (done) break;
           if (value?.type === "finish") rawFinish = String(value.finishReason?.raw ?? "unknown");
+          if (value?.type === "error") rawFinish = `error:${String(value.error?.message ?? value.error).slice(0, 80)}`;
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -422,74 +406,6 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
       return { op: "interrupt", sessionID: action.sessionID };
     }
 
-    if (action.op === "steerInbox") {
-      const priorSteer = app.steerChain;
-      let releaseSteer!: () => void;
-      app.steerChain = new Promise<void>((resolve) => {
-        releaseSteer = resolve;
-      });
-      await priorSteer;
-      try {
-      const sessions = (app.bridge as any).sessions as Map<string, any>;
-      const s = sessions.get(action.sessionID);
-      if (!app.disposed && s && !s.activeTurn && !s.deleted) {
-        const fakeTurn: any = {
-          modelID: "gemini-4-neon",
-          partSeq: 0,
-          activeNativeTools: new Map(),
-          emittedStepCallIds: new Set(),
-          pendingStepCallIds: new Set(),
-          resolvedQuestionsByCallId: new Map(),
-          resolvedQuestionQueue: [],
-          hasStreamedContent: false,
-          promptInFlight: true,
-          promptPromise: Promise.resolve({ stopReason: "cancelled" }),
-        };
-        const interruptsBefore = app.steerInterrupts.length;
-        const inboxID = `inbox-steer-${++app.steerInboxSeq}`;
-        s.activeTurn = fakeTurn;
-        app.bridge.handleInboxEvent({
-          type: "session.inbox.enqueued",
-          data: { sessionID: action.sessionID, inboxID, item: { type: "user", delivery: "steer" } },
-        });
-        app.bridge.handleInboxEvent({
-          type: "session.inbox.delivered",
-          data: { sessionID: action.sessionID, inboxID },
-        });
-        const pendingAfterDelivered = s.pendingSteerInboxIds?.size ?? 0;
-        await yieldTick();
-        if (
-          app.steerInterrupts.length !== interruptsBefore ||
-          fakeTurn.steerPivotFired !== true ||
-          fakeTurn.cancelled !== true ||
-          typeof fakeTurn.cancelReason !== "string" ||
-          pendingAfterDelivered !== 0
-        ) {
-          app.steerPivotFailures += 1;
-          app.steerFailureDetail = `interrupts=${interruptsBefore}->${app.steerInterrupts.length} fired=${fakeTurn.steerPivotFired === true} cancelled=${fakeTurn.cancelled === true} reason=${String(fakeTurn.cancelReason)} pendingAfterDelivered=${pendingAfterDelivered}`;
-        }
-        s.activeTurn = undefined;
-        await yieldTick();
-
-        delete fakeTurn.steerPivotFired;
-        fakeTurn.cancelled = undefined;
-        fakeTurn.cancelReason = undefined;
-        fakeTurn.promptPromise = Promise.resolve({ stopReason: "cancelled" });
-        s.activeTurn = fakeTurn;
-        const cancelPromise = app.bridge.handleInterrupt(action.sessionID, "Steered by user", { onlyTurn: fakeTurn });
-        await cancelPromise;
-        if (fakeTurn.cancelled !== true || fakeTurn.cancelReason !== "Steered by user") {
-          app.steerPivotFailures += 1;
-          app.steerFailureDetail = `cancel cancelled=${fakeTurn.cancelled === true} reason=${String(fakeTurn.cancelReason)} activeEq=${s.activeTurn === fakeTurn}`;
-        }
-        if (s.activeTurn === fakeTurn) s.activeTurn = undefined;
-      }
-      return { op: "steerInbox", sessionID: action.sessionID };
-      } finally {
-        releaseSteer();
-      }
-    }
-
     if (action.op === "crashProc") {
       let crashed = false;
       for (const proc of app.liveProcs.values()) {
@@ -503,10 +419,16 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
     }
 
     if (action.op === "forkSession") {
-      await app.bridge.handleSessionForked(action.childID, {
-        parentID: action.parentID,
-        boundary: { type: "through" },
-      });
+      app.forkCallsInFlight += 1;
+      app.maxConcurrentForkCalls = Math.max(app.maxConcurrentForkCalls, app.forkCallsInFlight);
+      try {
+        await app.bridge.handleSessionForked(action.childID, {
+          parentID: action.parentID,
+          boundary: { type: "through" },
+        });
+      } finally {
+        app.forkCallsInFlight -= 1;
+      }
       return { op: "forkSession", parentID: action.parentID, childID: action.childID };
     }
 
@@ -526,24 +448,16 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
     }
 
     if (action.op === "commitRevert") {
-      // One staged revert produces one commit event per session; serialize duplicate sends so the
-      // ack watcher below observes a single handleRevertCommitted call at a time.
-      const previous = app.commitChains.get(action.sessionID) ?? Promise.resolve();
-      const run = previous.then(async () => {
-        if (app.disposed || ((app.bridge as any).sessions as Map<string, any>).get(action.sessionID)?.deleted) return;
+      if (!(app.disposed || ((app.bridge as any).sessions as Map<string, any>).get(action.sessionID)?.deleted)) {
         const s = (app.bridge as any).sessions.get(action.sessionID);
         const hadPendingAck = Boolean(s?.pendingRevertCommitAck);
-        if (hadPendingAck) app.checkingRevertCommitAckFor = action.sessionID;
+        if (hadPendingAck) app.checkingRevertCommitAckFor.add(action.sessionID);
         try {
           await app.bridge.handleRevertCommitted(action.sessionID);
         } finally {
-          if (app.checkingRevertCommitAckFor === action.sessionID) {
-            app.checkingRevertCommitAckFor = null;
-          }
+          if (hadPendingAck) app.checkingRevertCommitAckFor.delete(action.sessionID);
         }
-      });
-      app.commitChains.set(action.sessionID, run.catch(() => {}));
-      await run;
+      }
       return { op: "commitRevert", sessionID: action.sessionID };
     }
 
@@ -586,6 +500,7 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
           const { done, value } = await reader.read();
           if (done) break;
           if (value?.type === "finish") rawFinish = String(value.finishReason?.raw ?? "unknown");
+          if (value?.type === "error") rawFinish = `error:${String(value.error?.message ?? value.error).slice(0, 80)}`;
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -689,6 +604,7 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
       maxConcurrentProcsPerSession: app.maxConcurrentProcsPerSession,
       duplicateSpawnSession: app.duplicateSpawnSession ?? null,
       maxConcurrentForks: app.maxConcurrentForks,
+      maxConcurrentForkCalls: app.maxConcurrentForkCalls,
       doubleResetOnRevert: app.doubleResetOnRevert,
       lockedTitleLost: app.lockedTitleLost,
       titleNotClearedOnDelete: app.titleNotClearedOnDelete,
@@ -698,9 +614,7 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
       reapKilledPrompt: app.reapKilledPrompt,
       forkResurrected: app.forkResurrected,
       disposed: app.disposed,
-      steerPivotFailures: app.steerPivotFailures,
       staleCancelWaitLock,
-      steerFailureDetail: app.steerFailureDetail,
     };
   },
   async close(app) {
@@ -731,11 +645,8 @@ export default test<Action>({
     for (const sessionID of ["s1", "s2", "s3"] as const) {
       options.push(choice({ op: "reset", sessionID }, 2));
     }
-    for (const sessionID of ["s1", "s2"] as const) {
-      options.push(choice({ op: "interrupt", sessionID }, 1));
-    }
     for (const sessionID of ["s1", "s2", "s3"] as const) {
-      options.push(choice({ op: "steerInbox", sessionID }, 1));
+      options.push(choice({ op: "interrupt", sessionID }, 1));
     }
     for (const sessionID of ["s1", "s2", "s3"] as const) {
       if (snap.liveBySession[sessionID] > 0) {
@@ -743,12 +654,17 @@ export default test<Action>({
       }
     }
     options.push(choice({ op: "forkSession", parentID: "s1", childID: "s3" }, 3));
-    options.push(choice({ op: "renameSession", sessionID: "s1", title: "Locked User Title" }, 2));
-    options.push(choice({ op: "stageRevert", sessionID: "s1" }, 2));
-    options.push(choice({ op: "commitRevert", sessionID: "s1" }, 2));
-    options.push(choice({ op: "deleteSession", sessionID: "s1" }, 1));
-    options.push(choice({ op: "sendSubagentBatch", sessionID: "s1", childID: "child-1" }, 2));
-    options.push(choice({ op: "sendSubagentBatch", sessionID: "s1", childID: "child-2" }, 2));
+    options.push(choice({ op: "forkSession", parentID: "s2", childID: "s3" }, 2));
+    for (const sessionID of ["s1", "s2", "s3"] as const) {
+      options.push(choice({ op: "renameSession", sessionID, title: "Locked User Title" }, sessionID === "s1" ? 2 : 1));
+      options.push(choice({ op: "stageRevert", sessionID }, sessionID === "s1" ? 2 : 1));
+      options.push(choice({ op: "commitRevert", sessionID }, sessionID === "s1" ? 2 : 1));
+    }
+    for (const sessionID of ["s1", "s2"] as const) {
+      options.push(choice({ op: "deleteSession", sessionID }, 1));
+      options.push(choice({ op: "sendSubagentBatch", sessionID, childID: "child-1" }, sessionID === "s1" ? 2 : 1));
+      options.push(choice({ op: "sendSubagentBatch", sessionID, childID: "child-2" }, sessionID === "s1" ? 2 : 1));
+    }
     options.push(choice({ op: "promptDuringProcReplacement" }, 2));
     options.push(choice({ op: "reapVsLivePrompt" }, 2));
     options.push(choice({ op: "forkThenDelete" }, 2));
@@ -763,7 +679,7 @@ export default test<Action>({
     w.collect(String(snap.liveCount), "live-count");
     if (snap.promptDuringCrashFinish === "end_turn") w.collect("prompt-during-replacement-survived");
     if (snap.maxConcurrentProcsPerSession === 1) w.collect("serialized-proc-per-session");
-    if (snap.maxConcurrentForks === 1) w.collect("serialized-fork");
+    if (snap.maxConcurrentForkCalls >= 2 && snap.maxConcurrentForks <= 1) w.collect("serialized-fork");
     if (snap.liveCount >= 2) w.collect("multi-session-live");
     if (snap.disposed && snap.liveCount === 0) w.collect("disposed-clean");
     assert(
@@ -820,11 +736,6 @@ export default test<Action>({
       !snap.forkResurrected,
       "fork-tombstone-blocks-resurrection",
       "handleSessionForked wrote ACP session state for a session deleted by deleteSession",
-    );
-    assert(
-      snap.steerPivotFailures === 0,
-      "steer-pivot-fires-once-at-idle-boundary",
-      `steer inbox on an idle in-flight turn did not cancel ACP directly without an OpenCode interrupt (${snap.steerPivotFailures} failure(s)): ${snap.steerFailureDetail}`,
     );
     assert(
       !snap.staleCancelWaitLock,

@@ -2167,7 +2167,7 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
 
         const parts1 = await drainFirst;
         const finish1 = parts1.find((part) => part.type === "finish");
-        expect(finish1?.finishReason).toEqual({ unified: "stop", raw: "cancelled" });
+        expect(finish1?.finishReason).toEqual({ unified: "other", raw: "cancelled" });
         expect(parts1.filter((part) => part.type === "error")).toEqual([]);
         expect(finish1?.usage?.inputTokens?.total).toBe(0);
         expect(finish1?.usage?.inputTokens?.noCache).toBe(0);
@@ -2360,7 +2360,7 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(turn1?.cancelReason).toBe("Steered by user");
         const parts1 = await drainFirst;
         const finish1 = parts1.find((part) => part.type === "finish");
-        expect(finish1?.finishReason).toEqual({ unified: "stop", raw: "cancelled" });
+        expect(finish1?.finishReason).toEqual({ unified: "other", raw: "cancelled" });
         expect(parts1.filter((part) => part.type === "error")).toEqual([]);
         expect(finish1?.usage?.inputTokens?.total).toBe(0);
         expect(finish1?.usage?.outputTokens?.total).toBe(0);
@@ -2385,7 +2385,7 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(turn2?.cancelled).toBe(true);
         expect(turn2?.cancelReason).toBe("Steered by user");
         const parts2 = await drainSecond;
-        expect(parts2.find((part) => part.type === "finish")?.finishReason).toEqual({ unified: "stop", raw: "cancelled" });
+        expect(parts2.find((part) => part.type === "finish")?.finishReason).toEqual({ unified: "other", raw: "cancelled" });
         expect(parts2.filter((part) => part.type === "error")).toEqual([]);
       } finally {
         await bridge.disposeAll({ allowHandover: false });
@@ -2434,7 +2434,7 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(harness.interruptCalls).toHaveLength(0);
         expect(s.pendingSteerInboxIds?.has("M-hook")).toBe(true);
         const parts = await drainFirst;
-        expect(parts.find((part) => part.type === "finish")?.finishReason).toEqual({ unified: "stop", raw: "cancelled" });
+        expect(parts.find((part) => part.type === "finish")?.finishReason).toEqual({ unified: "other", raw: "cancelled" });
         expect(parts.filter((part) => part.type === "error")).toEqual([]);
       } finally {
         await bridge.disposeAll({ allowHandover: false });
@@ -2756,6 +2756,9 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
           isCodeMode: false,
           chunks: [],
           chunkChars: 0,
+          tailChunks: [],
+          tailChars: 0,
+          droppedChunkChars: 0,
           startedAt: Date.now(),
         });
         s.activeTurn = turn;
@@ -3644,7 +3647,7 @@ describe("core turn trim consistency", () => {
         expect(outText).not.toContain(secret);
         expect(outText).toContain("[REDACTED]");
         expect(outText.length).toBe(TOOL_OUTPUT_MAX_CHARS);
-        expect(outText.endsWith(`\n...[truncated by agy-client at ${TOOL_OUTPUT_MAX_CHARS} chars]`)).toBe(true);
+        expect(outText).toMatch(/\n\.\.\.\[truncated \d+ chars by agy-client at 65536 chars\]\.\.\.\n/);
       } finally {
         await bridge.disposeAll({ allowHandover: false });
       }
@@ -3687,7 +3690,7 @@ describe("core turn trim consistency", () => {
         expect(outText).not.toContain(secret);
         expect(outText).toContain("[REDACTED]");
         expect(outText.length).toBe(TOOL_OUTPUT_MAX_CHARS);
-        expect(outText.endsWith(`\n...[truncated by agy-client at ${TOOL_OUTPUT_MAX_CHARS} chars]`)).toBe(true);
+        expect(outText).toMatch(/\n\.\.\.\[truncated \d+ chars by agy-client at 65536 chars\]\.\.\.\n/);
       } finally {
         await bridge.disposeAll({ allowHandover: false });
       }
@@ -3933,6 +3936,53 @@ describe("summarized history checkpoint reuse in doStream", () => {
           prefixDigest: expectedMutatedWindow.prefixDigest,
           prefixMessages: expectedMutatedWindow.prefixMessages,
         });
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("inspectExternalHistory fallback ignores native localStatus messages and sessionConfirmedMissing matches unified error shapes", async () => {
+    await withTempDir("agy-compat-native-missing-", async (directory) => {
+      let getError: unknown = { _tag: "Session.NotFoundError", message: "missing" };
+      const bridge = new AgySessionBridge(
+        {
+          location: { directory, project: { id: "proj_compat" } },
+          storage: createStorage(),
+          permission: { assert: async () => {} },
+          provider: { reload: async () => {} },
+          session: {
+            get: async () => { throw getError; },
+            context: async () => { throw new Error("context unavailable"); },
+          },
+        } as any,
+        directory,
+        { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true },
+      );
+      try {
+        const prompt = [
+          { role: "user", content: [{ type: "text", text: "q1" }] },
+          { role: "assistant", providerMetadata: { "agy-client": { acp: true } }, content: [{ type: "text", text: "acp" }] },
+          { role: "user", content: [{ type: "text", text: "q2" }] },
+          { role: "assistant", content: [{ type: "text", text: "external reply" }] },
+          { role: "assistant", native: { "agy-client": { localStatus: true } }, content: [{ type: "text", text: "local notice" }] },
+          { role: "user", content: [{ type: "text", text: "q3" }] },
+        ];
+        const history = await (bridge as any).inspectExternalHistory("ses_compat", prompt, "resumed");
+        expect(history.hasExternalHistory).toBe(true);
+        expect(history.trailingExternalAssistantCount).toBe(1);
+
+        expect(await (bridge as any).sessionConfirmedMissing("ses_compat")).toBe(true);
+        getError = { _tag: "SessionNotFoundError" };
+        expect(await (bridge as any).sessionConfirmedMissing("ses_compat")).toBe(true);
+        getError = { statusCode: "404" };
+        expect(await (bridge as any).sessionConfirmedMissing("ses_compat")).toBe(true);
+        getError = { code: "NOT_FOUND" };
+        expect(await (bridge as any).sessionConfirmedMissing("ses_compat")).toBe(true);
+        getError = new Error("does not exist");
+        expect(await (bridge as any).sessionConfirmedMissing("ses_compat")).toBe(true);
+        getError = new Error("transient network timeout");
+        expect(await (bridge as any).sessionConfirmedMissing("ses_compat")).toBe(false);
       } finally {
         await bridge.disposeAll({ allowHandover: false });
       }

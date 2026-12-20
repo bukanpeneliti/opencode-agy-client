@@ -1797,4 +1797,57 @@ describe("skill bridge perf caches and async companion walk", () => {
       }
     });
   });
+
+  test("AgySessionBridge.invalidateSkillCache clears cached skill lists on the attached SkillBridgeHost", async () => {
+    await withTempDir("agy-skill-config-updated-", async (root) => {
+      let listCalls = 0;
+      const skillApi = {
+        list: async () => {
+          listCalls += 1;
+          return {
+            data: [
+              { id: "manual-skill", description: `Version ${listCalls}`, content: `Body v${listCalls}`, autoinvoke: false },
+            ],
+          };
+        },
+      };
+      const bridge = new AgySessionBridge(
+        {
+          location: { directory: root, project: { id: "proj_sk" } },
+          storage: {
+            get: async () => undefined,
+            set: async () => {},
+            delete: async () => {},
+            list: async () => ({ entries: [] }),
+          },
+          permission: { assert: async () => {} },
+          provider: { reload: async () => {} },
+          skill: skillApi,
+        } as any,
+        root,
+        { codeMode: { enabled: false }, skills: true, worktrees: false, disableHandover: true },
+      );
+      try {
+        const host = (bridge as any).ensureSkillBridgeHost() as SkillBridgeHost;
+        const server = await host.buildMcpServer("ses_sk_inv", root);
+        const token = server!.headers[0].value.replace(/^Bearer /, "");
+
+        const first = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "manual-skill" } });
+        expect(first.body.result.content[0].text).toContain("Body v1");
+        expect(listCalls).toBe(1);
+
+        const cached = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "manual-skill" } });
+        expect(cached.body.result.content[0].text).toContain("Body v1");
+        expect(listCalls).toBe(1);
+
+        bridge.invalidateSkillCache();
+
+        const refreshed = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "manual-skill" } });
+        expect(refreshed.body.result.content[0].text).toContain("Body v2");
+        expect(listCalls).toBe(2);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
 });

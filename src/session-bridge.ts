@@ -38,7 +38,7 @@ import {
 import {
   DEFAULT_TOOL_INPUT_MAX_CHARS, GENERIC_CALL_MCP_TITLE_RE, QUESTION_TOOL_DISPLAY_NAME, SUPPRESSED_ACP_UI_TOOLS, TOOL_OUTPUT_MAX_CHARS,
   buildCodeModeInstructionBlock, deriveToolTitle, extractStepsFromPayload, extractToolContentText, extractToolExitCode,
-  formatCodeModeToolOutput, formatStepsChecklist, formatStepsTitle, normalizeToolDisplayName, normalizeToolInput, scrubUnknownValue,
+  formatCodeModeToolOutput, formatStepsChecklist, formatStepsTitle, joinHeadTailWithCap, normalizeToolDisplayName, normalizeToolInput, scrubAndTruncateToolOutput, scrubUnknownValue,
   serializeCappedToolInput, stepsSignature, toOpenCodeTodos, truncateToolOutput, unwrapLazyMcpToolCall, type NormalizedStep,
 } from "./session-tools.js";
 import {
@@ -85,7 +85,8 @@ interface PermissionWaitLogEntry { readonly tool: string; readonly durationMs: n
 interface ResolvedQuestionResult { readonly action: "accept" | "cancel"; readonly items: readonly ResolvedQuestionItem[]; }
 interface ActiveNativeToolState {
   readonly displayName: string; readonly isCodeMode: boolean; title?: string; readonly rawQuestions?: readonly string[];
-  readonly chunks: string[]; chunkChars: number; readonly startedAt: number; lastHeartbeatAt?: number;
+  readonly chunks: string[]; chunkChars: number; readonly tailChunks: string[]; tailChars: number; droppedChunkChars: number;
+  readonly startedAt: number; lastHeartbeatAt?: number;
 }
 interface ActiveTurn {
   readonly modelID: string; controller?: ReadableStreamDefaultController<any>; controllerCleanup?: () => void;
@@ -1075,12 +1076,25 @@ const DUPLICATE_METHOD_LABELS: Readonly<Record<string, string>> = {
 };
 const methodLabel = (id: string) => DUPLICATE_METHOD_LABELS[id] ?? id;
 
+const SESSION_NOT_FOUND_RE = /\bnot\s*found\b|does\s+not\s+exist|no\s+such\s+session|unknown\s+session|\b404\b/i;
+
 const isSessionNotFoundError = (err: unknown): boolean => {
-  if (!err || typeof err !== "object") return typeof err === "string" && /not\s*found/i.test(err);
+  if (!err || typeof err !== "object") return typeof err === "string" && SESSION_NOT_FOUND_RE.test(err);
   const rec = err as Record<string, unknown>;
-  if (rec.status === 404 || rec.statusCode === 404 || rec.code === "NOT_FOUND" || rec._tag === "SessionNotFoundError" || rec._tag === "Session.NotFoundError" || rec.name === "SessionNotFoundError") return true;
-  const msg = typeof rec.message === "string" ? rec.message : "";
-  return /\bnot\s*found\b/i.test(msg);
+  if (
+    rec.status === 404 || rec.status === "404" ||
+    rec.statusCode === 404 || rec.statusCode === "404" ||
+    rec.code === 404 || rec.code === "404" ||
+    rec.acpCode === 404 || rec.acpCode === "404" ||
+    rec.code === "NOT_FOUND" ||
+    rec._tag === "SessionNotFoundError" ||
+    rec._tag === "Session.NotFoundError" ||
+    rec.name === "SessionNotFoundError"
+  ) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : typeof rec.message === "string" ? rec.message : String(err ?? "");
+  return SESSION_NOT_FOUND_RE.test(msg);
 };
 const RELOAD_NOTICE_TEXTS = new Set([
   "Plugin reloading; Antigravity session will resume automatically.",
@@ -1775,11 +1789,7 @@ export class AgySessionBridge {
       return info === undefined || info === null;
     } catch (err) {
       if (this.disposeAbort.signal.aborted) return false;
-      const code = (err as { readonly acpCode?: unknown; readonly code?: unknown; readonly statusCode?: unknown; readonly status?: unknown } | null)?.acpCode
-        ?? (err as { readonly code?: unknown } | null)?.code ?? (err as { readonly statusCode?: unknown } | null)?.statusCode ?? (err as { readonly status?: unknown } | null)?.status;
-      if (code === 404 || code === "404") return true;
-      const message = err instanceof Error ? err.message : String(err ?? "");
-      return /not\s*found|does\s+not\s+exist|no\s+such\s+session|unknown\s+session|\b404\b/i.test(message);
+      return isSessionNotFoundError(err);
     }
   }
 
@@ -1968,15 +1978,21 @@ export class AgySessionBridge {
   ): Promise<{ readonly text?: string; readonly hash: string; readonly baseText?: string; readonly baseHash: string; readonly baseChunkHashes: readonly string[]; readonly bridgeText?: string; readonly bridgeHash: string }> {
     const wtAttached = bridgeFlags?.worktreeBridgeAttached ?? (s.worktreeBridgeAttached === true);
     const skAttached = bridgeFlags?.skillBridgeAttached ?? (s.skillBridgeAttached === true);
-    const proxiedMcpNames = this.codeModeEnabled && this.codeModeHost && !this.codeModeWarning
-      ? typeof this.codeModeHost.refreshProxiedMcpNames === "function"
-        ? await this.codeModeHost.refreshProxiedMcpNames()
-        : this.codeModeHost.getProxiedMcpNames()
-      : undefined;
+    const needsMcpRefresh = Boolean(this.codeModeEnabled && this.codeModeHost && !this.codeModeWarning);
+    const skillsTurn = turnCtx?.skills ?? storedCtx?.skills;
+    const needsSkills = Boolean(skillsTurn?.length && this.isSkillBridgeEnabled());
+    const [proxiedMcpNames, resolvedSk] = await Promise.all([
+      needsMcpRefresh
+        ? typeof this.codeModeHost!.refreshProxiedMcpNames === "function"
+          ? this.codeModeHost!.refreshProxiedMcpNames()
+          : Promise.resolve(this.codeModeHost!.getProxiedMcpNames())
+        : Promise.resolve(undefined),
+      needsSkills
+        ? resolveOpenCodeSkills(skillsTurn!, s.cwd, { skillApi: this.ctx.skill })
+        : Promise.resolve(undefined),
+    ]);
     const codeBlock = proxiedMcpNames && this.codeModeHost ? buildCodeModeInstructionBlock(proxiedMcpNames, this.codeModeHost.getOpenCodeToolNames()) : undefined;
     const wtBlock = wtAttached && this.worktreesEnabled && !this.worktreeBridgeWarning && this.worktreeBridgeHost ? buildOpenCodeWorktreeInstructionBlock(this.worktreeBridgeHost.getAvailableToolNames()) : undefined;
-    const skillsTurn = turnCtx?.skills ?? storedCtx?.skills;
-    const resolvedSk = skillsTurn?.length && this.isSkillBridgeEnabled() ? await resolveOpenCodeSkills(skillsTurn, s.cwd, { skillApi: this.ctx.skill }) : undefined;
     s.resolvedOpenCodeSkills = resolvedSk?.length ? resolvedSk : undefined;
     const skBlock = s.resolvedOpenCodeSkills?.length ? buildOpenCodeSkillsInstructionBlock(s.resolvedOpenCodeSkills, s.cwd, { useMcp: skAttached && !this.skillBridgeWarning }) : undefined;
     const bridgeText = [codeBlock, wtBlock, skBlock].filter(Boolean).join("\n\n") || undefined;
@@ -1984,9 +2000,19 @@ export class AgySessionBridge {
     const text = [bridgeText, baseText].filter(Boolean).join("\n\n") || undefined;
     const hash = text ? hashNormalizedText(text) : "";
     const baseHash = baseText ? hashNormalizedText(baseText) : "";
-    const baseChunkHashes = baseText ? splitBaseInstructionChunks(baseText).map((c) => hashNormalizedText(c)) : [];
+    let cachedBaseChunkHashes: readonly string[] | undefined;
     const bridgeHash = bridgeText ? hashNormalizedText(bridgeText) : "";
-    return { ...(text ? { text } : {}), hash, ...(baseText ? { baseText } : {}), baseHash, baseChunkHashes, ...(bridgeText ? { bridgeText } : {}), bridgeHash };
+    return {
+      ...(text ? { text } : {}),
+      hash,
+      ...(baseText ? { baseText } : {}),
+      baseHash,
+      get baseChunkHashes(): readonly string[] {
+        return (cachedBaseChunkHashes ??= baseText ? splitBaseInstructionChunks(baseText).map((c) => hashNormalizedText(c)) : []);
+      },
+      ...(bridgeText ? { bridgeText } : {}),
+      bridgeHash,
+    };
   }
   private isSubagentBrokerEnabled = () => Boolean(this.bridgeOptions.subagentBroker?.isEnabled);
   private isSkillBridgeEnabled = () => this.skillsEnabled && Boolean(this.skillBridgeHost?.isEnabled);
@@ -2266,6 +2292,7 @@ export class AgySessionBridge {
   }
 
   invalidateManualSkillsCache = () => { this.manualOpenCodeSkillsCache.clear(); };
+  invalidateSkillCache = () => { this.skillBridgeHost?.invalidateSkillCache(); };
   clearInstructionRuleCache = () => { clearInstructionRuleCache(); };
   invalidateAgentSystemCache = () => { invalidateAgentSystemCache(); };
 
@@ -2501,18 +2528,22 @@ export class AgySessionBridge {
             if (forkedFromParentId) await this.inheritForkedSessionState(s.sessionID, forkedFromParentId, s);
           }
           if (s.supportsSystemPromptAppend && ins.text) {
+            const baseUnchanged = Boolean(storedBaseInsHash && ins.baseHash && storedBaseInsHash === ins.baseHash);
             s.injectedOpenCodeInstructionsHash = ins.hash;
             s.injectedBaseInstructionsHash = ins.baseHash;
             s.injectedBridgeInstructionsHash = ins.bridgeHash;
-            s.injectedBaseChunkHashes = ins.baseChunkHashes;
             s.systemPromptAppendedHash = ins.hash;
             void this.storeSet(`${KEY_PREFIX.instructions}${s.sessionID}`, ins.hash);
             if (ins.baseHash) void this.storeSet(`${KEY_PREFIX.instructionsBase}${s.sessionID}`, ins.baseHash);
             else void this.storeDel(`${KEY_PREFIX.instructionsBase}${s.sessionID}`);
             if (ins.bridgeHash) void this.storeSet(`${KEY_PREFIX.instructionsBridge}${s.sessionID}`, ins.bridgeHash);
             else void this.storeDel(`${KEY_PREFIX.instructionsBridge}${s.sessionID}`);
-            if (ins.baseChunkHashes.length > 0) void this.storeSet(`${KEY_PREFIX.instructionsBaseChunks}${s.sessionID}`, [...ins.baseChunkHashes]);
-            else void this.storeDel(`${KEY_PREFIX.instructionsBaseChunks}${s.sessionID}`);
+            if (!baseUnchanged || !(s.injectedBaseChunkHashes?.length || storedBaseChunkHashes?.length)) {
+              const nextChunks = ins.baseChunkHashes;
+              s.injectedBaseChunkHashes = nextChunks;
+              if (nextChunks.length > 0) void this.storeSet(`${KEY_PREFIX.instructionsBaseChunks}${s.sessionID}`, [...nextChunks]);
+              else void this.storeDel(`${KEY_PREFIX.instructionsBaseChunks}${s.sessionID}`);
+            }
           } else s.systemPromptAppendedHash = undefined;
           Object.assign(s, { subagentAttached: includeSub, subagentAgent: includeSub ? s.agent : undefined, skillBridgeDesired: includeSk, skillBridgeAttached: skillAttached, worktreeBridgeAttached: worktreeAttached, hasPluginHostedMcp: hasPluginMcp, lastMcpSignature: nextMcpSig, eagerMcpServers: [...eagerServerNames], lastActivityAt: Date.now(), lastError: null });
           if (resumeFailed) s.resumeFallbackWarning = "Could not resume the previous Antigravity session. Started a new session.";
@@ -2840,7 +2871,7 @@ export class AgySessionBridge {
     if (turn.promptInFlight && s.proc && !s.proc.isClosed && s.acpSessionId) s.proc.notifyCancel(s.acpSessionId);
     const finishCancelled = () => {
       if (reason === "Session execution failed") this.finishControllerWithError(turn, new Error(reason));
-      else this.emitFinishTurn(s, turn, "cancelled", "stop", false);
+      else this.emitFinishTurn(s, turn, "cancelled", "other", false);
       if (s.activeTurn === turn) s.activeTurn = undefined;
     };
     const waitPromise = (async () => {
@@ -3778,7 +3809,7 @@ export class AgySessionBridge {
       const isCodeMode = isCodeModeToolName(effectiveName), displayName = normalizeToolDisplayName(effectiveName, typeof update.kind === "string" ? update.kind : undefined);
       const effectiveUpdate = unwrapped ? { ...update, name: effectiveName, rawInput: effectiveInput, args: undefined, ...(typeof update.title === "string" && GENERIC_CALL_MCP_TITLE_RE.test(update.title.trim()) ? { title: undefined } : {}) } : update;
       const title = deriveToolTitle(effectiveUpdate, displayName, isCodeMode), rawQuestions = displayName === QUESTION_TOOL_DISPLAY_NAME ? extractRawQuestionTexts(effectiveInput) : undefined;
-      toolState = { displayName, isCodeMode, title, ...(rawQuestions ? { rawQuestions } : {}), chunks: [], chunkChars: 0, startedAt: Date.now() };
+      toolState = { displayName, isCodeMode, title, ...(rawQuestions ? { rawQuestions } : {}), chunks: [], chunkChars: 0, tailChunks: [], tailChars: 0, droppedChunkChars: 0, startedAt: Date.now() };
       turn.activeNativeTools.set(callId, toolState); this.ensureToolHeartbeatTimer(s, turn);
       this.emitToolCall(turn, callId, displayName, serializeCappedToolInput(normalizeToolInput(effectiveInput ?? {}, displayName), { scrub: true, maxChars: DEFAULT_TOOL_INPUT_MAX_CHARS }), title);
     } else {
@@ -3786,9 +3817,43 @@ export class AgySessionBridge {
         const tTitle = update.title.trim();
         if (!(toolState.displayName === "plan handoff" && /^(?:run\s+)?exit_plan_mode$/i.test(tTitle)) && !GENERIC_CALL_MCP_TITLE_RE.test(tTitle)) toolState.title = scrubSecrets(tTitle).slice(0, 120);
       }
-      if (!terminal && Array.isArray(update.content) && update.content.length > 0 && toolState.chunkChars < TOOL_OUTPUT_MAX_CHARS) {
+      if (!terminal && Array.isArray(update.content) && update.content.length > 0) {
         const chunk = extractToolContentText({ ...update, rawOutput: undefined }), str = typeof chunk === "string" ? chunk : JSON.stringify(chunk);
-        if (str) { const capped = str.slice(0, TOOL_OUTPUT_MAX_CHARS - toolState.chunkChars); toolState.chunks.push(capped); toolState.chunkChars += capped.length; }
+        if (str) {
+          const headLimit = Math.floor(TOOL_OUTPUT_MAX_CHARS / 2);
+          const tailLimit = TOOL_OUTPUT_MAX_CHARS - headLimit;
+          const piece = toolState.chunkChars > 0 ? `\n${str}` : str;
+          let remainder = piece;
+          if (toolState.chunkChars < headLimit) {
+            const take = Math.min(remainder.length, headLimit - toolState.chunkChars);
+            toolState.chunks.push(remainder.slice(0, take));
+            toolState.chunkChars += take;
+            remainder = remainder.slice(take);
+          }
+          if (remainder.length > 0) {
+            if (remainder.length >= tailLimit) {
+              toolState.droppedChunkChars += toolState.tailChars + (remainder.length - tailLimit);
+              toolState.tailChunks.length = 0;
+              toolState.tailChunks.push(remainder.slice(remainder.length - tailLimit));
+              toolState.tailChars = tailLimit;
+            } else {
+              toolState.tailChunks.push(remainder);
+              toolState.tailChars += remainder.length;
+              while (toolState.tailChars > tailLimit && toolState.tailChunks.length > 0) {
+                const excess = toolState.tailChars - tailLimit;
+                if (toolState.tailChunks[0]!.length <= excess) {
+                  const dropped = toolState.tailChunks.shift()!.length;
+                  toolState.tailChars -= dropped;
+                  toolState.droppedChunkChars += dropped;
+                } else {
+                  toolState.tailChunks[0] = toolState.tailChunks[0]!.slice(excess);
+                  toolState.tailChars -= excess;
+                  toolState.droppedChunkChars += excess;
+                }
+              }
+            }
+          }
+        }
       }
     }
 
@@ -3819,35 +3884,40 @@ export class AgySessionBridge {
     }
 
     const hasDirect = update.rawOutput !== undefined || (Array.isArray(update.content) && update.content.length > 0);
-    const rawPayload = hasDirect ? extractToolContentText(update) : toolState.chunks.length > 0 ? toolState.chunks.join("\n") : { status, title: toolState.title ?? update.title };
+    const streamedOutput = toolState.chunks.length > 0 || toolState.tailChunks.length > 0
+      ? toolState.droppedChunkChars > 0
+        ? joinHeadTailWithCap(toolState.chunks.join(""), toolState.tailChunks.join(""), toolState.droppedChunkChars)
+        : `${toolState.chunks.join("")}${toolState.tailChunks.join("")}`
+      : undefined;
+    const rawPayload = hasDirect ? extractToolContentText(update) : streamedOutput !== undefined ? streamedOutput : { status, title: toolState.title ?? update.title };
     const exitCode = toolState.displayName === "shell" ? extractToolExitCode(update, rawPayload) : undefined;
     const isErr = status !== "completed" || (exitCode !== undefined && exitCode !== 0);
     let resultPayload: unknown = rawPayload ?? { status };
     if (toolState.isCodeMode) resultPayload = formatCodeModeToolOutput(resultPayload, isErr);
     else if (typeof resultPayload === "string") {
-      const bounded = resultPayload.length > TOOL_OUTPUT_MAX_CHARS + 32_768 ? resultPayload.slice(0, TOOL_OUTPUT_MAX_CHARS + 32_768) : resultPayload;
-      resultPayload = truncateToolOutput(scrubSecrets(bounded));
+      resultPayload = scrubAndTruncateToolOutput(resultPayload);
     }
     else {
       const rawJson = JSON.stringify(resultPayload) ?? "{}";
-      const maxScrubChars = TOOL_OUTPUT_MAX_CHARS + 32_768;
-      const wasSliced = rawJson.length > maxScrubChars;
-      const scrubbed = scrubSecrets(wasSliced ? rawJson.slice(0, maxScrubChars) : rawJson);
-      if (wasSliced || scrubbed.length > TOOL_OUTPUT_MAX_CHARS) resultPayload = truncateToolOutput(scrubbed);
-      else if (scrubbed !== rawJson) {
-        try { resultPayload = JSON.parse(scrubbed); } catch { resultPayload = truncateToolOutput(scrubbed); }
+      if (rawJson.length > TOOL_OUTPUT_MAX_CHARS) resultPayload = scrubAndTruncateToolOutput(rawJson);
+      else {
+        const scrubbed = scrubSecrets(rawJson);
+        if (scrubbed.length > TOOL_OUTPUT_MAX_CHARS) resultPayload = truncateToolOutput(scrubbed);
+        else if (scrubbed !== rawJson) {
+          try { resultPayload = JSON.parse(scrubbed); } catch { resultPayload = truncateToolOutput(scrubbed); }
+        }
       }
     }
     this.emitToolResult(turn, callId, toolState.displayName, resultPayload, isErr);
     if (turn.activeNativeTools.size === 0) this.maybeTriggerSteerPivot(s.sessionID);
   }
 
-  private immediateStream(rawFinish: string, text?: string, contextUsed?: number): ReadableStream<any> {
+  private immediateStream(rawFinish: string, text?: string, contextUsed?: number, unified: UnifiedFinishReason = "stop"): ReadableStream<any> {
     return new ReadableStream({
       start: (c) => {
         c.enqueue({ type: "stream-start", warnings: [] });
-        if (text !== undefined) { c.enqueue({ type: "text-start", id: "t_1", ...LOCAL_META }); c.enqueue({ type: "text-delta", id: "t_1", delta: text }); c.enqueue({ type: "text-end", id: "t_1", ...LOCAL_META }); }
-        c.enqueue({ type: "finish", finishReason: { unified: "stop", raw: rawFinish }, usage: buildUsage(undefined, contextUsed), ...LOCAL_META });
+        if (text !== undefined && text.length > 0) { c.enqueue({ type: "text-start", id: "t_1", ...LOCAL_META }); c.enqueue({ type: "text-delta", id: "t_1", delta: text }); c.enqueue({ type: "text-end", id: "t_1", ...LOCAL_META }); }
+        c.enqueue({ type: "finish", finishReason: { unified, raw: rawFinish }, usage: buildUsage(undefined, contextUsed), ...LOCAL_META });
         c.close();
       },
     });
@@ -3894,7 +3964,7 @@ export class AgySessionBridge {
     let count = 0;
     for (let i = prior.length - 1; i >= 0; i--) {
       const m = prior[i];
-      if (!m || m.role !== "assistant" || !Array.isArray(m.content) || m.content.length === 0 || m.providerMetadata?.[ACP_PROVIDER_ID]?.localStatus === true || m.content.some((p: any) => p?.providerMetadata?.[ACP_PROVIDER_ID]?.localStatus === true)) continue;
+      if (!m || m.role !== "assistant" || !Array.isArray(m.content) || m.content.length === 0 || isLocalStatusMessage(m)) continue;
       if (hasNonAcpAssistantHistory([m])) count++; else break;
     }
     return { hasExternalHistory: true, trailingExternalAssistantCount: count, contextList };
@@ -4006,9 +4076,10 @@ export class AgySessionBridge {
     const ins = precomputedIns ?? (await this.computeSessionInstructions(s, turnCtx, storedCtx));
     const nextIns = ins.text, nextHash = ins.hash;
     if (nextIns && s.injectedOpenCodeInstructionsHash !== nextHash) {
+      const baseUnchanged = Boolean(s.injectedBaseInstructionsHash && ins.baseHash && s.injectedBaseInstructionsHash === ins.baseHash);
       if (s.injectedOpenCodeInstructionsHash) {
         const bridgeChanged = Boolean(ins.bridgeText && s.injectedBridgeInstructionsHash !== ins.bridgeHash);
-        const basePart = s.injectedBaseInstructionsHash && ins.baseHash && s.injectedBaseInstructionsHash === ins.baseHash
+        const basePart = baseUnchanged
           ? undefined
           : computeBaseInstructionDelta(ins.baseText, s.injectedBaseChunkHashes, ins.baseChunkHashes).deltaText;
         const delta = [bridgeChanged ? ins.bridgeText : undefined, basePart].filter(Boolean).join("\n\n") || undefined;
@@ -4019,14 +4090,17 @@ export class AgySessionBridge {
       s.injectedOpenCodeInstructionsHash = nextHash;
       s.injectedBaseInstructionsHash = ins.baseHash;
       s.injectedBridgeInstructionsHash = ins.bridgeHash;
-      s.injectedBaseChunkHashes = ins.baseChunkHashes;
       void this.storeSet(`${KEY_PREFIX.instructions}${sessionID}`, nextHash);
       if (ins.baseHash) void this.storeSet(`${KEY_PREFIX.instructionsBase}${sessionID}`, ins.baseHash);
       else void this.storeDel(`${KEY_PREFIX.instructionsBase}${sessionID}`);
       if (ins.bridgeHash) void this.storeSet(`${KEY_PREFIX.instructionsBridge}${sessionID}`, ins.bridgeHash);
       else void this.storeDel(`${KEY_PREFIX.instructionsBridge}${sessionID}`);
-      if (ins.baseChunkHashes.length > 0) void this.storeSet(`${KEY_PREFIX.instructionsBaseChunks}${sessionID}`, [...ins.baseChunkHashes]);
-      else void this.storeDel(`${KEY_PREFIX.instructionsBaseChunks}${sessionID}`);
+      if (!baseUnchanged || !s.injectedBaseChunkHashes?.length) {
+        const nextChunks = ins.baseChunkHashes;
+        s.injectedBaseChunkHashes = nextChunks;
+        if (nextChunks.length > 0) void this.storeSet(`${KEY_PREFIX.instructionsBaseChunks}${sessionID}`, [...nextChunks]);
+        else void this.storeDel(`${KEY_PREFIX.instructionsBaseChunks}${sessionID}`);
+      }
     } else if (!nextIns && s.injectedOpenCodeInstructionsHash) {
       blocks = [{ type: "text", text: "[OpenCode session instructions cleared. Previous OpenCode session instructions no longer apply.]" }, ...blocks];
       s.injectedOpenCodeInstructionsHash = "";
@@ -4155,19 +4229,19 @@ export class AgySessionBridge {
         let flushBufferedOnly = false;
         if (bgFilter.suppressTurn) {
           if (s.bufferedBackgroundResults?.length && !broker?.hasOtherActiveRuns(sessionID, [])) flushBufferedOnly = true;
-          else return { stream: bridge.immediateStream("subagent_background_suppressed", "Skipped duplicate or cancelled background subagent notice; no reply needed.", prevCtx) };
+          else return { stream: bridge.immediateStream("subagent_background_suppressed", undefined, prevCtx, "other") };
         }
         const effectivePrompt = bgFilter.prompt, lastTrailingText = msgText(extractTrailingUserMessages(effectivePrompt).at(-1));
         if (!flushBufferedOnly && s.pendingBatchFlush && lastTrailingText === BATCH_FLUSH_MARKER) {
           if (s.bufferedBackgroundResults?.length) flushBufferedOnly = true;
-          else { s.pendingBatchFlush = false; return { stream: bridge.immediateStream("subagent_batch_flushed", "Background subagent results were already delivered; no further reply needed.", prevCtx) }; }
+          else { s.pendingBatchFlush = false; return { stream: bridge.immediateStream("subagent_batch_flushed", undefined, prevCtx, "other") }; }
         }
         if (!flushBufferedOnly && broker) {
           const bg = inspectBackgroundOnlyPrompt(effectivePrompt);
           if (bg.isBackgroundOnly && !bg.hasNonCompleted && bg.childIds.every((id) => broker.ownsChildSession(sessionID, id)) && broker.hasOtherActiveRuns(sessionID, bg.childIds)) {
             const buf = (s.bufferedBackgroundResults ??= []), seen = new Set(buf);
             for (const raw of bg.rawBlocks) { const cap = capSubagentBackgroundResults(raw); if (!seen.has(cap)) { seen.add(cap); buf.push(cap); } }
-            bridge.scheduleBatchFlush(s); return { stream: bridge.immediateStream("subagent_batch_waiting", "Buffered completed subagent result; waiting for the remaining background subagents before replying.", prevCtx) };
+            bridge.scheduleBatchFlush(s); return { stream: bridge.immediateStream("subagent_batch_waiting", undefined, prevCtx, "other") };
           }
         }
         const permissionContinueTurn = lastTrailingText.startsWith(PERMISSION_CONTINUE_PREFIX);
@@ -4328,11 +4402,11 @@ export class AgySessionBridge {
                   if (!turn.hasVisibleOutput && !abortSignal?.aborted) {
                     bridge.emitFinishTurn(s, turn, "plugin_disposed", "stop", true, "Plugin reloading; Antigravity session will resume automatically.");
                   } else {
-                    bridge.emitFinishTurn(s, turn, "plugin_disposed", "stop", false);
+                    bridge.emitFinishTurn(s, turn, "plugin_disposed", "other", false);
                   }
                   return;
                 }
-                bridge.emitFinishTurn(s, turn, "cancelled", "stop", false);
+                bridge.emitFinishTurn(s, turn, "cancelled", "other", false);
               };
               turn.promptPromise = (async () => {
                 if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed || turn.cancelled) { finishInterruptedTurn(); return; }
@@ -4385,7 +4459,7 @@ export class AgySessionBridge {
                 const error = err instanceof Error ? err : new Error(String(err));
                 if (API_ERROR_ABORT_PATTERN.test(error.message)) return bridge.handleUpstreamApiError(s, turn, error.message, liveProc, liveAcpSid, modelID, false);
                 if (turn.cancelled && turn.promptInFlight) await bridge.persistTurnHistoryCheckpoints(s, turn, true);
-                if (turn.cancelled && turn.cancelReason !== "Session execution failed") { bridge.emitFinishTurn(s, turn, "cancelled", "stop", false); return; }
+                if (turn.cancelled && turn.cancelReason !== "Session execution failed") { bridge.emitFinishTurn(s, turn, "cancelled", "other", false); return; }
                 s.lastError = error.message; bridge.finishControllerWithError(turn, error);
                 if (s.activeTurn === turn) s.activeTurn = undefined;
               });

@@ -3319,6 +3319,51 @@ describe("Code Mode tool result wire format", () => {
       }
     });
   });
+
+  test("preserves head and tail while scrubbing secrets in both halves of 200 KB non-Code-Mode string and JSON tool outputs", async () => {
+    await withTempDir("agy-huge-non-cm-result-", async (root) => {
+      const bridge = createCodeModeResultBridge(root);
+      try {
+        const headSecret = `ghp_${"A".repeat(20)}`;
+        const tailSecret = `ghp_${"B".repeat(20)}`;
+        const hugeString = `HEAD_MARKER ${headSecret} ${"x".repeat(200_000)} ${tailSecret} TAIL_MARKER`;
+        const strParts = collectToolResultParts(bridge, "ses_huge_str", [
+          { sessionUpdate: "tool_call", toolCallId: "tc_huge_str", name: "run_command", rawInput: { CommandLine: "cat huge.log" } },
+          { sessionUpdate: "tool_call_update", toolCallId: "tc_huge_str", status: "completed", rawOutput: hugeString },
+        ]);
+        const strResult = strParts.find((part) => part.type === "tool-result" && part.toolCallId === "tc_huge_str");
+        const strOut = typeof strResult.result === "string" ? strResult.result : strResult.result?.value;
+        expect(typeof strOut).toBe("string");
+        expect(strOut.length).toBeLessThanOrEqual(65_536);
+        expect(strOut.startsWith("HEAD_MARKER [REDACTED] ")).toBe(true);
+        expect(strOut.endsWith(" [REDACTED] TAIL_MARKER")).toBe(true);
+        expect(strOut).not.toContain(headSecret);
+        expect(strOut).not.toContain(tailSecret);
+        expect(strOut).toMatch(/\n\.\.\.\[truncated \d+ chars by agy-client at 65536 chars\]\.\.\.\n/);
+
+        const hugeObj = {
+          head: `OBJ_HEAD ${headSecret}`,
+          payload: "y".repeat(200_000),
+          tail: `${tailSecret} OBJ_TAIL`,
+        };
+        const objParts = collectToolResultParts(bridge, "ses_huge_obj", [
+          { sessionUpdate: "tool_call", toolCallId: "tc_huge_obj", name: "read", rawInput: { path: "huge.json" } },
+          { sessionUpdate: "tool_call_update", toolCallId: "tc_huge_obj", status: "completed", rawOutput: hugeObj },
+        ]);
+        const objResult = objParts.find((part) => part.type === "tool-result" && part.toolCallId === "tc_huge_obj");
+        const objOut = typeof objResult.result === "string" ? objResult.result : objResult.result?.value;
+        expect(typeof objOut).toBe("string");
+        expect(objOut.length).toBeLessThanOrEqual(65_536);
+        expect(objOut.startsWith('{"head":"OBJ_HEAD [REDACTED]"')).toBe(true);
+        expect(objOut.endsWith('"tail":"[REDACTED] OBJ_TAIL"}')).toBe(true);
+        expect(objOut).not.toContain(headSecret);
+        expect(objOut).not.toContain(tailSecret);
+        expect(objOut).toMatch(/\n\.\.\.\[truncated \d+ chars by agy-client at 65536 chars\]\.\.\.\n/);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
 });
 
 describe("provider model registration", () => {
@@ -6828,7 +6873,7 @@ describe("mapAcpStopReason finish-reason mapping", () => {
     expect(mapAcpStopReason(undefined)).toEqual({ unified: "stop", raw: "end_turn" });
     expect(mapAcpStopReason("   ")).toEqual({ unified: "stop", raw: "end_turn" });
     expect(mapAcpStopReason("end_turn")).toEqual({ unified: "stop", raw: "end_turn" });
-    expect(mapAcpStopReason("cancelled")).toEqual({ unified: "stop", raw: "cancelled" });
+    expect(mapAcpStopReason("cancelled")).toEqual({ unified: "other", raw: "cancelled" });
     expect(mapAcpStopReason("max_turn_requests")).toEqual({ unified: "stop", raw: "max_turn_requests" });
     expect(mapAcpStopReason("max_tokens")).toEqual({ unified: "length", raw: "max_tokens" });
     expect(mapAcpStopReason("refusal")).toEqual({ unified: "content-filter", raw: "refusal" });
@@ -9888,7 +9933,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
     return { parts, text: textDeltas.join(""), rawFinish, unifiedFinish, finishMeta };
   };
 
-  test("emits visible LOCAL_META status text with unified stop for suppressed and waiting subagent returns", async () => {
+  test("emits silent unified other with empty text for suppressed and waiting subagent returns", async () => {
     const ownedChildren = new Set(["ses_child_wait_1", "ses_child_wait_2", "ses_child_suppressed"]);
     const activeChildren = new Set(["ses_child_wait_2"]);
     const suppressCancelled = new Set(["ses_child_suppressed"]);
@@ -9915,15 +9960,11 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       const model = bridge.createLanguageModel("gemini-4-neon");
       const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
       const headersFor = (sessionID: string) => ({ "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID });
-      const assertLocalStatusStop = (res: Awaited<ReturnType<typeof drainParts>>, rawFinish: string, text: string) => {
+      const assertSilentOther = (res: Awaited<ReturnType<typeof drainParts>>, rawFinish: string) => {
         expect(res.rawFinish).toBe(rawFinish);
-        expect(res.unifiedFinish).toBe("stop");
-        expect(res.text).toBe(text);
-        expect(res.text.trim().length).toBeGreaterThan(0);
-        const textStart = res.parts.find((p) => p?.type === "text-start");
-        const textDelta = res.parts.find((p) => p?.type === "text-delta");
-        expect(textStart?.providerMetadata?.["agy-client"]?.localStatus).toBe(true);
-        expect(textDelta?.delta).toBe(text);
+        expect(res.unifiedFinish).toBe("other");
+        expect(res.text).toBe("");
+        expect(res.parts.some((p) => p?.type === "text-start" || p?.type === "text-delta" || p?.type === "text-end")).toBe(false);
         expect(res.finishMeta?.["agy-client"]?.localStatus).toBe(true);
       };
 
@@ -9931,7 +9972,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       const suppressed = await drainParts(
         (await model.doStream({ prompt: [userMsg(bgCancelled)], headers: headersFor("ses_v265_suppressed") } as any)).stream,
       );
-      assertLocalStatusStop(suppressed, "subagent_background_suppressed", "Skipped duplicate or cancelled background subagent notice; no reply needed.");
+      assertSilentOther(suppressed, "subagent_background_suppressed");
 
       const flushSession = "ses_v265_flushed";
       const s = (bridge as any).getOrCreateSession(flushSession);
@@ -9939,13 +9980,13 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       const flushed = await drainParts(
         (await model.doStream({ prompt: [userMsg("[opencode-agy-client:batch-flush]")], headers: headersFor(flushSession) } as any)).stream,
       );
-      assertLocalStatusStop(flushed, "subagent_batch_flushed", "Background subagent results were already delivered; no further reply needed.");
+      assertSilentOther(flushed, "subagent_batch_flushed");
 
       const bgWaiting = '<background-result kind="subagent" sessionID="ses_child_wait_1" state="completed">Wait result</background-result>';
       const waiting = await drainParts(
         (await model.doStream({ prompt: [userMsg(bgWaiting)], headers: headersFor("ses_v265_waiting") } as any)).stream,
       );
-      assertLocalStatusStop(waiting, "subagent_batch_waiting", "Buffered completed subagent result; waiting for the remaining background subagents before replying.");
+      assertSilentOther(waiting, "subagent_batch_waiting");
     } finally {
       await bridge.disposeAll({ allowHandover: false });
     }
@@ -10027,7 +10068,8 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       history.push(userMsg(bg1));
       const t2 = await drainParts((await model.doStream({ prompt: [...history], headers } as any)).stream);
       expect(t2.rawFinish).toBe("subagent_batch_waiting");
-      expect(t2.text).toBe("Buffered completed subagent result; waiting for the remaining background subagents before replying.");
+      expect(t2.unifiedFinish).toBe("other");
+      expect(t2.text).toBe("");
       expect(sentPrompts.length).toBe(0);
       history.push(assistantLocal(t2.text));
 
@@ -10035,7 +10077,8 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       history.push(userMsg(bg2));
       const t3 = await drainParts((await model.doStream({ prompt: [...history], headers } as any)).stream);
       expect(t3.rawFinish).toBe("subagent_batch_waiting");
-      expect(t3.text).toBe("Buffered completed subagent result; waiting for the remaining background subagents before replying.");
+      expect(t3.unifiedFinish).toBe("other");
+      expect(t3.text).toBe("");
       expect(sentPrompts.length).toBe(0);
       history.push(assistantLocal(t3.text));
 
@@ -10060,6 +10103,8 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       activeChildren.add("ses_b2");
       const f1 = await drainParts((await model.doStream({ prompt: [userMsg(bg1)], headers: freshHeaders } as any)).stream);
       expect(f1.rawFinish).toBe("subagent_batch_waiting");
+      expect(f1.unifiedFinish).toBe("other");
+      expect(f1.text).toBe("");
       activeChildren.delete("ses_b2");
       sessionState = "fresh";
       const f2 = await drainParts(
@@ -10249,13 +10294,13 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
 
     const withOutput = await runCase({ emitText: true });
     expect(withOutput.rawFinish).toBe("plugin_disposed");
-    expect(withOutput.unifiedFinish).toBe("stop");
+    expect(withOutput.unifiedFinish).toBe("other");
     expect(withOutput.text).toBe("Partial reply");
     expect(withOutput.text).not.toContain(notice);
 
     const aborted = await runCase({ abort: true });
     expect(aborted.rawFinish).toBe("plugin_disposed");
-    expect(aborted.unifiedFinish).toBe("stop");
+    expect(aborted.unifiedFinish).toBe("other");
     expect(aborted.text).toBe("");
   });
 });
@@ -12252,13 +12297,15 @@ propTest(
       expect(out).toContain("val");
     } else {
       expect(out.length).toBe(65_536);
-      expect(out.endsWith("\n...[truncated by agy-client at 65536 chars]")).toBe(true);
+      expect(out).toMatch(/\n\.\.\.\[truncated \d+ chars by agy-client at 65536 chars\]\.\.\.\n/);
+      expect(out.startsWith("value ")).toBe(true);
+      expect(out.endsWith("x".repeat(32))).toBe(true);
     }
   }),
 );
 
 propTest(
-  "truncateToolOutput preserves short text and truncates longer text to exactly the output cap with suffix",
+  "truncateToolOutput preserves short text and middle-truncates longer text with head, tail, omitted count, and valid UTF-16 boundaries",
   property(
     gen.record({
       len: gen.oneOf(
@@ -12274,11 +12321,26 @@ propTest(
       if (len <= 65_536) {
         expect(out).toBe(text);
       } else {
-        const suffix = "\n...[truncated by agy-client at 65536 chars]";
-        expect(out.length).toBe(65_536);
-        expect(out.endsWith(suffix)).toBe(true);
-        expect(out.startsWith(text.slice(0, 65_536 - suffix.length))).toBe(true);
-        expect(out).toBe(`${text.slice(0, 65_536 - suffix.length)}${suffix}`);
+        expect(out.length).toBeLessThanOrEqual(65_536);
+        const m = /\n\.\.\.\[truncated (\d+) chars by agy-client at 65536 chars\]\.\.\.\n/.exec(out);
+        expect(m).not.toBeNull();
+        const omitted = Number(m![1]);
+        const head = out.slice(0, m!.index);
+        const tail = out.slice(m!.index + m![0].length);
+        expect(head.length).toBeGreaterThan(0);
+        expect(tail.length).toBeGreaterThan(0);
+        expect(out.startsWith(head)).toBe(true);
+        expect(head).toBe(text.slice(0, head.length));
+        expect(tail).toBe(text.slice(text.length - tail.length));
+        expect(omitted).toBe(text.length - head.length - tail.length);
+        if (head.length > 0) {
+          const last = head.charCodeAt(head.length - 1);
+          expect(last >= 0xd800 && last <= 0xdbff).toBe(false);
+        }
+        if (tail.length > 0) {
+          const first = tail.charCodeAt(0);
+          expect(first >= 0xdc00 && first <= 0xdfff).toBe(false);
+        }
       }
     },
   ),
@@ -13628,5 +13690,48 @@ describe("server polish shell and push hooks", () => {
     } finally {
       invalidateAgentSystemCache();
     }
+  });
+});
+
+describe("pre-cap scrubbing margin and head/tail retention", () => {
+  test("serializeCappedToolInput and formatCodeModeToolOutput scrub PEM blocks crossing truncation boundaries and preserve scrubbed tails", () => {
+    const pem = [
+      "-----BEGIN RSA PRIVATE KEY-----",
+      "MIIEowIBAAKCAQEAtestkeymaterial0123456789abcdef",
+      "-----END RSA PRIVATE KEY-----",
+    ].join("\n");
+
+    const inputCap = 512;
+    const inputText = `${"a".repeat(200)}${pem}${"b".repeat(80_000)}`;
+    const serialized = serializeCappedToolInput({ payload: inputText }, { maxChars: inputCap, scrub: true });
+    expect(serialized.length).toBeLessThanOrEqual(inputCap);
+    expect(serialized).not.toContain("PRIVATE KEY");
+    expect(serialized).not.toContain("testkeymaterial");
+    expect(serialized).toContain("[REDACTED]");
+
+    const boundaryText = `${"a".repeat(inputCap - 10)}${pem}${"b".repeat(80_000)}`;
+    const boundarySerialized = serializeCappedToolInput({ payload: boundaryText }, { maxChars: inputCap, scrub: true });
+    expect(boundarySerialized.length).toBeLessThanOrEqual(inputCap);
+    expect(boundarySerialized).not.toContain("PRIVATE KEY");
+    expect(boundarySerialized).not.toContain("testkeymaterial");
+
+    const hugeOutput =
+      `HEAD_START\n${"h".repeat(100_000)}\n${pem}\nTAIL_SECRET=${pem}\n${"t".repeat(10_000)}\nFINAL_TAIL_MARKER`;
+    const formatted = formatCodeModeToolOutput({ result: hugeOutput }, false);
+    expect(formatted.length).toBeLessThanOrEqual(65_536);
+    expect(formatted.startsWith("HEAD_START\n")).toBe(true);
+    expect(formatted.endsWith("FINAL_TAIL_MARKER")).toBe(true);
+    expect(formatted).toContain("[REDACTED]");
+    expect(formatted).not.toContain("PRIVATE KEY");
+    expect(formatted).not.toContain("testkeymaterial");
+    expect(formatted).toMatch(/\n\.\.\.\[truncated \d+ chars by agy-client at 65536 chars\]\.\.\.\n/);
+  });
+
+  test("formatCodeModeToolOutput skips pretty JSON stringify on payloads already exceeding TOOL_OUTPUT_MAX_CHARS", () => {
+    const big = { items: Array.from({ length: 5_000 }, (_, i) => `entry-${i}-${"x".repeat(10)}`) };
+    const out = formatCodeModeToolOutput({ result: big }, false);
+    expect(out.length).toBeLessThanOrEqual(65_536);
+    expect(out.startsWith('{"items":["entry-0-')).toBe(true);
+    expect(out.endsWith('"]}')).toBe(true);
   });
 });

@@ -432,29 +432,52 @@ export function createNdjsonLineParser(
   options?: { readonly maxBytes?: number; readonly onOverflow?: () => void },
 ): { push(chunk: Buffer): void } {
   const decoder = new StringDecoder("utf8");
-  let buffer = "";
+  let chunks: string[] = [];
+  let pendingBytes = 0;
   const maxBytes = options?.maxBytes;
+  const utf8Bytes = (s: string) => Buffer.byteLength(s, "utf8");
   const exceedsMax = (s: string, limit: number) =>
-    s.length > limit || (s.length * 3 > limit && Buffer.byteLength(s, "utf8") > limit);
+    s.length > limit || (s.length * 3 > limit && utf8Bytes(s) > limit);
+  const reset = () => {
+    chunks = [];
+    pendingBytes = 0;
+  };
   return {
     push(chunk: Buffer) {
-      buffer += decoder.write(chunk);
+      const decoded = decoder.write(chunk);
+      if (decoded.length === 0) return;
       let cursor = 0;
-      let nl: number;
-      while ((nl = buffer.indexOf("\n", cursor)) !== -1) {
-        const line = buffer.slice(cursor, nl).trim();
+      let nl = decoded.indexOf("\n", cursor);
+      if (nl === -1) {
+        chunks.push(decoded);
+        pendingBytes += utf8Bytes(decoded);
+        if (maxBytes !== undefined && pendingBytes > maxBytes) {
+          reset();
+          options?.onOverflow?.();
+        }
+        return;
+      }
+      while (nl !== -1) {
+        const segment = decoded.slice(cursor, nl);
         cursor = nl + 1;
+        const rawLine = chunks.length > 0 ? (chunks.push(segment), chunks.join("")) : segment;
+        reset();
+        const line = rawLine.trim();
         if (maxBytes !== undefined && exceedsMax(line, maxBytes)) {
-          buffer = "";
           options?.onOverflow?.();
           return;
         }
         if (line.length > 0) onLine(line);
+        nl = decoded.indexOf("\n", cursor);
       }
-      if (cursor > 0) buffer = buffer.slice(cursor);
-      if (maxBytes !== undefined && exceedsMax(buffer, maxBytes)) {
-        buffer = "";
-        options?.onOverflow?.();
+      if (cursor < decoded.length) {
+        const tail = decoded.slice(cursor);
+        chunks.push(tail);
+        pendingBytes = utf8Bytes(tail);
+        if (maxBytes !== undefined && pendingBytes > maxBytes) {
+          reset();
+          options?.onOverflow?.();
+        }
       }
     },
   };

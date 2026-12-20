@@ -174,6 +174,7 @@ const STOP_REASONS: Record<string, UnifiedFinishReason> = {
   max_tokens: "length",
   refusal: "content-filter",
   error: "error",
+  cancelled: "other",
 };
 
 /** Maps an ACP stopReason into an AI SDK v3 unified finish reason while preserving the raw string. */

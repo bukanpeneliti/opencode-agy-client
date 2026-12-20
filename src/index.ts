@@ -694,6 +694,7 @@ export default Plugin.define({
                 if (evt.type === "config.updated") {
                   bridge.clearInstructionRuleCache();
                   bridge.invalidateManualSkillsCache();
+                  bridge.invalidateSkillCache();
                   bridge.invalidateAuthCache();
                   await enqueueEvent("websearch", async () => { await bridge.refreshCodeModeWebsearchState().catch(() => {}); });
                 }

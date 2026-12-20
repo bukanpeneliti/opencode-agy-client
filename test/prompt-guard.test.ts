@@ -1407,6 +1407,7 @@ propTest(
     if (trimmed === "max_tokens") expect(mapped.unified).toBe("length");
     else if (trimmed === "refusal") expect(mapped.unified).toBe("content-filter");
     else if (trimmed === "error") expect(mapped.unified).toBe("error");
+    else if (trimmed === "cancelled") expect(mapped.unified).toBe("other");
     else expect(mapped.unified).toBe("stop");
   })
     .example([undefined])
@@ -2554,17 +2555,24 @@ propTest(
 );
 
 describe("subagent background-result capping and state=running banner", () => {
-  test("capSubagentBackgroundResults preserves trailing Background work still running list within budget", () => {
-    const mainBody = "Report line\n".repeat(4_000);
+  test("capSubagentBackgroundResults preserves trailing mainBody conclusions and still-running list within budget", () => {
+    const head = "HEAD_MARKER\n";
+    const middle = "Report line 🚀 café\n".repeat(3_500);
+    const conclusion = "\nCONCLUSION_FINAL: Verified all 4 checks passed.\n";
     const tail = "\n\nBackground work still running:\n- shell (sh_123): gh api repos/anomalyco/opencode/git/trees/dev\n- codemode (cm-1)\n";
-    const block = `<background-result kind="subagent" sessionID="ses_child_run" state="running">${mainBody}${tail}</background-result>`;
+    const block = `<background-result kind="subagent" sessionID="ses_child_run" state="running">${head}${middle}${conclusion}${tail}</background-result>`;
     const out = capSubagentBackgroundResults(block, 6_000);
     const inner = /<background-result\b[^>]*>([\s\S]*?)<\/background-result>/.exec(out)?.[1] ?? "";
     expect(Buffer.byteLength(inner, "utf8")).toBeLessThanOrEqual(6_000);
     expect(out).not.toContain("\uFFFD");
+    expect(out).toContain("HEAD_MARKER");
+    expect(out).toContain("CONCLUSION_FINAL: Verified all 4 checks passed.");
     expect(out).toContain("Background work still running:");
     expect(out).toContain("shell (sh_123): gh api repos/anomalyco/opencode/git/trees/dev");
     expect(out).toContain("full output remains in OpenCode child session ses_child_run");
+    expect(out.indexOf("full output remains in OpenCode child session ses_child_run")).toBeLessThan(
+      out.indexOf("CONCLUSION_FINAL: Verified all 4 checks passed."),
+    );
   });
 
   test("annotateRunningSubagentResults prepends top-of-block status banner only for running subagent notices and is idempotent", () => {
@@ -2643,10 +2651,13 @@ describe("resolveAgyBinary memoization and Windows early exit", () => {
     }
   });
 
-  test("does not cache negative lookup results", () => {
+  test("caches negative lookup results for 5s and clears immediately via clearAgyBinaryCache", () => {
     clearAgyBinaryCache();
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-bin-neg-"));
+    const realNow = Date.now;
     try {
+      let now = 1_000_000;
+      Date.now = () => now;
       const binDir = path.join(root, "bin");
       fs.mkdirSync(binDir, { recursive: true });
       const env: NodeJS.ProcessEnv = {
@@ -2660,8 +2671,23 @@ describe("resolveAgyBinary memoization and Windows early exit", () => {
 
       const exe = path.join(binDir, "agy.exe");
       fs.writeFileSync(exe, "");
+      // Still cached as missing inside the 5s negative TTL.
+      now += 4_999;
+      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: null, error: null });
+
+      // Explicit cache clear immediately drops negative cache.
+      clearAgyBinaryCache();
+      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: exe, error: null });
+
+      // Re-populate negative cache and confirm expiry after 5s.
+      fs.unlinkSync(exe);
+      clearAgyBinaryCache();
+      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: null, error: null });
+      fs.writeFileSync(exe, "");
+      now += 5_000;
       expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: exe, error: null });
     } finally {
+      Date.now = realNow;
       clearAgyBinaryCache();
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -3425,5 +3451,38 @@ describe("canonicalJsonWithoutProviderOptions and user-group prefix splitting", 
     ]);
     // 2 reads in isLocalStatusMessage + 3 in visibleMessageParts + 2 in isToolMediaMessage (down from 12 with duplicate first-message parsing).
     expect(contentReads).toBeLessThanOrEqual(7);
+  });
+});
+
+describe("createNdjsonLineParser large single-line streaming", () => {
+  test("parses a multi-MB single line across small chunks with UTF-8 multi-byte splits and enforces maxBytes", () => {
+    const chunkPayload = "é".repeat(512); // 1024 UTF-8 bytes per chunk
+    const chunks = 2_200; // ~2.2 MB total
+    const rawLine = chunkPayload.repeat(chunks);
+    const fullBytes = Buffer.from(`${rawLine}\n`, "utf8");
+    const received: string[] = [];
+    const parser = createNdjsonLineParser((line) => received.push(line));
+    // Push in odd-sized slices to split multi-byte UTF-8 sequences across chunks.
+    const step = 1_023;
+    for (let i = 0; i < fullBytes.length; i += step) {
+      parser.push(fullBytes.subarray(i, Math.min(i + step, fullBytes.length)));
+    }
+    expect(received).toHaveLength(1);
+    expect(received[0]).toBe(rawLine);
+
+    let overflows = 0;
+    const boundedLines: string[] = [];
+    const bounded = createNdjsonLineParser((line) => boundedLines.push(line), {
+      maxBytes: 2_000,
+      onOverflow: () => {
+        overflows += 1;
+      },
+    });
+    bounded.push(fullBytes.subarray(0, 1_500));
+    expect(overflows).toBe(0);
+    bounded.push(fullBytes.subarray(1_500, 2_500));
+    expect(overflows).toBe(1);
+    bounded.push(Buffer.from('\n{"after":true}\n', "utf8"));
+    expect(boundedLines).toEqual(['{"after":true}']);
   });
 });

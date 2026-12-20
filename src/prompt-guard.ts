@@ -201,9 +201,42 @@ const BACKGROUND_RESULT_RE = /<background-result\b([^>]*)>([\s\S]*?)<\/backgroun
 
 function trimUtf8(str: string, maxBytes: number): string {
   if (maxBytes <= 0) return "";
-  let trimmed = Buffer.from(str, "utf8").subarray(0, maxBytes).toString("utf8").replace(/\uFFFD+$/u, "");
+  let end = str.length > maxBytes ? maxBytes : str.length;
+  if (end > 0 && end < str.length) {
+    const prev = str.charCodeAt(end - 1);
+    const next = str.charCodeAt(end);
+    if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end -= 1;
+  }
+  const capped = end < str.length ? str.slice(0, end) : str;
+  let trimmed = Buffer.from(capped, "utf8").subarray(0, maxBytes).toString("utf8").replace(/\uFFFD+$/u, "");
   while (Buffer.byteLength(trimmed, "utf8") > maxBytes) trimmed = trimmed.slice(0, -1).replace(/\uFFFD+$/u, "");
   return trimmed;
+}
+
+function trimUtf8Tail(str: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  let start = str.length > maxBytes ? str.length - maxBytes : 0;
+  if (start > 0 && start < str.length) {
+    const prev = str.charCodeAt(start - 1);
+    const curr = str.charCodeAt(start);
+    if (curr >= 0xdc00 && curr <= 0xdfff && prev >= 0xd800 && prev <= 0xdbff) start += 1;
+  }
+  const capped = start > 0 ? str.slice(start) : str;
+  const buf = Buffer.from(capped, "utf8");
+  let offset = buf.length > maxBytes ? buf.length - maxBytes : 0;
+  while (offset < buf.length && (buf[offset]! & 0xc0) === 0x80) offset += 1;
+  let trimmed = buf.subarray(offset).toString("utf8");
+  while (Buffer.byteLength(trimmed, "utf8") > maxBytes) trimmed = trimmed.slice(1).replace(/^\uFFFD+/u, "");
+  return trimmed;
+}
+
+function truncateMiddleUtf8(body: string, maxBytes: number, marker: string): string {
+  const markerBytes = Buffer.byteLength(marker, "utf8");
+  const avail = Math.max(0, maxBytes - markerBytes);
+  if (avail === 0) return trimUtf8(marker, maxBytes);
+  const headBudget = Math.floor(avail / 2);
+  const tailBudget = avail - headBudget;
+  return `${trimUtf8(body, headBudget)}${marker}${trimUtf8Tail(body, tailBudget)}`;
 }
 
 const backgroundAttrRes = new Map<string, RegExp>();
@@ -217,20 +250,20 @@ function readBackgroundAttr(attrs: string, name: string): string {
   return (m?.[1] ?? m?.[2] ?? "").trim();
 }
 
-/** Caps oversized `<background-result kind="subagent">` blocks while preserving child session pointers and any still-running list. */
+/** Caps oversized `<background-result kind="subagent">` blocks while preserving child session pointers, trailing conclusions, and any still-running list. */
 export function capSubagentBackgroundResults(text: string, maxBytes = DEFAULT_BACKGROUND_RESULT_MAX_BYTES): string {
   if (!text.includes("<background-result")) return text;
   return text.replace(BACKGROUND_RESULT_RE, (full, attrs: string, body: string) => {
     const kind = readBackgroundAttr(attrs, "kind");
     if (kind !== "subagent" || Buffer.byteLength(body, "utf8") <= maxBytes) return full;
     const sid = readBackgroundAttr(attrs, "sessionID");
-    const footer = `\n... [truncated to ${maxBytes} bytes; full output remains in OpenCode child session ${sid || "unknown"}]\n`;
-    const availAfterFooter = Math.max(0, maxBytes - Buffer.byteLength(footer, "utf8"));
+    const marker = `\n... [truncated to ${maxBytes} bytes; full output remains in OpenCode child session ${sid || "unknown"}]\n`;
+    const availAfterMarker = Math.max(0, maxBytes - Buffer.byteLength(marker, "utf8"));
     const markerIdx = body.lastIndexOf(STILL_RUNNING_MARKER);
     if (markerIdx >= 0) {
       const mainBody = body.slice(0, markerIdx);
       const stillRunning = body.slice(markerIdx);
-      const maxStillBudget = Math.min(availAfterFooter, Math.max(Math.floor(availAfterFooter / 3), 2048));
+      const maxStillBudget = Math.min(availAfterMarker, Math.max(Math.floor(availAfterMarker / 3), 2048));
       const stillSuffix = "\n... [truncated]";
       let preservedStill = "";
       if (Buffer.byteLength(stillRunning, "utf8") <= maxStillBudget) {
@@ -241,10 +274,10 @@ export function capSubagentBackgroundResults(text: string, maxBytes = DEFAULT_BA
         const clipped = trimUtf8(stillRunning, maxStillBudget - Buffer.byteLength(stillSuffix, "utf8")).replace(/\n+$/, "");
         preservedStill = `${clipped}${stillSuffix}`;
       }
-      const mainBudget = Math.max(0, availAfterFooter - Buffer.byteLength(preservedStill, "utf8"));
-      return `<background-result${attrs}>${trimUtf8(mainBody, mainBudget)}${footer}${preservedStill}</background-result>`;
+      const mainBudget = Math.max(0, maxBytes - Buffer.byteLength(preservedStill, "utf8"));
+      return `<background-result${attrs}>${truncateMiddleUtf8(mainBody, mainBudget, marker)}${preservedStill}</background-result>`;
     }
-    return `<background-result${attrs}>${trimUtf8(body, availAfterFooter)}${footer}</background-result>`;
+    return `<background-result${attrs}>${truncateMiddleUtf8(body, maxBytes, marker)}</background-result>`;
   });
 }
 
@@ -308,10 +341,10 @@ export function buildThinPromptBlocks(prompt: readonly any[], options?: { readon
         blocks.push({ type: "resource_link", uri: rawUri, ...(typeof part.filename === "string" ? { name: part.filename } : {}), ...(typeof part.mediaType === "string" ? { mimeType: part.mediaType } : {}) });
       } else if (allowEmbedded && rawMime === "application/pdf" && b64 && b64.length <= MAX_EMBEDDED_PDF_BASE64_CHARS) {
         blocks.push({ type: "resource", resource: { uri: `file:///${encodeURIComponent(String(part.filename ?? "document.pdf"))}`, mimeType: "application/pdf", blob: b64 } });
-      } else if (allowEmbedded && isTextLikeMediaType(part.mediaType) && fileDataToText(part.data)) {
-        blocks.push({ type: "resource", resource: { uri: `file:///${encodeURIComponent(String(part.filename ?? "attachment"))}`, mimeType: part.mediaType, text: fileDataToText(part.data)! } });
       } else {
-        blocks.push({ type: "text", text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType ?? "unknown"})]` });
+        const text = allowEmbedded && isTextLikeMediaType(part.mediaType) ? fileDataToText(part.data) : undefined;
+        if (text) blocks.push({ type: "resource", resource: { uri: `file:///${encodeURIComponent(String(part.filename ?? "attachment"))}`, mimeType: part.mediaType, text } });
+        else blocks.push({ type: "text", text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType ?? "unknown"})]` });
       }
     }
   }

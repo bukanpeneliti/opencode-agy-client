@@ -182,10 +182,99 @@ export function normalizeToolInput(raw: unknown, displayName?: string): unknown 
   return out;
 }
 
+const SCRUB_BOUNDARY_MARGIN_CHARS = 32_768;
+const SCRUB_HEAD_TAIL_THRESHOLD = TOOL_OUTPUT_MAX_CHARS + 65_536;
+const HALF_OUTPUT_MAX_CHARS = Math.floor(TOOL_OUTPUT_MAX_CHARS / 2);
+
+const isHighSurrogate = (code: number): boolean => code >= 0xd800 && code <= 0xdbff;
+const isLowSurrogate = (code: number): boolean => code >= 0xdc00 && code <= 0xdfff;
+
+function safeHeadEnd(text: string, end: number): number {
+  if (end <= 0) return 0;
+  if (end >= text.length) return text.length;
+  return isHighSurrogate(text.charCodeAt(end - 1)) && isLowSurrogate(text.charCodeAt(end)) ? end - 1 : end;
+}
+
+function safeTailStart(text: string, start: number): number {
+  if (start <= 0) return 0;
+  if (start >= text.length) return text.length;
+  return isLowSurrogate(text.charCodeAt(start)) && isHighSurrogate(text.charCodeAt(start - 1)) ? start + 1 : start;
+}
+
+function formatTruncationMarker(omitted: number): string {
+  return `\n...[truncated ${omitted} chars by agy-client at ${TOOL_OUTPUT_MAX_CHARS} chars]...\n`;
+}
+
+export function joinHeadTailWithCap(head: string, tail: string, extraOmitted = 0): string {
+  let omitted = Math.max(0, extraOmitted + head.length + tail.length - TOOL_OUTPUT_MAX_CHARS);
+  let marker = formatTruncationMarker(omitted);
+  for (let i = 0; i < 6; i++) {
+    const budget = Math.max(0, TOOL_OUTPUT_MAX_CHARS - marker.length);
+    let headLen = Math.min(head.length, Math.floor(budget / 2));
+    const tailLen = Math.min(tail.length, budget - headLen);
+    if (headLen + tailLen < budget) headLen = Math.min(head.length, budget - tailLen);
+    const headEnd = safeHeadEnd(head, headLen);
+    const tailStart = safeTailStart(tail, tail.length - tailLen);
+    const nextOmitted = extraOmitted + (head.length - headEnd) + tailStart;
+    const nextMarker = formatTruncationMarker(nextOmitted);
+    if (
+      nextOmitted === omitted &&
+      nextMarker.length === marker.length &&
+      headEnd + nextMarker.length + (tail.length - tailStart) <= TOOL_OUTPUT_MAX_CHARS
+    ) {
+      return `${head.slice(0, headEnd)}${nextMarker}${tail.slice(tailStart)}`;
+    }
+    omitted = nextOmitted;
+    marker = nextMarker;
+  }
+  const budget = Math.max(0, TOOL_OUTPUT_MAX_CHARS - marker.length);
+  const headEnd = safeHeadEnd(head, Math.min(head.length, Math.floor(budget / 2)));
+  const tailStart = safeTailStart(tail, tail.length - Math.min(tail.length, budget - headEnd));
+  const finalMarker = formatTruncationMarker(extraOmitted + (head.length - headEnd) + tailStart);
+  const out = `${head.slice(0, headEnd)}${finalMarker}${tail.slice(tailStart)}`;
+  if (out.length <= TOOL_OUTPUT_MAX_CHARS) return out;
+  const trimmedHeadEnd = safeHeadEnd(head, Math.max(0, headEnd - (out.length - TOOL_OUTPUT_MAX_CHARS)));
+  return `${head.slice(0, trimmedHeadEnd)}${formatTruncationMarker(extraOmitted + (head.length - trimmedHeadEnd) + tailStart)}${tail.slice(tailStart)}`.slice(0, TOOL_OUTPUT_MAX_CHARS);
+}
+
 export function truncateToolOutput(text: string): string {
   if (text.length <= TOOL_OUTPUT_MAX_CHARS) return text;
-  const suffix = `\n...[truncated by agy-client at ${TOOL_OUTPUT_MAX_CHARS} chars]`;
-  return `${text.slice(0, TOOL_OUTPUT_MAX_CHARS - suffix.length)}${suffix}`;
+  let omitted = text.length - TOOL_OUTPUT_MAX_CHARS;
+  let marker = formatTruncationMarker(omitted);
+  for (let i = 0; i < 6; i++) {
+    const budget = Math.max(0, TOOL_OUTPUT_MAX_CHARS - marker.length);
+    const headEnd = safeHeadEnd(text, Math.floor(budget / 2));
+    const tailStart = safeTailStart(text, text.length - (budget - headEnd));
+    const nextOmitted = Math.max(0, tailStart - headEnd);
+    const nextMarker = formatTruncationMarker(nextOmitted);
+    if (
+      nextOmitted === omitted &&
+      nextMarker.length === marker.length &&
+      headEnd + nextMarker.length + (text.length - tailStart) <= TOOL_OUTPUT_MAX_CHARS
+    ) {
+      return `${text.slice(0, headEnd)}${nextMarker}${text.slice(tailStart)}`;
+    }
+    omitted = nextOmitted;
+    marker = nextMarker;
+  }
+  const budget = Math.max(0, TOOL_OUTPUT_MAX_CHARS - marker.length);
+  const headEnd = safeHeadEnd(text, Math.floor(budget / 2));
+  const tailStart = safeTailStart(text, text.length - (budget - headEnd));
+  const finalMarker = formatTruncationMarker(Math.max(0, tailStart - headEnd));
+  const out = `${text.slice(0, headEnd)}${finalMarker}${text.slice(tailStart)}`;
+  if (out.length <= TOOL_OUTPUT_MAX_CHARS) return out;
+  const trimmedHeadEnd = safeHeadEnd(text, Math.max(0, headEnd - (out.length - TOOL_OUTPUT_MAX_CHARS)));
+  return `${text.slice(0, trimmedHeadEnd)}${formatTruncationMarker(Math.max(0, tailStart - trimmedHeadEnd))}${text.slice(tailStart)}`;
+}
+
+export function scrubAndTruncateToolOutput(text: string): string {
+  if (text.length <= TOOL_OUTPUT_MAX_CHARS) return scrubSecrets(text);
+  if (text.length <= SCRUB_HEAD_TAIL_THRESHOLD) return truncateToolOutput(scrubSecrets(text));
+  const headEnd = safeHeadEnd(text, HALF_OUTPUT_MAX_CHARS + SCRUB_BOUNDARY_MARGIN_CHARS);
+  const tailStart = safeTailStart(text, text.length - (HALF_OUTPUT_MAX_CHARS + SCRUB_BOUNDARY_MARGIN_CHARS));
+  const head = scrubSecrets(text.slice(0, headEnd));
+  const tail = scrubSecrets(text.slice(tailStart));
+  return joinHeadTailWithCap(head, tail, Math.max(0, tailStart - headEnd));
 }
 
 export function buildCodeModeInstructionBlock(proxiedNames: readonly string[], openCodeTools: readonly string[] = []): string {
@@ -204,14 +293,24 @@ function mapStrings(value: unknown, fn: (s: string) => string): unknown {
 
 export const scrubUnknownValue = (value: unknown, scrub: boolean): unknown => (scrub ? mapStrings(value, scrubSecrets) : value);
 
+function preCapStringForScrub(value: string, cap: number): string {
+  const limit = cap + SCRUB_BOUNDARY_MARGIN_CHARS;
+  if (value.length <= limit) return value;
+  return `${value.slice(0, safeHeadEnd(value, limit))}...[truncated]`;
+}
+
 export function serializeCappedToolInput(normalized: unknown, options?: { readonly scrub?: boolean; readonly maxChars?: number }): string {
   const max = Math.max(0, Math.trunc(options?.maxChars ?? DEFAULT_TOOL_INPUT_MAX_CHARS));
-  const prep = scrubUnknownValue(normalized ?? {}, options?.scrub ?? true), raw = JSON.stringify(prep) ?? "{}";
+  const shouldScrub = options?.scrub ?? true;
+  const prep = shouldScrub
+    ? mapStrings(normalized ?? {}, (s) => scrubSecrets(preCapStringForScrub(s, max)))
+    : (normalized ?? {});
+  const raw = JSON.stringify(prep) ?? "{}";
   if (raw.length <= max) return raw;
   let current = prep, prevCap = Number.POSITIVE_INFINITY;
   for (const cap of [Math.max(256, Math.floor(max * 0.75)), 2_048, 1_024, 512, 256, 128]) {
     if (cap >= prevCap) continue;
-    current = mapStrings(current, (s) => (s.length > cap ? `${s.slice(0, Math.max(0, cap - 14))}...[truncated]` : s));
+    current = mapStrings(current, (s) => (s.length > cap ? `${s.slice(0, safeHeadEnd(s, Math.max(0, cap - 14)))}...[truncated]` : s));
     prevCap = cap;
     const json = JSON.stringify(current) ?? "{}";
     if (json.length <= max) return json;
@@ -278,7 +377,7 @@ export function formatCodeModeToolOutput(raw: unknown, isError = false): string 
       if (warningsText) text += `\n\n${warningsText}`;
       const logs = Array.isArray(obj.logs) ? obj.logs.filter((s): s is string => typeof s === "string") : [];
       if (logs.length > 0) text += `\n\nLogs:\n${logs.join("\n")}${obj.logsTruncated === true ? "\n...[logs truncated]" : ""}`;
-      return truncateToolOutput(scrubSecrets(text));
+      return scrubAndTruncateToolOutput(text);
     }
     if ("result" in obj && Object.keys(obj).every((k) => k === "result" || k === "logs" || k === "logsTruncated" || k === "warnings")) {
       const logs = Array.isArray(obj.logs) ? obj.logs.filter((s): s is string => typeof s === "string") : [];
@@ -288,18 +387,26 @@ export function formatCodeModeToolOutput(raw: unknown, isError = false): string 
       if (typeof obj.result === "string") body = obj.result;
       else if (obj.result === null || obj.result === undefined) body = logsText || warningsText ? "" : "null";
       else {
-        const pretty = JSON.stringify(obj.result, null, 2) ?? "null";
-        body = pretty.length > TOOL_OUTPUT_MAX_CHARS ? (JSON.stringify(obj.result) ?? "") : pretty;
+        const compact = JSON.stringify(obj.result) ?? "null";
+        if (typeof obj.result !== "object" || compact.length > TOOL_OUTPUT_MAX_CHARS) body = compact;
+        else {
+          const pretty = JSON.stringify(obj.result, null, 2) ?? "null";
+          body = pretty.length > TOOL_OUTPUT_MAX_CHARS ? compact : pretty;
+        }
       }
       const text = [body, warningsText, logsText].filter((section) => section.length > 0).join("\n\n");
-      return truncateToolOutput(scrubSecrets(text));
+      return scrubAndTruncateToolOutput(text);
     }
   }
-  return typeof raw === "string" ? truncateToolOutput(scrubSecrets(raw)) : truncateToolOutput(scrubSecrets(JSON.stringify(raw) ?? "{}"));
+  return scrubAndTruncateToolOutput(typeof raw === "string" ? raw : (JSON.stringify(raw) ?? "{}"));
 }
 
 const readBlockText = (b: any): string | undefined => b?.type === "text" && typeof b.text === "string" ? b.text : b?.content?.type === "text" && typeof b.content.text === "string" ? b.content.text : undefined;
-const exitCodeOf = (v: unknown) => { const c = parseJsonRecord(v)?.exitCode ?? parseJsonRecord(v)?.exit_code; return typeof c === "number" && Number.isFinite(c) ? c : undefined; };
+const exitCodeOf = (v: unknown) => {
+  const rec = parseJsonRecord(v);
+  const c = rec?.exitCode ?? rec?.exit_code;
+  return typeof c === "number" && Number.isFinite(c) ? c : undefined;
+};
 
 export function extractToolExitCode(update: AcpSessionUpdate, unwrapped?: unknown): number | undefined {
   const direct = exitCodeOf(update.rawOutput);

@@ -33,7 +33,7 @@ const findEnvValue = (env: NodeJS.ProcessEnv, key: string, win = false): string 
 export function isExecutableFile(filePath: string, isWin = process.platform === "win32"): boolean {
   try {
     if (!fs.statSync(filePath).isFile()) return false;
-    fs.accessSync(filePath, isWin ? fs.constants.F_OK : fs.constants.X_OK);
+    if (!isWin) fs.accessSync(filePath, fs.constants.X_OK);
     return true;
   } catch {
     return false;
@@ -55,7 +55,9 @@ export function findExecutableInPath(candidates: readonly string[], env: NodeJS.
 
 const MAX_BINARY_CACHE_ENTRIES = 16;
 const AGY_BINARY_CACHE_TTL_MS = 30_000;
+const AGY_BINARY_NEGATIVE_CACHE_TTL_MS = 5_000;
 const agyBinaryCache = new Map<string, { readonly path: string; checkedAt: number }>();
+const agyBinaryNegativeCache = new Map<string, number>();
 
 /** Drops cached `agy` resolutions pointing at `binaryPath`, after a spawn ENOENT for that path. */
 export function invalidateAgyBinaryCacheForPath(binaryPath: string): void {
@@ -70,17 +72,27 @@ const binaryCacheKey = (env: NodeJS.ProcessEnv, platform: NodeJS.Platform): stri
   return `${env.AGY_BIN ?? ""}\0${env.PATH ?? env.Path ?? ""}\0${pathext}\0${home}\0${extra}\0${platform}`;
 };
 
-/** Clears the positive `agy` binary resolution cache. */
+/** Clears the positive and negative `agy` binary resolution caches. */
 export function clearAgyBinaryCache(): void {
   agyBinaryCache.clear();
+  agyBinaryNegativeCache.clear();
 }
 
 function cacheResolvedAgyBinary(key: string, resolvedPath: string): void {
+  agyBinaryNegativeCache.delete(key);
   if (!agyBinaryCache.has(key) && agyBinaryCache.size >= MAX_BINARY_CACHE_ENTRIES) {
     const oldest = agyBinaryCache.keys().next().value;
     if (oldest !== undefined) agyBinaryCache.delete(oldest);
   }
   agyBinaryCache.set(key, { path: resolvedPath, checkedAt: Date.now() });
+}
+
+function cacheMissingAgyBinary(key: string): void {
+  if (!agyBinaryNegativeCache.has(key) && agyBinaryNegativeCache.size >= MAX_BINARY_CACHE_ENTRIES) {
+    const oldest = agyBinaryNegativeCache.keys().next().value;
+    if (oldest !== undefined) agyBinaryNegativeCache.delete(oldest);
+  }
+  agyBinaryNegativeCache.set(key, Date.now());
 }
 
 function searchWindowsPathForAgy(env: NodeJS.ProcessEnv) {
@@ -122,6 +134,11 @@ export function resolveAgyBinaryDiagnostic(env: NodeJS.ProcessEnv = process.env,
         return { path: cached.path, error: null };
       }
       agyBinaryCache.delete(cacheKey);
+    }
+    const negativeCheckedAt = agyBinaryNegativeCache.get(cacheKey);
+    if (negativeCheckedAt !== undefined) {
+      if (Date.now() - negativeCheckedAt < AGY_BINARY_NEGATIVE_CACHE_TTL_MS) return { path: null, error: null };
+      agyBinaryNegativeCache.delete(cacheKey);
     }
 
     const rawOverride = typeof env.AGY_BIN === "string" ? env.AGY_BIN.trim() : "";
@@ -174,6 +191,7 @@ export function resolveAgyBinaryDiagnostic(env: NodeJS.ProcessEnv = process.env,
       return { path: fallback, error: null };
     }
     if (shimPath) return { path: null, error: `Found an agy shim at ${shimPath}, but Antigravity requires the native agy.exe file. Add agy.exe to PATH or set AGY_BIN to it.` };
+    cacheMissingAgyBinary(cacheKey);
     return { path: null, error: null };
   } catch (err) {
     return { path: null, error: err instanceof Error ? err.message : String(err) };

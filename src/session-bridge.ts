@@ -13,7 +13,7 @@ import { AgyNotFoundError, getLastSeenAgyQuota, hasEnvGeminiApiKey, isKnownAcpAu
 import { buildForwardedMcpServers, normalizeCodeModeOptions, resolveCodeModeRuntimeDiagnostic, type AcpMcpServer, type CodeModeOptions, type CodeModeRuntimeDiagnostic, type McpForwardOptions } from "./code-mode-config.js";
 import { CodeModeHost } from "./code-mode-host.js";
 import { normalizePathKey } from "./mcp-http.js";
-import { isPathInsideRoot, isSensitiveResource } from "./security.mjs";
+import { isPathInsideRoot, isSensitiveResource, utf8SafePrefixEnd } from "./security.mjs";
 import { WorktreeBridgeHost, buildOpenCodeWorktreeInstructionBlock, isOpenCodeWorktreeToolName } from "./worktree-bridge.js";
 import {
   SkillBridgeHost, buildOpenCodeSkillsInstructionBlockAsync, hasManualOpenCodeSkills, isOpenCodeSkillToolName,
@@ -337,41 +337,6 @@ function sameCountMap(a: ReadonlyMap<string, number> | undefined, b: ReadonlyMap
 const SKIPPED_CORE_INSTRUCTIONS = new Set(["core/date", "core/environment", "core/codemode", "core/codemode-agents", "core/skill-guidance", "core/secrets"]);
 const FILE_BACKED_CORE_INSTRUCTIONS = new Set(["core/instructions", "core/cwd-instructions"]);
 
-function collectAlwaysOnRuleDir(dirPath: string, out: Set<string>): void {
-  let entries: fs.Dirent[];
-  try { entries = fs.readdirSync(dirPath, { withFileTypes: true }); } catch { return; }
-  for (const entry of entries) {
-    if (!entry.name.toLowerCase().endsWith(".md")) continue;
-    const full = path.join(dirPath, entry.name);
-    try {
-      const stat = fs.statSync(full);
-      if (!stat.isFile()) continue;
-      const fd = fs.openSync(full, "r");
-      try {
-        const buf = Buffer.alloc(Math.min(stat.size, 2048));
-        const head = buf.subarray(0, fs.readSync(fd, buf, 0, buf.length, 0)).toString("utf8").replace(/^\uFEFF/, "");
-        const fm = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(head);
-        if (!fm || /^\s*trigger\s*:\s*["']?always_on["']?\s*$/im.test(fm[1])) out.add(canonicalPathForCompare(full));
-      } finally { fs.closeSync(fd); }
-    } catch {}
-  }
-}
-
-const addExistingRuleFiles = (files: readonly string[], out: Set<string>) => {
-  for (const f of files) { try { if (fs.statSync(f).isFile()) out.add(canonicalPathForCompare(f)); } catch {} }
-};
-
-function collectWorkspaceRuleDirs(cwd: string): string[] {
-  const start = path.resolve(cwd), visited: string[] = [];
-  for (let cur = start;;) {
-    visited.push(cur);
-    if (fs.existsSync(path.join(cur, ".git"))) return visited;
-    const parent = path.dirname(cur);
-    if (parent === cur) return [start];
-    cur = parent;
-  }
-}
-
 const INSTRUCTION_RULE_CACHE_TTL_MS = 30_000;
 const INSTRUCTION_RULE_CACHE_MAX = 64;
 const EXTRACTED_INSTRUCTIONS_CACHE_MAX = 64;
@@ -531,51 +496,6 @@ async function getNativeRuleCacheEntryAsync(cwd: string | undefined, homeDir: st
   return promise;
 }
 
-function scanNativeRulePathsSync(cwd: string | undefined, homeDir: string): ReadonlySet<string> {
-  const out = new Set<string>();
-  if (cwd) {
-    for (const d of collectWorkspaceRuleDirs(cwd)) {
-      addExistingRuleFiles(["AGENTS.md", "GEMINI.md", path.join(".agents", "AGENTS.md"), path.join(".agents", "GEMINI.md")].map((r) => path.join(d, r)), out);
-      collectAlwaysOnRuleDir(path.join(d, ".agents", "rules"), out);
-      collectAlwaysOnRuleDir(path.join(d, ".agent", "rules"), out);
-    }
-  }
-  if (homeDir) {
-    addExistingRuleFiles(["AGENTS.md", "GEMINI.md"].flatMap((f) => [path.join(homeDir, ".gemini", f), path.join(homeDir, ".gemini", "config", f)]), out);
-    collectAlwaysOnRuleDir(path.join(homeDir, ".gemini", "config", "rules"), out);
-    const pluginsDir = path.join(homeDir, ".gemini", "config", "plugins");
-    try {
-      for (const entry of fs.readdirSync(pluginsDir, { withFileTypes: true })) {
-        if (entry.isDirectory() || entry.isSymbolicLink()) {
-          collectAlwaysOnRuleDir(path.join(pluginsDir, entry.name, "rules"), out);
-        }
-      }
-    } catch {}
-  }
-  return out;
-}
-
-function getNativeRuleCacheEntry(cwd: string | undefined, homeDir: string): NativeRuleCacheEntry {
-  const key = `${cwd ?? ""}\0${homeDir}`;
-  const now = Date.now();
-  const cached = nativeRuleCache.get(key);
-  if (cached) {
-    if (now - cached.checkedAt >= INSTRUCTION_RULE_CACHE_TTL_MS) {
-      refreshNativeRuleCacheEntryAsync(key, cwd, homeDir, instructionRuleCacheGeneration);
-    }
-    return cached;
-  }
-  const entry: NativeRuleCacheEntry = { paths: scanNativeRulePathsSync(cwd, homeDir), checkedAt: now };
-  setBounded(nativeRuleCache, key, entry, INSTRUCTION_RULE_CACHE_MAX);
-  return entry;
-}
-
-export function collectAntigravityNativeRulePaths(options?: { readonly cwd?: string; readonly homeDir?: string }): ReadonlySet<string> {
-  const cwd = typeof options?.cwd === "string" && options.cwd.trim() ? options.cwd.trim() : undefined;
-  const homeDir = typeof options?.homeDir === "string" && options.homeDir.trim() ? options.homeDir.trim() : os.homedir();
-  return getNativeRuleCacheEntry(cwd, homeDir).paths;
-}
-
 export const ANTIGRAVITY_NATIVE_RULE_MAX_BYTES = 24_000;
 export const ANTIGRAVITY_NATIVE_RULE_OVERLAP_BYTES = 1_000;
 export const OPENCODE_INSTRUCTIONS_MAX_CHARS = 32_000;
@@ -622,16 +542,7 @@ function splitMarkdownSections(body: string): { readonly preamble: string; reado
 }
 
 function extractRuleSectionHashesFromBuffer(buf: Buffer, readBytes: number, fileSize: number, hashes: Set<string>): void {
-  let end = readBytes;
-  if (fileSize > ANTIGRAVITY_NATIVE_RULE_MAX_BYTES && end > 0) {
-    let i = end - 1;
-    while (i >= 0 && (buf[i] & 0xc0) === 0x80) i -= 1;
-    if (i >= 0) {
-      const lead = buf[i];
-      const expected = (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : (lead & 0xf8) === 0xf0 ? 4 : 1;
-      if (end - i < expected) end = i;
-    }
-  }
+  const end = fileSize > ANTIGRAVITY_NATIVE_RULE_MAX_BYTES ? utf8SafePrefixEnd(buf, readBytes) : readBytes;
   const raw = buf.subarray(0, end).toString("utf8").replace(/^\uFEFF/, "");
   const stripped = raw.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "");
   const normalizedBody = normalizeRuleText(stripped);
@@ -640,25 +551,6 @@ function extractRuleSectionHashesFromBuffer(buf: Buffer, readBytes: number, file
   const { preamble, sections } = splitMarkdownSections(normalizedBody);
   if (preamble) hashes.add(hashNormalizedText(preamble));
   for (const section of sections) hashes.add(hashNormalizedText(section));
-}
-
-function collectNativeRuleSectionHashes(nativeRulePaths: ReadonlySet<string>): ReadonlySet<string> {
-  const hashes = new Set<string>();
-  for (const filePath of nativeRulePaths) {
-    try {
-      const stat = fs.statSync(filePath);
-      if (!stat.isFile()) continue;
-      const fd = fs.openSync(filePath, "r");
-      let end: number;
-      let buf: Buffer;
-      try {
-        buf = Buffer.alloc(Math.min(stat.size, ANTIGRAVITY_NATIVE_RULE_MAX_BYTES));
-        end = fs.readSync(fd, buf, 0, buf.length, 0);
-      } finally { fs.closeSync(fd); }
-      extractRuleSectionHashesFromBuffer(buf, end, stat.size, hashes);
-    } catch {}
-  }
-  return hashes;
 }
 
 async function collectNativeRuleSectionHashesAsync(nativeRulePaths: ReadonlySet<string>): Promise<ReadonlySet<string>> {
@@ -734,36 +626,6 @@ function resolveInstructionChunkPath(rawPath: string, cwd: string | undefined, h
   return rawPath.startsWith("~/") || rawPath.startsWith("~\\")
     ? path.join(homeDir, rawPath.slice(2))
     : path.isAbsolute(rawPath) ? path.resolve(rawPath) : cwd ? path.resolve(cwd, rawPath) : path.resolve(rawPath);
-}
-
-function deduplicateFileBackedInstructions(
-  text: string,
-  nativeRulePaths: ReadonlySet<string>,
-  cwd: string | undefined,
-  homeDir: string,
-  getNativeSectionHashes?: () => ReadonlySet<string>,
-): string {
-  if (nativeRulePaths.size === 0 || !text.includes("Instructions from: ")) return text;
-  const kept: string[] = [];
-  for (const chunk of text.split(/\n\n(?=Instructions from: )/)) {
-    const trimmed = chunk.trim();
-    if (!trimmed) continue;
-    const nl = trimmed.indexOf("\n"), firstLine = nl === -1 ? trimmed : trimmed.slice(0, nl), rawPath = firstLine.startsWith("Instructions from: ") ? firstLine.slice(19).trim() : "";
-    if (!rawPath) { kept.push(trimmed); continue; }
-    const resolved = resolveInstructionChunkPath(rawPath, cwd, homeDir);
-    if (!nativeRulePaths.has(canonicalPathForCompare(resolved))) {
-      if (nl !== -1 && getNativeSectionHashes) {
-        const deduped = deduplicateMarkdownSections(trimmed.slice(nl + 1), rawPath, getNativeSectionHashes());
-        if (deduped) kept.push(deduped);
-      } else {
-        kept.push(trimmed);
-      }
-    } else if (nl !== -1) {
-      const continuation = extractNativeRuleTailContinuation(trimmed.slice(nl + 1), rawPath);
-      if (continuation) kept.push(continuation);
-    }
-  }
-  return kept.join("\n\n").trim();
 }
 
 async function deduplicateFileBackedInstructionsAsync(
@@ -857,36 +719,6 @@ function matchesExtractedInstructionsMemo(parsed: ParsedOpenCodeInstructions, ge
 function buildExtractedInstructionsKey(parsed: ParsedOpenCodeInstructions, gen: number): string {
   const rawHash = hashNormalizedText(JSON.stringify([parsed.priority, parsed.coreItems.map((item) => [item.fileBacked ? 1 : 0, item.text])]));
   return `${parsed.cwd ?? ""}\0${parsed.homeDir}\0${parsed.includeMcpGuidance ? 1 : 0}\0${rawHash}\0${gen}`;
-}
-
-export function extractOpenCodeInstructions(system: unknown, options?: { readonly cwd?: string; readonly homeDir?: string; readonly includeMcpGuidance?: boolean }): string | undefined {
-  const parsed = parseOpenCodeInstructions(system, options);
-  if (!parsed) return undefined;
-  if (!parsed.hasFileBacked) return formatOpenCodeInstructions([...parsed.priority, ...parsed.coreItems.map((item) => item.text)]);
-
-  const now = Date.now();
-  const gen = instructionRuleCacheGeneration;
-  if (matchesExtractedInstructionsMemo(parsed, gen, now)) return lastExtractedInstructionsMemo!.value;
-  const extKey = buildExtractedInstructionsKey(parsed, gen);
-  const cached = extractedInstructionsCache.get(extKey);
-  if (cached && now - cached.checkedAt < INSTRUCTION_RULE_CACHE_TTL_MS) {
-    lastExtractedInstructionsMemo = { cwd: parsed.cwd, homeDir: parsed.homeDir, includeMcpGuidance: parsed.includeMcpGuidance, generation: gen, priority: parsed.priority, coreItems: parsed.coreItems, value: cached.value, checkedAt: now };
-    return cached.value;
-  }
-
-  const ruleEntry = getNativeRuleCacheEntry(parsed.cwd, parsed.homeDir);
-  const getNativeSectionHashes = () => (ruleEntry.sectionHashes ??= collectNativeRuleSectionHashes(ruleEntry.paths));
-  const core: string[] = [];
-  for (const item of parsed.coreItems) {
-    const out = item.fileBacked
-      ? deduplicateFileBackedInstructions(item.text, ruleEntry.paths, parsed.cwd, parsed.homeDir, getNativeSectionHashes)
-      : item.text;
-    if (out) core.push(out);
-  }
-  const value = formatOpenCodeInstructions([...parsed.priority, ...core]);
-  setBounded(extractedInstructionsCache, extKey, { value, checkedAt: now }, EXTRACTED_INSTRUCTIONS_CACHE_MAX);
-  lastExtractedInstructionsMemo = { cwd: parsed.cwd, homeDir: parsed.homeDir, includeMcpGuidance: parsed.includeMcpGuidance, generation: gen, priority: parsed.priority, coreItems: parsed.coreItems, value, checkedAt: now };
-  return value;
 }
 
 export async function extractOpenCodeInstructionsAsync(
@@ -4842,6 +4674,13 @@ export class AgySessionBridge {
               const warnings = s.resumeFallbackWarning ? [{ type: "other", message: s.resumeFallbackWarning }] : [];
               s.resumeFallbackWarning = undefined;
               controller.enqueue({ type: "stream-start", warnings });
+              const finishCancelledTurn = (rawFinish = "cancelled") => {
+                if (!turn.hasVisibleOutput && !abortSignal?.aborted) {
+                  bridge.emitFinishTurn(s, turn, rawFinish, "stop", true, "Antigravity stopped before producing a response.");
+                } else {
+                  bridge.emitFinishTurn(s, turn, rawFinish, "stop", false);
+                }
+              };
               const finishInterruptedTurn = () => {
                 if (!turn.controller) return;
                 if (bridge.disposed) {
@@ -4852,7 +4691,7 @@ export class AgySessionBridge {
                   }
                   return;
                 }
-                bridge.emitFinishTurn(s, turn, "cancelled", "stop", false);
+                finishCancelledTurn("cancelled");
               };
               turn.promptPromise = (async () => {
                 if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed || turn.cancelled) { finishInterruptedTurn(); return; }
@@ -4899,13 +4738,15 @@ export class AgySessionBridge {
                       delivery: "queue", resume: true,
                     }, { signal: bridge.disposeAbort.signal })).catch(() => {});
                   } else bridge.emitFinishTurn(s, turn, mapped.raw, mapped.unified, false, buildPermissionStopNotice(denial));
+                } else if (mapped.raw === "cancelled") {
+                  finishCancelledTurn(mapped.raw);
                 } else bridge.emitFinishTurn(s, turn, mapped.raw, mapped.unified, false);
               })().catch(async (err) => {
                 if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) { finishInterruptedTurn(); return; }
                 const error = err instanceof Error ? err : new Error(String(err));
                 if (API_ERROR_ABORT_PATTERN.test(error.message)) return bridge.handleUpstreamApiError(s, turn, error.message, liveProc, liveAcpSid, modelID, false);
                 if (turn.cancelled && turn.promptInFlight) await bridge.persistTurnHistoryCheckpoints(s, turn, true);
-                if (turn.cancelled && turn.cancelReason !== "Session execution failed") { bridge.emitFinishTurn(s, turn, "cancelled", "stop", false); return; }
+                if (turn.cancelled && turn.cancelReason !== "Session execution failed") { finishCancelledTurn("cancelled"); return; }
                 s.lastError = error.message; bridge.finishControllerWithError(turn, error);
                 if (s.activeTurn === turn) s.activeTurn = undefined;
               });

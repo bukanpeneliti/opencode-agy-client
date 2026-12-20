@@ -4331,4 +4331,75 @@ describe("summarized history checkpoint reuse in doStream", () => {
       }
     });
   });
+
+  test("unrequested empty cancelled stop emits a LOCAL_META notice unless aborted or output was already emitted", async () => {
+    await withTempDir("agy-o1-cancelled-guard-", async (directory) => {
+      const runCase = async (opts: { emitText?: boolean; abort?: boolean; rejectWhileCancelled?: boolean }) => {
+        const harness = createBridgeHarness(directory, {
+          onPrompt: async ({ sessionId, handlers }) => {
+            if (opts.emitText) {
+              handlers.onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Partial reply" } });
+            }
+            if (opts.rejectWhileCancelled) {
+              const s = (harness.bridge as any).getOrCreateSession("ses_o1_case");
+              if (s.activeTurn) {
+                s.activeTurn.cancelled = true;
+                s.activeTurn.cancelReason = "Unexpected upstream cancel";
+              }
+              throw new Error("Stream cancelled upstream");
+            }
+            return { stopReason: "cancelled" };
+          },
+        });
+        try {
+          const model = harness.bridge.createLanguageModel("gemini-4-neon");
+          const ac = new AbortController();
+          if (opts.abort) {
+            const bridgeAny = harness.bridge as any;
+            const origEnsure = bridgeAny.ensureAcpSession.bind(bridgeAny);
+            bridgeAny.ensureAcpSession = async (...args: any[]) => {
+              const res = await origEnsure(...args);
+              const origPrompt = res.proc.prompt.bind(res.proc);
+              res.proc.prompt = async (...pArgs: any[]) => {
+                ac.abort();
+                return origPrompt(...pArgs);
+              };
+              return res;
+            };
+          }
+          const { stream } = await model.doStream({
+            prompt: userPrompt,
+            headers: primaryHeaders("ses_o1_case", "build"),
+            abortSignal: ac.signal,
+          } as any);
+          return await drainStream(stream);
+        } finally {
+          await harness.bridge.disposeAll({ allowHandover: false });
+        }
+      };
+
+      const notice = "Antigravity stopped before producing a response.";
+
+      const emptyCancelled = await runCase({});
+      expect(emptyCancelled.find((p) => p.type === "finish")?.finishReason).toEqual({ unified: "stop", raw: "cancelled" });
+      expect(emptyCancelled.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")).toBe(notice);
+      expect(emptyCancelled.find((p) => p.type === "text-start")?.providerMetadata?.["agy-client"]?.localStatus).toBe(true);
+      expect(emptyCancelled.find((p) => p.type === "finish")?.providerMetadata?.["agy-client"]?.localStatus).toBe(true);
+
+      const rejectedEmpty = await runCase({ rejectWhileCancelled: true });
+      expect(rejectedEmpty.find((p) => p.type === "finish")?.finishReason).toEqual({ unified: "stop", raw: "cancelled" });
+      expect(rejectedEmpty.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")).toBe(notice);
+      expect(rejectedEmpty.find((p) => p.type === "finish")?.providerMetadata?.["agy-client"]?.localStatus).toBe(true);
+
+      const withOutput = await runCase({ emitText: true });
+      expect(withOutput.find((p) => p.type === "finish")?.finishReason).toEqual({ unified: "stop", raw: "cancelled" });
+      expect(withOutput.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")).toBe("Partial reply");
+      expect(withOutput.find((p) => p.type === "finish")?.providerMetadata?.["agy-client"]?.localStatus).toBeUndefined();
+
+      const userAborted = await runCase({ abort: true });
+      expect(userAborted.find((p) => p.type === "finish")?.finishReason).toEqual({ unified: "stop", raw: "cancelled" });
+      expect(userAborted.filter((p) => p.type === "text-delta")).toEqual([]);
+      expect(userAborted.find((p) => p.type === "finish")?.providerMetadata?.["agy-client"]?.localStatus).toBeUndefined();
+    });
+  });
 });

@@ -8,7 +8,6 @@ import { buildForwardedMcpServers, resolveCodeModeMcpTargets } from "../src/code
 import { AgySessionBridge, unwrapLazyMcpToolCall } from "../src/session-bridge.js";
 import {
   SkillBridgeHost,
-  buildOpenCodeSkillsInstructionBlock,
   buildOpenCodeSkillsInstructionBlockAsync,
   clearNativeSkillCaches,
   extractOpenCodeSkillEntries,
@@ -98,8 +97,8 @@ describe("opencode-skill resolution and instructions", () => {
     ]);
   });
 
-  test("buildOpenCodeSkillsInstructionBlock prefers in-memory skill.content and workspace native skill roots", async () => {
-    await withTempDir("agy-skill-instr-", (root) => {
+  test("buildOpenCodeSkillsInstructionBlockAsync prefers in-memory skill.content and workspace native skill roots", async () => {
+    await withTempDir("agy-skill-instr-", async (root) => {
       const cwd = path.join(root, "ws");
       const homeDir = path.join(root, "home");
 
@@ -122,7 +121,7 @@ describe("opencode-skill resolution and instructions", () => {
         fs.writeFileSync(file, content, "utf8");
       }
 
-      const block = buildOpenCodeSkillsInstructionBlock(
+      const block = await buildOpenCodeSkillsInstructionBlockAsync(
         [
           {
             id: "shared-skill",
@@ -142,7 +141,7 @@ describe("opencode-skill resolution and instructions", () => {
           },
         ],
         cwd,
-        { useMcp: true, homeDir, env: {} },
+        { useMcp: true, homeDir },
       );
 
       expect(block).toBeDefined();
@@ -152,8 +151,8 @@ describe("opencode-skill resolution and instructions", () => {
     });
   });
 
-  test("buildOpenCodeSkillsInstructionBlock mirrors ~/.agents/skills skills and keeps ~/.gemini precedence", async () => {
-    await withTempDir("agy-skill-agents-", (root) => {
+  test("buildOpenCodeSkillsInstructionBlockAsync mirrors ~/.agents/skills skills and keeps ~/.gemini precedence", async () => {
+    await withTempDir("agy-skill-agents-", async (root) => {
       const cwd = path.join(root, "ws");
       const homeDir = path.join(root, "home");
       const agentsSkill = path.join(homeDir, ".agents", "skills", "agents-skill", "SKILL.md");
@@ -171,7 +170,7 @@ describe("opencode-skill resolution and instructions", () => {
         fs.mkdirSync(path.dirname(file), { recursive: true });
         fs.writeFileSync(file, content, "utf8");
       }
-      const block = buildOpenCodeSkillsInstructionBlock(
+      const block = await buildOpenCodeSkillsInstructionBlockAsync(
         [
           { id: "agents-skill", description: "Agents skill", path: openCodeAgents },
           { id: "precedence-skill", description: "Precedence skill", path: openCodePrecedence },
@@ -186,9 +185,9 @@ describe("opencode-skill resolution and instructions", () => {
     });
   });
 
-  test("buildOpenCodeSkillsInstructionBlock skips virtual URIs in detached fallback while keeping filesystem paths", async () => {
-    await withTempDir("agy-skill-detached-", (root) => {
-      const block = buildOpenCodeSkillsInstructionBlock(
+  test("buildOpenCodeSkillsInstructionBlockAsync skips virtual URIs in detached fallback while keeping filesystem paths", async () => {
+    await withTempDir("agy-skill-detached-", async (root) => {
+      const block = await buildOpenCodeSkillsInstructionBlockAsync(
         [
           { id: "virtual-skill", description: "Virtual skill", path: "skill://virtual-skill/SKILL.md" },
           { id: "win-skill", description: "Windows skill", path: "C:\\skills\\win\\SKILL.md" },
@@ -205,9 +204,9 @@ describe("opencode-skill resolution and instructions", () => {
     });
   });
 
-  test("buildOpenCodeSkillsInstructionBlock excludes virtual skill:// skills with empty content and keeps inline content", async () => {
-    await withTempDir("agy-skill-virtual-instr-", (root) => {
-      const block = buildOpenCodeSkillsInstructionBlock(
+  test("buildOpenCodeSkillsInstructionBlockAsync excludes virtual skill:// skills with empty content and keeps inline content", async () => {
+    await withTempDir("agy-skill-virtual-instr-", async (root) => {
+      const block = await buildOpenCodeSkillsInstructionBlockAsync(
         [
           { id: "mcp-skill", description: "Virtual empty", path: "skill://server:mcp-skill/SKILL.md", content: "" },
           { id: "inline-skill", description: "Virtual inline", path: "skill://server:inline-skill/SKILL.md", content: "Inline body" },
@@ -219,7 +218,7 @@ describe("opencode-skill resolution and instructions", () => {
       expect(block!).not.toContain("mcp-skill");
       expect(block!).toContain("- inline-skill: Virtual inline");
       expect(
-        buildOpenCodeSkillsInstructionBlock(
+        await buildOpenCodeSkillsInstructionBlockAsync(
           [{ id: "mcp-skill", description: "Virtual empty", path: "skill://server:mcp-skill/SKILL.md", content: "  " }],
           root,
           { useMcp: true, homeDir: root },
@@ -583,14 +582,14 @@ describe("SkillBridgeHost loopback HTTP MCP server", () => {
         },
       ];
 
-      // buildOpenCodeSkillsInstructionBlock hides autoinvoke: false entries even if passed directly
-      const instrBlock = buildOpenCodeSkillsInstructionBlock(
+      // buildOpenCodeSkillsInstructionBlockAsync hides autoinvoke: false entries even if passed directly
+      const instrBlock = await buildOpenCodeSkillsInstructionBlockAsync(
         [
           { id: "advertised-skill", description: "Visible skill", content: "Advertised body" },
           { id: "deploy-prod", description: "Manual production deploy skill", autoinvoke: false, path: manualMd, content: "hidden" },
         ],
         root,
-        { useMcp: true, homeDir: root, env: {} },
+        { useMcp: true, homeDir: root },
       );
       expect(instrBlock).toContain("advertised-skill");
       expect(instrBlock).not.toContain("deploy-prod");
@@ -1291,7 +1290,7 @@ propTest(
         fs.mkdirSync(path.dirname(opencodePath), { recursive: true });
         fs.writeFileSync(opencodePath, opencodeBody, "utf8");
 
-        const block = buildOpenCodeSkillsInstructionBlock(
+        const block = await buildOpenCodeSkillsInstructionBlockAsync(
           [{ id: "shared-skill", description: "Dedupe desc", path: opencodePath }],
           cwd,
           { useMcp, homeDir },
@@ -1627,7 +1626,7 @@ describe("SkillBridgeHost regression hardening", () => {
       const skillFile = path.join(skillDir, "SKILL.md");
       fs.writeFileSync(skillFile, "---\nname: cached-native\n---\nBody A\n", "utf8");
 
-      const first = buildOpenCodeSkillsInstructionBlock(
+      const first = await buildOpenCodeSkillsInstructionBlockAsync(
         [{ id: "cached-native", description: "Native skill", content: "Body A" }],
         root,
         { homeDir: home },
@@ -1639,7 +1638,7 @@ describe("SkillBridgeHost regression hardening", () => {
       fs.mkdirSync(secondDir, { recursive: true });
       fs.writeFileSync(path.join(secondDir, "SKILL.md"), "---\nname: added-later\n---\nAdded\n", "utf8");
 
-      const cached = buildOpenCodeSkillsInstructionBlock(
+      const cached = await buildOpenCodeSkillsInstructionBlockAsync(
         [{ id: "added-later", description: "Added skill", content: "Added" }],
         root,
         { homeDir: home },
@@ -1648,7 +1647,7 @@ describe("SkillBridgeHost regression hardening", () => {
       expect(cached).not.toContain("Mirrored OpenCode skills");
 
       clearNativeSkillCaches();
-      const refreshed = buildOpenCodeSkillsInstructionBlock(
+      const refreshed = await buildOpenCodeSkillsInstructionBlockAsync(
         [{ id: "added-later", description: "Added skill", content: "Added" }],
         root,
         { homeDir: home },
@@ -1674,7 +1673,7 @@ describe("skill bridge perf caches and async companion walk", () => {
         fs.writeFileSync(ocFile, `opencode body ${i}\n`, "utf8");
         skills.push({ id, description: `Skill ${i}`, path: ocFile });
       }
-      buildOpenCodeSkillsInstructionBlock(skills, root, { homeDir: home });
+      await buildOpenCodeSkillsInstructionBlockAsync(skills, root, { homeDir: home });
       const sizes = skillBridgeCacheSizesForTests();
       expect(sizes.strippedSkillFiles).toBeGreaterThan(0);
       expect(sizes.strippedSkillFiles).toBeLessThanOrEqual(128);
@@ -2008,17 +2007,17 @@ describe("skill bridge perf caches and async companion walk", () => {
       fs.writeFileSync(nativeFile, "shared body\n", "utf8");
       fs.writeFileSync(ocFile, "shared body\n", "utf8");
 
-      const realpathSpy = spyOn(fs.realpathSync, "native");
+      const realpathSpy = spyOn(fs.promises, "realpath");
       try {
         // Different signatures bypass the block cache so realpathKey caching is exercised directly.
-        buildOpenCodeSkillsInstructionBlock([{ id: "rp-skill", description: "First", path: ocFile }], root, { homeDir: home, signature: "rp-1" });
+        await buildOpenCodeSkillsInstructionBlockAsync([{ id: "rp-skill", description: "First", path: ocFile }], root, { homeDir: home, signature: "rp-1" });
         const afterFirst = realpathSpy.mock.calls.length;
         expect(afterFirst).toBe(2);
-        buildOpenCodeSkillsInstructionBlock([{ id: "rp-skill", description: "Second", path: ocFile }], root, { homeDir: home, signature: "rp-2" });
+        await buildOpenCodeSkillsInstructionBlockAsync([{ id: "rp-skill", description: "Second", path: ocFile }], root, { homeDir: home, signature: "rp-2" });
         expect(realpathSpy.mock.calls.length).toBe(afterFirst);
 
         for (let i = 0; i < 80; i += 1) {
-          buildOpenCodeSkillsInstructionBlock([{ id: `blk-${i}`, description: `Desc ${i}`, content: `Body ${i}` }], root, { homeDir: home, signature: `blk-${i}` });
+          await buildOpenCodeSkillsInstructionBlockAsync([{ id: `blk-${i}`, description: `Desc ${i}`, content: `Body ${i}` }], root, { homeDir: home, signature: `blk-${i}` });
         }
         expect(skillBridgeCacheSizesForTests().instructionBlocks).toBeLessThanOrEqual(64);
       } finally {

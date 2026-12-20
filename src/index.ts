@@ -118,6 +118,7 @@ export default Plugin.define({
       legacyOptionsNotice = "OpenCode no longer reads Antigravity options from opencode.json(c). Use Antigravity Settings and remove that block.";
     }
     let effectiveSettings = mergeEffectiveSettings(storedOverrides, envQuotaPort()), settingsUpdatedAt = Date.now();
+    if (effectiveSettings.codeMode.enabled) void prewarmCodeModeRuntime().catch(() => {});
     let stopped = false, bridgeReady = false, bridgeRef: AgySessionBridge | undefined, openCodeMcpServers: ReadonlyArray<readonly [string, any]> = [];
     let websearchDisabled = false, todoToolEnabled = false;
     const registrations: Array<{ dispose(): Promise<void> }> = [];
@@ -621,7 +622,7 @@ export default Plugin.define({
       });
       bridge.markCatalogApplied();
     }));
-    await bridge.syncConnectionHealth(postMigrationConnOpt).catch(() => {});
+    void bridge.syncConnectionHealth(postMigrationConnOpt).catch(() => {});
 
     const lifecycleAbort = new AbortController();
     let resumeTimer: ReturnType<typeof setTimeout> | undefined, disposePromise: Promise<void> | undefined;
@@ -792,7 +793,6 @@ export default Plugin.define({
 
     resumeTimer = setTimeout(() => { if (!stopped) void Promise.allSettled([subagentBroker?.restoreInterruptedRuns(), bridge.scheduleResumeInterruptedTurns()]); }, 300);
     resumeTimer.unref?.();
-    if (effectiveSettings.codeMode.enabled) void prewarmCodeModeRuntime().catch(() => {});
     if (bridge.canStartEmptyCatalogProbe()) {
       if (bridge.hasHydratedCatalog()) bridge.scheduleStaleCatalogProbe();
       else queueMicrotask(() => { if (!stopped) void bridge.maybeStartEmptyCatalogProbe().catch(() => {}); });

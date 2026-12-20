@@ -19,7 +19,7 @@ import {
   resolveValidatedProxiedMcpCwd,
 } from "../src/code-mode-config.js";
 import { CodeModeHost } from "../src/code-mode-host.js";
-import { fetchTool, htmlToMarkdown, htmlToText, isPrivateAddress, isPrivateIpv4, isPrivateIpv6, normalizeGlobPattern, requestPinnedTarget } from "../src/code-mode-mcp.mjs";
+import { fetchTool, htmlToMarkdown, htmlToText, isPrivateAddress, isPrivateIpv4, isPrivateIpv6, requestPinnedTarget } from "../src/code-mode-mcp.mjs";
 import {
   extractQuestionAnswersFromForm,
   formatQuestionAnswersMarkdown,
@@ -54,11 +54,10 @@ import {
   clearDeferredShutdownTurns,
   clearInstructionRuleCache,
   clearReloadHandoverRegistry,
-  collectAntigravityNativeRulePaths,
   createAcpApiCallError,
   deriveSafeShellSavePattern,
   deriveToolTitle,
-  extractOpenCodeInstructions,
+  extractOpenCodeInstructionsAsync,
   formatStatusMarkdown,
   formatStatusPlain,
   invalidateAgentSystemCache,
@@ -2124,7 +2123,7 @@ describe("ACP MCP server hash-suffix normalization and reload handover", () => {
 });
 
 describe("extractOpenCodeInstructions filtering and deduplication", () => {
-  test("skips core/codemode-agents and core/secrets while preserving non-core and allowed core entries", () => {
+  test("skips core/codemode-agents and core/secrets while preserving non-core and allowed core entries", async () => {
     const system = [
       { text: "base harness prompt" },
       {
@@ -2143,14 +2142,14 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
       },
     ];
 
-    const extracted = extractOpenCodeInstructions(system);
+    const extracted = await extractOpenCodeInstructionsAsync(system);
     expect(extracted).toBe("Custom plugin note\n\nProject reference: docs/arch.md");
     expect(extracted).not.toContain("llm()");
     expect(extracted).not.toContain("MY_SECRET");
   });
 
   test("forwards core/mcp-guidance when includeMcpGuidance is omitted or true and skips it when false", async () => {
-    await withTempDir("agy-instr-mcp-", (root) => {
+    await withTempDir("agy-instr-mcp-", async (root) => {
       const homeDir = path.join(root, "home");
       const extraRules = path.join(root, "EXTRA.md");
       fs.mkdirSync(homeDir, { recursive: true });
@@ -2170,9 +2169,9 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
         },
       ];
 
-      expect(extractOpenCodeInstructions(system, { cwd: root, homeDir })).toContain(mcpText);
-      expect(extractOpenCodeInstructions(system, { cwd: root, homeDir, includeMcpGuidance: true })).toContain(mcpText);
-      const disabled = extractOpenCodeInstructions(system, { cwd: root, homeDir, includeMcpGuidance: false });
+      expect(await extractOpenCodeInstructionsAsync(system, { cwd: root, homeDir })).toContain(mcpText);
+      expect(await extractOpenCodeInstructionsAsync(system, { cwd: root, homeDir, includeMcpGuidance: true })).toContain(mcpText);
+      const disabled = await extractOpenCodeInstructionsAsync(system, { cwd: root, homeDir, includeMcpGuidance: false });
       expect(disabled).toContain("Extra workspace rule");
       expect(disabled).not.toContain("darkline");
     });
@@ -2233,7 +2232,7 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
   });
 
   test("deduplicates workspace, ancestor, always-on rules, global, and symlinked native Antigravity rules while keeping OpenCode-only files", async () => {
-    await withTempDir("agy-instr-dedup-", (root) => {
+    await withTempDir("agy-instr-dedup-", async (root) => {
       const repoRoot = path.join(root, "repo");
       const subDir = path.join(repoRoot, "packages", "app");
       const homeDir = path.join(root, "home");
@@ -2262,9 +2261,6 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
       fs.symlinkSync(path.join(homeDir, ".gemini"), linkedGeminiDir, process.platform === "win32" ? "junction" : "dir");
       const linkedGlobalAgents = path.join(linkedGeminiDir, "AGENTS.md");
 
-      const nativePaths = collectAntigravityNativeRulePaths({ cwd: subDir, homeDir });
-      expect(nativePaths.size).toBeGreaterThanOrEqual(4);
-
       const coreInstructionsText = [
         `Instructions from: ${rootAgents.replace(/\\/g, "/")}\nroot agents rule`,
         `Instructions from: ${alwaysOnRule}\nAlways active rule`,
@@ -2290,7 +2286,7 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
         },
       ];
 
-      const extracted = extractOpenCodeInstructions(system, { cwd: subDir, homeDir });
+      const extracted = await extractOpenCodeInstructionsAsync(system, { cwd: subDir, homeDir });
       expect(extracted).toBeDefined();
       expect(extracted).not.toContain("root agents rule");
       expect(extracted).not.toContain("sub agents rule");
@@ -2303,7 +2299,7 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
   });
 
   test("returns undefined when every core/instructions file is natively loaded by Antigravity", async () => {
-    await withTempDir("agy-instr-empty-", (root) => {
+    await withTempDir("agy-instr-empty-", async (root) => {
       const repoRoot = path.join(root, "repo");
       const homeDir = path.join(root, "home");
       fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
@@ -2326,12 +2322,12 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
         },
       ];
 
-      expect(extractOpenCodeInstructions(system, { cwd: repoRoot, homeDir })).toBeUndefined();
+      expect(await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir })).toBeUndefined();
     });
   });
 
   test("does not walk above cwd when no .git repository ancestor exists", async () => {
-    await withTempDir("agy-instr-nogit-", (root) => {
+    await withTempDir("agy-instr-nogit-", async (root) => {
       const parentDir = path.join(root, "parent");
       const childDir = path.join(parentDir, "child");
       const homeDir = path.join(root, "home");
@@ -2361,14 +2357,14 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
         },
       ];
 
-      const extracted = extractOpenCodeInstructions(system, { cwd: childDir, homeDir });
+      const extracted = await extractOpenCodeInstructionsAsync(system, { cwd: childDir, homeDir });
       expect(extracted).toContain("parent rule outside git");
       expect(extracted).not.toContain("child rule");
     });
   });
 
   test("deduplicates a native AGENTS.md at or below ANTIGRAVITY_NATIVE_RULE_MAX_BYTES", async () => {
-    await withTempDir("agy-instr-at-max-", (root) => {
+    await withTempDir("agy-instr-at-max-", async (root) => {
       const repoRoot = path.join(root, "repo");
       const homeDir = path.join(root, "home");
       fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
@@ -2390,12 +2386,12 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
         },
       ];
 
-      expect(extractOpenCodeInstructions(system, { cwd: repoRoot, homeDir })).toBeUndefined();
+      expect(await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir })).toBeUndefined();
     });
   });
 
   test("forwards a line-aligned tail continuation when a native AGENTS.md exceeds ANTIGRAVITY_NATIVE_RULE_MAX_BYTES", async () => {
-    await withTempDir("agy-instr-tail-", (root) => {
+    await withTempDir("agy-instr-tail-", async (root) => {
       const repoRoot = path.join(root, "repo");
       const homeDir = path.join(root, "home");
       fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
@@ -2423,7 +2419,7 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
         },
       ];
 
-      const extracted = extractOpenCodeInstructions(system, { cwd: repoRoot, homeDir });
+      const extracted = await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir });
       expect(extracted).toBeDefined();
       expect(extracted!.startsWith(`Continuation of ${rootAgents} (truncated by Antigravity native rule loader):\n`)).toBe(true);
       expect(extracted).not.toContain("EARLY_MARKER");
@@ -2433,7 +2429,7 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
   });
 
   test("slices a single-line oversized multibyte UTF-8 native rule file on a valid code-point boundary", async () => {
-    await withTempDir("agy-instr-utf8-", (root) => {
+    await withTempDir("agy-instr-utf8-", async (root) => {
       const repoRoot = path.join(root, "repo");
       const homeDir = path.join(root, "home");
       fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
@@ -2458,7 +2454,7 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
         },
       ];
 
-      const extracted = extractOpenCodeInstructions(system, { cwd: repoRoot, homeDir });
+      const extracted = await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir });
       const header = `Continuation of ${rootAgents} (truncated by Antigravity native rule loader):\n`;
       expect(extracted).toBeDefined();
       expect(extracted!.startsWith(`${header}界`)).toBe(true);
@@ -2468,7 +2464,7 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
   });
 
   test("deduplicates always-on and frontmatter-free plugin rules while keeping manual plugin rules", async () => {
-    await withTempDir("agy-instr-plugins-", (root) => {
+    await withTempDir("agy-instr-plugins-", async (root) => {
       const repoRoot = path.join(root, "repo");
       const homeDir = path.join(root, "home");
       const pluginRulesDir = path.join(homeDir, ".gemini", "config", "plugins", "sample-plugin", "rules");
@@ -2502,7 +2498,7 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
         },
       ];
 
-      const extracted = extractOpenCodeInstructions(system, { cwd: repoRoot, homeDir });
+      const extracted = await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir });
       expect(extracted).toBeDefined();
       expect(extracted).not.toContain("Plugin always-on rule");
       expect(extracted).not.toContain("Plugin frontmatter-free rule");
@@ -2511,7 +2507,7 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
   });
 
   test("deduplicates matching Markdown sections across different paths without splitting fenced code blocks", async () => {
-    await withTempDir("agy-instr-sec-dedup-", (root) => {
+    await withTempDir("agy-instr-sec-dedup-", async (root) => {
       const repoRoot = path.join(root, "repo");
       const homeDir = path.join(root, "home");
       fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
@@ -2548,7 +2544,7 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
         },
       ];
 
-      const extracted = extractOpenCodeInstructions(system, { cwd: repoRoot, homeDir });
+      const extracted = await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir });
       expect(extracted).toBeDefined();
       expect(extracted).toContain(`Instructions from: ${mirroredFile} (sections not already in Antigravity native rules):`);
       expect(extracted).not.toContain("Shared preamble.");
@@ -2560,7 +2556,7 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
   });
 
   test("drops an exact mirror file at a different path completely", async () => {
-    await withTempDir("agy-instr-mirror-exact-", (root) => {
+    await withTempDir("agy-instr-mirror-exact-", async (root) => {
       const repoRoot = path.join(root, "repo");
       const homeDir = path.join(root, "home");
       fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
@@ -2586,12 +2582,12 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
         },
       ];
 
-      expect(extractOpenCodeInstructions(system, { cwd: repoRoot, homeDir })).toBeUndefined();
+      expect(await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir })).toBeUndefined();
     });
   });
 
   test("preserves a mirrored section that only appears after ANTIGRAVITY_NATIVE_RULE_MAX_BYTES in a native rule file", async () => {
-    await withTempDir("agy-instr-sec-after-max-", (root) => {
+    await withTempDir("agy-instr-sec-after-max-", async (root) => {
       const repoRoot = path.join(root, "repo");
       const homeDir = path.join(root, "home");
       fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
@@ -2622,14 +2618,14 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
         },
       ];
 
-      const extracted = extractOpenCodeInstructions(system, { cwd: repoRoot, homeDir });
+      const extracted = await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir });
       expect(extracted).toBeDefined();
       expect(extracted).not.toContain("## Early Section");
       expect(extracted).toContain("## Late Section\nBeyond native truncation window.");
     });
   });
 
-  test("appends an explicit truncation notice within OPENCODE_INSTRUCTIONS_MAX_CHARS when output overflows", () => {
+  test("appends an explicit truncation notice within OPENCODE_INSTRUCTIONS_MAX_CHARS when output overflows", async () => {
     const oversized = "x".repeat(OPENCODE_INSTRUCTIONS_MAX_CHARS + 500);
     const system = [
       { text: "base" },
@@ -2644,7 +2640,7 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
       },
     ];
 
-    const extracted = extractOpenCodeInstructions(system);
+    const extracted = await extractOpenCodeInstructionsAsync(system);
     expect(extracted).toBeDefined();
     expect(extracted!.length).toBeLessThanOrEqual(OPENCODE_INSTRUCTIONS_MAX_CHARS);
     expect(extracted!.endsWith("\n\n[OpenCode instructions truncated to 32,000 chars]")).toBe(true);
@@ -11497,10 +11493,10 @@ const instructionEntrySpecGen = gen.record({
 });
 
 propTest(
-  "extractOpenCodeInstructions drops skipped core keys, deduplicates native rule paths, and enforces 32,000-char cap",
+  "extractOpenCodeInstructionsAsync drops skipped core keys, deduplicates native rule paths, and enforces 32,000-char cap",
   property(
     gen.array(instructionEntrySpecGen, { minLength: 0, maxLength: 6 }),
-    (specs) => {
+    async (specs) => {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-instr-pbt-"));
       try {
         const cwd = path.join(dir, "ws");
@@ -11548,9 +11544,9 @@ propTest(
           { text: "base-system" },
           { metadata: { experimental: { instructions } } },
         ];
-        const result = extractOpenCodeInstructions(system, { cwd, homeDir });
+        const result = await extractOpenCodeInstructionsAsync(system, { cwd, homeDir });
 
-        expect(extractOpenCodeInstructions([{ text: "only-base" }], { cwd, homeDir })).toBeUndefined();
+        expect(await extractOpenCodeInstructionsAsync([{ text: "only-base" }], { cwd, homeDir })).toBeUndefined();
 
         if (result === undefined) {
           expect(expectedDynamicMarkers).toHaveLength(0);
@@ -13729,20 +13725,20 @@ describe("server polish shell and push hooks", () => {
         },
       ];
       try {
-        const first = extractOpenCodeInstructions(system, { cwd: repoRoot, homeDir });
+        const first = await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir });
         expect(first).toBeUndefined();
 
-        const readDirSpy = spyOn(fs, "readdirSync");
-        const second = extractOpenCodeInstructions(system, { cwd: repoRoot, homeDir });
+        const readDirSpy = spyOn(fs.promises, "readdir");
+        const second = await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir });
         expect(second).toBeUndefined();
         expect(readDirSpy).not.toHaveBeenCalled();
         readDirSpy.mockRestore();
 
         fs.unlinkSync(ruleFile);
-        expect(extractOpenCodeInstructions(system, { cwd: repoRoot, homeDir })).toBeUndefined();
+        expect(await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir })).toBeUndefined();
 
         clearInstructionRuleCache();
-        expect(extractOpenCodeInstructions(system, { cwd: repoRoot, homeDir })).toContain("Always run typecheck.");
+        expect(await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir })).toContain("Always run typecheck.");
       } finally {
         clearInstructionRuleCache();
       }
@@ -14098,13 +14094,13 @@ describe("Track A startup and session performance", () => {
       let fakeNow = realNow();
       const nowSpy = spyOn(Date, "now").mockImplementation(() => fakeNow);
       try {
-        expect(extractOpenCodeInstructions(system, { cwd: repoRoot, homeDir })).toBeUndefined();
+        expect(await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir })).toBeUndefined();
         fs.unlinkSync(ruleFile);
 
         // Advance past 30s TTL; stale entry should be returned without sync readdirSync while async refresh runs.
         fakeNow += 31_000;
         const syncReaddirSpy = spyOn(fs, "readdirSync");
-        const staleResult = extractOpenCodeInstructions(system, { cwd: repoRoot, homeDir });
+        const staleResult = await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir });
         expect(staleResult).toBeUndefined();
         expect(syncReaddirSpy).not.toHaveBeenCalled();
         syncReaddirSpy.mockRestore();
@@ -14112,7 +14108,7 @@ describe("Track A startup and session performance", () => {
         // Allow async fs.promises refresh to settle, then advance TTL past extractedInstructionsCache.
         await new Promise((r) => setTimeout(r, 50));
         fakeNow += 31_000;
-        expect(extractOpenCodeInstructions(system, { cwd: repoRoot, homeDir })).toContain("Rule content.");
+        expect(await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir })).toContain("Rule content.");
       } finally {
         nowSpy.mockRestore();
         clearInstructionRuleCache();

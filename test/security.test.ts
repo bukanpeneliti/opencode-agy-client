@@ -926,3 +926,66 @@ test("scrubDeepValue recursively scrubs strings, arrays, and object keys and val
   expect(scrubDeepValue(null, [secret])).toBeNull();
   expect(scrubDeepValue(undefined, [secret])).toBeUndefined();
 });
+
+test("scrubSecrets covers every AUTH_HEADER_TRIGGER_RE branch on short and long strings", () => {
+  const headers = ["Authorization", "Proxy-Authorization", "X-Api-Key", "Cookie", "Set-Cookie", "AUTHORIZATION", "x-api-key", "COOKIE"];
+  for (const header of headers) {
+    const payload = "authpayload123456";
+    const short = scrubSecrets(`${header}: ${payload}`);
+    expect(short).not.toContain(payload);
+    expect(short).toContain("[REDACTED]");
+    const longPad = "prose words with: colons = equals and commas, ".repeat(16);
+    const longText = `${longPad} ${header}: ${payload} tail`;
+    expect(longText.length).toBeGreaterThan(512);
+    const long = scrubSecrets(longText);
+    expect(long).not.toContain(payload);
+    expect(long).toContain("[REDACTED]");
+  }
+});
+
+test("scrubSecrets covers every KEY_VALUE_TRIGGER_RE branch on short and long strings", () => {
+  const names = [
+    "password", "passwd", "pwd", "token", "secret", "api_key", "apikey", "access_key", "private_key", "client_secret",
+    "MY_KEY", "MY_TOKEN", "MY_SECRET", "MY_PASSWORD", "DATABASE_PASSWORD", "MY_CUSTOM_TOKEN",
+  ];
+  for (const name of names) {
+    const payload = "keyvaluepayload987";
+    const short = scrubSecrets(`${name}=${payload} end`);
+    expect(short).not.toContain(payload);
+    expect(short).toContain("[REDACTED]");
+    const longPad = "prose words with: colons = equals and commas, ".repeat(16);
+    const longText = `${longPad} ${name}=${payload} tail`;
+    expect(longText.length).toBeGreaterThan(512);
+    const long = scrubSecrets(longText);
+    expect(long).not.toContain(payload);
+    expect(long).toContain("[REDACTED]");
+  }
+  const cleanLong = "alpha: beta = gamma, delta: epsilon = zeta. ".repeat(20);
+  expect(cleanLong.length).toBeGreaterThan(512);
+  expect(scrubSecrets(cleanLong)).toBe(cleanLong);
+});
+
+test("scrubDeepValue preserves __proto__ as an own property without prototype pollution", () => {
+  const secret = "proto_secret_999";
+  const input = JSON.parse(`{"__proto__": {"polluted": "yes"}, "nested": {"password": "val_${secret}"}, "arr": ["${secret}"]}`) as Record<string, any>;
+  const out = scrubDeepValue(input, [secret]) as Record<string, any>;
+  expect(Object.prototype.hasOwnProperty.call(out, "__proto__")).toBe(true);
+  expect(out["__proto__"]).toEqual({ polluted: "yes" });
+  expect(({} as Record<string, unknown>)["polluted"]).toBeUndefined();
+  expect((Object.prototype as Record<string, unknown>)["polluted"]).toBeUndefined();
+  expect(out.nested).toEqual({ password: "val_[REDACTED]" });
+  expect(out.arr).toEqual(["[REDACTED]"]);
+});
+
+test("scrubDeepValue scrubs nested secrets with Set and one-shot iterable secrets", () => {
+  const secret = "iterable_secret_777";
+  const withSet = scrubDeepValue({ a: [secret, { b: `x_${secret}` }] }, new Set([secret])) as Record<string, any>;
+  expect(withSet.a[0]).toBe("[REDACTED]");
+  expect(withSet.a[1].b).toBe("x_[REDACTED]");
+  function* secretGen(): Generator<string> {
+    yield secret;
+  }
+  const withIterable = scrubDeepValue({ a: secret, deep: { b: [secret] } }, secretGen()) as Record<string, any>;
+  expect(withIterable.a).toBe("[REDACTED]");
+  expect(withIterable.deep.b).toEqual(["[REDACTED]"]);
+});

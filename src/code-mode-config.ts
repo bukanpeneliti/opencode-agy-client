@@ -477,12 +477,6 @@ export function prewarmCodeModeRuntime(): Promise<CodeModeRuntimeDiagnostic> {
   return inflightRuntimePrewarm;
 }
 
-export function resolveNodeBinary(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {
-  const diag = resolveCodeModeRuntimeDiagnostic(env, platform);
-  if (!diag.path) throw new Error(diag.error ?? "No Node.js 24+ or Bun 1.4+ executable was found.");
-  return diag.path;
-}
-
 function filterNonEmptyStrings(values: unknown): string[] {
   if (!Array.isArray(values)) return [];
   const seen = new Set<string>();

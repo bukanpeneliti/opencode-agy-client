@@ -56,7 +56,8 @@ function sortedSecretsFor(secrets) {
   return [...secrets].filter((s) => typeof s === "string" && s.length > 0).sort((a, b) => b.length - a.length);
 }
 
-const PEM_TRIGGER_RE = /-----BEGIN/i;
+export const PEM_TRIGGER_RE = /-----BEGIN/i;
+export const SECRET_ENV_KEY_RE = /(?:key|token|secret|pass|pwd|auth|credential|cookie|private|bearer|session)/i;
 const BEARER_TRIGGER_RE = /\bBearer\s/i;
 const AUTH_HEADER_TRIGGER_RE = /\b(?:authorization|proxy-authorization|x-api-key|cookie|set-cookie)\s*:/i;
 const KEY_VALUE_TRIGGER_RE = /\b(?:password|passwd|pwd|token|secret|api_key|apikey|access_key|private_key|client_secret|[A-Z0-9_]+_(?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]/i;
@@ -118,18 +119,37 @@ export function utf8SafeSuffixStart(buffer, maxBytes) {
   return start;
 }
 
+function scrubDeepWithSorted(value, sorted) {
+  if (typeof value === "string") return scrubSecretsWithSorted(value, sorted);
+  if (Array.isArray(value)) return value.map((item) => scrubDeepWithSorted(item, sorted));
+  if (typeof value !== "object" || value === null) return value;
+  const out = {};
+  for (const key of Object.keys(value)) {
+    Object.defineProperty(out, scrubSecretsWithSorted(key, sorted), {
+      value: scrubDeepWithSorted(value[key], sorted),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return out;
+}
+
 /** Recursively scrubs secrets from strings, arrays, and object keys and values. */
 export function scrubDeepValue(value, secrets) {
-  if (typeof value === "string") return scrubSecrets(value, secrets);
-  if (Array.isArray(value)) return value.map((item) => scrubDeepValue(item, secrets));
-  if (typeof value !== "object" || value === null) return value;
-  return Object.fromEntries(Object.entries(value).map(([key, item]) => [scrubSecrets(key, secrets), scrubDeepValue(item, secrets)]));
+  return scrubDeepWithSorted(value, sortedSecretsFor(secrets));
 }
 
 export function scrubSecrets(text, secrets) {
   if (!text) return text;
+  return scrubSecretsWithSorted(text, sortedSecretsFor(secrets));
+}
+
+function scrubSecretsWithSorted(text, sorted) {
+  if (!text) return text;
   let scrubbed = text;
-  const sorted = sortedSecretsFor(secrets);
+  let longLower;
+  let longLowerSource;
   if (sorted) {
     for (const v of sorted) {
       if (scrubbed.includes(v)) scrubbed = scrubbed.split(v).join("[REDACTED]");
@@ -151,8 +171,17 @@ export function scrubSecrets(text, secrets) {
   if (BEARER_TRIGGER_RE.test(scrubbed)) {
     scrubbed = scrubbed.replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]");
   }
-  if (AUTH_HEADER_TRIGGER_RE.test(scrubbed)) {
-    scrubbed = scrubbed.replace(/\b(authorization|proxy-authorization|x-api-key|cookie|set-cookie)\s*:\s*([^\r\n]+)/gi, (_m, h) => `${h}: [REDACTED]`);
+  if (scrubbed.includes(":")) {
+    let authCandidate = true;
+    if (scrubbed.length > 256) {
+      longLower = scrubbed.toLowerCase();
+      longLowerSource = scrubbed;
+      authCandidate =
+        longLower.includes("authorization") || longLower.includes("cookie") || longLower.includes("x-api-key");
+    }
+    if (authCandidate && AUTH_HEADER_TRIGGER_RE.test(scrubbed)) {
+      scrubbed = scrubbed.replace(/\b(authorization|proxy-authorization|x-api-key|cookie|set-cookie)\s*:\s*([^\r\n]+)/gi, (_m, h) => `${h}: [REDACTED]`);
+    }
   }
   if (scrubbed.includes("eyJ")) scrubbed = scrubbed.replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]");
   if (scrubbed.includes("ya29.")) scrubbed = scrubbed.replace(/\bya29\.[A-Za-z0-9._-]{10,}\b/g, "[REDACTED]");
@@ -176,11 +205,28 @@ export function scrubSecrets(text, secrets) {
   if (scrubbed.includes("xoxb-") || scrubbed.includes("xoxa-") || scrubbed.includes("xoxp-") || scrubbed.includes("xoxr-") || scrubbed.includes("xoxs-")) {
     scrubbed = scrubbed.replace(/\bxox[baprs]-[A-Za-z0-9-]{4,}/g, "[REDACTED]");
   }
-  if (KEY_VALUE_TRIGGER_RE.test(scrubbed)) {
-    scrubbed = scrubbed.replace(
-      /\b(password|passwd|pwd|token|secret|api_key|apikey|access_key|private_key|client_secret|[A-Z0-9_]+_(?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]\s*("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|`(?:[^`\\\r\n]|\\.)*`|["'`][^\s]*|[^\s"'`{}()[\],;][^\s"'`]*)/gi,
-      (_m, name) => `${name}=[REDACTED]`,
-    );
+  if (scrubbed.includes(":") || scrubbed.includes("=")) {
+    let keyValueCandidate = true;
+    if (scrubbed.length > 256) {
+      if (longLowerSource !== scrubbed) {
+        longLower = scrubbed.toLowerCase();
+        longLowerSource = scrubbed;
+      }
+      keyValueCandidate =
+        longLower.includes("password") ||
+        longLower.includes("passwd") ||
+        longLower.includes("pwd") ||
+        longLower.includes("token") ||
+        longLower.includes("secret") ||
+        longLower.includes("_key") ||
+        longLower.includes("apikey");
+    }
+    if (keyValueCandidate && KEY_VALUE_TRIGGER_RE.test(scrubbed)) {
+      scrubbed = scrubbed.replace(
+        /\b(password|passwd|pwd|token|secret|api_key|apikey|access_key|private_key|client_secret|[A-Z0-9_]+_(?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]\s*("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|`(?:[^`\\\r\n]|\\.)*`|["'`][^\s]*|[^\s"'`{}()[\],;][^\s"'`]*)/gi,
+        (_m, name) => `${name}=[REDACTED]`,
+      );
+    }
   }
   return scrubbed;
 }

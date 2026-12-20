@@ -29,7 +29,7 @@ import {
   webfetchTool,
 } from "../src/code-mode-mcp.mjs";
 import { scrubSecrets } from "../src/security.mjs";
-import { resolveNodeBinary } from "../src/code-mode-config.js";
+import { resolveCodeModeRuntimeDiagnostic } from "../src/code-mode-config.js";
 
 const safeSegment = gen.constantFrom("src", "lib", "*.ts", "*.md", "a b", "file.txt", "sub", "**");
 
@@ -117,6 +117,20 @@ propTest(
     expect(text).not.toContain("<");
   }),
 );
+
+test("htmlToMarkdown attribute extraction is stable across repeated calls", () => {
+  const html =
+    '<p><a href="https://example.com/a?x=1">one</a> <img alt="pic" src="https://example.com/i.png"> <a href="/rel">two</a></p>' +
+    '<pre><code class="language-ts">const x = 1;</code></pre>';
+  const first = htmlToMarkdown(html, "https://example.com/base/");
+  expect(first).toContain("[one](https://example.com/a?x=1)");
+  expect(first).toContain("![pic](https://example.com/i.png)");
+  expect(first).toContain("[two](https://example.com/rel)");
+  expect(first).toContain("```ts");
+  for (let i = 0; i < 5; i += 1) {
+    expect(htmlToMarkdown(html, "https://example.com/base/")).toBe(first);
+  }
+});
 
 const hrefCase = gen
   .tuple(
@@ -923,6 +937,20 @@ describe("executeCodeModeScript prepared signal", () => {
     expect(emptyErr).toBeInstanceOf(DiagnosticError);
     expect((emptyErr as any).diagnostic.kind).toBe("ParseError");
     expect(emptyPrepared).toBe(0);
+  });
+});
+
+describe("warm worker subprocess", () => {
+  test("executes cleanly after startup warmup and exits one-shot", async () => {
+    await withWorkerFixture(async (worker) => {
+      worker.send({ type: "run", code: "const x: number = 6; return { value: x * 7 };" });
+      const done = await worker.next((message) => message.type === "done");
+      expect(done.ok).toBe(true);
+      expect(done.output.result).toEqual({ value: 42 });
+      const exit = await worker.exited;
+      expect(exit.timedOut).toBe(false);
+      expect(exit.code).toBe(0);
+    });
   });
 });
 
@@ -2364,7 +2392,7 @@ describe("code-mode parallel walker under the Node worker", () => {
       const resolved = typeof result.stdout === "string" ? result.stdout.trim() : "";
       if (result.status === 0 && resolved) return resolved;
     } catch {}
-    return resolveNodeBinary();
+    return resolveCodeModeRuntimeDiagnostic().path ?? "node";
   })();
 
   function writeFixtureFile(root: string, rel: string, content = "needle\n"): void {

@@ -3,6 +3,7 @@ import os from "node:os";
 import { StringDecoder } from "node:string_decoder";
 import type { AcpMcpServer } from "./code-mode-config.js";
 import { createNdjsonLineParser } from "./mcp-http.js";
+import { SECRET_ENV_KEY_RE } from "./security.mjs";
 import { PLUGIN_VERSION } from "./prompt-guard.js";
 import {
   AgyNotFoundError,
@@ -154,7 +155,6 @@ interface PendingRpc { readonly resolve: (v: any) => void; readonly reject: (r?:
 
 const DEFAULT_ACP_ARGS = ["acp", "--stdio"] as const;
 const MAX_STDOUT_BUFFER_BYTES = 16 * 1024 * 1024, MAX_STDERR_LINES = 200, MAX_STDERR_BUFFER_CHARS = 64 * 1024;
-const SECRET_ENV_KEY_RE = /(?:key|token|secret|pass|pwd|auth|credential|cookie|private|bearer|session)/i;
 
 function collectMcpEnvSecrets(servers?: readonly AcpMcpServer[]): readonly string[] {
   const values = new Set<string>();

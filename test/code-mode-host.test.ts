@@ -15,7 +15,6 @@ import {
   resolveCodeModeMcpTargets,
   resolveCodeModeRuntimeDiagnostic,
   resolveCodeModeRuntimeDiagnosticAsync,
-  resolveNodeBinary,
   type CodeModeRuntimeProbeResult,
 } from "../src/code-mode-config.js";
 import { buildCodeModeInstructionBlock, formatCodeModeToolOutput } from "../src/session-tools.js";
@@ -3568,7 +3567,7 @@ describe("Code Mode runtime validation", () => {
       expect(diag.error).toContain("No Node.js 24+ or Bun 1.4+ executable was found");
       expect(diag.error).toContain("OPENCODE_AGY_CLIENT_NODE_BIN");
       expect(diag.error).toContain("turn off Code Mode in Antigravity Settings");
-      expect(() => resolveNodeBinary(env, "win32")).toThrow("No Node.js 24+ or Bun 1.4+ executable was found");
+      expect(resolveCodeModeRuntimeDiagnostic(env, "win32").path).toBeNull();
     });
   });
 

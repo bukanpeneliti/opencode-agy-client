@@ -17,7 +17,7 @@ import {
   dispatchMcpRpc, mcpObjectSchema, mcpTextResult, normalizePathKey, revokeSessionCapability, type McpSessionCapability,
 } from "./mcp-http.js";
 import { ACP_PROVIDER_ID } from "./prompt-guard.js";
-import { buildSanitizedEnv, isPathInsideRoot, scrubDeepValue, scrubSecrets, utf8SafePrefixEnd, utf8SafeSuffixStart } from "./security.mjs";
+import { SECRET_ENV_KEY_RE, buildSanitizedEnv, isPathInsideRoot, scrubDeepValue, scrubSecrets, utf8SafePrefixEnd, utf8SafeSuffixStart } from "./security.mjs";
 import { isVirtualSkillPath } from "./skill-bridge.js";
 import { buildCodeModeInstructionBlock } from "./session-tools.js";
 import { normalizeRecordedWorktrees } from "./worktree-bridge.js";
@@ -83,7 +83,6 @@ function extractRegisteredNamespaces(tools: readonly RegisteredOpenCodeTool[]): 
   return [...seen].sort((a, b) => a.localeCompare(b));
 }
 const ALLOWED_MODEL_TYPES = ["chat", "image", "video", "decision", "realtime", "embedding", "transcription", "speech"] as const;
-const SECRET_ENV_KEY_RE = /(?:key|token|secret|pass|pwd|auth|credential|cookie|private|bearer|session)/i;
 const MUTATING_TOOL_WORDS = new Set([
   "create", "delete", "del", "remove", "rm", "destroy", "purge", "truncate", "update", "write", "edit", "patch", "save",
   "run", "interact", "stop", "feedback", "set", "put", "post", "send", "execute", "exec", "eval", "spawn", "click", "fill",

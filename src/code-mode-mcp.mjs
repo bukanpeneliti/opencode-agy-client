@@ -8,7 +8,7 @@ import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import nodeModule from "node:module";
 import { Host, Runtime } from "psychoscript";
-import { isPathInsideRoot, isSensitiveRelativePath, mightContainSecret, sanitizeProcessEnv, scrubDeepValue, scrubSecrets, utf8SafePrefixEnd } from "./security.mjs";
+import { PEM_TRIGGER_RE, isPathInsideRoot, isSensitiveRelativePath, mightContainSecret, sanitizeProcessEnv, scrubDeepValue, scrubSecrets, utf8SafePrefixEnd } from "./security.mjs";
 
 const stripTypeScriptTypes = typeof nodeModule?.stripTypeScriptTypes === "function" ? nodeModule.stripTypeScriptTypes : undefined;
 const TS_STRIP_PREFIX = "async function __codeModeScriptBody() {\n";
@@ -251,8 +251,6 @@ async function readTextFile(root, absolute, maxFileBytes, knownStat) {
 }
 
 const MULTILINE_REDACTED_LINES = (block) => Array.from({ length: block.split(/\r?\n/).length }, () => "[REDACTED]").join("\n");
-
-const PEM_TRIGGER_RE = /-----BEGIN/i;
 
 function redactMultilineSecrets(rawText) {
   const replaced = PEM_TRIGGER_RE.test(rawText)
@@ -700,8 +698,57 @@ function decodeHtmlEntities(text) {
     .replace(/\u00a0/g, " ");
 }
 
+const HTML_ATTR_RE_CACHE = new Map();
+const HTML_TAG_RE = /<[^>]+>/g;
+const HTML_WS_RE = /\s+/g;
+const HTML_CODE_RE = /<code\b[^>]*>([\s\S]*?)<\/code>/gi;
+const HTML_BACKTICK_RUN_RE = /`+/g;
+const HTML_IMG_RE = /<img\b([^>]*)>/gi;
+const HTML_ALT_BRACKET_RE = /[\[\]]/g;
+const HTML_A_RE = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+const HTML_LABEL_OPEN_BRACKET_RE = /\[/g;
+const HTML_LABEL_CLOSE_BRACKET_RE = /\]/g;
+const HTML_STRONG_RE = /<(?:strong|b)\b[^>]*>([\s\S]*?)<\/(?:strong|b)>/gi;
+const HTML_EM_RE = /<(?:em|i)\b[^>]*>([\s\S]*?)<\/(?:em|i)>/gi;
+const HTML_DEL_RE = /<(?:del|s)\b[^>]*>([\s\S]*?)<\/(?:del|s)>/gi;
+const HTML_BR_RE = /<br\s*\/?>/gi;
+const HTML_IC_RE = /\u0000IC(\d+)\u0000/g;
+const HTML_TR_RE = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
+const HTML_CELL_RE = /<(t[hd])\b[^>]*>([\s\S]*?)<\/\1>/gi;
+const HTML_CRLF_RE = /\r?\n/g;
+const HTML_PIPE_RE = /\|/g;
+const HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
+const HTML_CRLF_ANY_RE = /\r\n?/g;
+const HTML_HIDDEN_BLOCK_RE = /<(script|style|noscript|template|svg|head)\b[^>]*>[\s\S]*?<\/\1>/gi;
+const HTML_PRE_RE = /<pre\b[^>]*>\s*(?:<code\b([^>]*)>([\s\S]*?)<\/code>|([\s\S]*?))\s*<\/pre>/gi;
+const HTML_PRE_LANG_RE = /(?:^|\s)(?:language|lang)-([a-z0-9_+#.-]+)/i;
+const HTML_FENCE_RUN_RE = /`{3,}/g;
+const HTML_LANG_STRIP_RE = /[^a-z0-9_+#.-]/gi;
+const HTML_LEADING_NL_RE = /^\r?\n/;
+const HTML_TRAILING_NL_RE = /\r?\n$/;
+const HTML_TABLE_RE = /<table\b[^>]*>([\s\S]*?)<\/table>/gi;
+const HTML_HEADING_RE = /<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi;
+const HTML_BLOCKQUOTE_RE = /<blockquote\b[^>]*>([\s\S]*?)<\/blockquote>/gi;
+const HTML_LIST_RE = /<(ol|ul)\b[^>]*>([\s\S]*?)<\/\1>/gi;
+const HTML_LI_RE = /<li\b[^>]*>([\s\S]*?)<\/li>/gi;
+const HTML_TRAILING_SPACE_NL_RE = /[ \t]+\n/g;
+const HTML_LEADING_SPACE_NL_RE = /\n[ \t]+/g;
+const HTML_MULTI_NL_RE = /\n+/g;
+const HTML_HR_RE = /<hr\b[^>]*\/?>/gi;
+const HTML_BLOCK_CLOSE_RE = /<\/(?:p|div|section|article|main|header|footer|nav|aside|figure|figcaption|dl|dt|dd)>/gi;
+const HTML_BLOCK_OPEN_RE = /<(?:p|div|section|article|main|header|footer|nav|aside)\b[^>]*>/gi;
+const HTML_TWO_SPACE_RE = /[ \t]{2,}/g;
+const HTML_MULTI_NL3_RE = /\n{3,}/g;
+const HTML_MD_RE = /\u0000MD(\d+)\u0000/g;
+
 function getHtmlAttr(attrs, name) {
-  const m = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>` + "`" + `]+))`, "i").exec(attrs);
+  const cacheKey = name.toLowerCase();
+  let re = HTML_ATTR_RE_CACHE.get(cacheKey);
+  if (!re) {
+    re = new RegExp(`(?:^|\\s)${cacheKey}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>` + "`" + `]+))`, "i");
+    HTML_ATTR_RE_CACHE.set(cacheKey, re);
+  }
+  const m = re.exec(attrs);
   return m ? decodeHtmlEntities(m[1] ?? m[2] ?? m[3] ?? "").trim() : undefined;
 }
 
@@ -714,33 +761,33 @@ function resolveSafeMarkdownUrl(rawHref, baseUrl) {
 
 function convertInlineHtmlToMarkdown(fragment, baseUrl) {
   const codes = [];
-  let s = fragment.replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, (_m, inner) => {
-    const text = decodeHtmlEntities(inner.replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim();
+  let s = fragment.replace(HTML_CODE_RE, (_m, inner) => {
+    const text = decodeHtmlEntities(inner.replace(HTML_TAG_RE, "")).replace(HTML_WS_RE, " ").trim();
     if (!text) return "";
-    const fence = "`".repeat(Math.max(0, ...(text.match(/`+/g) ?? []).map((r) => r.length)) + 1);
+    const fence = "`".repeat(Math.max(0, ...(text.match(HTML_BACKTICK_RUN_RE) ?? []).map((r) => r.length)) + 1);
     const pad = text.startsWith("`") || text.endsWith("`") || (text.startsWith(" ") && text.endsWith(" ")) ? " " : "";
     codes.push(`${fence}${pad}${text}${pad}${fence}`);
     return `\u0000IC${codes.length - 1}\u0000`;
   });
-  s = s.replace(/<img\b([^>]*)>/gi, (_m, attrs) => {
-    const alt = (getHtmlAttr(attrs, "alt") ?? "").replace(/[\[\]]/g, "\\$&").trim(), src = resolveSafeMarkdownUrl(getHtmlAttr(attrs, "src"), baseUrl);
+  s = s.replace(HTML_IMG_RE, (_m, attrs) => {
+    const alt = (getHtmlAttr(attrs, "alt") ?? "").replace(HTML_ALT_BRACKET_RE, "\\$&").trim(), src = resolveSafeMarkdownUrl(getHtmlAttr(attrs, "src"), baseUrl);
     return src && alt ? `![${alt}](${src})` : alt;
   });
-  s = s.replace(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi, (_m, attrs, inner) => {
-    const label = convertInlineHtmlToMarkdown(inner, baseUrl).replace(/\s+/g, " ").trim(), href = resolveSafeMarkdownUrl(getHtmlAttr(attrs, "href"), baseUrl);
+  s = s.replace(HTML_A_RE, (_m, attrs, inner) => {
+    const label = convertInlineHtmlToMarkdown(inner, baseUrl).replace(HTML_WS_RE, " ").trim(), href = resolveSafeMarkdownUrl(getHtmlAttr(attrs, "href"), baseUrl);
     if (!href) return label;
-    return !label || label === href ? href : `[${label.replace(/\[/g, "\\[").replace(/\]/g, "\\]")}](${href})`;
+    return !label || label === href ? href : `[${label.replace(HTML_LABEL_OPEN_BRACKET_RE, "\\[").replace(HTML_LABEL_CLOSE_BRACKET_RE, "\\]")}](${href})`;
   });
-  for (const [re, wrap] of [[/<(?:strong|b)\b[^>]*>([\s\S]*?)<\/(?:strong|b)>/gi, "**"], [/<(?:em|i)\b[^>]*>([\s\S]*?)<\/(?:em|i)>/gi, "*"], [/<(?:del|s)\b[^>]*>([\s\S]*?)<\/(?:del|s)>/gi, "~~"]]) {
+  for (const [re, wrap] of [[HTML_STRONG_RE, "**"], [HTML_EM_RE, "*"], [HTML_DEL_RE, "~~"]]) {
     s = s.replace(re, (_m, inner) => { const t = convertInlineHtmlToMarkdown(inner, baseUrl).trim(); return t ? `${wrap}${t}${wrap}` : ""; });
   }
-  s = decodeHtmlEntities(s.replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, ""));
-  return s.replace(/\u0000IC(\d+)\u0000/g, (_m, i) => codes[Number(i)] ?? "");
+  s = decodeHtmlEntities(s.replace(HTML_BR_RE, "\n").replace(HTML_TAG_RE, ""));
+  return s.replace(HTML_IC_RE, (_m, i) => codes[Number(i)] ?? "");
 }
 
 function convertTableToMarkdown(tableHtml, baseUrl) {
-  const rows = [...tableHtml.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)]
-    .map((rm) => [...rm[1].matchAll(/<(t[hd])\b[^>]*>([\s\S]*?)<\/\1>/gi)].map((cm) => convertInlineHtmlToMarkdown(cm[2], baseUrl).replace(/\r?\n/g, " ").replace(/\s+/g, " ").replace(/\|/g, "\\|").trim()))
+  const rows = [...tableHtml.matchAll(HTML_TR_RE)]
+    .map((rm) => [...rm[1].matchAll(HTML_CELL_RE)].map((cm) => convertInlineHtmlToMarkdown(cm[2], baseUrl).replace(HTML_CRLF_RE, " ").replace(HTML_WS_RE, " ").replace(HTML_PIPE_RE, "\\|").trim()))
     .filter((cells) => cells.length > 0);
   if (rows.length === 0) return "";
   const w = Math.max(...rows.map((r) => r.length)), pad = (r) => `| ${(r.length < w ? [...r, ...Array(w - r.length).fill("")] : r).join(" | ")} |`;
@@ -750,30 +797,30 @@ function convertTableToMarkdown(tableHtml, baseUrl) {
 export function htmlToMarkdown(html, baseUrl) {
   if (typeof html !== "string" || !html) return "";
   const placeholders = [], put = (v) => `\n\n\u0000MD${placeholders.push(v) - 1}\u0000\n\n`;
-  let s = html.replace(/\r\n?/g, "\n").replace(/<!--[\s\S]*?-->/g, "").replace(/<(script|style|noscript|template|svg|head)\b[^>]*>[\s\S]*?<\/\1>/gi, "");
-  s = s.replace(/<pre\b[^>]*>\s*(?:<code\b([^>]*)>([\s\S]*?)<\/code>|([\s\S]*?))\s*<\/pre>/gi, (_m, ca, ci, pi) => {
-    const raw = decodeHtmlEntities((ci ?? pi ?? "").replace(/<[^>]+>/g, ""));
-    const lang = /(?:^|\s)(?:language|lang)-([a-z0-9_+#.-]+)/i.exec(getHtmlAttr(ca ?? "", "class") ?? "")?.[1] ?? "";
-    const fence = "`".repeat(Math.max(2, ...(raw.match(/`{3,}/g) ?? []).map((r) => r.length)) + 1);
-    return put(`\n\n${fence}${lang.replace(/[^a-z0-9_+#.-]/gi, "")}\n${raw.replace(/^\r?\n/, "").replace(/\r?\n$/, "")}\n${fence}\n\n`);
+  let s = html.replace(HTML_CRLF_ANY_RE, "\n").replace(HTML_COMMENT_RE, "").replace(HTML_HIDDEN_BLOCK_RE, "");
+  s = s.replace(HTML_PRE_RE, (_m, ca, ci, pi) => {
+    const raw = decodeHtmlEntities((ci ?? pi ?? "").replace(HTML_TAG_RE, ""));
+    const lang = HTML_PRE_LANG_RE.exec(getHtmlAttr(ca ?? "", "class") ?? "")?.[1] ?? "";
+    const fence = "`".repeat(Math.max(2, ...(raw.match(HTML_FENCE_RUN_RE) ?? []).map((r) => r.length)) + 1);
+    return put(`\n\n${fence}${lang.replace(HTML_LANG_STRIP_RE, "")}\n${raw.replace(HTML_LEADING_NL_RE, "").replace(HTML_TRAILING_NL_RE, "")}\n${fence}\n\n`);
   });
-  s = s.replace(/<table\b[^>]*>([\s\S]*?)<\/table>/gi, (m) => { const md = convertTableToMarkdown(m, baseUrl); return md ? put(md) : ""; });
-  s = s.replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_m, l, i) => { const t = convertInlineHtmlToMarkdown(i, baseUrl).replace(/\s+/g, " ").trim(); return t ? `\n\n${"#".repeat(Number(l))} ${t}\n\n` : ""; });
-  s = s.replace(/<blockquote\b[^>]*>([\s\S]*?)<\/blockquote>/gi, (_m, i) => { const t = htmlToMarkdown(i, baseUrl); return t ? put(`\n\n${t.split("\n").map((line) => (line.trim() ? `> ${line}` : ">")).join("\n")}\n\n`) : ""; });
-  s = s.replace(/<(ol|ul)\b[^>]*>([\s\S]*?)<\/\1>/gi, (_m, tag, inner) => {
+  s = s.replace(HTML_TABLE_RE, (m) => { const md = convertTableToMarkdown(m, baseUrl); return md ? put(md) : ""; });
+  s = s.replace(HTML_HEADING_RE, (_m, l, i) => { const t = convertInlineHtmlToMarkdown(i, baseUrl).replace(HTML_WS_RE, " ").trim(); return t ? `\n\n${"#".repeat(Number(l))} ${t}\n\n` : ""; });
+  s = s.replace(HTML_BLOCKQUOTE_RE, (_m, i) => { const t = htmlToMarkdown(i, baseUrl); return t ? put(`\n\n${t.split("\n").map((line) => (line.trim() ? `> ${line}` : ">")).join("\n")}\n\n`) : ""; });
+  s = s.replace(HTML_LIST_RE, (_m, tag, inner) => {
     const ord = tag.toLowerCase() === "ol";
-    const items = [...inner.matchAll(/<li\b[^>]*>([\s\S]*?)<\/li>/gi)]
-      .map((m) => convertInlineHtmlToMarkdown(m[1], baseUrl).replace(/[ \t]+\n/g, "\n").replace(/\n[ \t]+/g, "\n").replace(/\n+/g, "\n  ").trim())
+    const items = [...inner.matchAll(HTML_LI_RE)]
+      .map((m) => convertInlineHtmlToMarkdown(m[1], baseUrl).replace(HTML_TRAILING_SPACE_NL_RE, "\n").replace(HTML_LEADING_SPACE_NL_RE, "\n").replace(HTML_MULTI_NL_RE, "\n  ").trim())
       .filter(Boolean).map((t, idx) => (ord ? `${idx + 1}. ${t}` : `- ${t}`));
     return items.length > 0 ? put(`\n\n${items.join("\n")}\n\n`) : "";
   });
   s = convertInlineHtmlToMarkdown(s
-    .replace(/<hr\b[^>]*\/?>/gi, "\n\n---\n\n")
-    .replace(/<\/(?:p|div|section|article|main|header|footer|nav|aside|figure|figcaption|dl|dt|dd)>/gi, "\n\n")
-    .replace(/<(?:p|div|section|article|main|header|footer|nav|aside)\b[^>]*>/gi, "\n"), baseUrl);
+    .replace(HTML_HR_RE, "\n\n---\n\n")
+    .replace(HTML_BLOCK_CLOSE_RE, "\n\n")
+    .replace(HTML_BLOCK_OPEN_RE, "\n"), baseUrl);
   return s
-    .replace(/[ \t]+\n/g, "\n").replace(/\n[ \t]+/g, "\n").replace(/[ \t]{2,}/g, " ").replace(/\n{3,}/g, "\n\n")
-    .replace(/\u0000MD(\d+)\u0000/g, (_m, i) => placeholders[Number(i)] ?? "").replace(/\n{3,}/g, "\n\n").trim();
+    .replace(HTML_TRAILING_SPACE_NL_RE, "\n").replace(HTML_LEADING_SPACE_NL_RE, "\n").replace(HTML_TWO_SPACE_RE, " ").replace(HTML_MULTI_NL3_RE, "\n\n")
+    .replace(HTML_MD_RE, (_m, i) => placeholders[Number(i)] ?? "").replace(HTML_MULTI_NL3_RE, "\n\n").trim();
 }
 
 export function htmlToText(html) {
@@ -1285,6 +1332,21 @@ function startCodeModeWorker() {
   };
   sanitizeProcessEnv(CODE_MODE_ENV_KEYS);
 
+  const warmPromise = (async () => {
+    try {
+      if (typeof Runtime.warmup === "function") {
+        await Runtime.warmup();
+      } else {
+        const scratch = Runtime.make({ typescript: true });
+        const compiled = scratch.compile("return 0;");
+        if (compiled.ok) await scratch.execute(compiled.value);
+      }
+    } catch {}
+    try {
+      stripErasableTypeScript("const x: number = 1; return x;");
+    } catch {}
+  })().catch(() => {});
+
   let nextHostId = 1, runStarted = false, stdinClosed = false;
   const pendingHost = new Map();
   const requestHost = (payload) => {
@@ -1333,7 +1395,7 @@ function startCodeModeWorker() {
       const maxToolEvents = 256;
       const onToolEvent = (event) => { if (toolEventCount >= maxToolEvents) return; toolEventCount += 1; writeNdjson({ type: "tool_event", ...event }); };
       let outputJson;
-      void runCodeMode({ ...limits, code: msg.code, mcpServerNames, sessionID: typeof msg.sessionID === "string" && msg.sessionID ? msg.sessionID : undefined, onPrepared: () => writeNdjson({ type: "prepared" }), onOutputJson: (json) => { outputJson = json; } }, hostBridge, onToolEvent).then(
+      void warmPromise.then(() => runCodeMode({ ...limits, code: msg.code, mcpServerNames, sessionID: typeof msg.sessionID === "string" && msg.sessionID ? msg.sessionID : undefined, onPrepared: () => writeNdjson({ type: "prepared" }), onOutputJson: (json) => { outputJson = json; } }, hostBridge, onToolEvent)).then(
         ({ output, toolCalls }) => {
           if (typeof outputJson === "string") {
             const line = `{"type":"done","ok":true,"output":${outputJson},"toolCalls":${JSON.stringify(toolCalls)}}\n`;

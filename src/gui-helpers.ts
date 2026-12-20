@@ -5,20 +5,22 @@
 import { type AgyAvailableMcpServer, type AgyGuiQuotaPillSetting, type AgyQuotaBridgePortInfo, type AgyQuotaBridgeTokenInfo } from "./rpc.js";
 import {
   buildMcpServerRowEntries,
+  classifyQuotaModel,
   formatBadgeReset,
   formatCompactCooldown,
   formatQuotaBadge,
   formatQuotaBridgeStatusDescription,
   formatSidebarAlert,
   normalizeGuiQuotaPillSetting,
-  normalizeQuotaEntries,
   quotaLevel,
   resolveActiveBlockForBadge,
   resolveQuotaBridgePortState,
   resolveQuotaBridgeTokenState,
+  selectLowestQuotaEntry,
   type AgyBlockState,
   type QuotaBadgeView,
   type QuotaEntryLike,
+  type QuotaModelClass,
 } from "./tui-helpers.js";
 
 export { normalizeGuiQuotaPillSetting };
@@ -134,9 +136,8 @@ export function buildModelQuotaBadges(
   const safeEntries: readonly QuotaEntryLike[] = Array.isArray(entries) ? entries : [];
   const effectiveNowMs = typeof nowMs === "number" && Number.isFinite(nowMs) ? nowMs : Date.now();
   const active = resolveActiveBlockForBadge({ block, alert: alertText }, effectiveNowMs);
-  type ModelClassKey = "claude-gpt" | "gemini" | "other";
-  const classCache = new Map<ModelClassKey, { readonly label: string; readonly critical: boolean } | undefined>();
-  const badgeForClass = (classKey: ModelClassKey): { readonly label: string; readonly critical: boolean } | undefined => {
+  const classCache = new Map<QuotaModelClass, { readonly label: string; readonly critical: boolean } | undefined>();
+  const badgeForClass = (classKey: QuotaModelClass): { readonly label: string; readonly critical: boolean } | undefined => {
     if (classCache.has(classKey)) return classCache.get(classKey);
     let result: { readonly label: string; readonly critical: boolean } | undefined;
     if (active) {
@@ -144,16 +145,7 @@ export function buildModelQuotaBadges(
         ? { label: "disabled", critical: true }
         : { label: `paused${formatCompactCooldown(active.untilMs, effectiveNowMs)}`.trim(), critical: true };
     } else {
-      const pattern = classKey === "claude-gpt" ? /claude|gpt/i : classKey === "gemini" ? /gemini/i : undefined;
-      let selected = safeEntries;
-      if (pattern) {
-        const filtered = safeEntries.filter((entry) => pattern.test(`${entry.label ?? ""} ${entry.name ?? ""}`));
-        if (filtered.length > 0) selected = filtered;
-      }
-      const lowest = normalizeQuotaEntries(selected).reduce<ReturnType<typeof normalizeQuotaEntries>[number] | undefined>(
-        (best, cur) => (!best || cur.remaining < best.remaining ? cur : best),
-        undefined,
-      );
+      const lowest = selectLowestQuotaEntry(safeEntries, classKey);
       if (lowest) {
         const label = `${lowest.pct}%${formatBadgeReset(lowest.entry, lowest.pct, effectiveNowMs)}`.trim();
         if (label) result = { label, critical: quotaLevel(lowest.pct, lowest.entry, effectiveNowMs) === "low" };
@@ -165,12 +157,7 @@ export function buildModelQuotaBadges(
   const badges: ModelQuotaBadge[] = [];
   for (const model of models) {
     if (!model || model.providerId !== GUI_PROVIDER_ID || typeof model.modelId !== "string" || model.modelId === "") continue;
-    const modelIdKey = model.modelId.toLowerCase();
-    const classKey: ModelClassKey = modelIdKey.includes("claude") || modelIdKey.includes("gpt")
-      ? "claude-gpt"
-      : modelIdKey.includes("gemini") || modelIdKey.includes("orchestrator")
-        ? "gemini"
-        : "other";
+    const classKey = classifyQuotaModel(model.modelId);
     const precomputed = badgeForClass(classKey);
     if (!precomputed) continue;
     badges.push({

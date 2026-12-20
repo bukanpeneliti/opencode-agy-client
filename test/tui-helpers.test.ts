@@ -13,6 +13,7 @@ import {
   buildMcpServerPickerItems,
   compactQuotaBadgeForWidth,
   buildSettingsMenuRows,
+  classifyQuotaModel,
   createQuotaSequenceGuard,
   describeQuotaPace,
   SESSION_RESET_TOAST_MESSAGE,
@@ -51,11 +52,13 @@ import {
   resolveActiveBlockForBadge,
   resolveTuiOptions,
   runAgyUpdateFlow,
+  selectLowestQuotaEntry,
   shouldRunAutoUpdateCheck,
   subscribeAgyRpcEvents,
   subscribePluginUpdated,
   subscribeServerReconnect,
   toggleMcpServerInList,
+  truncateText,
   validateQuotaBridgePortInput,
   validateQuotaBridgeTokenInput,
   type AgyBlockState,
@@ -452,6 +455,39 @@ describe("structured RPC events and block state helpers", () => {
     });
     expect(sidebarExpired?.alert).toBeUndefined();
     expect(sidebarExpired?.rows).toHaveLength(1);
+  });
+
+  test("classifyQuotaModel and selectLowestQuotaEntry share model-class selection with fallback to all entries", () => {
+    expect(classifyQuotaModel("claude-sonnet-4-5")).toBe("claude-gpt");
+    expect(classifyQuotaModel("gpt-5-codex")).toBe("claude-gpt");
+    expect(classifyQuotaModel("gemini-3-pro")).toBe("gemini");
+    expect(classifyQuotaModel("antigravity-orchestrator")).toBe("gemini");
+    expect(classifyQuotaModel("llama-4")).toBe("other");
+    expect(classifyQuotaModel(undefined)).toBe("other");
+    expect(classifyQuotaModel("gemini-claude")).toBe("claude-gpt");
+
+    const entries: readonly QuotaEntryLike[] = [
+      { name: "gemini-3-pro", label: "Gemini 3 Pro", percentRemaining: 84 },
+      { name: "claude-sonnet-4-5", label: "Claude Sonnet", percentRemaining: 20 },
+      { name: "gpt-5", label: "GPT 5", percentRemaining: 55 },
+    ];
+    expect(selectLowestQuotaEntry(entries, classifyQuotaModel("claude-sonnet-4-5"))?.entry.name).toBe("claude-sonnet-4-5");
+    expect(selectLowestQuotaEntry(entries, classifyQuotaModel("gemini-3-pro"))?.entry.name).toBe("gemini-3-pro");
+    expect(selectLowestQuotaEntry(entries, classifyQuotaModel("llama-4"))?.entry.name).toBe("claude-sonnet-4-5");
+    expect(selectLowestQuotaEntry([], "gemini")).toBeUndefined();
+
+    const geminiOnly: readonly QuotaEntryLike[] = [
+      { name: "gemini-weekly", label: "Gemini Weekly", percentRemaining: 63 },
+      { name: "gemini-5h", label: "Gemini 5h", percentRemaining: 91 },
+    ];
+    expect(selectLowestQuotaEntry(geminiOnly, "claude-gpt")?.entry.name).toBe("gemini-weekly");
+
+    expect(truncateText("short")).toBe("short");
+    expect(truncateText("x".repeat(160))).toHaveLength(160);
+    const truncated = truncateText("x".repeat(200));
+    expect(truncated).toHaveLength(160);
+    expect(truncated.endsWith("…")).toBe(true);
+    expect(truncateText("123456789", 5)).toBe("1234…");
   });
 
   test("quotaLevel applies pace-aware 3-tier thresholds against 5h and Weekly windows and falls back to static thresholds", () => {
@@ -1105,6 +1141,18 @@ describe("TUI settings helpers", () => {
       quotaIndicator: false,
       sidebar: false,
     });
+  });
+
+  test("applySettingsToTuiOptions returns the current object reference when no output field changes", () => {
+    const enabledCur = { enabled: true, commands: true, quotaIndicator: "auto" as const, sidebar: true };
+    expect(applySettingsToTuiOptions(enabledCur, { commands: true, quotaIndicator: "auto", sidebar: true })).toBe(enabledCur);
+
+    const disabledCur = { enabled: false, commands: false, quotaIndicator: false as const, sidebar: false };
+    expect(applySettingsToTuiOptions(disabledCur, { commands: true, quotaIndicator: true, sidebar: true })).toBe(disabledCur);
+
+    const changed = applySettingsToTuiOptions(enabledCur, { commands: true, quotaIndicator: "auto", sidebar: false });
+    expect(changed).not.toBe(enabledCur);
+    expect(changed).toEqual({ enabled: true, commands: true, quotaIndicator: "auto", sidebar: false });
   });
 
   test("formats quotaIndicator and authMethod labels", () => {

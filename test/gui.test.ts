@@ -15,6 +15,7 @@ import {
 } from "../src/gui-helpers.js";
 import {
   QUOTA_BRIDGE_TOKEN_MIN_LENGTH,
+  classifyQuotaModel,
   countSettingsOverrides,
   formatSettingsError,
   parseQuotaResponse,
@@ -22,6 +23,7 @@ import {
   parseSettingsSnapshot,
   parseStatusResponse,
   quotaIndicatorToSelectValue,
+  selectLowestQuotaEntry,
   selectValueToQuotaIndicator,
   subscribeAgyRpcEvents,
   validateQuotaBridgePortInput,
@@ -732,6 +734,18 @@ describe("GUI pure helpers", () => {
     expect(buildModelQuotaBadges(classModels.slice(0, 2), classEntries, { alert: "Antigravity cooldown active." }, NOW_MS)).toEqual([
       { providerId: "agy-client", modelId: "gemini-3-pro", label: "paused", critical: true },
       { providerId: "agy-client", modelId: "claude-sonnet-4-5", label: "paused", critical: true },
+    ]);
+  });
+
+  test("buildModelQuotaBadges reuses classifyQuotaModel and selectLowestQuotaEntry with fallback to all entries", () => {
+    const entries: QuotaEntryLike[] = [
+      { name: "gemini-main", label: "Gemini Main", percentRemaining: 80 },
+      { name: "gemini-alt", label: "Gemini Alt", percentRemaining: 60 },
+    ];
+    expect(classifyQuotaModel("claude-sonnet-4-5")).toBe("claude-gpt");
+    expect(selectLowestQuotaEntry(entries, classifyQuotaModel("claude-sonnet-4-5"))?.pct).toBe(60);
+    expect(buildModelQuotaBadges([{ providerId: "agy-client", modelId: "claude-sonnet-4-5" }], entries, undefined, NOW_MS)).toEqual([
+      { providerId: "agy-client", modelId: "claude-sonnet-4-5", label: "60%", critical: false },
     ]);
   });
 

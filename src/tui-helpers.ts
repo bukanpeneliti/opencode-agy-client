@@ -193,12 +193,23 @@ export function formatBadgeReset(entry: QuotaEntryLike, roundedPct: number, nowM
   return diffMin <= 0 ? " · now" : ` · ${formatDurationMinutes(diffMin)}`;
 }
 
-function selectModelEntries(entries: readonly QuotaEntryLike[], modelID?: string): readonly QuotaEntryLike[] {
+export type QuotaModelClass = "claude-gpt" | "gemini" | "other";
+
+export function classifyQuotaModel(modelID?: string): QuotaModelClass {
   const id = (modelID ?? "").toLowerCase();
-  const re = id.includes("claude") || id.includes("gpt") ? /claude|gpt/i : id.includes("gemini") || id.includes("orchestrator") ? /gemini/i : undefined;
-  if (!re) return entries;
-  const filtered = entries.filter((e) => re.test(`${e.label ?? ""} ${e.name ?? ""}`));
-  return filtered.length > 0 ? filtered : entries;
+  return id.includes("claude") || id.includes("gpt") ? "claude-gpt" : id.includes("gemini") || id.includes("orchestrator") ? "gemini" : "other";
+}
+
+export function selectLowestQuotaEntry(entries: readonly QuotaEntryLike[], classKey: QuotaModelClass): ReturnType<typeof normalizeQuotaEntries>[number] | undefined {
+  const pattern = classKey === "claude-gpt" ? /claude|gpt/i : classKey === "gemini" ? /gemini/i : undefined;
+  let selected = entries;
+  if (pattern) {
+    const filtered = entries.filter((entry) => pattern.test(`${entry.label ?? ""} ${entry.name ?? ""}`));
+    if (filtered.length > 0) selected = filtered;
+  }
+  return normalizeQuotaEntries(selected).reduce<ReturnType<typeof normalizeQuotaEntries>[number] | undefined>(
+    (best, cur) => (!best || cur.remaining < best.remaining ? cur : best), undefined,
+  );
 }
 
 function resolveQuotaWindow(entry?: QuotaEntryLike): { readonly windowMs: number; readonly windowLabel: "5h" | "7d" } | undefined {
@@ -341,9 +352,7 @@ export function formatQuotaBadge(entries: readonly QuotaEntryLike[], modelID?: s
       ? { prefix: "AGY", filled: "", empty: "", pctText: " disabled", resetText: "", level: "low", isAlert: true }
       : { prefix: "AGY", filled: "", empty: "", pctText: " paused", resetText: formatCompactCooldown(active.untilMs, nowMs), level: "warn", isAlert: true };
   }
-  const lowest = normalizeQuotaEntries(selectModelEntries(Array.isArray(entries) ? entries : [], modelID)).reduce<ReturnType<typeof normalizeQuotaEntries>[number] | undefined>(
-    (best, cur) => (!best || cur.remaining < best.remaining ? cur : best), undefined,
-  );
+  const lowest = selectLowestQuotaEntry(Array.isArray(entries) ? entries : [], classifyQuotaModel(modelID));
   return lowest
     ? { prefix: "AGY ", ...buildBarCells(lowest.pct, 5), pctText: ` ${lowest.pct}%`, resetText: formatBadgeReset(lowest.entry, lowest.pct, nowMs), level: quotaLevel(lowest.pct, lowest.entry, nowMs) }
     : undefined;
@@ -378,20 +387,22 @@ export function formatQuotaDialogMessage(entries: readonly QuotaEntryLike[], fal
   return tableLines.join("\n");
 }
 
-const truncateAlert = (line: string): string => (line.length > 160 ? `${line.slice(0, 159).trimEnd()}…` : line);
+export function truncateText(text: string, maxLength = 160): string {
+  return text.length > maxLength ? `${text.slice(0, maxLength - 1).trimEnd()}…` : text;
+}
 
 export function formatSidebarAlert(rawAlert?: string, block?: AgyBlockState, nowMs = Date.now()): QuotaSidebarAlert | undefined {
   if (block?.kind === "tos_disabled") {
     const line = normalizeSingleLine(block.message ?? rawAlert ?? "Google disabled Antigravity on this account for a Terms of Service violation.");
-    return line ? { level: "low", text: truncateAlert(line) } : undefined;
+    return line ? { level: "low", text: truncateText(line) } : undefined;
   }
   if (block?.kind === "cooldown") {
     if (!isBlockActive(block, nowMs)) return undefined;
     const line = normalizeSingleLine(block.message ?? rawAlert ?? "Antigravity cooldown active.");
-    return line ? { level: "warn", text: truncateAlert(line) } : undefined;
+    return line ? { level: "warn", text: truncateText(line) } : undefined;
   }
   const line = typeof rawAlert === "string" ? normalizeSingleLine(rawAlert) : "";
-  return line ? { level: classifyAlertText(line) === "cooldown" ? "warn" : "low", text: truncateAlert(line) } : undefined;
+  return line ? { level: classifyAlertText(line) === "cooldown" ? "warn" : "low", text: truncateText(line) } : undefined;
 }
 
 export function formatQuotaSidebar(entries: readonly QuotaEntryLike[], options?: { readonly alert?: string; readonly block?: AgyBlockState; readonly nowMs?: number }): QuotaSidebarView | undefined {
@@ -425,10 +436,9 @@ const COMPOSER_BANNER_MAX_LENGTH = 160;
 
 /** Builds the single-line session composer banner; priority is blocked, then refresh, then update. Returns null in the normal state. */
 export function buildComposerTopBanner(input: ComposerTopBannerInput = {}): ComposerTopBannerView | null {
-  const truncate = (text: string): string => (text.length > COMPOSER_BANNER_MAX_LENGTH ? `${text.slice(0, COMPOSER_BANNER_MAX_LENGTH - 1).trimEnd()}…` : text);
   if (input.blocked) {
     const detail = normalizeSingleLine(input.alertText ?? input.message ?? "");
-    return { kind: "blocked", level: input.level ?? "warn", text: truncate(detail ? `Antigravity paused: ${detail}` : "Antigravity paused. Click for status.") };
+    return { kind: "blocked", level: input.level ?? "warn", text: truncateText(detail ? `Antigravity paused: ${detail}` : "Antigravity paused. Click for status.", COMPOSER_BANNER_MAX_LENGTH) };
   }
   if (input.requiresRefresh) {
     return { kind: "refresh", level: "warn", text: "Antigravity settings changed. Click to refresh this session." };
@@ -698,8 +708,12 @@ export function parseSettingsChangedEvent(raw: unknown): AgySettingsChangedEvent
 
 export const isSettingsCommandReachable = (o: Pick<AgyTuiOptions, "enabled">) => o.enabled;
 export const areUtilityCommandsEnabled = (o: Pick<AgyTuiOptions, "enabled" | "commands">) => o.enabled && o.commands;
-export const applySettingsToTuiOptions = (cur: AgyTuiOptions, tui: AgyTuiSettings): AgyTuiOptions =>
-  cur.enabled ? { enabled: true, commands: tui.commands, quotaIndicator: tui.quotaIndicator, sidebar: tui.sidebar } : { enabled: false, commands: false, quotaIndicator: false, sidebar: false };
+export const applySettingsToTuiOptions = (cur: AgyTuiOptions, tui: AgyTuiSettings): AgyTuiOptions => {
+  const next: AgyTuiOptions = cur.enabled
+    ? { enabled: true, commands: tui.commands, quotaIndicator: tui.quotaIndicator, sidebar: tui.sidebar }
+    : { enabled: false, commands: false, quotaIndicator: false, sidebar: false };
+  return cur.enabled === next.enabled && cur.commands === next.commands && cur.quotaIndicator === next.quotaIndicator && cur.sidebar === next.sidebar ? cur : next;
+};
 
 export const formatQuotaIndicatorLabel = (v: AgyQuotaIndicatorSetting) => (v === "auto" ? "Auto" : v ? "On" : "Off");
 const formatGuiQuotaPillLabel = (v: AgyGuiQuotaPillSetting | boolean) => {

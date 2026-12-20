@@ -1455,6 +1455,91 @@ describe("src/tui.tsx", () => {
     } finally { cleanup(); await flushMicrotasks(10); }
   });
 
+  test("background quota polling waits for hydrated settings and manual quota still runs immediately", async () => {
+    const h = createHarness({ type: "session", sessionID: "sess-1" });
+    h.context.ui.model.current = () => ({ providerID: "agy-client", modelID: "gemini-3" });
+    let quotaCalls = 0;
+    h.rpc.quota = async () => { quotaCalls += 1; return { text: "", entries: [] }; };
+    h.rpc.getSettings = async () => ({
+      ...baseSettings,
+      effective: { ...baseSettings.effective, tui: { quotaIndicator: false, sidebar: false, commands: true } },
+    });
+    const cleanup = await plugin.setup(h.context);
+    try {
+      await flushMicrotasks(25);
+      expect(quotaCalls).toBe(0);
+      await globalCommand(h, "agy-client.quota").run();
+      await flushMicrotasks(10);
+      expect(quotaCalls).toBe(1);
+      expect(h.dialogShows).toHaveLength(1);
+    } finally { cleanup(); await flushMicrotasks(10); }
+  });
+
+  test("runQuota error restores the quota polling timer and clears the previous wake", async () => {
+    const h = createHarness();
+    h.context.ui.model.current = () => ({ providerID: "agy-client", modelID: "gemini-3" });
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+    const timers: Array<{ fn: () => void; delay: number; cleared: boolean }> = [];
+    globalThis.setTimeout = ((fn: any, delay?: number) => {
+      const timer = { fn: () => { timer.cleared = true; fn(); }, delay: delay ?? 0, cleared: false };
+      timers.push(timer);
+      return timer as any;
+    }) as typeof setTimeout;
+    globalThis.clearTimeout = ((handle: any) => { if (handle && typeof handle === "object") handle.cleared = true; }) as typeof clearTimeout;
+    let quotaCalls = 0;
+    h.rpc.quota = async () => {
+      quotaCalls += 1;
+      if (quotaCalls === 1) return { text: "", entries: [] };
+      throw new Error("Network glitch");
+    };
+    const cleanup = await plugin.setup(h.context);
+    try {
+      await flushMicrotasks(25);
+      expect(quotaCalls).toBe(1);
+      const pendingBefore = timers.filter((timer) => !timer.cleared);
+      expect(pendingBefore).toHaveLength(1);
+      const previousWake = pendingBefore[0]!;
+      await globalCommand(h, "agy-client.quota").run();
+      await flushMicrotasks(10);
+      expect(quotaCalls).toBe(2);
+      expect(h.toasts.at(-1)).toMatchObject({ title: "Antigravity Quota", message: "Network glitch", variant: "error" });
+      expect(previousWake.cleared).toBe(true);
+      const pendingAfter = timers.filter((timer) => !timer.cleared);
+      expect(pendingAfter).toHaveLength(1);
+      expect(pendingAfter[0]).not.toBe(previousWake);
+      expect(pendingAfter[0]!.delay).toBeGreaterThan(0);
+      expect(pendingAfter[0]!.delay).toBeLessThanOrEqual(300_000);
+    } finally {
+      cleanup();
+      globalThis.setTimeout = realSetTimeout;
+      globalThis.clearTimeout = realClearTimeout;
+      await flushMicrotasks(10);
+    }
+  });
+
+  test("duplicate settings_changed content skips reapplying requiresRefresh while changed content reapplies", async () => {
+    const h = createHarness({ type: "session", sessionID: "sess-1" });
+    const cleanup = await plugin.setup(h.context);
+    try {
+      await flushMicrotasks(25);
+      const banner = () => h.slots.find((slot: any) => slot.append === "session.composer.top")!.render().props.when as any;
+      expect(banner()).toBeNull();
+      const eventPayload = { effective: baseSettings.effective, overrides: {}, requiresRefresh: true, changedKeys: ["tui.sidebar"] };
+      h.handlers.get(AGY_RPC_EVENT_TYPES.settingsChanged)?.[0]?.({ data: { ...eventPayload, updatedAt: 101 } });
+      expect(banner()).toMatchObject({ kind: "refresh" });
+      await globalCommand(h, "agy-client.refresh").run();
+      await flushMicrotasks(10);
+      expect(banner()).toBeNull();
+      h.handlers.get(AGY_RPC_EVENT_TYPES.settingsChanged)?.[0]?.({ data: { ...eventPayload, updatedAt: 999 } });
+      expect(banner()).toBeNull();
+      h.handlers.get(AGY_RPC_EVENT_TYPES.settingsChanged)?.[0]?.({
+        data: { effective: baseSettings.effective, overrides: {}, requiresRefresh: true, changedKeys: ["tui.commands"] },
+      });
+      expect(banner()).toMatchObject({ kind: "refresh" });
+    } finally { cleanup(); await flushMicrotasks(10); }
+  });
+
   test("markdown style loads on the first markdown dialog, not at setup or on a plain-text quota dialog, and picks up pre-load theme changes", async () => {
     coreState.calls = []; coreState.styles = []; solidState.effects = [];
     const h = createHarness();

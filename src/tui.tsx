@@ -7,7 +7,7 @@ import {
   applySettingsToTuiOptions, areUtilityCommandsEnabled, buildComposerTopBanner, buildMcpServerPickerItems, buildSettingsMenuRows, compactQuotaBadgeForWidth, createQuotaSequenceGuard,
   extractBlockStateFromRpcError, filterSelectOptions, formatDialogCloseTitle, formatQuotaBadge, formatQuotaDialogMessage, formatQuotaSidebar, formatSidebarAlert,
   formatRpcError, formatSettingsError, formatUpdateAvailableMessage, getAgyControlByRowId, hasAnySettingsOverride, hasOpencodeQuotaPlugin,
-  isBlockActive, isSettingsCommandReachable, nextBlockAlertState, parseQuotaResponse, parseSettingsChangedEvent,
+  isBlockActive, isRecord, isSettingsCommandReachable, nextBlockAlertState, parseQuotaResponse, parseSettingsChangedEvent,
   parseSettingsSnapshot, parseStatusResponse, resolveTuiOptions, runAgyUpdateFlow, scheduleAutoUpdateCheck,
   shouldRunAutoUpdateCheck, shouldShowQuotaIndicator, subscribeAgyRpcEvents, subscribePluginUpdated, subscribeServerReconnect, toggleMcpServerInList,
   validateQuotaBridgePortInput, validateQuotaBridgeTokenInput,
@@ -48,18 +48,14 @@ function scrollboxViewportHeight(scrollbox: ScrollBoxLike | undefined, fallback:
     scrollbox?.viewHeight,
     scrollbox?.clientHeight,
     scrollbox?.height,
-    isRecordLike(scrollbox?.viewport) ? scrollbox.viewport.height : undefined,
-    isRecordLike(scrollbox?.view) ? scrollbox.view.height : undefined,
-    isRecordLike(scrollbox?.dimensions) ? scrollbox.dimensions.height : undefined,
+    isRecord(scrollbox?.viewport) ? scrollbox.viewport.height : undefined,
+    isRecord(scrollbox?.view) ? scrollbox.view.height : undefined,
+    isRecord(scrollbox?.dimensions) ? scrollbox.dimensions.height : undefined,
   ];
   for (const candidate of candidates) {
     if (typeof candidate === "number" && Number.isFinite(candidate) && candidate > 0) return Math.floor(candidate);
   }
   return typeof fallback === "number" && Number.isFinite(fallback) && fallback > 0 ? Math.floor(fallback) : 1;
-}
-
-function isRecordLike(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function stableThemeTokenValue(value: unknown): string {
@@ -72,6 +68,12 @@ function stableThemeTokenValue(value: unknown): string {
     return JSON.stringify(String(value));
   }
   return JSON.stringify(String(value));
+}
+
+function settingsContentSignature(snapshot: AgySettingsSnapshot): string {
+  const content: Record<string, unknown> = { ...(snapshot as unknown as Record<string, unknown>) };
+  delete content.updatedAt;
+  return stableThemeTokenValue(content);
 }
 
 const SUBMENU_KINDS: Partial<Record<SettingsRowId, AgyMcpListKind>> = {
@@ -213,6 +215,7 @@ export default Plugin.define({
       if (markdownStylePromise) return markdownStylePromise;
       return loadMarkdownSyntaxStyleNow();
     };
+    const [hydrated, setHydrated] = createSignal(false);
     const [tuiOpts, setTuiOpts] = createSignal<AgyTuiOptions>(resolveTuiOptions(undefined));
     const [quotaPluginActive, setQuotaPluginActive] = createSignal(false);
     const [settingsSnapshot, setSettingsSnapshot] = createSignal<AgySettingsSnapshot | undefined>(undefined);
@@ -249,6 +252,7 @@ export default Plugin.define({
 
     const updateAvailable = () => (updatePrefs as { readonly updateAvailable?: unknown }).updateAvailable === true;
     const setUpdateAvailable = (available: boolean) => {
+      if (updateAvailable() === available) return;
       void setUpdatePrefs((d) => { (d as { updateAvailable?: boolean }).updateAvailable = available; }).catch(() => undefined);
     };
 
@@ -258,7 +262,7 @@ export default Plugin.define({
     const isQuotaPollingPaused = () => isBlockActive(quotaState.block, Date.now());
     const isAgyModelActive = () => context.ui.model.current()?.providerID === PROVIDER_ID;
     const isBlockedKind = (b: AgyBlockState): boolean => b.kind === "cooldown" || b.kind === "tos_disabled";
-    const quotaPollingActive = () => isQuotaSurfaceActive() && isAgyModelActive() && !isQuotaPollingPaused();
+    const quotaPollingActive = () => hydrated() && isQuotaSurfaceActive() && isAgyModelActive() && !isQuotaPollingPaused();
 
     async function ensureQuotaPluginChecked(): Promise<void> {
       if (checkedQuotaPlugin || checkingQuotaPlugin || disposed) return;
@@ -276,8 +280,12 @@ export default Plugin.define({
     }
 
     let settingsVersion = 0;
+    let lastSettingsSignature = "";
 
     function applySettingsSnapshot(snapshot: AgySettingsSnapshot, opts?: { readonly requiresRefresh?: boolean }): void {
+      const signature = settingsContentSignature(snapshot);
+      if (signature !== "" && signature === lastSettingsSignature) return;
+      lastSettingsSignature = signature;
       settingsVersion += 1;
       setSettingsSnapshot(snapshot);
       const nextTui = applySettingsToTuiOptions(tuiOpts(), snapshot.effective.tui);
@@ -544,6 +552,7 @@ export default Plugin.define({
         if (quotaDialogSeq.isLatest(dialogSeq)) toast("Antigravity Quota", formatRpcError(err), "error");
       } finally {
         refreshingCount = Math.max(0, refreshingCount - 1);
+        scheduleQuotaPoll();
       }
     }
 
@@ -938,23 +947,30 @@ export default Plugin.define({
       const startSettingsVersion = settingsVersion;
       const quotaPluginPromise = tuiOpts().quotaIndicator !== false ? ensureQuotaPluginChecked() : Promise.resolve();
       const rpcOpts = currentRpcOptions();
-      const [status, settingsRaw] = await Promise.all([
-        rpc.status({}, rpcOpts).catch(() => undefined) as Promise<any>,
-        rpc.getSettings({}, rpcOpts).catch(() => undefined),
-      ]);
-      if (disposed || seq !== hydrationSeq) return;
-      const opts = resolveTuiOptions({ tui: status?.tui });
-      setTuiOpts(opts);
-      if (status !== undefined) {
-        const block = parseStatusResponse(status).block;
-        if (block && isBlockActive(block)) {
-          updateQuotaState((d) => { d.block = block; d.alert = block.message; });
-        } else if (quotaState.block !== undefined || quotaState.alert !== undefined) {
-          updateQuotaState((d) => { d.block = undefined; d.alert = undefined; });
+      try {
+        const [status, settingsRaw] = await Promise.all([
+          rpc.status({}, rpcOpts).catch(() => undefined) as Promise<any>,
+          rpc.getSettings({}, rpcOpts).catch(() => undefined),
+        ]);
+        if (disposed || seq !== hydrationSeq) return;
+        const settings = parseSettingsSnapshot(settingsRaw);
+        const settingsAdvanced = settingsVersion !== startSettingsVersion;
+        if (!settings && !settingsAdvanced) setTuiOpts(resolveTuiOptions({ tui: status?.tui }));
+        if (status !== undefined) {
+          const block = parseStatusResponse(status).block;
+          if (block && isBlockActive(block)) {
+            updateQuotaState((d) => { d.block = block; d.alert = block.message; });
+          } else if (quotaState.block !== undefined || quotaState.alert !== undefined) {
+            updateQuotaState((d) => { d.block = undefined; d.alert = undefined; });
+          }
+        }
+        if (settings && !settingsAdvanced) applySettingsSnapshot(settings);
+      } finally {
+        if (!disposed && seq === hydrationSeq) {
+          setHydrated(true);
+          if (!reconnectSyncInFlight) scheduleQuotaPoll();
         }
       }
-      const settings = parseSettingsSnapshot(settingsRaw);
-      if (settings && settingsVersion === startSettingsVersion) applySettingsSnapshot(settings);
       await quotaPluginPromise;
       if (disposed || seq !== hydrationSeq) return;
       if (shouldAutoUpdate()) cleanups.push(scheduleAutoUpdateCheck({ shouldCheck: shouldAutoUpdate, run: () => void runCheckForUpdates({ manual: false }), isDisposed: () => disposed }));

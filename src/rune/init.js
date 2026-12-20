@@ -74,6 +74,7 @@ module.exports = plugin.defineWindow((ctx) => {
     let lastBadgesInputKey = "";
     let quotaStateVersion = 0;
     let lastLoadedPort = -1;
+    let lastSnapshotSignature = "";
     let manualRefreshSeq = 0;
     let quotaRefreshFlight = /** @type {any} */ (null);
     let modelsChangedGeneration = 0;
@@ -308,14 +309,23 @@ module.exports = plugin.defineWindow((ctx) => {
      * @param {any} event
      * @returns {any}
      */
-    function applyBlockEvent(event) {
+    function applyBlockEventCore(event) {
         const next = helpers.nextBlockAlertState({ block: state.block, alert: state.alert }, event, System.Now());
         state.block = next.block;
         state.alert = next.alert;
         state.quotaServerKey = currentServerKey() || state.quotaServerKey;
+        if (next.notice) notifyBlockTransition(next.notice, next.block && next.block.kind);
+        return next;
+    }
+
+    /**
+     * @param {any} event
+     * @returns {any}
+     */
+    function applyBlockEvent(event) {
+        const next = applyBlockEventCore(event);
         quotaStateVersion += 1;
         persistQuotaMemory();
-        if (next.notice) notifyBlockTransition(next.notice, next.block && next.block.kind);
         return next;
     }
 
@@ -338,7 +348,7 @@ module.exports = plugin.defineWindow((ctx) => {
      * @param {any} updatedAt
      */
     function applyQuota(sessionId, entries, updatedAt) {
-        applyBlockEvent({ kind: "quota_updated" });
+        applyBlockEventCore({ kind: "quota_updated" });
         state.quotaServerKey = currentServerKey() || state.quotaServerKey;
         state.quotaSessionId = sessionId;
         state.quotaEntries = entries;
@@ -362,8 +372,39 @@ module.exports = plugin.defineWindow((ctx) => {
         });
     }
 
+    /**
+     * @param {any} value
+     * @returns {string}
+     */
+    function stableStringify(value) {
+        if (value === null || value === undefined) return "null";
+        if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return JSON.stringify(value);
+        if (Array.isArray(value)) return `[${value.map((entry) => stableStringify(entry)).join(",")}]`;
+        if (typeof value === "object") {
+            const entries = Object.entries(value).sort(([a], [b]) => a.localeCompare(b));
+            if (entries.length > 0) return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${stableStringify(entry)}`).join(",")}}`;
+            return JSON.stringify(String(value));
+        }
+        return JSON.stringify(String(value));
+    }
+
+    /**
+     * @param {any} result
+     * @returns {string}
+     */
+    function snapshotContentSignature(result) {
+        if (!result || typeof result !== "object") return "";
+        const content = { ...result };
+        delete content.updatedAt;
+        return stableStringify(content);
+    }
+
     /** @param {any} result */
     function commitSnapshot(result) {
+        const hadSnapshot = state.snapshot !== undefined;
+        const signature = snapshotContentSignature(result);
+        if (signature !== "" && hadSnapshot && signature === lastSnapshotSignature) return;
+        lastSnapshotSignature = signature;
         const prevMode = getQuotaPillMode();
         state.snapshot = result;
         const nextMode = getQuotaPillMode();
@@ -380,8 +421,7 @@ module.exports = plugin.defineWindow((ctx) => {
         }
         publishModelBadges();
         if (
-            prevMode !== "always" &&
-            nextMode === "always" &&
+            (!hadSnapshot || (prevMode !== "always" && nextMode === "always")) &&
             !disposed &&
             windowVisible === true &&
             state.connected === true &&
@@ -636,7 +676,7 @@ module.exports = plugin.defineWindow((ctx) => {
         const mode = getQuotaPillMode();
         const session = routedSession();
         if (!session || (!showErrors && session.providerId !== PROVIDER_ID && mode !== "always")) return;
-        if (isBackground && (!isServerLive() || mode === "off")) return;
+        if (isBackground && (state.snapshot === undefined || !isServerLive() || mode === "off")) return;
         if (helpers.isBlockActive(state.block, System.Now())) {
             if (isManual) {
                 getToast().Info("Antigravity Quota", state.block.message || (state.block.kind === "tos_disabled" ? "Google disabled Antigravity on this account for a Terms of Service violation." : "Quota refresh is paused during cooldown."));
@@ -682,7 +722,7 @@ module.exports = plugin.defineWindow((ctx) => {
             if (helpers.isRecord(res) && typeof res.status === "number") err.status = res.status;
             throw err;
         }
-        return helpers.extractPluginList(helpers.isRecord(res.json) ? res.json : undefined);
+        return helpers.isRecord(res.json) ? res.json : undefined;
     }
 
     function updateFlowAdapter() {
@@ -693,9 +733,9 @@ module.exports = plugin.defineWindow((ctx) => {
             isAborted: () => disposed,
             getStatus: () => state.updateStatus,
             /** @param {any} s */
-            setStatus: (s) => { state.updateStatus = s; fireUpdate(); refreshTitlebarItem(); },
+            setStatus: (s) => { if (state.updateStatus === s) return; state.updateStatus = s; fireUpdate(); refreshTitlebarItem(); },
             /** @param {any} a */
-            setUpdateAvailable: (a) => { state.updateAvailable = a === true; fireUpdate(); refreshTitlebarItem(); },
+            setUpdateAvailable: (a) => { const nextBool = a === true; if (state.updateAvailable === nextBool) return; state.updateAvailable = nextBool; fireUpdate(); refreshTitlebarItem(); },
             listPlugins: () => requestPlugin("/api/plugin", undefined, "Could not load the plugin list.", reqOpts(PLUGIN_REQUEST_TIMEOUT_SECONDS)),
             /** @param {any} target @returns {Promise<any>} */
             checkPlugin: (target) => requestPlugin("/api/plugin/check", { target }, "Could not check for plugin updates.", reqOpts(PLUGIN_REQUEST_TIMEOUT_SECONDS)),
@@ -853,7 +893,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
     /** @param {any} view @returns {any} */
     function renderSettingsPage(view) {
-        const settingsVersion = [settingsChanged.Version(), updateChanged.Version()].join("|");
+        const settingsVersion = String(settingsChanged.Version());
         if (state.loading && !state.snapshot) {
             return ui.row({ key: "agy-settings-loading", w: "full", gap: 10, align: "center", py: 24 }, [ui.loader({ size: 16 }), ui.text("Loading Antigravity settings\u2026", { size: 13, color: "text-weak" })]);
         }
@@ -883,7 +923,7 @@ module.exports = plugin.defineWindow((ctx) => {
         const desktopSection = view.Memo("agy-settings-desktop-tui-section", settingsVersion, () =>
             renderSection("agy-section-desktop-tui", "Desktop & TUI", renderControlRows("desktop-tui", effective), "UI changes apply immediately."),
         );
-        const updatesSection = view.Memo("agy-settings-updates-section", settingsVersion, () =>
+        const updatesSection = view.Memo("agy-settings-updates-section", [settingsVersion, String(updateChanged.Version())].join("|"), () =>
             renderSection("agy-section-updates", "Updates", [
                 ...renderControlRows("updates", effective),
                 ui.settingsRow(
@@ -976,7 +1016,7 @@ module.exports = plugin.defineWindow((ctx) => {
     };
 
     /** @param {string} sessionId @returns {any} */
-    function buildPillCapsuleForSession(sessionId) {
+    function resolvePillContext(sessionId) {
         const mode = getQuotaPillMode();
         if (mode === "off") return undefined;
         const s = Sessions.Get(sessionId);
@@ -986,6 +1026,14 @@ module.exports = plugin.defineWindow((ctx) => {
         const serverKey = currentServerKey();
         const serverMatches = state.quotaServerKey === "" || serverKey === "" || state.quotaServerKey === serverKey;
         const quotaMatches = serverMatches && (mode === "always" || state.quotaSessionId === s.id);
+        return { mode, session: s, isAgy, serverKey, serverMatches, quotaMatches };
+    }
+
+    /** @param {string} sessionId @returns {any} */
+    function buildPillCapsuleForSession(sessionId) {
+        const pillContext = resolvePillContext(sessionId);
+        if (!pillContext) return undefined;
+        const { mode, session: s, quotaMatches } = pillContext;
         return helpers.buildComposerPillCapsule({
             providerID: s.providerId, modelID: s.modelId, quotaPillMode: mode, entries: quotaMatches ? state.quotaEntries : [],
             loading: state.quotaLoading && quotaMatches, hasError: state.alert !== "", idleIcon: "antigravity",
@@ -995,16 +1043,10 @@ module.exports = plugin.defineWindow((ctx) => {
 
     /** @param {string} sessionId @returns {any} */
     function buildPillViewForSession(sessionId) {
-        const mode = getQuotaPillMode();
-        if (mode === "off") return undefined;
-        const s = Sessions.Get(sessionId);
-        if (!s) return undefined;
-        const isAgy = s.providerId === PROVIDER_ID;
-        if (mode === "auto" && !isAgy) return undefined;
+        const pillContext = resolvePillContext(sessionId);
+        if (!pillContext) return undefined;
+        const { mode, session: s, quotaMatches } = pillContext;
         const I18n = getI18n();
-        const serverKey = currentServerKey();
-        const serverMatches = state.quotaServerKey === "" || serverKey === "" || state.quotaServerKey === serverKey;
-        const quotaMatches = serverMatches && (mode === "always" || state.quotaSessionId === s.id);
         return helpers.buildComposerPillView({
             providerID: s.providerId, modelID: s.modelId, quotaPillMode: mode, entries: quotaMatches ? state.quotaEntries : [],
             loading: state.quotaLoading && quotaMatches, hasError: state.alert !== "", idleIcon: "antigravity",
@@ -1225,7 +1267,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 const session = routedSession();
                 const targetsRouted = resetId === "" || resetId === (session ? session.id : "");
                 if (!targetsRouted && !(resetId !== "" && resetId === state.quotaSessionId)) return;
-                const cleared = applyBlockEvent({ kind: "session_reset" });
+                const cleared = applyBlockEventCore({ kind: "session_reset" });
                 state.quotaEntries = [];
                 state.quotaUpdatedAt = 0;
                 state.quotaLoading = false;
@@ -1317,6 +1359,7 @@ module.exports = plugin.defineWindow((ctx) => {
         state.block = { kind: "none" };
         state.alert = "";
         state.snapshot = undefined;
+        lastSnapshotSignature = "";
         state.settingsError = "";
         state.needsRefresh = false;
         state.saving = false;
@@ -1327,7 +1370,6 @@ module.exports = plugin.defineWindow((ctx) => {
         fireQuota();
         publishModelBadges();
         void loadSettings();
-        void refreshQuota(false);
     }
 
     const stopServersChanged = Servers && Servers.Changed && typeof Servers.Changed.Connect === "function" ? Servers.Changed.Connect(() => {
@@ -1356,7 +1398,6 @@ module.exports = plugin.defineWindow((ctx) => {
     }) : null;
     publishModelBadges();
     void loadSettings();
-    void refreshQuota(false);
 
     trackTask(task.spawn(async () => {
         while (!disposed) {

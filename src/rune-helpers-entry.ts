@@ -101,8 +101,7 @@ function formatLocalTime(ms: number, utcOffsetSeconds: number): string {
   return pad2(p.hours) + ":" + pad2(p.minutes);
 }
 
-function formatCompactDuration(iso: string | undefined, nowMs: number): string | undefined {
-  const resetMs = typeof iso === "string" ? Date.parse(iso) : Number.NaN;
+function formatCompactDuration(resetMs: number, nowMs: number): string | undefined {
   if (!Number.isFinite(resetMs)) return undefined;
   const diffMs = resetMs - nowMs;
   if (diffMs <= 0) return "now";
@@ -201,12 +200,12 @@ export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions
       : []),
     ...normalizeQuotaEntries(input.entries).map((item) => {
       const entry = item.entry;
-      const percent = entry && typeof entry.percentRemaining === "number" ? Math.round(Math.min(100, Math.max(0, entry.percentRemaining))) : undefined;
-      const pace = entry && percent !== undefined ? describeQuotaPace(percent, entry, nowMs) : undefined;
+      const percent = item.pct;
+      const pace = entry ? describeQuotaPace(percent, entry, nowMs) : undefined;
       const paceText = pace ? formatPillPaceText(pace.summary) : undefined;
-      const resetTimeIso = entry && percent !== undefined && percent < 100 && typeof entry.resetTimeIso === "string" ? entry.resetTimeIso : undefined;
-      const remaining = resetTimeIso !== undefined ? formatCompactDuration(resetTimeIso, nowMs) : undefined;
+      const resetTimeIso = entry && percent < 100 && typeof entry.resetTimeIso === "string" ? entry.resetTimeIso : undefined;
       const resetMs = resetTimeIso !== undefined ? Date.parse(resetTimeIso) : Number.NaN;
+      const remaining = resetTimeIso !== undefined ? formatCompactDuration(resetMs, nowMs) : undefined;
       const manualResetBrief = resetTimeIso !== undefined && Number.isFinite(resetMs)
         ? formatBriefLocalDateTime(resetMs, nowMs, getOffset(resetMs), getOffset(nowMs))
         : undefined;

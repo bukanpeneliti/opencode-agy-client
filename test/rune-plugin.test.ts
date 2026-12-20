@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,6 +14,7 @@ const helpers = runeRequire("../src/rune/helpers.js") as Record<string, any>;
 
 const packageJson = JSON.parse(readFileSync(path.join(repoRoot, "package.json"), "utf8")) as {
   version: string;
+  files: string[];
   exports: Record<string, string>;
 };
 
@@ -58,6 +59,45 @@ describe("Rune plugin manifest", () => {
   test("exports ./gui-experimental as ./src/rune/plugin.toml", () => {
     expect(packageJson.exports["./gui-experimental"]).toBe("./src/rune/plugin.toml");
     expect(existsSync(path.join(runeDir, "plugin.toml"))).toBe(true);
+  });
+
+  test("packaged Rune files stay within the #73679 remote/web GUI file-set limits", () => {
+    expect(packageJson.files).toContain("src");
+    expect(packageJson.files).toContain("!src/rune/tsconfig.json");
+
+    const packagedFiles: string[] = [];
+    const walk = (dir: string): void => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const fullPath = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(fullPath);
+        else if (entry.isFile()) packagedFiles.push(path.relative(runeDir, fullPath).split(path.sep).join("/"));
+      }
+    };
+    walk(runeDir);
+    const files = packagedFiles.filter((file) => file !== "tsconfig.json").sort();
+
+    expect(files.length).toBeGreaterThan(0);
+    expect(files.length).toBeLessThan(512);
+
+    let totalBytes = 0;
+    const oversized: string[] = [];
+    const declarationFiles: string[] = [];
+    const unsupported: string[] = [];
+    const keptExtensions = new Set([".js", ".jsx", ".ts", ".tsx", ".json", ".html", ".css", ".wgsl"]);
+    for (const file of files) {
+      const size = statSync(path.join(runeDir, file)).size;
+      totalBytes += size;
+      if (size >= 2 * 1024 * 1024) oversized.push(file);
+      if (file.endsWith(".d.ts")) declarationFiles.push(file);
+      const isIconSvg = file.startsWith("icons/") && file.endsWith(".svg") && file.split("/").length <= 3;
+      const extension = file === "plugin.toml" ? "plugin.toml" : path.extname(file);
+      if (!isIconSvg && extension !== "plugin.toml" && !keptExtensions.has(extension)) unsupported.push(file);
+    }
+
+    expect(oversized).toEqual([]);
+    expect(declarationFiles).toEqual([]);
+    expect(unsupported).toEqual([]);
+    expect(totalBytes).toBeLessThan(16 * 1024 * 1024);
   });
 
   test("declares the schema hint, server-write capability, license, and homepage", () => {
@@ -920,6 +960,7 @@ function createRuneHarness(
   const taskWaits: number[] = [];
   const storeApis = new Map<string, { Get(): any; Set(next: any): void }>();
   const storeMemories = new Map<string, { Get(): any; Set(next: any): void }>();
+  const storeMemorySetCounts = new Map<string, number>();
   const hostDisconnects: Array<() => void> = [];
   const requestCalls: { method: string; path: string; body: any; options: any }[] = [];
   const memoCalls: { key: string; version: string }[] = [];
@@ -1133,6 +1174,7 @@ function createRuneHarness(
               return value;
             },
             Set(next: any) {
+              storeMemorySetCounts.set(name, (storeMemorySetCounts.get(name) ?? 0) + 1);
               value = next;
             },
           });
@@ -1497,6 +1539,9 @@ function createRuneHarness(
     storeMemory(name: string) {
       const api = storeMemories.get(name);
       return api ? api.Get() : undefined;
+    },
+    storeMemorySets(name: string) {
+      return storeMemorySetCounts.get(name) ?? 0;
     },
   };
 }
@@ -4533,6 +4578,82 @@ describe("Rune host runtime", () => {
     await harness.advancePoll();
     await flushMicrotasks();
     expect(quotaCalls).toBe(afterBoot + 2);
+  });
+
+  test("background refreshQuota waits for the first snapshot and manual quota still fetches while the pill is off", async () => {
+    const harness = createRuneHarness({ hostServices: true, serverKey: "server-a" });
+    let quotaCalls = 0;
+    let resolveSettings: ((value: any) => void) | undefined;
+    harness.rpcHandlers.set("getSettings", () => new Promise((resolve) => { resolveSettings = resolve; }));
+    harness.rpcHandlers.set("quota", async () => {
+      quotaCalls += 1;
+      return rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 77 }], text: "raw quota" });
+    });
+    harness.sessions.routed = { id: "s1", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s1", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+    expect(quotaCalls).toBe(0);
+
+    harness.emitPickerChanged("model");
+    await flushMicrotasks();
+    expect(quotaCalls).toBe(0);
+
+    resolveSettings!(rpcOutput(settingsPayload({ effective: { gui: { quotaPill: false } } })));
+    await flushMicrotasks();
+    expect(quotaCalls).toBe(0);
+
+    await harness.commands.find((command) => command.id === "quota").run();
+    await flushMicrotasks();
+    expect(quotaCalls).toBe(1);
+    expect(harness.dialogOpens.at(-1)?.id).toBe("quota");
+  });
+
+  test("applyQuota persists quota memory exactly once per quota update", async () => {
+    const harness = await bootWithSettings();
+    harness.sessions.routed = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s2", harness.sessions.routed);
+    const setsBefore = harness.storeMemorySets("agy-quota-state-v1");
+
+    harness.emit("rpc.agy-client.quota_updated", {
+      entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 64 }],
+      updatedAt: NOW + 5_000,
+    });
+
+    expect(harness.storeMemorySets("agy-quota-state-v1")).toBe(setsBefore + 1);
+    expect(harness.storeMemory("agy-quota-state-v1")).toMatchObject({
+      quotaSessionId: "s2",
+      quotaUpdatedAt: NOW + 5_000,
+      quotaEntries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 64 }],
+    });
+  });
+
+  test("duplicate settings_changed content is skipped by commitSnapshot while changed content reapplies", async () => {
+    const harness = createRuneHarness({ hostServices: true, serverKey: "server-a" });
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", async () => rpcOutput({ entries: [], text: "" }));
+    harness.sessions.routed = { id: "s1", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s1", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+
+    const page = harness.settingsPages[0];
+    const needsRefreshNotice = () => collectNodes(page.render(harness.view)).some((node) => node.props?.title === "Active sessions need refresh");
+    expect(needsRefreshNotice()).toBe(false);
+
+    const eventPayload = { ...settingsPayload(), requiresRefresh: true, changedKeys: ["gui.quotaPill"] };
+    harness.emit("rpc.agy-client.settings_changed", eventPayload);
+    expect(needsRefreshNotice()).toBe(true);
+
+    await harness.commands.find((command) => command.id === "refresh").run();
+    await flushMicrotasks();
+    expect(needsRefreshNotice()).toBe(false);
+
+    harness.emit("rpc.agy-client.settings_changed", { ...eventPayload, updatedAt: NOW + 999_000 });
+    expect(needsRefreshNotice()).toBe(false);
+
+    harness.emit("rpc.agy-client.settings_changed", { ...eventPayload, updatedAt: NOW + 999_000, changedKeys: ["gui.commands"] });
+    expect(needsRefreshNotice()).toBe(true);
   });
 
   test("gui.quotaPill always shows pill and popover on non-AGY sessions, polls on non-AGY sessions, and preserves cooldown/ToS pause", async () => {

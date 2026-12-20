@@ -111,6 +111,21 @@ export function utf8SafePrefixEnd(buffer, maxBytes) {
   return end;
 }
 
+/** Returns the smallest byte offset `>= buffer.byteLength - maxBytes` that does not split a UTF-8 sequence in `buffer`. */
+export function utf8SafeSuffixStart(buffer, maxBytes) {
+  let start = Math.max(0, buffer.byteLength - Math.max(0, maxBytes));
+  while (start < buffer.byteLength && (buffer[start] & 0xc0) === 0x80) start += 1;
+  return start;
+}
+
+/** Recursively scrubs secrets from strings, arrays, and object keys and values. */
+export function scrubDeepValue(value, secrets) {
+  if (typeof value === "string") return scrubSecrets(value, secrets);
+  if (Array.isArray(value)) return value.map((item) => scrubDeepValue(item, secrets));
+  if (typeof value !== "object" || value === null) return value;
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [scrubSecrets(key, secrets), scrubDeepValue(item, secrets)]));
+}
+
 export function scrubSecrets(text, secrets) {
   if (!text) return text;
   let scrubbed = text;

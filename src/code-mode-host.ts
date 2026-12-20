@@ -9,15 +9,15 @@ import {
   CODE_MODE_BACKGROUND_TIMEOUT_MS, CODE_MODE_CANCEL_TOOL_NAME, CODE_MODE_MAX_FILE_BYTES, CODE_MODE_MAX_FOREGROUND_TIMEOUT_MS,
   CODE_MODE_MAX_OUTPUT_BYTES, CODE_MODE_SERVER_NAME,
   CODE_MODE_TIMEOUT_MS, CODE_MODE_TOOL_NAME, getRootMcpNamespace, isReservedOrBuiltinMcpName, isSafeMcpIdentifier, normalizeCodeModeOptions, parseClampedTimeoutMs,
-  resolveCodeModeMcpTargets, resolveNodeBinary, resolveNodeBinaryAsync, resolveValidatedProxiedMcpCwd,
+  resolveCodeModeMcpTargets, resolveNodeBinaryAsync, resolveValidatedProxiedMcpCwd,
   type AcpHttpMcpServer, type CodeModeOptions, type CodeModeProxiedMcpTarget, type CodeModeStdioMcpTarget, type NormalizedCodeModeOptions,
 } from "./code-mode-config.js";
 import {
-  LoopbackMcpHttpServer, MCP_SERVER_VERSION, RpcError, assertCapabilityActive, canonicalizePath, createNdjsonLineParser,
+  LoopbackMcpHttpServer, MCP_SERVER_VERSION, RpcError, assertCapabilityActive, canonicalizePathAsync, createNdjsonLineParser,
   dispatchMcpRpc, mcpObjectSchema, mcpTextResult, normalizePathKey, revokeSessionCapability, type McpSessionCapability,
 } from "./mcp-http.js";
 import { ACP_PROVIDER_ID } from "./prompt-guard.js";
-import { buildSanitizedEnv, isPathInsideRoot, scrubSecrets, utf8SafePrefixEnd } from "./security.mjs";
+import { buildSanitizedEnv, isPathInsideRoot, scrubDeepValue, scrubSecrets, utf8SafePrefixEnd, utf8SafeSuffixStart } from "./security.mjs";
 import { isVirtualSkillPath } from "./skill-bridge.js";
 import { buildCodeModeInstructionBlock } from "./session-tools.js";
 import { normalizeRecordedWorktrees } from "./worktree-bridge.js";
@@ -149,12 +149,6 @@ const isFiniteNum = (v: unknown): v is number => typeof v === "number" && Number
 const nonEmptyStr = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
 const formatError = (error: unknown, secrets?: Iterable<string>) => scrubSecrets(error instanceof Error ? error.message : String(error), secrets).slice(0, 4_000);
 
-function utf8SafeSuffixStart(buffer: Buffer, maxBytes: number): number {
-  let start = Math.max(0, buffer.byteLength - Math.max(0, maxBytes));
-  while (start < buffer.byteLength && (buffer[start] & 0xc0) === 0x80) start += 1;
-  return start;
-}
-
 function truncateUtf8(text: string, maxBytes: number, marker = "\n...[truncated middle]...\n"): string {
   const buffer = Buffer.from(text, "utf8");
   const limit = Math.max(0, maxBytes);
@@ -171,13 +165,6 @@ function truncateUtf8(text: string, maxBytes: number, marker = "\n...[truncated 
   return `${head}${marker}${tail}`;
 }
 const unwrapOpenCodeApiData = (raw: unknown): unknown => (isPlainObject(raw) && "data" in raw ? raw.data : raw);
-
-function scrubDeepValue(value: unknown, secrets?: Iterable<string>): unknown {
-  if (typeof value === "string") return scrubSecrets(value, secrets);
-  if (Array.isArray(value)) return value.map((item) => scrubDeepValue(item, secrets));
-  if (!isPlainObject(value)) return value;
-  return Object.fromEntries(Object.entries(value).map(([key, item]) => [scrubSecrets(key, secrets), scrubDeepValue(item, secrets)]));
-}
 
 function optIntArg(raw: unknown, label: string, def: number, min: number, max: number, requireInteger = false): number {
   if (raw === undefined) return def;
@@ -397,9 +384,7 @@ function extractMcpCallResultValue(rawResult: any, secrets?: Iterable<string>): 
 
 function extractRegisteredMcpToolResult(rawResult: any, secrets?: Iterable<string>): unknown {
   if (isPlainObject(rawResult) && "output" in rawResult && rawResult.output !== undefined) {
-    if (typeof rawResult.output === "string") return scrubSecrets(rawResult.output, secrets);
-    const serialized = JSON.stringify(scrubDeepValue(rawResult.output, secrets));
-    return serialized === undefined ? null : JSON.parse(serialized);
+    return scrubDeepValue(rawResult.output, secrets);
   }
   const content = rawResult?.content;
   if (typeof content === "string") {
@@ -418,10 +403,10 @@ function extractRegisteredMcpToolResult(rawResult: any, secrets?: Iterable<strin
 const isBlockedFirecrawlCall = (name: string, args: unknown): boolean =>
   name === "firecrawl_scrape" && isPlainObject(args) && (args.actions !== undefined || args.profile !== undefined);
 
-function resolveStdioSpawn(command: string, args: readonly string[]): { readonly command: string; readonly args: readonly string[] } {
+async function resolveStdioSpawn(command: string, args: readonly string[], preResolvedNodeBinary?: string): Promise<{ readonly command: string; readonly args: readonly string[] }> {
   if (process.platform === "win32" && ["npx", "npx.cmd"].includes(path.basename(command).toLowerCase())) {
     try {
-      const nodeBin = resolveNodeBinary(), npxCli = path.join(path.dirname(nodeBin), "node_modules", "npm", "bin", "npx-cli.js");
+      const nodeBin = preResolvedNodeBinary ?? (await resolveNodeBinaryAsync()), npxCli = path.join(path.dirname(nodeBin), "node_modules", "npm", "bin", "npx-cli.js");
       if (fs.existsSync(npxCli)) return { command: nodeBin, args: [npxCli, ...args] };
     } catch {}
   }
@@ -659,10 +644,10 @@ class StdioMcpProxyClient {
     });
   }
 
-  static async connect(target: CodeModeStdioMcpTarget, maxTransportBytes: number, onExit: (client: StdioMcpProxyClient) => void, baseDir?: string, signal?: AbortSignal): Promise<StdioMcpProxyClient> {
+  static async connect(target: CodeModeStdioMcpTarget, maxTransportBytes: number, onExit: (client: StdioMcpProxyClient) => void, baseDir?: string, signal?: AbortSignal, nodeBinary?: string): Promise<StdioMcpProxyClient> {
     if (target.protocol === "2026-07-28") throw new Error(`MCP server "${target.name}" protocol: "2026-07-28" is not supported by the Code Mode stdio fallback proxy`);
     if (signal?.aborted) throw new Error(`MCP server "${target.name}" connection was aborted`);
-    const resolved = resolveStdioSpawn(target.command, target.args);
+    const resolved = await resolveStdioSpawn(target.command, target.args, nodeBinary);
     const procCwd = target.cwd !== undefined ? resolveValidatedProxiedMcpCwd(target.cwd, baseDir) : os.tmpdir();
     const startupTimeoutMs = parseClampedTimeoutMs(target.startupTimeoutMs) ?? 30_000;
     const deadline = Date.now() + startupTimeoutMs;
@@ -974,7 +959,11 @@ export class CodeModeHost {
     if (this.server.disposed) throw new Error("Code Mode server has been shut down");
     if (!WORKER_PATH_EXISTS) throw new Error(`opencode-agy-client Code Mode worker is missing: ${WORKER_PATH}`);
     const resolvedRoot = path.resolve(this.defaultCwd), resolvedCwd = path.resolve(cwd);
-    if (!isPathInsideRoot(resolvedRoot, resolvedCwd) || !isPathInsideRoot(canonicalizePath(resolvedRoot), canonicalizePath(resolvedCwd))) {
+    if (!isPathInsideRoot(resolvedRoot, resolvedCwd)) {
+      throw new Error(`Code Mode working directory is outside the workspace root: ${cwd}`);
+    }
+    const [canonicalRoot, canonicalCwd] = await Promise.all([canonicalizePathAsync(resolvedRoot), canonicalizePathAsync(resolvedCwd)]);
+    if (!isPathInsideRoot(canonicalRoot, canonicalCwd)) {
       throw new Error(`Code Mode working directory is outside the workspace root: ${cwd}`);
     }
     this.lastResolvedNodeBinary ??= await resolveNodeBinaryAsync();
@@ -984,6 +973,10 @@ export class CodeModeHost {
       const key = normalizePathKey(resolvedCwd);
       const pool = this.warmWorkers.get(key);
       if (pool && pool.slots.length > 0) this.refreshWarmWorkerPool(key, pool);
+      else if (this.lastResolvedNodeBinary) {
+        const nodeBinary = this.lastResolvedNodeBinary;
+        queueMicrotask(() => this.scheduleWarmWorker(resolvedCwd, nodeBinary, 1));
+      }
     }
     return server;
   }
@@ -1284,7 +1277,7 @@ export class CodeModeHost {
     }
     const lock: { promise: Promise<StdioMcpProxyClient>; readonly signature: string; readonly controller: AbortController; stale: boolean } = { promise: undefined as any, signature: sig, controller: new AbortController(), stale: false };
     const connectPromise = (async () => {
-      const client = await StdioMcpProxyClient.connect(target, Math.max(CODE_MODE_MAX_FILE_BYTES * 2, 4 * 1024 * 1024), (exited) => { if (this.proxiedClients.get(target.name) === exited) this.proxiedClients.delete(target.name); }, this.defaultCwd, lock.controller.signal);
+      const client = await StdioMcpProxyClient.connect(target, Math.max(CODE_MODE_MAX_FILE_BYTES * 2, 4 * 1024 * 1024), (exited) => { if (this.proxiedClients.get(target.name) === exited) this.proxiedClients.delete(target.name); }, this.defaultCwd, lock.controller.signal, this.lastResolvedNodeBinary);
       if (this.server.disposed || lock.stale) { await client.close(); throw new Error(this.server.disposed ? "CodeModeHost disposed" : `MCP server "${target.name}" was reconfigured or removed during connect`); }
       this.proxiedClients.set(target.name, client); this.proxiedCatalogCache.set(target.name, client.tools); return client;
     })().finally(() => { if (this.proxiedConnectLocks.get(target.name) === lock) this.proxiedConnectLocks.delete(target.name); });

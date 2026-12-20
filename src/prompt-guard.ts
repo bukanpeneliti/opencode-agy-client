@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { AcpContentBlock } from "./acp-client.js";
-import { scrubSecrets } from "./security.mjs";
+import { scrubSecrets, utf8SafeSuffixStart } from "./security.mjs";
 
 export const ACP_PROVIDER_ID = "agy-client";
 export const PLUGIN_ID = "opencode-agy-client";
@@ -223,8 +223,7 @@ function trimUtf8Tail(str: string, maxBytes: number): string {
   }
   const capped = start > 0 ? str.slice(start) : str;
   const buf = Buffer.from(capped, "utf8");
-  let offset = buf.length > maxBytes ? buf.length - maxBytes : 0;
-  while (offset < buf.length && (buf[offset]! & 0xc0) === 0x80) offset += 1;
+  const offset = utf8SafeSuffixStart(buf, maxBytes);
   let trimmed = buf.subarray(offset).toString("utf8");
   while (Buffer.byteLength(trimmed, "utf8") > maxBytes) trimmed = trimmed.slice(1).replace(/^\uFFFD+/u, "");
   return trimmed;

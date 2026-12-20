@@ -13,6 +13,7 @@ import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
 import {
   DiagnosticError,
+  createGlobPrecheck,
   executeCodeModeScript,
   fetchTool,
   htmlToMarkdown,
@@ -2724,4 +2725,60 @@ describe("code-mode unified walker under the Bun runtime", () => {
     },
     WORKER_TEST_TIMEOUT_MS,
   );
+});
+
+describe("createGlobPrecheck", () => {
+  test("skips non-matching files for simple extensions and literal basenames without dropping matchesGlob hits", () => {
+    const samples = [
+      "a.ts",
+      "src/nested/foo.ts",
+      "src/nested/FOO.TS",
+      "src/nested/types.d.ts",
+      "src/nested/a.js",
+      "src/nested/package.json",
+      "src/nested/PACKAGE.JSON",
+      "src/nested/tsconfig.json",
+      "src/nested/README.md",
+      "src/nested/ts",
+      "src/nested/.ts",
+    ];
+    for (const pattern of ["**/*.ts", "**/*.TS", "**/*.d.ts", "**/package.json", "**/README.md"]) {
+      const precheck = createGlobPrecheck(pattern);
+      expect(typeof precheck).toBe("function");
+      for (const rel of samples) {
+        if (path.matchesGlob(rel, pattern)) {
+          expect(precheck!(path.posix.basename(rel))).toBe(true);
+        }
+      }
+    }
+    const tsPrecheck = createGlobPrecheck("**/*.ts")!;
+    expect(tsPrecheck("a.js")).toBe(false);
+    expect(tsPrecheck("a.tsx")).toBe(false);
+    expect(tsPrecheck("ts")).toBe(false);
+    expect(tsPrecheck("foo.ts")).toBe(true);
+    expect(tsPrecheck("FOO.TS")).toBe(true);
+
+    const basePrecheck = createGlobPrecheck("**/package.json")!;
+    expect(basePrecheck("tsconfig.json")).toBe(false);
+    expect(basePrecheck("package.json")).toBe(true);
+    expect(basePrecheck("PACKAGE.JSON")).toBe(true);
+  });
+
+  test("returns undefined for metacharacter, extglob, and non-recursive patterns", () => {
+    for (const pattern of [
+      "**/*.{ts,js}",
+      "**/[a-z].ts",
+      "**/*.t?",
+      "**/*.@(ts|js)",
+      "**/*.+(ts)",
+      "**/*.!(js)",
+      "**/*",
+      "**/*.*",
+      "src/*.ts",
+      "src/sub/file.ts",
+      "**/*.ts/bar",
+    ]) {
+      expect(createGlobPrecheck(pattern)).toBeUndefined();
+    }
+  });
 });

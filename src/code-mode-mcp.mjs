@@ -8,7 +8,7 @@ import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import nodeModule from "node:module";
 import { Host, Runtime } from "psychoscript";
-import { isPathInsideRoot, isSensitiveRelativePath, mightContainSecret, sanitizeProcessEnv, scrubSecrets, utf8SafePrefixEnd } from "./security.mjs";
+import { isPathInsideRoot, isSensitiveRelativePath, mightContainSecret, sanitizeProcessEnv, scrubDeepValue, scrubSecrets, utf8SafePrefixEnd } from "./security.mjs";
 
 const stripTypeScriptTypes = typeof nodeModule?.stripTypeScriptTypes === "function" ? nodeModule.stripTypeScriptTypes : undefined;
 const TS_STRIP_PREFIX = "async function __codeModeScriptBody() {\n";
@@ -113,9 +113,7 @@ const optionalString = (input, key) => (input[key] !== undefined && typeof input
 const assertBoolean = (input, key, def) => { const v = input[key] ?? def; return typeof v !== "boolean" ? failInput(`${key} must be a boolean`) : v; };
 
 export function scrubJsonValue(rawText) {
-  const scrub = (value) => typeof value === "string" ? scrubSecrets(value) : Array.isArray(value) ? value.map(scrub)
-    : isPlainRecord(value) ? Object.fromEntries(Object.entries(value).map(([key, item]) => [scrubSecrets(key), scrub(item)])) : value;
-  return scrub(JSON.parse(rawText));
+  return scrubDeepValue(JSON.parse(rawText));
 }
 
 function assertReadablePath(root, absolute) {
@@ -146,10 +144,31 @@ export function normalizeGlobPattern(pattern) {
   return normalized.includes("/") ? normalized : `**/${normalized}`;
 }
 
+const GLOB_META_RE = /[*?[\]{}\\!()+@|]/;
+const ASCII_SAFE_RE = /^[\x20-\x7e]+$/;
+
+export function createGlobPrecheck(pattern) {
+  if (typeof pattern !== "string" || !pattern.startsWith("**/")) return undefined;
+  const tail = pattern.slice(3);
+  if (!tail || tail.includes("/") || !ASCII_SAFE_RE.test(tail)) return undefined;
+  if (tail.startsWith("*.")) {
+    const ext = tail.slice(2);
+    if (!ext || GLOB_META_RE.test(ext)) return undefined;
+    const dotExtLower = `.${ext.toLowerCase()}`;
+    return (name) => name.toLowerCase().endsWith(dotExtLower);
+  }
+  if (!GLOB_META_RE.test(tail)) {
+    const baseLower = tail.toLowerCase();
+    return (name) => name.toLowerCase() === baseLower;
+  }
+  return undefined;
+}
+
 async function* iterateSafeFiles(root, start, pattern, options) {
   const skipBinaryExtensions = options?.skipBinaryExtensions === true;
   const needStats = options?.needStats === true;
   const onSkipped = options?.onSkipped;
+  const globPrecheck = createGlobPrecheck(pattern);
   const dirRealCache = new Map();
   const resolveDirReal = async (dir) => {
     if (dirRealCache.has(dir)) return dirRealCache.get(dir);
@@ -195,6 +214,7 @@ async function* iterateSafeFiles(root, start, pattern, options) {
           continue;
         }
         if (!entry.isFile()) continue;
+        if (globPrecheck && !globPrecheck(entry.name)) continue;
         const relToStart = path.relative(start, full).split(path.sep).join("/");
         if (!path.matchesGlob(relToStart, pattern)) continue;
         if (isSensitiveRelativePath(relative, { blockGitDir: true })) continue;

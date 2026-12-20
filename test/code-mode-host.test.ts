@@ -2662,12 +2662,14 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
 
       const server1 = await host.buildMcpServer("warm-s1", cwd);
       expect(server1).toBeDefined();
-      expect(hostAny.warmWorkers.size).toBe(0);
-      expect(spawnedPids.length).toBe(0);
+      expect(hostAny.warmWorkers.size).toBe(1);
+      expect(spawnedPids.length).toBe(1);
+      expect([...hostAny.warmWorkers.values()][0].targetDepth).toBe(1);
+      expect([...hostAny.warmWorkers.values()][0].slots.length).toBe(1);
 
       const target1 = { url: server1!.url, auth: server1!.headers?.[0]?.value ?? "" };
 
-      // First execute runs in a fresh cold worker and warms the pool to depth 2 while active.
+      // First execute consumes the pre-spawned warm worker and warms the pool to depth 2 while active.
       const res1 = await runExecute(target1, "const callOneLocal = 'from-call-1'; return { ok: 1, callOneLocal };");
       expect(res1.ok).toBe(true);
       expect(res1.result).toEqual({ ok: 1, callOneLocal: "from-call-1" });
@@ -2721,10 +2723,11 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
         expect(await waitForProcessExit(child)).toBe(true);
       }
 
-      // New session build spawns nothing; its first execute warms the pool and dispose() terminates it cleanly.
+      // New session build pre-spawns 1 standby worker; its first execute warms the pool to depth 2 and dispose() terminates it cleanly.
       const server2 = await host.buildMcpServer("warm-s2", cwd);
       expect(server2).toBeDefined();
-      expect(hostAny.warmWorkers.size).toBe(0);
+      expect(hostAny.warmWorkers.size).toBe(1);
+      expect([...hostAny.warmWorkers.values()][0].slots.length).toBe(1);
       const target2 = { url: server2!.url, auth: server2!.headers?.[0]?.value ?? "" };
       const res3 = await runExecute(target2, "return 42;");
       expect(res3.ok).toBe(true);
@@ -2806,7 +2809,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
     try {
       const server = await host.buildMcpServer("burst-s1", cwd);
       expect(server).toBeDefined();
-      expect(hostAny.warmWorkers.size).toBe(0);
+      expect(hostAny.warmWorkers.size).toBe(1);
       const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
 
       // First sequential execute warms the pool to depth 2 while active.
@@ -2900,8 +2903,8 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
 
       const target = await host.buildMcpServer("warm-init-s1", process.cwd());
       expect(target).toBeDefined();
-      expect(hostAny.warmWorkers.size).toBe(0);
-      expect(spawnedChildren.length).toBe(0);
+      expect(hostAny.warmWorkers.size).toBe(1);
+      expect(spawnedChildren.length).toBe(1);
 
       const cap = hostAny.server.capabilities.get("warm-init-s1");
       const result = await hostAny.runInWorker(cap, "const value: number = 21; return value * 2;", new AbortController().signal);
@@ -3352,8 +3355,8 @@ describe("Code Mode host perf caches", () => {
       };
 
       await host.buildMcpServer("warm-refresh-s1", cwd);
-      expect(hostAny.warmWorkers.size).toBe(0);
-      expect(spawnedPids.length).toBe(0);
+      expect(hostAny.warmWorkers.size).toBe(1);
+      expect(spawnedPids.length).toBe(1);
 
       const cap = hostAny.server.capabilities.get("warm-refresh-s1");
       await hostAny.runInWorker(cap, "return 1;", new AbortController().signal);
@@ -3397,7 +3400,7 @@ describe("Code Mode host perf caches", () => {
     try {
       for (let i = 0; i < 4; i += 1) {
         await host.buildMcpServer(`warm-recency-${i}`, dirs[i]!);
-        expect(hostAny.warmWorkers.size).toBe(i);
+        expect(hostAny.warmWorkers.size).toBe(i + 1);
         const cap = hostAny.server.capabilities.get(`warm-recency-${i}`);
         await hostAny.runInWorker(cap, "return 1;", new AbortController().signal);
       }
@@ -3778,6 +3781,88 @@ describe("CodeModeHost registered tool list signature cache", () => {
       expect(replacedOneCalls).toBe(1);
     } finally {
       await host.dispose();
+    }
+  });
+});
+
+describe("CodeModeHost P1 pre-spawn and P3 direct output scrubbing", () => {
+  test("buildMcpServer pre-spawns one warm worker slot when enabled and revokes it cleanly", async () => {
+    const cwd = process.cwd();
+    const host = new CodeModeHost(cwd, { enabled: true }, () => [], undefined, () => "build");
+    const hostAny = host as any;
+    try {
+      const server = await host.buildMcpServer("p1-prewarm", cwd);
+      expect(server).toBeDefined();
+      expect(hostAny.warmWorkers.size).toBe(1);
+      const pool = [...hostAny.warmWorkers.values()][0];
+      expect(pool.targetDepth).toBe(1);
+      expect(pool.slots.length).toBe(1);
+      const child = pool.slots[0].child;
+
+      await host.revokeSession("p1-prewarm");
+      expect(hostAny.warmWorkers.size).toBe(0);
+      if (child.exitCode === null && child.signalCode === null) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 2_000);
+          child.once("exit", () => { clearTimeout(timer); resolve(); });
+        });
+      }
+      expect(child.exitCode !== null || child.signalCode !== null).toBe(true);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("executeRegisteredMcpTool scrubs object output without JSON.stringify/JSON.parse roundtrip", async () => {
+    const cwd = process.cwd();
+    const secret = "reg_secret_value_99";
+    const tool = {
+      id: "demo_lookup",
+      name: "get_data",
+      description: "Read demo data",
+      options: { namespace: "demo", codemode: true, annotations: { readOnlyHint: true } },
+      input: { type: "object", properties: {} },
+      execute: async () => ({ output: { ok: true, [`k_${secret}`]: `Bearer ${secret}`, items: [`val_${secret}`] } }),
+    };
+    const host = new CodeModeHost(cwd, { enabled: true }, () => [], { tool: { list: async () => [tool] } } as any, () => "build");
+    const hostAny = host as any;
+    try {
+      await host.buildMcpServer("p3-direct", cwd);
+      const cap = hostAny.server.capabilities.get("p3-direct");
+      const stringifySpy = spyOn(JSON, "stringify");
+      const parseSpy = spyOn(JSON, "parse");
+      try {
+        const result = await hostAny.executeRegisteredMcpTool(
+          cap,
+          { type: "registered", name: "demo" },
+          tool,
+          {},
+          Date.now() + 10_000,
+          undefined,
+          [secret],
+          true,
+        );
+        expect(result).toEqual({ ok: true, "k_[REDACTED]": "Bearer [REDACTED]", items: ["val_[REDACTED]"] });
+        expect(stringifySpy).not.toHaveBeenCalled();
+        expect(parseSpy).not.toHaveBeenCalled();
+      } finally {
+        stringifySpy.mockRestore();
+        parseSpy.mockRestore();
+      }
+      const undefTool = { ...tool, execute: async () => ({ output: undefined }) };
+      const undefResult = await hostAny.executeRegisteredMcpTool(
+        cap,
+        { type: "registered", name: "demo" },
+        undefTool,
+        {},
+        Date.now() + 10_000,
+        undefined,
+        [secret],
+        true,
+      );
+      expect(undefResult).toBeNull();
+    } finally {
+      await host.dispose().catch(() => {});
     }
   });
 });

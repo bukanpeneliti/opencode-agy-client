@@ -3,7 +3,7 @@ import http from "node:http";
 import path from "node:path";
 import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
-import { isPathInsideRoot, isSensitiveRelativePath, isSensitiveResource, mightContainSecret, scrubSecrets, utf8SafePrefixEnd } from "../src/security.mjs";
+import { isPathInsideRoot, isSensitiveRelativePath, isSensitiveResource, mightContainSecret, scrubDeepValue, scrubSecrets, utf8SafePrefixEnd, utf8SafeSuffixStart } from "../src/security.mjs";
 import { deriveSafeShellSavePattern, isUnsafeWorkspacePath } from "../src/session-permissions.js";
 import { requestPinnedTarget, resolvePinnedTarget } from "../src/code-mode-mcp.mjs";
 
@@ -884,4 +884,45 @@ test("utf8SafePrefixEnd never splits multi-byte UTF-8 sequences", () => {
   expect(utf8SafePrefixEnd(buf, 8)).toBe(6);
   expect(utf8SafePrefixEnd(buf, 9)).toBe(6);
   expect(utf8SafePrefixEnd(buf, 10)).toBe(10);
+});
+
+test("utf8SafeSuffixStart never splits multi-byte UTF-8 sequences", () => {
+  expect(utf8SafeSuffixStart(Buffer.from(""), 10)).toBe(0);
+  expect(utf8SafeSuffixStart(Buffer.from("hello"), 0)).toBe(5);
+  expect(utf8SafeSuffixStart(Buffer.from("hello"), -5)).toBe(5);
+  expect(utf8SafeSuffixStart(Buffer.from("hello"), 10)).toBe(0);
+  // "a" (1 byte) + "é" (2 bytes) + "中" (3 bytes) + "😀" (4 bytes) = 10 bytes
+  const buf = Buffer.from("aé中😀", "utf8");
+  expect(buf.byteLength).toBe(10);
+  expect(utf8SafeSuffixStart(buf, 1)).toBe(10);
+  expect(utf8SafeSuffixStart(buf, 2)).toBe(10);
+  expect(utf8SafeSuffixStart(buf, 3)).toBe(10);
+  expect(utf8SafeSuffixStart(buf, 4)).toBe(6);
+  expect(utf8SafeSuffixStart(buf, 5)).toBe(6);
+  expect(utf8SafeSuffixStart(buf, 6)).toBe(6);
+  expect(utf8SafeSuffixStart(buf, 7)).toBe(3);
+  expect(utf8SafeSuffixStart(buf, 8)).toBe(3);
+  expect(utf8SafeSuffixStart(buf, 9)).toBe(1);
+  expect(utf8SafeSuffixStart(buf, 10)).toBe(0);
+});
+
+test("scrubDeepValue recursively scrubs strings, arrays, and object keys and values", () => {
+  const secret = "tok_deep_secret_123";
+  const input = {
+    [`key_${secret}`]: `val_${secret}`,
+    nested: [
+      `Bearer ${secret}`,
+      { deep: `https://user:${secret}@example.com/p`, count: 42, ok: true, empty: null },
+    ],
+  };
+  const out = scrubDeepValue(input, [secret]) as Record<string, any>;
+  expect(out["key_[REDACTED]"]).toBe("val_[REDACTED]");
+  expect(out.nested).toEqual([
+    "Bearer [REDACTED]",
+    { deep: "https://[REDACTED]:[REDACTED]@example.com/p", count: 42, ok: true, empty: null },
+  ]);
+  expect(scrubDeepValue("plain", [secret])).toBe("plain");
+  expect(scrubDeepValue(123, [secret])).toBe(123);
+  expect(scrubDeepValue(null, [secret])).toBeNull();
+  expect(scrubDeepValue(undefined, [secret])).toBeUndefined();
 });

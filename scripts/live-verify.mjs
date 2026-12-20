@@ -1,91 +1,101 @@
 #!/usr/bin/env node
 // Runs ToS-safe isolated OpenCode live verification against a worktree.
-// Usage: node scripts/live-verify.mjs [--worktree <path>] [--model <id>] [--prompt <text>] [--no-llm] [--keep-bridges] [--timeout-ms <ms>]
+// Usage: node scripts/live-verify.mjs [--worktree <path>] [--model <id>] [--variant <name>] [--prompt <text>] [--no-llm] [--keep-bridges] [--timeout-ms <ms>] [--suite <smoke|full|all>] [--scenarios <csv>] [--list-scenarios] [--with-ui] [--cross-model <ref>] [--cross-variant <name>] [--cross-auth <path>] [--pace-ms <ms>]
 
-import { spawn, spawnSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import net from "node:net";
-import os from "node:os";
+import { existsSync, statSync } from "node:fs";
 import path from "node:path";
-import { StringDecoder } from "node:string_decoder";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  createIsolatedHarness,
+  errorMessage,
+  extractAssistantText,
+  extractSubagentsState,
+  findOpenCodeExeOnWindows,
+  formatSessionError,
+  latestMessage,
+  truncate,
+} from "./lib/isolated-opencode.mjs";
+
+export { findOpenCodeExeOnWindows };
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-const USAGE = `Usage: node scripts/live-verify.mjs [--worktree <path>] [--model <id>] [--prompt <text>] [--no-llm] [--keep-bridges] [--timeout-ms <ms>]
+const USAGE = `Usage: node scripts/live-verify.mjs [--worktree <path>] [--model <id>] [--variant <name>] [--prompt <text>] [--no-llm] [--keep-bridges] [--timeout-ms <ms>] [--suite <smoke|full|all>] [--scenarios <csv>] [--list-scenarios] [--with-ui] [--cross-model <ref>] [--cross-variant <name>] [--cross-auth <path>] [--pace-ms <ms>]
 
 Options:
-  --worktree <path>   Worktree path to load as the plugin package (default: repository root)
-  --model <id>        agy-client model id to request (default: gemini-4-neon, falling back to the first non-orchestrator model)
-  --prompt <text>     Prompt text for the single generation turn (default: "Reply with exactly: OK")
-  --no-llm            Skip the real generation turn; verify paths, plugin load, updateSettings, /api/model, and AgyRpc.status
-  --keep-bridges      Keep Code Mode, skills, worktrees, MCP forwarding, and quota bridge enabled
-  --timeout-ms <ms>   Positive integer wait timeout in milliseconds (default: 60000)
-  --help, -h          Print this usage and exit`;
+  --worktree <path>       Worktree path to load as the plugin package (default: repository root)
+  --model <id>            agy-client model id to request (default: gemini-helium, falling back to gemini-4-neon then the first non-orchestrator model)
+  --variant <name>        Model variant to request when the model lists it (default: low)
+  --prompt <text>         Prompt text for the single generation turn (default: "Reply with exactly: OK")
+  --no-llm                Skip the real generation turn; verify paths, plugin load, updateSettings, /api/model, and AgyRpc.status
+  --keep-bridges          Keep Code Mode, skills, worktrees, MCP forwarding, and quota bridge enabled
+  --timeout-ms <ms>       Positive integer wait timeout in milliseconds (default: 60000)
+  --suite <name>          Scenario suite to run: smoke, full, or all (default: smoke)
+  --scenarios <csv>       Comma-separated scenario ids to run (switches to scenario mode)
+  --list-scenarios        List resolved scenarios and exit
+  --with-ui               Include UI scenarios in scenario mode
+  --cross-model <ref>     Cross-provider model reference for scenario mode (default: opencode-go/muse-ember-1.1)
+  --cross-variant <name>  Cross-provider model variant for scenario mode (default: max)
+  --cross-auth <path>     Cross-provider auth JSON copied into the isolated data dir (rejects Google/Antigravity keys)
+  --pace-ms <ms>          Delay in milliseconds between scenario LLM turns; 0 disables (default: 2000)
+  --help, -h              Print this usage and exit`;
 
 function fail(message) {
   console.error(`error: ${message}`);
   process.exit(1);
 }
 
-function truncate(text, maxLength = 500) {
-  const value = typeof text === "string" ? text : String(text ?? "");
-  return value.length > maxLength ? `${value.slice(0, maxLength)}...` : value;
-}
-
-function samePath(a, b) {
-  const left = path.resolve(a);
-  const right = path.resolve(b);
-  return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
-}
-
-function isInsideDir(root, target) {
-  const norm = (value) => {
-    const resolved = path.resolve(value);
-    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
-  };
-  const rel = path.relative(norm(root), norm(target));
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
-}
-
-function is2xx(status) {
-  return typeof status === "number" && status >= 200 && status < 300;
-}
-
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-export function findOpenCodeExeOnWindows() {
-  const candidates = [];
-  const pathDirs = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
-  for (const dir of pathDirs) {
-    candidates.push(path.join(dir, "opencode.exe"));
-    candidates.push(path.join(dir, "node_modules", "@opencode", "cli", "bin", "opencode.exe"));
+function parsePositiveInt(flag, value) {
+  if (!/^[0-9]+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) <= 0) {
+    fail(`${flag} requires a positive integer value`);
   }
-  candidates.push(path.join(path.dirname(process.execPath), "node_modules", "@opencode", "cli", "bin", "opencode.exe"));
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
+  return Number(value);
+}
+
+function parseNonNegativeInt(flag, value) {
+  if (!/^[0-9]+$/.test(value) || !Number.isSafeInteger(Number(value))) {
+    fail(`${flag} requires a non-negative integer value`);
   }
-  return undefined;
+  return Number(value);
 }
 
 function parseArgs(argv) {
   const options = {
     help: false,
     worktree: repoRoot,
-    model: "gemini-4-neon",
+    model: "gemini-helium",
+    variant: "low",
     prompt: "Reply with exactly: OK",
     noLlm: false,
     keepBridges: false,
     timeoutMs: 60000,
+    suite: "smoke",
+    scenarios: [],
+    listScenarios: false,
+    withUi: false,
+    crossModel: "opencode-go/muse-ember-1.1",
+    crossVariant: "max",
+    crossAuth: undefined,
+    paceMs: 2000,
   };
+  const valueFlags = new Set([
+    "--worktree",
+    "--model",
+    "--variant",
+    "--prompt",
+    "--timeout-ms",
+    "--suite",
+    "--scenarios",
+    "--cross-model",
+    "--cross-variant",
+    "--cross-auth",
+    "--pace-ms",
+  ]);
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--help" || arg === "-h") {
       options.help = true;
-    } else if (arg === "--worktree" || arg === "--model" || arg === "--prompt" || arg === "--timeout-ms") {
+    } else if (valueFlags.has(arg)) {
       const value = argv[i + 1];
       if (!value || value.startsWith("--")) {
         fail(`${arg} requires a value`);
@@ -94,19 +104,42 @@ function parseArgs(argv) {
         options.worktree = path.resolve(value);
       } else if (arg === "--model") {
         options.model = value;
+      } else if (arg === "--variant") {
+        options.variant = value;
       } else if (arg === "--prompt") {
         options.prompt = value;
       } else if (arg === "--timeout-ms") {
-        if (!/^[0-9]+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) <= 0) {
-          fail("--timeout-ms requires a positive integer value");
+        options.timeoutMs = parsePositiveInt("--timeout-ms", value);
+      } else if (arg === "--pace-ms") {
+        options.paceMs = parseNonNegativeInt("--pace-ms", value);
+      } else if (arg === "--suite") {
+        if (value !== "smoke" && value !== "full" && value !== "all") {
+          fail("--suite must be one of: smoke, full, all");
         }
-        options.timeoutMs = Number(value);
+        options.suite = value;
+      } else if (arg === "--scenarios") {
+        const ids = value
+          .split(",")
+          .map((item) => item.trim())
+          .filter(Boolean);
+        if (ids.length === 0) fail("--scenarios requires at least one scenario id");
+        options.scenarios = ids;
+      } else if (arg === "--cross-model") {
+        options.crossModel = value;
+      } else if (arg === "--cross-variant") {
+        options.crossVariant = value;
+      } else if (arg === "--cross-auth") {
+        options.crossAuth = path.resolve(value);
       }
       i += 1;
     } else if (arg === "--no-llm") {
       options.noLlm = true;
     } else if (arg === "--keep-bridges") {
       options.keepBridges = true;
+    } else if (arg === "--list-scenarios") {
+      options.listScenarios = true;
+    } else if (arg === "--with-ui") {
+      options.withUi = true;
     } else {
       console.error(`error: unknown flag "${arg}"`);
       console.error(USAGE);
@@ -116,212 +149,180 @@ function parseArgs(argv) {
   return options;
 }
 
-function appendTail(current, chunk) {
-  const next = current + chunk;
-  return next.length > 4096 ? next.slice(-4096) : next;
+function scenarioId(scenario) {
+  if (typeof scenario === "string") return scenario;
+  if (!scenario || typeof scenario !== "object") return undefined;
+  const id = scenario.id ?? scenario.name ?? scenario.scenario;
+  return typeof id === "string" && id ? id : undefined;
 }
 
-function unwrapRpcOutput(data) {
-  if (data === null || typeof data !== "object" || Array.isArray(data)) return data;
-  if (Object.prototype.hasOwnProperty.call(data, "output")) return data.output;
-  if (data.data !== null && typeof data.data === "object" && !Array.isArray(data.data)) return data.data;
-  return data;
-}
-
-function detectRpcFailure(res) {
-  if (!res.ok) {
-    let detail = "";
-    if (res.data && typeof res.data === "object") {
-      detail = [res.data.type, res.data.message ?? (typeof res.data.error === "string" ? res.data.error : undefined)]
-        .filter(Boolean)
-        .join(": ");
-    }
-    if (!detail) detail = truncate(res.text, 400);
-    return `HTTP ${res.status}${detail ? ` (${detail})` : ""}`;
-  }
-  const data = res.data;
-  if (!data || typeof data !== "object" || Array.isArray(data)) return undefined;
-  for (const candidate of [data, data.error, data.data, data.output]) {
-    if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) continue;
-    if (typeof candidate.type === "string" && (candidate.type.startsWith("rpc.") || candidate.type === "settings_error" || candidate.type.endsWith("_error"))) {
-      return `${candidate.type}${candidate.message ? `: ${candidate.message}` : ""}`;
-    }
-    if (typeof candidate.error === "string" && candidate.error) return candidate.error;
-    if (candidate.error && typeof candidate.error === "object" && typeof candidate.error.message === "string") return candidate.error.message;
-    if (candidate.ok === false || candidate.success === false) {
-      return String(candidate.message ?? candidate.reason ?? "RPC call failed");
+function scenarioSuites(scenario) {
+  if (!scenario || typeof scenario !== "object") return [];
+  const suites = [];
+  if (typeof scenario.suite === "string" && scenario.suite) suites.push(scenario.suite.toLowerCase());
+  if (Array.isArray(scenario.suites)) {
+    for (const item of scenario.suites) {
+      if (typeof item === "string" && item) suites.push(item.toLowerCase());
     }
   }
-  return undefined;
+  return suites;
 }
 
-function extractList(data, keys) {
-  if (Array.isArray(data)) return data;
-  if (data && typeof data === "object") {
-    for (const key of keys) {
-      if (Array.isArray(data[key])) return data[key];
-    }
+function scenarioIsUi(scenario) {
+  if (!scenario || typeof scenario !== "object") return false;
+  if (scenario.requiresUi || scenario.withUi || scenario.ui || scenario.requiresDesktop || scenario.requiresRune) return true;
+  if (scenario.kind === "ui" || scenario.category === "ui" || scenario.suite === "ui") return true;
+  if (Array.isArray(scenario.tags) && scenario.tags.some((tag) => typeof tag === "string" && tag.toLowerCase() === "ui")) return true;
+  return scenarioSuites(scenario).includes("ui");
+}
+
+function filterScenarioList(list, options) {
+  let out = Array.isArray(list) ? [...list] : [];
+  if (options.scenarios.length > 0) {
+    const wanted = new Set(options.scenarios);
+    out = out.filter((scenario) => wanted.has(scenarioId(scenario)));
   }
-  return [];
-}
-
-function pluginEntryMatches(entry, worktreePath) {
-  if (!entry || typeof entry !== "object") return false;
-  const values = [
-    entry.id,
-    entry.name,
-    entry.package,
-    entry.packageName,
-    entry.path,
-    entry.dir,
-    entry.directory,
-    typeof entry.source === "string" ? entry.source : undefined,
-    entry.source?.target,
-    entry.source?.path,
-    entry.source?.name,
-    entry.source?.package,
-  ].filter((value) => typeof value === "string");
-  for (const value of values) {
-    if (value.toLowerCase().includes("opencode-agy-client")) return true;
-    if ((value.includes("/") || value.includes("\\")) && samePath(value, worktreePath)) return true;
-  }
-  return false;
-}
-
-function pluginEntryError(entry) {
-  if (!entry || typeof entry !== "object") return undefined;
-  const state = entry.state;
-  if (state && typeof state === "object") {
-    if (state.status === "failed" || state.status === "error") return String(state.error ?? state.message ?? "plugin state failed");
-    if (state.error) return String(state.error);
-  }
-  if (entry.error) return typeof entry.error === "string" ? entry.error : JSON.stringify(entry.error);
-  return undefined;
-}
-
-function summarizePluginEntry(entry) {
-  const summary = {
-    id: entry?.id ?? null,
-    source: entry?.source ?? null,
-    features: entry?.features ?? null,
-    state: entry?.state ?? null,
-  };
-  if (typeof entry?.name === "string") summary.name = entry.name;
-  if (typeof entry?.package === "string") summary.package = entry.package;
-  return summary;
-}
-
-function extractAgyModelIds(modelData) {
-  const list = extractList(modelData, ["data", "items", "models"]);
-  const ids = [];
-  for (const entry of list) {
-    if (!entry || typeof entry !== "object" || entry.providerID !== "agy-client") continue;
-    const id = typeof entry.id === "string" ? entry.id : typeof entry.modelID === "string" ? entry.modelID : "";
-    if (id) ids.push(id);
-  }
-  return { totalReturned: list.length, ids };
-}
-
-function extractSubagentsState(statusRoot, statusOutput) {
-  const candidates = [statusRoot, statusOutput, statusRoot?.output, statusRoot?.data, statusOutput?.data, statusOutput?.snapshot];
-  for (const candidate of candidates) {
-    if (!candidate || typeof candidate !== "object") continue;
-    const state = candidate?.snapshot?.bridges?.subagents?.state ?? candidate?.bridges?.subagents?.state;
-    if (typeof state === "string" && state) return state;
-  }
-  const text = [statusOutput?.summary, statusOutput?.markdown, statusRoot?.summary, statusRoot?.markdown]
-    .filter((value) => typeof value === "string")
-    .join("\n");
-  for (const line of text.split(/\r?\n/)) {
-    const markdownMatch = line.match(/^\|\s*Subagents\s*\|\s*(disabled|unavailable|ready|running|disposed)\b/i);
-    if (markdownMatch) return markdownMatch[1].toLowerCase();
-    const plainMatch = line.match(/^\s*Subagents\s+(disabled|unavailable|ready|running|disposed)\b/i);
-    if (plainMatch) return plainMatch[1].toLowerCase();
-  }
-  return null;
-}
-
-function messageTime(message) {
-  const value = message?.time?.created;
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (typeof value === "string") {
-    const numeric = Number(value);
-    if (Number.isFinite(numeric) && numeric > 0) return numeric;
-    const parsed = Date.parse(value);
-    if (Number.isFinite(parsed)) return parsed;
-  }
-  return 0;
-}
-
-function latestMessage(messages, type) {
-  const matches = messages.filter((message) => message && typeof message === "object" && message.type === type);
-  if (matches.length === 0) return undefined;
-  const timed = matches.map((message) => ({ message, time: messageTime(message) })).filter((entry) => entry.time > 0);
-  if (timed.length > 0) {
-    timed.sort((left, right) => right.time - left.time);
-    return timed[0].message;
-  }
-  return matches[0];
-}
-
-function extractAssistantText(message) {
-  if (!message || typeof message !== "object") return "";
-  const parts = [];
-  if (Array.isArray(message.content)) {
-    for (const part of message.content) {
-      if (typeof part === "string") {
-        parts.push(part);
-      } else if (part && typeof part === "object") {
-        if (part.type === "text" && typeof part.text === "string") parts.push(part.text);
-        else if (typeof part.text === "string" && part.type === undefined) parts.push(part.text);
-      }
-    }
-  }
-  if (parts.length > 0) return parts.join("\n").trim();
-  if (typeof message.text === "string") return message.text.trim();
-  return "";
-}
-
-function formatSessionError(error) {
-  if (!error) return undefined;
-  if (typeof error === "string") return truncate(error, 1000);
-  if (typeof error === "object") {
-    const parts = [];
-    if (error.type) parts.push(String(error.type));
-    if (error.status !== undefined) parts.push(`status ${error.status}`);
-    if (error.message) parts.push(String(error.message));
-    if (error.response && typeof error.response.body === "string" && error.response.body) {
-      parts.push(truncate(error.response.body, 300));
-    }
-    if (parts.length > 0) return truncate(parts.join(": "), 1000);
-    try {
-      return truncate(JSON.stringify(error), 1000);
-    } catch {
-      return truncate(String(error), 1000);
-    }
-  }
-  return truncate(String(error), 1000);
-}
-
-function errorMessage(error) {
-  if (error instanceof Error) return error.message;
-  return String(error);
-}
-
-async function getFreeLoopbackPort() {
-  return await new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      const port = typeof address === "object" && address ? address.port : undefined;
-      server.close((closeError) => {
-        if (closeError) reject(closeError);
-        else if (!port) reject(new Error("could not determine a free loopback port"));
-        else resolve(port);
-      });
+  const target = options.suite ?? "smoke";
+  if (target !== "all") {
+    out = out.filter((scenario) => {
+      const suites = scenarioSuites(scenario);
+      if (suites.length === 0) return true;
+      if (target === "smoke") return suites.includes("smoke") || (options.withUi && scenarioIsUi(scenario) && suites.includes("ui"));
+      if (target === "full") return suites.includes("full") || suites.includes("smoke");
+      return true;
     });
-  });
+  }
+  if (!options.withUi) out = out.filter((scenario) => !scenarioIsUi(scenario));
+  return out;
+}
+
+function buildScenarioContext(options, worktreePath) {
+  return {
+    suite: options.suite,
+    scenarioIds: options.scenarios,
+    scenarios: options.scenarios,
+    withUi: options.withUi,
+    model: options.model,
+    variant: options.variant,
+    crossModel: options.crossModel,
+    crossVariant: options.crossVariant,
+    crossAuth: options.crossAuth ?? null,
+    paceMs: options.paceMs,
+    timeoutMs: options.timeoutMs,
+    noLlm: options.noLlm,
+    keepBridges: options.keepBridges,
+    prompt: options.prompt,
+    worktree: worktreePath,
+    worktreePath,
+  };
+}
+
+async function loadLiveScenarios() {
+  const modulePath = path.join(repoRoot, "scripts", "lib", "live-scenarios.mjs");
+  if (!existsSync(modulePath)) {
+    throw new Error(`scenario suite module not found at ${modulePath}; merge the live-scenarios branch before using --suite, --scenarios, --list-scenarios, or --with-ui`);
+  }
+  try {
+    return await import(pathToFileURL(modulePath).href);
+  } catch (error) {
+    if (error?.code === "ERR_MODULE_NOT_FOUND") {
+      throw new Error(`scenario suite module failed to load from ${modulePath}: ${errorMessage(error)}`);
+    }
+    throw error;
+  }
+}
+
+async function resolveScenarioList(mod, options, worktreePath) {
+  const context = buildScenarioContext(options, worktreePath);
+  const resolverEntries = [
+    ["resolveScenarios", mod.resolveScenarios],
+    ["selectScenarios", mod.selectScenarios],
+    ["getScenarios", mod.getScenarios],
+    ["listScenarios", mod.listScenarios],
+  ];
+  const resolverEntry = resolverEntries.find(([, fn]) => typeof fn === "function");
+  let list;
+  if (resolverEntry) {
+    const [name, resolver] = resolverEntry;
+    const result = await resolver({ ...context, options });
+    if (Array.isArray(result)) list = result;
+    else if (result && Array.isArray(result.scenarios)) list = result.scenarios;
+    if (!Array.isArray(list)) throw new Error("live-scenarios module resolver did not return a scenario array");
+    return name === "resolveScenarios" || name === "selectScenarios" ? list : filterScenarioList(list, options);
+  }
+  const rawExport = mod.scenarios ?? mod.SCENARIOS ?? mod.default;
+  if (Array.isArray(rawExport)) {
+    list = rawExport;
+  } else if (typeof rawExport === "function") {
+    const result = await rawExport({ ...context, options });
+    list = Array.isArray(result) ? result : result?.scenarios;
+  }
+  if (!Array.isArray(list)) throw new Error("live-scenarios module did not export a scenario list");
+  return filterScenarioList(list, options);
+}
+
+async function executeScenarios(mod, harness, scenarioList, options, worktreePath, summary, scenarioContext) {
+  const context = { ...buildScenarioContext(options, worktreePath), ...scenarioContext, options, summary };
+  const suiteRunner = [mod.runScenarios, mod.runScenarioSuite, mod.executeScenarios].find((fn) => typeof fn === "function");
+  if (suiteRunner) {
+    let result;
+    if (suiteRunner.length >= 3) {
+      result = await suiteRunner(harness, scenarioList, context);
+    } else {
+      result = await suiteRunner(harness, { ...context, selectedScenarios: scenarioList });
+    }
+    if (Array.isArray(result)) return result;
+    if (result && Array.isArray(result.scenarios)) return result.scenarios;
+    if (result && Array.isArray(result.results)) return result.results;
+    if (result === undefined) return [];
+    return [result];
+  }
+  const results = [];
+  for (const scenario of scenarioList) {
+    const id = scenarioId(scenario);
+    const name = typeof scenario === "object" && typeof scenario?.name === "string" ? scenario.name : id;
+    const scenarioRun = typeof scenario === "object" && scenario ? scenario.run ?? scenario.execute ?? scenario.test : undefined;
+    const fallbackRunner = typeof mod.runScenario === "function" ? mod.runScenario : undefined;
+    if (typeof scenarioRun !== "function" && !fallbackRunner) {
+      throw new Error(`scenario "${id ?? "unknown"}" has no runnable function and live-scenarios module does not export runScenario/runScenarios`);
+    }
+    const startedAt = new Date().toISOString();
+    try {
+      const rawResult =
+        typeof scenarioRun === "function"
+          ? await scenarioRun.call(scenario, harness, { ...context, scenario })
+          : await fallbackRunner.call(mod, harness, scenario, context);
+      let normalized;
+      if (rawResult && typeof rawResult === "object" && !Array.isArray(rawResult)) {
+        normalized = { id: id ?? null, name: name ?? null, ...rawResult };
+        if (normalized.id === undefined) normalized.id = id ?? null;
+        if (normalized.name === undefined) normalized.name = name ?? null;
+      } else {
+        normalized = { id: id ?? null, name: name ?? null, result: rawResult === undefined ? null : rawResult };
+      }
+      if (normalized.status === undefined) {
+        normalized.status = normalized.ok === false || normalized.passed === false || rawResult === false ? "failed" : "ok";
+      }
+      if (normalized.startedAt === undefined) normalized.startedAt = startedAt;
+      if (normalized.finishedAt === undefined) normalized.finishedAt = new Date().toISOString();
+      results.push(normalized);
+    } catch (error) {
+      results.push({
+        id: id ?? null,
+        name: name ?? null,
+        status: "failed",
+        error: harness.redact(errorMessage(error)),
+        startedAt,
+        finishedAt: new Date().toISOString(),
+      });
+    }
+  }
+  return results;
+}
+
+function scenarioFailed(result) {
+  if (!result || typeof result !== "object") return false;
+  return result.status === "failed" || result.status === "error" || result.ok === false || result.passed === false;
 }
 
 async function main() {
@@ -336,16 +337,49 @@ async function main() {
     fail(`worktree directory does not exist: ${worktreePath}`);
   }
 
-  const opencodeExe = process.platform === "win32" ? findOpenCodeExeOnWindows() : "opencode";
-  if (process.platform === "win32" && !opencodeExe) {
+  if (process.platform === "win32" && !findOpenCodeExeOnWindows()) {
     fail("opencode.exe was not found on PATH; cannot run isolated live verification");
   }
 
-  const probeRoot = path.join(os.tmpdir(), "opencode", `agy-live-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`);
-  const wsDir = path.join(probeRoot, "ws");
-  const wsDirPosix = wsDir.replaceAll("\\", "/");
-  const locationQuery = `location[directory]=${encodeURIComponent(wsDirPosix)}`;
-  const password = randomBytes(24).toString("hex");
+  const scenarioMode = options.listScenarios || options.scenarios.length > 0 || options.suite !== "smoke" || options.withUi;
+  let scenarioModule;
+  if (scenarioMode) {
+    try {
+      scenarioModule = await loadLiveScenarios();
+    } catch (error) {
+      fail(errorMessage(error));
+    }
+  }
+
+  if (options.listScenarios) {
+    let scenarioList;
+    try {
+      scenarioList = await resolveScenarioList(scenarioModule, options, worktreePath);
+    } catch (error) {
+      fail(errorMessage(error));
+    }
+    const listed = scenarioList.map((scenario) => {
+      if (typeof scenario === "string") return { id: scenario };
+      const entry = { id: scenarioId(scenario) ?? null };
+      if (typeof scenario?.name === "string") entry.name = scenario.name;
+      if (typeof scenario?.description === "string") entry.description = scenario.description;
+      const suites = scenarioSuites(scenario);
+      if (suites.length > 0) entry.suites = suites;
+      if (scenario?.requiresLlm !== undefined) entry.requiresLlm = Boolean(scenario.requiresLlm);
+      if (scenarioIsUi(scenario)) entry.ui = true;
+      return entry;
+    });
+    process.stdout.write(JSON.stringify({ scenarios: listed }, null, 2) + "\n");
+    return 0;
+  }
+
+  const harness = createIsolatedHarness({
+    worktreePath,
+    timeoutMs: options.timeoutMs,
+    paceMs: options.paceMs,
+    useLock: !options.noLlm,
+  });
+  const probeRoot = harness.probeRoot;
 
   const summary = {
     status: "failed",
@@ -373,199 +407,36 @@ async function main() {
       errors: [],
     },
   };
-
-  function redact(text) {
-    let out = String(text ?? "");
-    if (password) out = out.split(password).join("[REDACTED]");
-    out = out.replace(/Basic [A-Za-z0-9+/=]{8,}/g, "Basic [REDACTED]");
-    out = out.replace(/Bearer [A-Za-z0-9._~+/=-]{8,}/g, "Bearer [REDACTED]");
-    out = out.replace(/(OPENCODE_PASSWORD\s*[=:]\s*)\S+/gi, "$1[REDACTED]");
-    return out;
-  }
+  if (scenarioMode) summary.scenarios = [];
 
   let failure;
   let sessionID;
-  let locationVisited = false;
-  let serverProc;
-  let serverSpawnError;
-  let serverExited = false;
-  let serverExitInfo = null;
-  let stdoutTail = "";
-  let stderrTail = "";
-  let port;
   let generation;
-  let isAlive = () => false;
-  let api = async () => ({ status: 0, ok: false, data: undefined, text: "isolated server was not started" });
 
   try {
-    const configDir = path.join(probeRoot, "config", "opencode");
-    const dataDir = path.join(probeRoot, "data", "opencode");
-    const cacheDir = path.join(probeRoot, "cache", "opencode");
-    const stateDir = path.join(probeRoot, "state", "opencode");
-    for (const dir of [configDir, dataDir, cacheDir, stateDir, wsDir]) {
-      mkdirSync(dir, { recursive: true });
-    }
-    const pluginPackage = worktreePath.replaceAll("\\", "/");
-    writeFileSync(
-      path.join(configDir, "opencode.jsonc"),
-      JSON.stringify({ plugins: [{ package: pluginPackage }] }, null, 2) + "\n",
-    );
+    harness.writeConfig();
 
-    const isolatedEnv = { ...process.env };
-    for (const key of [
-      "OPENCODE_CONFIG",
-      "OPENCODE_CONFIG_DIR",
-      "OPENCODE_CONFIG_CONTENT",
-      "OPENCODE_DB",
-      "GEMINI_API_KEY",
-      "GOOGLE_API_KEY",
-      "GOOGLE_APPLICATION_CREDENTIALS",
-      "OPENCODE_AGY_QUOTA_BRIDGE_PORT",
-      "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN",
-    ]) {
-      delete isolatedEnv[key];
-    }
-    isolatedEnv.XDG_CONFIG_HOME = path.join(probeRoot, "config");
-    isolatedEnv.XDG_DATA_HOME = path.join(probeRoot, "data");
-    isolatedEnv.XDG_CACHE_HOME = path.join(probeRoot, "cache");
-    isolatedEnv.XDG_STATE_HOME = path.join(probeRoot, "state");
-    isolatedEnv.OPENCODE_PASSWORD = password;
+    const isolation = harness.verifyIsolation();
+    summary.isolation = {
+      verified: isolation.verified,
+      probeRoot: isolation.probeRoot,
+      debugPaths: isolation.debugPaths,
+      error: isolation.error,
+    };
+    if (!isolation.verified) throw new Error(isolation.error ?? "isolation check failed");
 
-    const debugResult = spawnSync(opencodeExe, ["debug", "paths"], {
-      env: isolatedEnv,
-      encoding: "utf8",
-      shell: false,
-      windowsHide: true,
-    });
-    if (debugResult.error) {
-      throw new Error(`opencode debug paths failed to run: ${debugResult.error.message}`);
+    if (scenarioMode && options.crossAuth) {
+      harness.installCrossAuth(options.crossAuth);
     }
-    if (debugResult.status !== 0) {
-      throw new Error(`opencode debug paths exited with code ${debugResult.status}: ${truncate(debugResult.stderr || debugResult.stdout || "", 400)}`);
-    }
-    const debugPaths = {};
-    for (const line of (debugResult.stdout || "").split(/\r?\n/)) {
-      const match = line.match(/^\s*(\S+)\s+(.+?)\s*$/);
-      if (match) debugPaths[match[1].toLowerCase()] = match[2];
-    }
-    summary.isolation.debugPaths = {};
-    const requiredKeys = ["data", "cache", "config", "state"];
-    const checkedKeys = requiredKeys.concat(debugPaths.db !== undefined ? ["db"] : []);
-    const escaping = [];
-    for (const key of checkedKeys) {
-      const value = debugPaths[key];
-      if (!value) {
-        escaping.push(`${key} (missing)`);
-        continue;
-      }
-      summary.isolation.debugPaths[key] = value;
-      if (!isInsideDir(probeRoot, value)) escaping.push(`${key} (${value})`);
-    }
-    if (escaping.length > 0) {
-      const message = `isolation check failed; debug paths escape ${probeRoot}: ${escaping.join(", ")}`;
-      summary.isolation.error = message;
-      throw new Error(message);
-    }
-    summary.isolation.verified = true;
 
-    port = await getFreeLoopbackPort();
-    serverProc = spawn(opencodeExe, ["serve", "--port", String(port)], {
-      env: isolatedEnv,
-      cwd: wsDir,
-      shell: false,
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    const started = await harness.startServer();
     summary.cleanup.serverStarted = true;
-    summary.cleanup.serverPid = serverProc.pid ?? null;
-    const stdoutDecoder = new StringDecoder("utf8");
-    const stderrDecoder = new StringDecoder("utf8");
-    serverProc.stdout.on("data", (chunk) => {
-      stdoutTail = appendTail(stdoutTail, stdoutDecoder.write(chunk));
-    });
-    serverProc.stderr.on("data", (chunk) => {
-      stderrTail = appendTail(stderrTail, stderrDecoder.write(chunk));
-    });
-    serverProc.on("error", (error) => {
-      serverSpawnError = error;
-      serverExited = true;
-    });
-    serverProc.on("exit", (code, signal) => {
-      serverExited = true;
-      serverExitInfo = { code, signal };
-    });
+    summary.cleanup.serverPid = started.pid ?? null;
 
-    isAlive = () => {
-      if (serverSpawnError) throw new Error(`isolated server failed to start: ${serverSpawnError.message}`);
-      if (serverExited) {
-        throw new Error(
-          `isolated server exited unexpectedly (code=${serverExitInfo?.code ?? "null"}, signal=${serverExitInfo?.signal ?? "null"})`,
-        );
-      }
-    };
-
-    const apiBase = `http://127.0.0.1:${port}`;
-    const authHeader = `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`;
-    api = async (method, urlPath, body, timeoutMs = 20000) => {
-      const headers = { Authorization: authHeader };
-      const init = { method, headers, signal: AbortSignal.timeout(timeoutMs) };
-      if (body !== undefined) {
-        headers["Content-Type"] = "application/json";
-        init.body = JSON.stringify(body);
-      }
-      try {
-        const response = await fetch(`${apiBase}${urlPath}`, init);
-        const text = await response.text();
-        let data;
-        if (text) {
-          try {
-            data = JSON.parse(text);
-          } catch {
-            data = undefined;
-          }
-        }
-        return { status: response.status, ok: response.ok, data, text };
-      } catch (error) {
-        return { status: 0, ok: false, data: undefined, text: errorMessage(error) };
-      }
-    };
-
-    const pluginPath = `/api/plugin?${locationQuery}`;
-    const pluginDeadline = Date.now() + 20000;
-    let pluginEntry;
-    let lastPluginStatus;
-    let lastPluginText = "";
-    while (Date.now() < pluginDeadline) {
-      isAlive();
-      locationVisited = true;
-      const pluginRes = await api("GET", pluginPath);
-      lastPluginStatus = pluginRes.status;
-      lastPluginText = pluginRes.text || "";
-      if (pluginRes.status === 401 || pluginRes.status === 403) {
-        throw new Error(`GET /api/plugin authentication failed with HTTP ${pluginRes.status}`);
-      }
-      if (pluginRes.status === 200) {
-        const entries = extractList(pluginRes.data, ["data", "plugins", "items"]);
-        const match = entries.find((entry) => pluginEntryMatches(entry, worktreePath));
-        if (match) {
-          const pluginError = pluginEntryError(match);
-          if (pluginError) {
-            throw new Error(`plugin opencode-agy-client failed to load: ${pluginError}`);
-          }
-          pluginEntry = match;
-          break;
-        }
-      }
-      await sleep(300);
-    }
-    if (!pluginEntry) {
-      throw new Error(
-        `timed out waiting for plugin opencode-agy-client to load (last HTTP ${lastPluginStatus ?? "none"}${lastPluginText ? `: ${truncate(lastPluginText, 300)}` : ""})`,
-      );
-    }
+    const plugin = await harness.waitForPlugin();
     summary.plugin = {
       loaded: true,
-      matched: summarizePluginEntry(pluginEntry),
+      matched: plugin.matched,
     };
 
     const settingsPatch = {
@@ -580,11 +451,7 @@ async function main() {
           }
         : {}),
     };
-    const updateRes = await api("POST", `/api/rpc/agy-client/updateSettings?${locationQuery}`, { input: settingsPatch });
-    const updateFailure = detectRpcFailure(updateRes);
-    if (updateFailure) throw new Error(`AgyRpc.updateSettings failed: ${updateFailure}`);
-    if (updateRes.status !== 200) throw new Error(`AgyRpc.updateSettings returned HTTP ${updateRes.status}`);
-    const settingsOutput = unwrapRpcOutput(updateRes.data);
+    const { output: settingsOutput } = await harness.rpc("updateSettings", settingsPatch);
     const effective = settingsOutput?.effective;
     if (!effective || typeof effective !== "object") {
       throw new Error("AgyRpc.updateSettings response did not include an effective settings snapshot");
@@ -611,81 +478,70 @@ async function main() {
       quotaBridgeEnabled: effective.quotaBridge?.enabled ?? null,
     };
 
-    const modelPath = `/api/model?${locationQuery}`;
-    const fetchAgyModels = async () => {
-      isAlive();
-      const res = await api("GET", modelPath);
-      if (!res.ok) return { res, totalReturned: 0, ids: [] };
-      const extracted = extractAgyModelIds(res.data);
-      return { res, ...extracted };
-    };
-    let modelFetch = await fetchAgyModels();
-    let modelsRetried = false;
-    const modelDeadline = Date.now() + Math.min(options.timeoutMs, 30_000);
-    while (modelFetch.ids.length === 0 && Date.now() < modelDeadline) {
-      modelsRetried = true;
-      await sleep(500);
-      modelFetch = await fetchAgyModels();
-    }
-    if (!modelFetch.res.ok) {
-      throw new Error(`GET /api/model failed: HTTP ${modelFetch.res.status}${modelFetch.res.text ? `: ${truncate(modelFetch.res.text, 400)}` : ""}`);
-    }
-    if (modelFetch.ids.length === 0) {
-      throw new Error("GET /api/model returned 0 agy-client models");
-    }
+    const modelFetch = await harness.waitForModels(Math.min(options.timeoutMs, 30_000));
     const requestedModel = options.model;
-    const chosenModel =
-      modelFetch.ids.includes(requestedModel)
-        ? requestedModel
-        : modelFetch.ids.includes("gemini-4-neon")
-          ? "gemini-4-neon"
-          : (modelFetch.ids.find((id) => !id.toLowerCase().includes("orchestrator")) ?? modelFetch.ids[0]);
+    const chosenModel = modelFetch.ids.includes(requestedModel)
+      ? requestedModel
+      : modelFetch.ids.includes("gemini-4-neon")
+        ? "gemini-4-neon"
+        : (modelFetch.ids.find((id) => !id.toLowerCase().includes("orchestrator")) ?? modelFetch.ids[0]);
+    const chosenModelInfo = Array.isArray(modelFetch.models)
+      ? modelFetch.models.find((entry) => entry.id === chosenModel || entry.modelID === chosenModel)
+      : undefined;
+    const availableVariants = Array.isArray(chosenModelInfo?.variants) ? chosenModelInfo.variants : [];
+    const variant = options.variant && availableVariants.includes(options.variant) ? options.variant : undefined;
     summary.models = {
       count: modelFetch.ids.length,
       requested: requestedModel,
       chosen: chosenModel,
       available: modelFetch.ids,
-      retried: modelsRetried,
+      retried: modelFetch.retried,
     };
 
-    if (options.noLlm) {
+    if (scenarioMode) {
+      let scenarioList;
+      try {
+        scenarioList = await resolveScenarioList(scenarioModule, options, worktreePath);
+      } catch (error) {
+        throw new Error(`failed to resolve scenarios: ${errorMessage(error)}`);
+      }
+      const scenarioContext = {
+        model: chosenModel,
+        chosenModel,
+        requestedModel,
+        variant: variant ?? null,
+        requestedVariant: options.variant,
+        availableModels: modelFetch.ids,
+        modelInfos: modelFetch.models,
+        settings: summary.settings,
+      };
+      const results = await executeScenarios(scenarioModule, harness, scenarioList, options, worktreePath, summary, scenarioContext);
+      summary.scenarios = results;
+      const failedScenario = results.find(scenarioFailed);
+      if (failedScenario) {
+        throw new Error(
+          `scenario ${failedScenario.id ?? "unknown"} failed${failedScenario.error ? `: ${failedScenario.error}` : ""}`,
+        );
+      }
+    } else if (options.noLlm) {
       generation = { skipped: true, reason: "--no-llm" };
       summary.generation = generation;
     } else {
       generation = { skipped: false, model: chosenModel, prompt: options.prompt };
       summary.generation = generation;
-      isAlive();
-      const sessionRes = await api("POST", "/api/session", {
-        location: { directory: wsDirPosix },
+      const modelRef = { providerID: "agy-client", id: chosenModel, ...(variant ? { variant } : {}) };
+      sessionID = await harness.createSession({
         title: "[TEST] agy-client live verify",
-        model: { providerID: "agy-client", id: chosenModel },
+        model: modelRef,
       });
-      if (!sessionRes.ok) {
-        throw new Error(`POST /api/session failed: HTTP ${sessionRes.status}${sessionRes.text ? `: ${truncate(sessionRes.text, 500)}` : ""}`);
-      }
-      sessionID = sessionRes.data?.data?.id ?? sessionRes.data?.id;
-      if (typeof sessionID !== "string" || !sessionID) {
-        throw new Error("POST /api/session response did not include a session id");
-      }
       generation.sessionID = sessionID;
 
-      const promptRes = await api("POST", `/api/session/${encodeURIComponent(sessionID)}/prompt`, { text: options.prompt });
-      if (!is2xx(promptRes.status)) {
-        throw new Error(`POST /api/session/:id/prompt failed: HTTP ${promptRes.status}${promptRes.text ? `: ${truncate(promptRes.text, 500)}` : ""}`);
-      }
+      await harness.sendPrompt(sessionID, { text: options.prompt });
 
-      const waitRes = await api("POST", `/api/experimental/session/${encodeURIComponent(sessionID)}/wait`, undefined, options.timeoutMs);
-      if (!is2xx(waitRes.status)) {
-        const detail = waitRes.status === 0 ? `request failed or timed out after ${options.timeoutMs} ms: ${truncate(waitRes.text, 400)}` : `HTTP ${waitRes.status}${waitRes.text ? `: ${truncate(waitRes.text, 500)}` : ""}`;
-        throw new Error(`POST /api/experimental/session/:id/wait failed: ${detail}`);
-      }
+      const waitRes = await harness.waitForSession(sessionID, options.timeoutMs);
       generation.waitStatus = waitRes.status;
 
-      const messagesRes = await api("GET", `/api/session/${encodeURIComponent(sessionID)}/message?limit=20&order=desc`);
-      if (!messagesRes.ok) {
-        throw new Error(`GET /api/session/:id/message failed: HTTP ${messagesRes.status}${messagesRes.text ? `: ${truncate(messagesRes.text, 500)}` : ""}`);
-      }
-      const messageList = extractList(messagesRes.data, ["data", "items"]);
+      const messageList = await harness.getMessages(sessionID, 20);
       const assistant = latestMessage(messageList, "assistant");
       const idle = latestMessage(messageList, "idle");
       generation.assistant = assistant
@@ -708,14 +564,10 @@ async function main() {
       generation.ok = true;
     }
 
-    isAlive();
-    const statusRes = await api("POST", `/api/rpc/agy-client/status?${locationQuery}`, {
-      input: sessionID ? { sessionID } : {},
-    });
-    const statusFailure = detectRpcFailure(statusRes);
-    if (statusFailure) throw new Error(`AgyRpc.status failed: ${statusFailure}`);
-    if (statusRes.status !== 200) throw new Error(`AgyRpc.status returned HTTP ${statusRes.status}`);
-    const statusOutput = unwrapRpcOutput(statusRes.data);
+    harness.isAlive();
+    const statusCall = await harness.rpc("status", sessionID ? { sessionID } : {});
+    const statusRes = statusCall.res;
+    const statusOutput = statusCall.output;
     if (!statusOutput || typeof statusOutput !== "object") {
       throw new Error("AgyRpc.status returned no output object");
     }
@@ -729,80 +581,38 @@ async function main() {
       modelCount: typeof statusOutput.modelCount === "number" ? statusOutput.modelCount : null,
       activeSessionCount: typeof statusOutput.activeSessionCount === "number" ? statusOutput.activeSessionCount : null,
       block: statusOutput.block ?? null,
-      summary: statusText ? redact(statusText) : null,
+      summary: statusText ? harness.redact(statusText) : null,
     };
   } catch (error) {
     failure = error;
   } finally {
-    if (sessionID && port) {
-      const deleteRes = await api("DELETE", `/api/session/${encodeURIComponent(sessionID)}`, undefined, 20000);
-      summary.cleanup.sessionDeleteStatus = deleteRes.status;
-      if (is2xx(deleteRes.status) || deleteRes.status === 404) {
-        summary.cleanup.sessionDeleted = true;
-      } else {
-        summary.cleanup.sessionDeleted = false;
-        summary.cleanup.errors.push(`DELETE session failed: HTTP ${deleteRes.status}${deleteRes.text ? `: ${truncate(deleteRes.text, 300)}` : ""}`);
-      }
-    } else if (sessionID) {
-      summary.cleanup.sessionDeleted = false;
-      summary.cleanup.errors.push("cannot delete session because the isolated server was not started");
+    let cleanupReport;
+    try {
+      cleanupReport = await harness.cleanup();
+    } catch (error) {
+      cleanupReport = {
+        sessionDeleted: null,
+        sessionDeleteStatus: null,
+        locationEvicted: null,
+        locationEvictStatus: null,
+        serverStarted: harness.serverStarted,
+        serverPid: harness.serverPid ?? null,
+        serverStopped: false,
+        probeRootRemoved: false,
+        errors: [errorMessage(error)],
+      };
     }
-
-    if (locationVisited && port) {
-      const evictRes = await api("DELETE", `/api/debug/location?${locationQuery}`, undefined, 20000);
-      summary.cleanup.locationEvictStatus = evictRes.status;
-      if (is2xx(evictRes.status)) {
-        summary.cleanup.locationEvicted = true;
-      } else {
-        summary.cleanup.locationEvicted = false;
-        summary.cleanup.errors.push(`DELETE location failed: HTTP ${evictRes.status}${evictRes.text ? `: ${truncate(evictRes.text, 300)}` : ""}`);
-      }
-    } else if (locationVisited) {
-      summary.cleanup.locationEvicted = false;
-      summary.cleanup.errors.push("cannot evict location because the isolated server was not started");
-    }
-
-    if (!serverProc) {
-      summary.cleanup.serverStopped = true;
-    } else if (!serverExited) {
-      const pid = serverProc.pid;
-      if (process.platform === "win32") {
-        if (pid) {
-          spawnSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], { encoding: "utf8", shell: false, windowsHide: true });
-        }
-      } else if (pid) {
-        try {
-          serverProc.kill("SIGTERM");
-        } catch {}
-        const deadline = Date.now() + 3000;
-        while (!serverExited && Date.now() < deadline) await sleep(100);
-        if (!serverExited) {
-          try {
-            serverProc.kill("SIGKILL");
-          } catch {}
-        }
-      }
-      const stopDeadline = Date.now() + 5000;
-      while (!serverExited && Date.now() < stopDeadline) await sleep(100);
-      if (!serverExited) {
-        summary.cleanup.errors.push(`isolated server PID ${pid ?? "unknown"} did not exit after stop request`);
-      }
-    }
-    summary.cleanup.serverStopped = Boolean(serverExited);
-
-    for (let attempt = 0; attempt < 8; attempt += 1) {
-      try {
-        rmSync(probeRoot, { recursive: true, force: true });
-      } catch {}
-      if (!existsSync(probeRoot)) break;
-      if (attempt < 7) await sleep(500);
-    }
-    if (existsSync(probeRoot)) {
-      summary.cleanup.probeRootRemoved = false;
-      summary.cleanup.errors.push(`probe root still exists after cleanup: ${probeRoot}`);
-    } else {
-      summary.cleanup.probeRootRemoved = true;
-    }
+    summary.cleanup = {
+      sessionDeleted: cleanupReport.sessionDeleted ?? null,
+      sessionDeleteStatus: cleanupReport.sessionDeleteStatus ?? null,
+      locationEvicted: cleanupReport.locationEvicted ?? null,
+      locationEvictStatus: cleanupReport.locationEvictStatus ?? null,
+      serverStarted: Boolean(cleanupReport.serverStarted),
+      serverPid: cleanupReport.serverPid ?? null,
+      serverStopped: Boolean(cleanupReport.serverStopped),
+      probeRootRemoved: Boolean(cleanupReport.probeRootRemoved),
+      errors: Array.isArray(cleanupReport.errors) ? cleanupReport.errors : [],
+    };
 
     const cleanupOk =
       summary.cleanup.probeRootRemoved === true &&
@@ -812,17 +622,14 @@ async function main() {
       summary.cleanup.errors.length === 0;
 
     if (failure) {
-      summary.error = redact(errorMessage(failure));
+      summary.error = harness.redact(errorMessage(failure));
     } else if (!cleanupOk) {
-      summary.error = redact(`cleanup failed: ${summary.cleanup.errors.join("; ") || "unknown cleanup error"}`);
+      summary.error = harness.redact(`cleanup failed: ${summary.cleanup.errors.join("; ") || "unknown cleanup error"}`);
     }
     summary.status = failure || !cleanupOk ? "failed" : "ok";
 
     if (summary.status === "failed") {
-      const parts = [];
-      if (stdoutTail) parts.push(`[stdout]\n${stdoutTail}`);
-      if (stderrTail) parts.push(`[stderr]\n${stderrTail}`);
-      summary.serverLogTail = redact(parts.join("\n"));
+      summary.serverLogTail = harness.getServerLogTail();
     }
   }
 

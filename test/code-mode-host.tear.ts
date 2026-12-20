@@ -286,20 +286,22 @@ const cmHost = host<App, Act, Reply, Snap>({
       const cancelRes = await callToolParsed(target, "cancel", { jobId });
       const settled = (await settleRace(waitP, 3_000)) === "settled";
       let ok = settled;
+      let waitedError: string | null = null;
       if (!settled) app.waitOutcomeMismatches += 1;
       else {
         const waited = await waitP;
+        waitedError = waited.error || (waited.ok ? `unexpected-status:${String(waited.result?.status)}` : "wait-failed");
         const claimed = waited.ok && (waited.result?.status === "cancelled" || waited.result?.status === "completed") && waited.result?.jobId === jobId;
-        ok = claimed || interferenceError(waited.error);
+        ok = claimed || (!waited.ok && (interferenceError(waited.error) || sessionInterfered(h, target)));
         if (!ok) app.waitOutcomeMismatches += 1;
-        if (waited.result?.status === "cancelled" && !cancelRes.ok && !interferenceError(cancelRes.error)) app.waitOutcomeMismatches += 1;
+        if (waited.result?.status === "cancelled" && !cancelRes.ok && !interferenceError(cancelRes.error) && !sessionInterfered(h, target)) app.waitOutcomeMismatches += 1;
       }
       await sleep(40);
       const notices = noticesForJob(app, jobId);
       if (notices > 0) app.duplicateWaitNotices += notices;
       if ([...(h.jobWaiters ?? [])].some((w: any) => w.jobId === jobId)) app.leakedJobWaiters = Math.max(app.leakedJobWaiters, 1);
       if (h.completedJobs?.has?.(jobId) && !sessionInterfered(h, target)) app.waitOutcomeMismatches += 1;
-      return { op: "backgroundWaitThenCancel", ok: ok && notices === 0, error: settled ? null : "wait-did-not-settle", notices };
+      return { op: "backgroundWaitThenCancel", ok: ok && notices === 0, error: !settled ? "wait-did-not-settle" : ok && notices === 0 ? null : ok ? "duplicate-notices" : waitedError ?? "failed", notices };
     }
 
     if (a.op === "backgroundWaitThenRevoke") {

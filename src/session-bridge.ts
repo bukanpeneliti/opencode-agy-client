@@ -110,7 +110,7 @@ interface BridgeSession {
   subagentAttached?: boolean; subagentOmittedForCatalog?: boolean; subagentAgent?: string;
   skillBridgeDesired?: boolean; skillBridgeAttached?: boolean; worktreeBridgeAttached?: boolean;
   hasPluginHostedMcp?: boolean; lastMcpSignature?: string; eagerMcpServers?: readonly string[]; injectedAgentInstructions?: string;
-  openCodeInstructions?: string; openCodeSkills?: readonly OpenCodeSkillEntry[]; resolvedOpenCodeSkills?: readonly ResolvedOpenCodeSkill[];
+  openCodeInstructions?: string; openCodeSkills?: readonly OpenCodeSkillEntry[]; openCodeSkillsSignature?: string; resolvedOpenCodeSkills?: readonly ResolvedOpenCodeSkill[]; resolvedOpenCodeSkillsGeneration?: number;
   injectedOpenCodeInstructionsHash?: string; injectedBaseInstructionsHash?: string; injectedBridgeInstructionsHash?: string; injectedBaseChunkHashes?: readonly string[]; systemPromptAppendedHash?: string; openCodeDate?: string; lastOpenCodeDate?: string;
   bufferedBackgroundResults?: string[]; batchFlushTimer?: ReturnType<typeof setTimeout>; pendingBatchFlush?: boolean;
   availableCommands?: ReadonlySet<string>; supportsEmbeddedContext?: boolean; supportsImage?: boolean;
@@ -145,6 +145,9 @@ const SESSION_KEY_PREFIXES: readonly string[] = [KEY_PREFIX.session, KEY_PREFIX.
 const ORPHAN_SWEEP_MAX_PAGES = 20, ORPHAN_SWEEP_PAGE_SIZE = 1000, ORPHAN_SWEEP_DEFER_MS = 5_000, ORPHAN_SWEEP_CONCURRENCY = 4, AUTH_CACHE_TTL_MS = 60_000;
 const CATALOG_STORAGE_KEY = "opencode-agy-client:catalog:v1", INTEGRATION_MIGRATED_STORAGE_KEY = "opencode-agy-client:integration-migrated:v1";
 export const CATALOG_REFRESH_TTL_MS = 6 * 60 * 60 * 1000;
+const STALE_CATALOG_PROBE_DEFER_MS = 2_500;
+const TEARDOWN_CLOSE_SESSION_TIMEOUT_MS = 500;
+const TEARDOWN_DISPOSE_GRACE_MS = 500;
 const COOLDOWN_STORAGE_KEY = "opencode-agy-client:cooldowns:v1", INTERRUPTED_TURNS_STORAGE_KEY = "opencode-agy-client:interrupted-turns";
 const RELOAD_RESUME_TTL_MS = 60_000, SHUTDOWN_RESUME_TTL_MS = 10 * 60_000;
 const DEFAULT_RESUME_RETRY_DELAYS_MS = [500, 1_500, 3_000, 5_000] as const;
@@ -371,6 +374,7 @@ interface NativeRuleCacheEntry {
 }
 let instructionRuleCacheGeneration = 0;
 const nativeRuleCache = new Map<string, NativeRuleCacheEntry>();
+const nativeRuleRefreshInFlight = new Map<string, number>();
 const extractedInstructionsCache = new Map<string, { readonly value: string | undefined; readonly checkedAt: number }>();
 let lastExtractedInstructionsMemo: {
   readonly cwd: string | undefined; readonly homeDir: string; readonly includeMcpGuidance: boolean; readonly generation: number;
@@ -391,15 +395,101 @@ const setBounded = <K, V>(map: Map<K, V>, key: K, value: V, max: number): void =
 export function clearInstructionRuleCache(): void {
   instructionRuleCacheGeneration += 1;
   nativeRuleCache.clear();
+  nativeRuleRefreshInFlight.clear();
   extractedInstructionsCache.clear();
   lastExtractedInstructionsMemo = undefined;
 }
 
-function getNativeRuleCacheEntry(cwd: string | undefined, homeDir: string): NativeRuleCacheEntry {
-  const key = `${cwd ?? ""}\0${homeDir}`;
-  const now = Date.now();
-  const cached = nativeRuleCache.get(key);
-  if (cached && now - cached.checkedAt < INSTRUCTION_RULE_CACHE_TTL_MS) return cached;
+async function collectAlwaysOnRuleDirAsync(dirPath: string, out: Set<string>): Promise<void> {
+  let entries: fs.Dirent[];
+  try { entries = await fs.promises.readdir(dirPath, { withFileTypes: true }); } catch { return; }
+  for (const entry of entries) {
+    if (!entry.name.toLowerCase().endsWith(".md")) continue;
+    const full = path.join(dirPath, entry.name);
+    try {
+      const stat = await fs.promises.stat(full);
+      if (!stat.isFile()) continue;
+      const handle = await fs.promises.open(full, "r");
+      try {
+        const buf = Buffer.alloc(Math.min(stat.size, 2048));
+        const { bytesRead } = await handle.read(buf, 0, buf.length, 0);
+        const head = buf.subarray(0, bytesRead).toString("utf8").replace(/^\uFEFF/, "");
+        const fm = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(head);
+        if (!fm || /^\s*trigger\s*:\s*["']?always_on["']?\s*$/im.test(fm[1])) out.add(canonicalPathForCompare(full));
+      } finally { await handle.close(); }
+    } catch {}
+  }
+}
+
+async function addExistingRuleFilesAsync(files: readonly string[], out: Set<string>): Promise<void> {
+  await Promise.all(files.map(async (f) => {
+    try { if ((await fs.promises.stat(f)).isFile()) out.add(canonicalPathForCompare(f)); } catch {}
+  }));
+}
+
+async function collectWorkspaceRuleDirsAsync(cwd: string): Promise<string[]> {
+  const start = path.resolve(cwd), visited: string[] = [];
+  for (let cur = start;;) {
+    visited.push(cur);
+    try {
+      await fs.promises.access(path.join(cur, ".git"));
+      return visited;
+    } catch {}
+    const parent = path.dirname(cur);
+    if (parent === cur) return [start];
+    cur = parent;
+  }
+}
+
+async function scanNativeRulePathsAsync(cwd: string | undefined, homeDir: string): Promise<ReadonlySet<string>> {
+  const out = new Set<string>();
+  const jobs: Array<Promise<void>> = [];
+  if (cwd) {
+    const dirs = await collectWorkspaceRuleDirsAsync(cwd);
+    for (const d of dirs) {
+      jobs.push(
+        addExistingRuleFilesAsync(["AGENTS.md", "GEMINI.md", path.join(".agents", "AGENTS.md"), path.join(".agents", "GEMINI.md")].map((r) => path.join(d, r)), out),
+        collectAlwaysOnRuleDirAsync(path.join(d, ".agents", "rules"), out),
+        collectAlwaysOnRuleDirAsync(path.join(d, ".agent", "rules"), out),
+      );
+    }
+  }
+  if (homeDir) {
+    jobs.push(
+      addExistingRuleFilesAsync(["AGENTS.md", "GEMINI.md"].flatMap((f) => [path.join(homeDir, ".gemini", f), path.join(homeDir, ".gemini", "config", f)]), out),
+      collectAlwaysOnRuleDirAsync(path.join(homeDir, ".gemini", "config", "rules"), out),
+      (async () => {
+        const pluginsDir = path.join(homeDir, ".gemini", "config", "plugins");
+        try {
+          const entries = await fs.promises.readdir(pluginsDir, { withFileTypes: true });
+          await Promise.all(
+            entries
+              .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
+              .map((entry) => collectAlwaysOnRuleDirAsync(path.join(pluginsDir, entry.name, "rules"), out)),
+          );
+        } catch {}
+      })(),
+    );
+  }
+  await Promise.all(jobs);
+  return out;
+}
+
+function refreshNativeRuleCacheEntryAsync(key: string, cwd: string | undefined, homeDir: string, gen: number): void {
+  if (nativeRuleRefreshInFlight.has(key)) return;
+  nativeRuleRefreshInFlight.set(key, gen);
+  void scanNativeRulePathsAsync(cwd, homeDir)
+    .then((paths) => {
+      if (instructionRuleCacheGeneration !== gen) return;
+      setBounded(nativeRuleCache, key, { paths, checkedAt: Date.now() }, INSTRUCTION_RULE_CACHE_MAX);
+    })
+    .catch(() => {})
+    .finally(() => {
+      if (nativeRuleRefreshInFlight.get(key) === gen) nativeRuleRefreshInFlight.delete(key);
+    });
+}
+
+function scanNativeRulePathsSync(cwd: string | undefined, homeDir: string): ReadonlySet<string> {
   const out = new Set<string>();
   if (cwd) {
     for (const d of collectWorkspaceRuleDirs(cwd)) {
@@ -420,7 +510,20 @@ function getNativeRuleCacheEntry(cwd: string | undefined, homeDir: string): Nati
       }
     } catch {}
   }
-  const entry: NativeRuleCacheEntry = { paths: out, checkedAt: now };
+  return out;
+}
+
+function getNativeRuleCacheEntry(cwd: string | undefined, homeDir: string): NativeRuleCacheEntry {
+  const key = `${cwd ?? ""}\0${homeDir}`;
+  const now = Date.now();
+  const cached = nativeRuleCache.get(key);
+  if (cached) {
+    if (now - cached.checkedAt >= INSTRUCTION_RULE_CACHE_TTL_MS) {
+      refreshNativeRuleCacheEntryAsync(key, cwd, homeDir, instructionRuleCacheGeneration);
+    }
+    return cached;
+  }
+  const entry: NativeRuleCacheEntry = { paths: scanNativeRulePathsSync(cwd, homeDir), checkedAt: now };
   setBounded(nativeRuleCache, key, entry, INSTRUCTION_RULE_CACHE_MAX);
   return entry;
 }
@@ -636,7 +739,7 @@ export function extractOpenCodeInstructions(system: unknown, options?: { readonl
   return value;
 }
 
-export function splitBaseInstructionChunks(baseText: string): string[] {
+function splitBaseInstructionChunks(baseText: string): string[] {
   const trimmed = baseText.trim();
   if (!trimmed) return [];
   const chunks: string[] = [];
@@ -1204,7 +1307,11 @@ export class AgySessionBridge {
   private catalogProbeAbort?: AbortController;
   private catalogProbeAuthIdentity?: string;
   private catalogProbeConnectionKey?: string;
+  private staleCatalogProbeTimer?: ReturnType<typeof setTimeout>;
   private pendingCatalogReprobe = false;
+  private skillCatalogGeneration = 0;
+  private readonly pendingTeardowns = new Set<Promise<void>>();
+  private readonly teardownProcs = new Set<AcpProcess>();
   private catalogAppliedSnapshot?: string;
   private catalogReloadChain: Promise<void> = Promise.resolve();
   private readonly connectionCatalogCache = new Map<string, readonly AcpDiscoveredModel[]>();
@@ -1291,8 +1398,7 @@ export class AgySessionBridge {
       async (sid, cwd) => {
         const s = this.sessions.get(sid);
         if (!s?.openCodeSkills?.length) return [];
-        if (s.resolvedOpenCodeSkills !== undefined) return s.resolvedOpenCodeSkills;
-        return (s.resolvedOpenCodeSkills = await resolveOpenCodeSkills(s.openCodeSkills, cwd, { skillApi: this.ctx.skill }));
+        return this.resolveSessionSkillsCached(s, s.openCodeSkills, cwd);
       },
       { skillApi: this.ctx.skill, permission: this.ctx.permission, getSessionAgent: (sid) => this.sessions.get(sid)?.agent },
     ));
@@ -1645,8 +1751,29 @@ export class AgySessionBridge {
     return (activeConn || this.hasExplicitFallbackAuth()) ? this.probeCatalogAndHealth({ force: this.catalogHydratedFromSource }) : { status: "skipped", reason: "no-active-connection" };
   }
 
+  private cancelStaleCatalogProbeTimer(): void {
+    if (this.staleCatalogProbeTimer) {
+      clearTimeout(this.staleCatalogProbeTimer);
+      this.staleCatalogProbeTimer = undefined;
+    }
+  }
+
+  scheduleStaleCatalogProbe(deferMs = STALE_CATALOG_PROBE_DEFER_MS): void {
+    if (this.disposed || this.staleCatalogProbeTimer || this.catalogProbePromise) return;
+    if (!this.catalogHydratedFromSource || !this.isCatalogStale()) return;
+    const timer = setTimeout(() => {
+      if (this.staleCatalogProbeTimer === timer) this.staleCatalogProbeTimer = undefined;
+      if (!this.disposed && this.catalogHydratedFromSource && this.isCatalogStale()) {
+        void this.maybeStartEmptyCatalogProbe().catch(() => {});
+      }
+    }, deferMs);
+    timer.unref?.();
+    this.staleCatalogProbeTimer = timer;
+  }
+
   probeCatalogAndHealth(options?: { readonly force?: boolean }): Promise<AgyProbeOutcome> {
     if (this.disposed) return Promise.resolve({ status: "skipped", reason: "disposed" });
+    this.cancelStaleCatalogProbeTimer();
     if (this.catalogProbePromise) return this.catalogProbePromise;
     if (!options?.force && this.catalogHydratedFromSource) return Promise.resolve({ status: "skipped", reason: "catalog-hydrated" });
     const ac = new AbortController(), onDispose = () => ac.abort(new Error("opencode-agy-client plugin was disposed"));
@@ -1730,7 +1857,7 @@ export class AgySessionBridge {
       throw err;
     } finally {
       input.signal.removeEventListener("abort", onAbort);
-      if (acpSid && !proc.isClosed && proc.supportsCloseSession() && !this.disposed && !input.signal.aborted) await proc.closeSession(acpSid).catch(() => {});
+      if (acpSid && !proc.isClosed && proc.supportsCloseSession() && !this.disposed && !input.signal.aborted) await proc.closeSession(acpSid, TEARDOWN_CLOSE_SESSION_TIMEOUT_MS).catch(() => {});
       this.intentionallyDisposed.add(proc); this.activeProcs.delete(proc);
       await proc.dispose(this.disposed || input.signal.aborted ? 0 : 1500).catch(() => {});
     }
@@ -1919,6 +2046,7 @@ export class AgySessionBridge {
       const merged = mergeDiscoveredCatalog(live, this.catalogHydratedFromSource ? [...this.catalog, ...stored.models] : stored.models, this.contextLimitsByModel);
       this.catalogHydratedFromSource = true;
       this.catalogUpdatedAt = now;
+      this.cancelStaleCatalogProbeTimer();
       const catalogChanged = JSON.stringify(merged) !== JSON.stringify(this.catalog);
       this.catalog = merged;
       this.rememberConnectionCatalog(connKey, mergeDiscoveredCatalog(live, this.connectionCatalogCache.get(connKey) ?? [], this.contextLimitsByModel), now);
@@ -1958,7 +2086,42 @@ export class AgySessionBridge {
   setSessionAgent(sid: string, agent: string) { const s = this.getOrCreateSession(sid); if (agent) { s.agent = agent; s.agentExplicit = true; } }
   getSessionCwd = (sid: string) => this.sessions.get(sid)?.cwd ?? this.defaultCwd;
   setSessionInstructions = (sid: string, ins: string | undefined) => { this.getOrCreateSession(sid).openCodeInstructions = ins?.trim() || undefined; };
-  setSessionSkills(sid: string, skills: readonly OpenCodeSkillEntry[]) { const s = this.getOrCreateSession(sid); s.openCodeSkills = skills.length > 0 ? skills : undefined; s.resolvedOpenCodeSkills = undefined; }
+  private getSkillCatalogGeneration = (): number =>
+    this.skillCatalogGeneration + (typeof this.skillBridgeHost?.getCatalogGeneration === "function" ? this.skillBridgeHost.getCatalogGeneration() : 0);
+  setSessionSkills(sid: string, skills: readonly OpenCodeSkillEntry[]) {
+    const s = this.getOrCreateSession(sid);
+    if (skills.length === 0) {
+      s.openCodeSkills = undefined;
+      s.openCodeSkillsSignature = undefined;
+      s.resolvedOpenCodeSkills = undefined;
+      s.resolvedOpenCodeSkillsGeneration = undefined;
+      return;
+    }
+    const nextSig = JSON.stringify(skills.map((sk) => [sk.id, sk.description]));
+    const gen = this.getSkillCatalogGeneration();
+    const unchanged = s.openCodeSkillsSignature === nextSig && s.resolvedOpenCodeSkillsGeneration === gen;
+    s.openCodeSkills = skills;
+    s.openCodeSkillsSignature = nextSig;
+    if (!unchanged) {
+      s.resolvedOpenCodeSkills = undefined;
+      s.resolvedOpenCodeSkillsGeneration = undefined;
+    }
+  }
+  private async resolveSessionSkillsCached(s: BridgeSession, entries: readonly OpenCodeSkillEntry[], cwd: string): Promise<readonly ResolvedOpenCodeSkill[]> {
+    if (entries.length === 0) return [];
+    const gen = this.getSkillCatalogGeneration();
+    const sig = JSON.stringify(entries.map((sk) => [sk.id, sk.description]));
+    if (s.resolvedOpenCodeSkills !== undefined && s.openCodeSkillsSignature === sig && s.resolvedOpenCodeSkillsGeneration === gen) {
+      return s.resolvedOpenCodeSkills;
+    }
+    const listCatalog = typeof this.skillBridgeHost?.listCatalogSkillsCached === "function" ? (dir: string) => this.skillBridgeHost!.listCatalogSkillsCached(dir) : undefined;
+    const resolved = await resolveOpenCodeSkills(entries, cwd, { skillApi: this.ctx.skill, ...(listCatalog ? { listCatalog } : {}) });
+    if (this.getSkillCatalogGeneration() === gen && (!s.openCodeSkillsSignature || s.openCodeSkillsSignature === sig)) {
+      s.resolvedOpenCodeSkills = resolved.length > 0 ? resolved : undefined;
+      s.resolvedOpenCodeSkillsGeneration = resolved.length > 0 ? gen : undefined;
+    }
+    return resolved;
+  }
   setSessionDate = (sid: string, d?: string) => { this.getOrCreateSession(sid).openCodeDate = d?.trim() || undefined; };
 
   private getOrCreateSession = (sid: string): BridgeSession =>
@@ -1988,13 +2151,12 @@ export class AgySessionBridge {
           : Promise.resolve(this.codeModeHost!.getProxiedMcpNames())
         : Promise.resolve(undefined),
       needsSkills
-        ? resolveOpenCodeSkills(skillsTurn!, s.cwd, { skillApi: this.ctx.skill })
+        ? this.resolveSessionSkillsCached(s, skillsTurn!, s.cwd)
         : Promise.resolve(undefined),
     ]);
     const codeBlock = proxiedMcpNames && this.codeModeHost ? buildCodeModeInstructionBlock(proxiedMcpNames, this.codeModeHost.getOpenCodeToolNames()) : undefined;
     const wtBlock = wtAttached && this.worktreesEnabled && !this.worktreeBridgeWarning && this.worktreeBridgeHost ? buildOpenCodeWorktreeInstructionBlock(this.worktreeBridgeHost.getAvailableToolNames()) : undefined;
-    s.resolvedOpenCodeSkills = resolvedSk?.length ? resolvedSk : undefined;
-    const skBlock = s.resolvedOpenCodeSkills?.length ? buildOpenCodeSkillsInstructionBlock(s.resolvedOpenCodeSkills, s.cwd, { useMcp: skAttached && !this.skillBridgeWarning }) : undefined;
+    const skBlock = resolvedSk?.length ? buildOpenCodeSkillsInstructionBlock(resolvedSk, s.cwd, { useMcp: skAttached && !this.skillBridgeWarning }) : undefined;
     const bridgeText = [codeBlock, wtBlock, skBlock].filter(Boolean).join("\n\n") || undefined;
     const baseText = (turnCtx?.instructions ?? storedCtx?.instructions)?.trim() || undefined;
     const text = [bridgeText, baseText].filter(Boolean).join("\n\n") || undefined;
@@ -2047,11 +2209,20 @@ export class AgySessionBridge {
     }
   }
 
-  private async clearSessionProc(s: BridgeSession, proc: AcpProcess | undefined, opts?: { readonly graceMs?: number; readonly closeAcpId?: string; readonly disposeProc?: boolean }): Promise<void> {
+  private trackBackgroundTeardown(proc: AcpProcess, promise: Promise<void>): void {
+    this.teardownProcs.add(proc);
+    this.pendingTeardowns.add(promise);
+    void promise.finally(() => {
+      this.teardownProcs.delete(proc);
+      this.pendingTeardowns.delete(promise);
+    });
+  }
+
+  private async clearSessionProc(s: BridgeSession, proc: AcpProcess | undefined, opts?: { readonly graceMs?: number; readonly closeAcpId?: string; readonly closeTimeoutMs?: number; readonly disposeProc?: boolean }): Promise<void> {
     this.resetSessionProcFields(s, proc);
     if (!proc) return;
     this.intentionallyDisposed.add(proc); this.activeProcs.delete(proc);
-    if (opts?.closeAcpId && proc.supportsCloseSession()) await proc.closeSession(opts.closeAcpId);
+    if (opts?.closeAcpId && proc.supportsCloseSession()) await proc.closeSession(opts.closeAcpId, opts.closeTimeoutMs ?? TEARDOWN_CLOSE_SESSION_TIMEOUT_MS);
     if (opts?.disposeProc !== false) await proc.dispose(opts?.graceMs).catch(() => {});
   }
 
@@ -2292,7 +2463,10 @@ export class AgySessionBridge {
   }
 
   invalidateManualSkillsCache = () => { this.manualOpenCodeSkillsCache.clear(); };
-  invalidateSkillCache = () => { this.skillBridgeHost?.invalidateSkillCache(); };
+  invalidateSkillCache = () => {
+    this.skillCatalogGeneration += 1;
+    this.skillBridgeHost?.invalidateSkillCache();
+  };
   clearInstructionRuleCache = () => { clearInstructionRuleCache(); };
   invalidateAgentSystemCache = () => { invalidateAgentSystemCache(); };
 
@@ -2344,6 +2518,7 @@ export class AgySessionBridge {
         let includeSub = false, includeSk = false;
 
         const spawnAndInit = (initialMcpServers: readonly AcpMcpServer[]) => {
+          this.cancelStaleCatalogProbeTimer();
           const p = this.createProcFn({
             authMethod: auth.method, apiKey: auth.apiKey, env: { ...process.env, OPENCODE_SESSION_ID: s.sessionID }, mcpServers: initialMcpServers,
             onUpdate: (_sid, u) => this.handleAcpUpdate(s, u), onPermissionRequest: (req) => this.handlePermissionRequest(s, req),
@@ -3024,7 +3199,7 @@ export class AgySessionBridge {
     await pending.catch(() => {});
   }
 
-  async resetSession(sessionID: string, options?: { readonly cwd?: string; readonly reason?: string; readonly clearTitle?: boolean; readonly preserveRevertCommitAck?: boolean; readonly clearSuppressedBg?: boolean }): Promise<void> {
+  async resetSession(sessionID: string, options?: { readonly cwd?: string; readonly reason?: string; readonly clearTitle?: boolean; readonly preserveRevertCommitAck?: boolean; readonly clearSuppressedBg?: boolean; readonly overlapTeardown?: boolean }): Promise<void> {
     const existing = this.sessions.get(sessionID);
     if (existing?.activeTurn) existing.activeTurn.skipHistorySave = true;
     await this.flushPendingHistorySave(existing);
@@ -3035,7 +3210,18 @@ export class AgySessionBridge {
     if (s) {
       this.clearBatchBuffer(s);
       if (options?.cwd) s.cwd = options.cwd;
-      await this.clearSessionProc(s, s.proc, { closeAcpId: s.acpSessionId });
+      const oldProc = s.proc, oldAcpId = s.acpSessionId;
+      if (options?.overlapTeardown && oldProc) {
+        this.resetSessionProcFields(s, oldProc);
+        this.intentionallyDisposed.add(oldProc); this.activeProcs.delete(oldProc);
+        const teardown = (async () => {
+          if (oldAcpId && oldProc.supportsCloseSession()) await oldProc.closeSession(oldAcpId, TEARDOWN_CLOSE_SESSION_TIMEOUT_MS).catch(() => {});
+          await oldProc.dispose(TEARDOWN_DISPOSE_GRACE_MS).catch(() => {});
+        })();
+        this.trackBackgroundTeardown(oldProc, teardown);
+      } else {
+        await this.clearSessionProc(s, oldProc, { closeAcpId: oldAcpId });
+      }
       Object.assign(s, {
         availableCommands: undefined, resumeFallbackWarning: undefined, subagentOmittedForCatalog: undefined, subagentAgent: undefined,
         injectedAgentInstructions: undefined, injectedOpenCodeInstructionsHash: undefined, injectedBaseInstructionsHash: undefined, injectedBridgeInstructionsHash: undefined, injectedBaseChunkHashes: undefined, systemPromptAppendedHash: undefined, lastOpenCodeDate: undefined, compactCapture: undefined,
@@ -3392,6 +3578,7 @@ export class AgySessionBridge {
     for (const e of this.pendingPermissions.values()) pendingPermissionSessionIds.add(e.sessionID);
     this.cancelPendingPermissions(); clearInterval(this.reaperTimer); this.reaperTimer = undefined;
     if (this.orphanSweepTimer) { clearTimeout(this.orphanSweepTimer); this.orphanSweepTimer = undefined; }
+    this.cancelStaleCatalogProbeTimer();
     this.invalidateAuthCache();
     this.disposePromise = (async () => {
       await this.persistInterruptedTurns({ reason: isShutdown ? "shutdown" : "reload" });
@@ -3458,6 +3645,8 @@ export class AgySessionBridge {
       }
       if (parked.length > 0) registerHandover(this.locationKey, parked);
       for (const proc of this.activeProcs) { this.intentionallyDisposed.add(proc); jobs.push(proc.dispose().catch(() => {})); }
+      for (const proc of this.teardownProcs) jobs.push(proc.dispose(0).catch(() => {}));
+      for (const td of this.pendingTeardowns) jobs.push(td);
       await Promise.allSettled(jobs); await this.cancelPendingForms();
       for (const host of [this.codeModeHost, this.skillBridgeHost, this.worktreeBridgeHost]) await host?.dispose().catch(() => {});
       this.activeProcs.clear(); this.sessions.clear();
@@ -4317,7 +4506,7 @@ export class AgySessionBridge {
           const hadRev = Boolean(s.revertStaged), carried = permissionContinueTurn ? s.permissionAutoContinuesInUserTurn : undefined;
           historyRebuilt = true; s.revertStaged = false;
           if (hadRev) s.pendingRevertCommitAck = true;
-          await bridge.resetSession(sessionID, { reason: hadRev ? "Session reverted" : "Session history changed", preserveRevertCommitAck: hadRev, clearSuppressedBg: hadRev });
+          await bridge.resetSession(sessionID, { reason: hadRev ? "Session reverted" : "Session history changed", preserveRevertCommitAck: hadRev, clearSuppressedBg: hadRev, overlapTeardown: !hadRev });
           if (permissionContinueTurn) s.permissionAutoContinuesInUserTurn = carried;
           savedHistory = { checkpoints: [], interrupted: false }; historyDecision = { kind: "untracked" };
         }

@@ -13739,3 +13739,307 @@ describe("pre-cap scrubbing margin and head/tail retention", () => {
     expect(out.endsWith('"]}')).toBe(true);
   });
 });
+
+describe("Track A startup and session performance", () => {
+  test("A1: quota RPC enables SWR with 300s window and pauses background refresh when blocked", async () => {
+    clearAgyQuotaCache();
+    let rpcHandlers: Record<string, (input: any, rpcCtx: any) => Promise<any>> | undefined;
+    const seenOptions: Array<{ staleWhileRevalidateMs?: number; forceRefresh?: boolean; canBackgroundRefresh?: () => boolean }> = [];
+    const fetchSpy = spyOn(await import("../src/binary.js"), "fetchAgyQuotaStructured").mockImplementation(async (opts: any) => {
+      seenOptions.push({
+        staleWhileRevalidateMs: opts?.staleWhileRevalidateMs,
+        forceRefresh: opts?.forceRefresh,
+        canBackgroundRefresh: opts?.canBackgroundRefresh,
+      });
+      return { buckets: [], text: "## Antigravity Quota\n\nOK" };
+    });
+    const hydrateSpy = spyOn(AgySessionBridge.prototype, "hydrateCatalog").mockImplementation(async () => {});
+    const maybeProbeSpy = spyOn(AgySessionBridge.prototype, "maybeStartEmptyCatalogProbe").mockImplementation(async () => ({ status: "skipped", reason: "stubbed" }));
+    const blockSpy = spyOn(AgySessionBridge.prototype, "getGlobalBlockState");
+
+    const ctx: any = {
+      location: { directory: process.cwd(), project: { id: "proj_a1_swr" } },
+      storage: createReloadTestStorage(),
+      options: { quotaBridge: { enabled: false }, codeMode: { enabled: false }, skills: false, worktrees: false },
+      command: { transform: async () => ({ dispose: async () => {} }) },
+      integration: {
+        transform: async () => ({ dispose: async () => {} }),
+        connection: { active: async () => undefined },
+      },
+      provider: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+      aisdk: { hook: async () => ({ dispose: async () => {} }) },
+      mcp: { transform: async () => ({ dispose: async () => {} }), list: async () => [] },
+      websearch: { transform: async () => ({ dispose: async () => {} }) },
+      tool: { transform: async () => ({ dispose: async () => {} }) },
+      event: { subscribe: () => ({ async *[Symbol.asyncIterator]() {} }) },
+      rpc: {
+        register: async (_def: any, handlers: any) => {
+          rpcHandlers = handlers;
+          return { events: { emit: async () => {} }, dispose: async () => {} };
+        },
+      },
+      agent: { get: async () => undefined },
+      model: { default: async () => ({ data: { providerID: "agy-client", modelID: "gemini-4-neon" } }) },
+      session: {
+        hook: async () => ({ dispose: async () => {} }),
+        get: async () => ({}),
+        synthetic: async () => {},
+        prompt: async () => {},
+        message: { create: async () => {} },
+      },
+    };
+
+    let dispose: (() => Promise<void>) | undefined;
+    try {
+      dispose = (await plugin.setup(withPluginServices(ctx))) as () => Promise<void>;
+      const result = await rpcHandlers!.quota({}, { error: (code: string, msg: string) => ({ code, msg }) });
+      expect(result.text).toContain("Antigravity Quota");
+      expect(seenOptions).toHaveLength(1);
+      expect(seenOptions[0].staleWhileRevalidateMs).toBe(300_000);
+      expect(seenOptions[0].forceRefresh).toBeUndefined();
+      expect(typeof seenOptions[0].canBackgroundRefresh).toBe("function");
+
+      blockSpy.mockReturnValue({ kind: "none" });
+      expect(seenOptions[0].canBackgroundRefresh!()).toBe(true);
+
+      blockSpy.mockReturnValue({ kind: "tos_disabled", message: "blocked" });
+      expect(seenOptions[0].canBackgroundRefresh!()).toBe(false);
+
+      blockSpy.mockReturnValue({ kind: "none" });
+      await dispose();
+      dispose = undefined;
+      expect(seenOptions[0].canBackgroundRefresh!()).toBe(false);
+    } finally {
+      await dispose?.();
+      blockSpy.mockRestore();
+      fetchSpy.mockRestore();
+      hydrateSpy.mockRestore();
+      maybeProbeSpy.mockRestore();
+      clearAgyQuotaCache();
+    }
+  });
+
+  test("A2: plugin setup skips eager refreshCodeModeWebsearchState", async () => {
+    const refreshSpy = spyOn(AgySessionBridge.prototype, "refreshCodeModeWebsearchState").mockImplementation(async () => {});
+    const hydrateSpy = spyOn(AgySessionBridge.prototype, "hydrateCatalog").mockImplementation(async () => {});
+    const maybeProbeSpy = spyOn(AgySessionBridge.prototype, "maybeStartEmptyCatalogProbe").mockImplementation(async () => ({ status: "skipped", reason: "stubbed" }));
+    const ctx: any = {
+      location: { directory: process.cwd(), project: { id: "proj_a2_lazy_ws" } },
+      storage: createReloadTestStorage(),
+      options: { quotaBridge: { enabled: false }, codeMode: { enabled: false }, skills: false, worktrees: false },
+      command: { transform: async () => ({ dispose: async () => {} }) },
+      integration: {
+        transform: async () => ({ dispose: async () => {} }),
+        connection: { active: async () => undefined },
+      },
+      provider: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+      aisdk: { hook: async () => ({ dispose: async () => {} }) },
+      mcp: { transform: async () => ({ dispose: async () => {} }), list: async () => [] },
+      websearch: {
+        transform: async (fn: any) => {
+          await fn({ default: { get: () => true } });
+          return { dispose: async () => {} };
+        },
+      },
+      tool: { transform: async () => ({ dispose: async () => {} }) },
+      event: { subscribe: () => ({ async *[Symbol.asyncIterator]() {} }) },
+      rpc: { register: async () => ({ events: { emit: async () => {} }, dispose: async () => {} }) },
+      agent: { get: async () => undefined },
+      model: { default: async () => ({ data: { providerID: "agy-client", modelID: "gemini-4-neon" } }) },
+      session: {
+        hook: async () => ({ dispose: async () => {} }),
+        get: async () => ({}),
+        synthetic: async () => {},
+        prompt: async () => {},
+        message: { create: async () => {} },
+      },
+    };
+    let dispose: (() => Promise<void>) | undefined;
+    try {
+      dispose = (await plugin.setup(withPluginServices(ctx))) as () => Promise<void>;
+      expect(refreshSpy).not.toHaveBeenCalled();
+    } finally {
+      await dispose?.();
+      refreshSpy.mockRestore();
+      hydrateSpy.mockRestore();
+      maybeProbeSpy.mockRestore();
+    }
+  });
+
+  test("A3: resetSession with overlapTeardown returns before slow closeSession finishes and disposeAll drains it", async () => {
+    let releaseClose!: () => void;
+    const closeTimeouts: Array<number | undefined> = [];
+    const disposeGraces: Array<number | undefined> = [];
+    let closeStarted = false;
+    let disposeFinished = false;
+    const fakeProc: any = {
+      isClosed: false,
+      supportsCloseSession: () => true,
+      closeSession: async (_sid: string, timeoutMs?: number) => {
+        closeStarted = true;
+        closeTimeouts.push(timeoutMs);
+        await new Promise<void>((resolve) => { releaseClose = resolve; });
+      },
+      dispose: async (graceMs?: number) => {
+        disposeGraces.push(graceMs);
+        if (graceMs === 0) releaseClose?.();
+        disposeFinished = true;
+        fakeProc.isClosed = true;
+      },
+    };
+    const bridge = new AgySessionBridge(
+      {
+        location: { directory: process.cwd(), project: { id: "proj_a3_overlap" } },
+        storage: createReloadTestStorage(),
+        permission: { assert: async () => {} },
+        provider: { reload: async () => {} },
+      } as any,
+      process.cwd(),
+      { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true },
+    );
+    try {
+      const s = (bridge as any).getOrCreateSession("ses_a3");
+      s.proc = fakeProc;
+      s.acpSessionId = "acp_a3_1";
+      (bridge as any).activeProcs.add(fakeProc);
+
+      await bridge.resetSession("ses_a3", { reason: "Session history changed", overlapTeardown: true });
+      expect(closeStarted).toBe(true);
+      expect(closeTimeouts).toEqual([500]);
+      expect(disposeFinished).toBe(false);
+      expect(s.proc).toBeUndefined();
+      expect(s.acpSessionId).toBeUndefined();
+      expect(bridge.getActiveSessionCount()).toBe(0);
+
+      await bridge.disposeAll({ allowHandover: false });
+      expect(disposeFinished).toBe(true);
+      expect(disposeGraces).toContain(0);
+    } finally {
+      releaseClose?.();
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("A4: scheduleStaleCatalogProbe defers stale catalog probe and cancels on catalog refresh or dispose", async () => {
+    const staleTimestamp = Date.now() - CATALOG_REFRESH_TTL_MS - 1_000;
+    const sampleModels = (id: string, name: string) => ({
+      models: {
+        currentModelId: `${id}-medium`,
+        availableModels: [
+          { modelId: `${id}-low`, name },
+          { modelId: `${id}-medium`, name },
+        ],
+      },
+      configOptions: [
+        { id: "model", currentValue: id, options: [{ value: id, name }] },
+        {
+          id: "thought_level",
+          currentValue: "medium",
+          options: [
+            { value: "low", name: "Low" },
+            { value: "medium", name: "Medium" },
+          ],
+        },
+      ],
+    });
+    const storage = createReloadTestStorage();
+    await storage.set("opencode-agy-client:catalog:v1", {
+      version: 1,
+      models: [{ id: "gemini-cached", name: "Gemini Cached", family: "gemini-cached", defaultAcpModelId: "gemini-cached", variants: [] }],
+      probed: {},
+      contextLimits: {},
+      updatedAt: staleTimestamp,
+    });
+    let probeCalls = 0;
+    const bridge = new AgySessionBridge(
+      {
+        location: { directory: process.cwd(), project: { id: "proj_a4_defer" } },
+        storage,
+        provider: { reload: async () => {} },
+        integration: {
+          connection: {
+            active: async () => ({ id: "conn_oauth-personal", label: "oauth-personal" }),
+            resolve: async () => ({ credential: { type: "external", methodID: "oauth-personal" } }),
+            status: async () => {},
+          },
+        },
+        session: { get: async () => ({}) },
+      } as any,
+      process.cwd(),
+      {
+        disableHandover: true,
+        codeMode: { enabled: false },
+        skills: false,
+        worktrees: false,
+        resolveBinaryDiagnostic: () => ({ path: "agy", error: null }),
+        probeRunner: async () => {
+          probeCalls += 1;
+          return sampleModels("gemini-fresh", "Gemini Fresh");
+        },
+      },
+    );
+    try {
+      await bridge.hydrateCatalog();
+      await bridge.resolveAuth();
+      expect(bridge.hasHydratedCatalog()).toBe(true);
+      expect(bridge.isCatalogStale()).toBe(true);
+
+      bridge.scheduleStaleCatalogProbe(60);
+      expect(probeCalls).toBe(0);
+
+      // Refreshing catalog from a session turn cancels the deferred stale probe timer.
+      (bridge as any).updateCatalogFromSessionData(sampleModels("gemini-turn", "Gemini Turn"));
+      await new Promise((r) => setTimeout(r, 90));
+      expect(probeCalls).toBe(0);
+      expect(bridge.isCatalogStale()).toBe(false);
+    } finally {
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("A5: expired native rule cache serves stale entry while refreshing asynchronously via fs.promises", async () => {
+    clearInstructionRuleCache();
+    await withTempDir("agy-rule-swr-", async (root) => {
+      const repoRoot = path.join(root, "repo");
+      const homeDir = path.join(root, "home");
+      fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
+      fs.mkdirSync(homeDir, { recursive: true });
+      const ruleFile = path.join(repoRoot, "AGENTS.md");
+      fs.writeFileSync(ruleFile, "# Rules\nRule content.");
+      const system = [
+        { role: "system", text: "base" },
+        {
+          role: "system",
+          metadata: {
+            experimental: {
+              instructions: [{ key: "core/instructions", text: `Instructions from: ${ruleFile}\n# Rules\nRule content.` }],
+            },
+          },
+        },
+      ];
+      const realNow = Date.now;
+      let fakeNow = realNow();
+      const nowSpy = spyOn(Date, "now").mockImplementation(() => fakeNow);
+      try {
+        expect(extractOpenCodeInstructions(system, { cwd: repoRoot, homeDir })).toBeUndefined();
+        fs.unlinkSync(ruleFile);
+
+        // Advance past 30s TTL; stale entry should be returned without sync readdirSync while async refresh runs.
+        fakeNow += 31_000;
+        const syncReaddirSpy = spyOn(fs, "readdirSync");
+        const staleResult = extractOpenCodeInstructions(system, { cwd: repoRoot, homeDir });
+        expect(staleResult).toBeUndefined();
+        expect(syncReaddirSpy).not.toHaveBeenCalled();
+        syncReaddirSpy.mockRestore();
+
+        // Allow async fs.promises refresh to settle, then advance TTL past extractedInstructionsCache.
+        await new Promise((r) => setTimeout(r, 50));
+        fakeNow += 31_000;
+        expect(extractOpenCodeInstructions(system, { cwd: repoRoot, homeDir })).toContain("Rule content.");
+      } finally {
+        nowSpy.mockRestore();
+        clearInstructionRuleCache();
+      }
+    });
+  });
+});

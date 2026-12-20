@@ -159,8 +159,8 @@ export function deriveSafeShellSavePattern(command: string, cwd?: string): strin
   return !prefix || /[*?[\]]/.test(prefix) ? undefined : `${prefix} *`;
 }
 
-export type PermissionRejectionKind = "blocked" | "corrected" | "declined";
-export interface ClassifiedPermissionRejection { readonly kind: PermissionRejectionKind; readonly message?: string; }
+type PermissionRejectionKind = "blocked" | "corrected" | "declined";
+interface ClassifiedPermissionRejection { readonly kind: PermissionRejectionKind; readonly message?: string; }
 export interface RecordedPermissionDenial {
   readonly kind: PermissionRejectionKind;
   readonly action: string;

@@ -298,10 +298,18 @@ export async function hasManualOpenCodeSkills(cwd: string, skillApi?: OpenCodeSk
   }
 }
 
-export async function resolveOpenCodeSkills(entries: readonly OpenCodeSkillEntry[], cwd: string, options?: { readonly skillApi?: OpenCodeSkillApi }): Promise<ResolvedOpenCodeSkill[]> {
-  if (entries.length === 0 || !options?.skillApi) return [];
-  let catalog: ResolvedOpenCodeSkill[];
-  try { catalog = await listCatalogSkills(cwd, options.skillApi); } catch { return []; }
+export async function resolveOpenCodeSkills(
+  entries: readonly OpenCodeSkillEntry[],
+  cwd: string,
+  options?: { readonly skillApi?: OpenCodeSkillApi; readonly listCatalog?: (cwd: string) => Promise<readonly ResolvedOpenCodeSkill[]> },
+): Promise<ResolvedOpenCodeSkill[]> {
+  if (entries.length === 0 || (!options?.listCatalog && !options?.skillApi)) return [];
+  let catalog: readonly ResolvedOpenCodeSkill[];
+  try {
+    catalog = options.listCatalog
+      ? await options.listCatalog(cwd)
+      : await listCatalogSkills(cwd, options.skillApi!);
+  } catch { return []; }
   const lookup = new Map<string, ResolvedOpenCodeSkill>();
   for (const s of catalog) {
     const k = normalizeSkillId(s.id);
@@ -576,7 +584,9 @@ export class SkillBridgeHost {
     this.invalidateSkillCache();
   }
 
-  private listCatalogSkillsCached(cwd: string): Promise<readonly ResolvedOpenCodeSkill[]> {
+  getCatalogGeneration(): number { return this.skillListGeneration; }
+
+  listCatalogSkillsCached(cwd: string): Promise<readonly ResolvedOpenCodeSkill[]> {
     if (!this.skillApi) return Promise.resolve([]);
     const key = normalizePathKey(path.resolve(cwd));
     const now = Date.now();

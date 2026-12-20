@@ -3740,7 +3740,7 @@ describe("core turn trim consistency", () => {
     });
   });
 
-  test("reuses resolvedOpenCodeSkills within a turn and clears the cache on setSessionSkills", async () => {
+  test("reuses resolvedOpenCodeSkills when signature and generation match, and clears on change or invalidation", async () => {
     await withTempDir("agy-core-trim-skills-", async (directory) => {
       const harness = createBridgeHarness(directory);
       const { bridge } = harness;
@@ -3764,13 +3764,27 @@ describe("core turn trim consistency", () => {
         session.resolvedOpenCodeSkills = sentinel;
         expect(await getSessionSkills(sid, directory)).toBe(sentinel);
 
+        // Unchanged {id, description} signature and unchanged catalog generation preserve resolved skills.
         bridge.setSessionSkills(sid, [{ id: "reuse-skill", description: "reuse skill" }]);
+        expect(session.resolvedOpenCodeSkills).toBe(sentinel);
+
+        // Changed description clears cached resolved skills.
+        bridge.setSessionSkills(sid, [{ id: "reuse-skill", description: "updated skill" }]);
         expect(session.resolvedOpenCodeSkills).toBeUndefined();
         const third = await getSessionSkills(sid, directory);
         expect(third).toHaveLength(1);
         expect(third[0].id).toBe("reuse-skill");
         expect(third).not.toBe(sentinel);
         expect(session.resolvedOpenCodeSkills).toBe(third);
+
+        // Advancing catalog generation invalidates cached resolved skills even with unchanged signature.
+        bridge.invalidateSkillCache();
+        bridge.setSessionSkills(sid, [{ id: "reuse-skill", description: "updated skill" }]);
+        expect(session.resolvedOpenCodeSkills).toBeUndefined();
+        const fourth = await getSessionSkills(sid, directory);
+        expect(fourth).toHaveLength(1);
+        expect(fourth).not.toBe(third);
+        expect(session.resolvedOpenCodeSkills).toBe(fourth);
       } finally {
         await bridge.disposeAll({ allowHandover: false });
       }

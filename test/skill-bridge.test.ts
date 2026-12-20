@@ -1850,4 +1850,86 @@ describe("skill bridge perf caches and async companion walk", () => {
       }
     });
   });
+
+  test("setSessionSkills preserves resolvedOpenCodeSkills when signature and catalog generation are unchanged, and routes through listCatalogSkillsCached", async () => {
+    await withTempDir("agy-skill-gen-cache-", async (root) => {
+      let listCalls = 0;
+      const skillApi = {
+        list: async () => {
+          listCalls += 1;
+          return {
+            location: { directory: root },
+            data: [{ id: "alpha-skill", name: "Alpha Skill", description: "Alpha desc", content: "# Alpha" }],
+          };
+        },
+      };
+      const directListCalls = { count: 0 };
+      const viaListCatalog = await resolveOpenCodeSkills(
+        [{ id: "alpha-skill", description: "Alpha desc" }],
+        root,
+        {
+          skillApi,
+          listCatalog: async () => {
+            directListCalls.count += 1;
+            return [{ id: "alpha-skill", name: "Alpha Skill", description: "Alpha desc", content: "# Alpha" }];
+          },
+        },
+      );
+      expect(viaListCatalog).toHaveLength(1);
+      expect(directListCalls.count).toBe(1);
+      expect(listCalls).toBe(0);
+
+      const bridge = new AgySessionBridge(
+        {
+          location: { directory: root, project: { id: "proj_sk_gen" } },
+          storage: {
+            get: async () => undefined,
+            set: async () => {},
+            delete: async () => {},
+            list: async () => ({ entries: [] }),
+          },
+          permission: { assert: async () => {} },
+          provider: { reload: async () => {} },
+          skill: skillApi,
+        } as any,
+        root,
+        { codeMode: { enabled: false }, skills: true, worktrees: false, disableHandover: true },
+      );
+      try {
+        const host = (bridge as any).ensureSkillBridgeHost() as SkillBridgeHost;
+        const startGen = host.getCatalogGeneration();
+        const entries = [{ id: "alpha-skill", description: "Alpha desc" }];
+        bridge.setSessionSkills("ses_gen_1", entries);
+        const first = await (bridge as any).resolveSessionSkillsCached((bridge as any).getOrCreateSession("ses_gen_1"), entries, root);
+        expect(first).toHaveLength(1);
+        expect(listCalls).toBe(1);
+
+        // Same signature and same generation preserves cached resolved skills.
+        bridge.setSessionSkills("ses_gen_1", [{ id: "alpha-skill", description: "Alpha desc" }]);
+        expect((bridge as any).getOrCreateSession("ses_gen_1").resolvedOpenCodeSkills).toHaveLength(1);
+        const second = await (bridge as any).resolveSessionSkillsCached((bridge as any).getOrCreateSession("ses_gen_1"), entries, root);
+        expect(second).toHaveLength(1);
+        expect(listCalls).toBe(1);
+
+        // Description change invalidates resolvedOpenCodeSkills, while catalog list still hits 30s TTL cache.
+        const updatedEntries = [{ id: "alpha-skill", description: "Alpha desc v2" }];
+        bridge.setSessionSkills("ses_gen_1", updatedEntries);
+        expect((bridge as any).getOrCreateSession("ses_gen_1").resolvedOpenCodeSkills).toBeUndefined();
+        const third = await (bridge as any).resolveSessionSkillsCached((bridge as any).getOrCreateSession("ses_gen_1"), updatedEntries, root);
+        expect(third).toHaveLength(1);
+        expect(listCalls).toBe(1);
+
+        // Catalog invalidation (config.updated) bumps generation and clears both caches.
+        bridge.invalidateSkillCache();
+        expect(host.getCatalogGeneration()).toBeGreaterThan(startGen);
+        bridge.setSessionSkills("ses_gen_1", updatedEntries);
+        expect((bridge as any).getOrCreateSession("ses_gen_1").resolvedOpenCodeSkills).toBeUndefined();
+        const fourth = await (bridge as any).resolveSessionSkillsCached((bridge as any).getOrCreateSession("ses_gen_1"), updatedEntries, root);
+        expect(fourth).toHaveLength(1);
+        expect(listCalls).toBe(2);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
 });

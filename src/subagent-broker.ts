@@ -463,12 +463,10 @@ export class SubagentBroker {
     if (this.startPromise) return this.startPromise;
     this.startPromise = (async () => {
       try {
-        const idlePromise = typeof (this.ctx.session as any)?.hook === "function"
-          ? Promise.resolve()
-            .then(() => (this.ctx.session as any).hook("experimental.idle", (e: any) => this.handleChildIdle(e)))
-            .then((reg: any) => (reg && typeof reg.dispose === "function" ? reg : undefined))
-            .catch(() => undefined)
-          : Promise.resolve(undefined);
+        const idlePromise = Promise.resolve()
+          .then(() => this.ctx.session.hook("experimental.idle", (e) => this.handleChildIdle(e)))
+          .then((reg) => (reg && typeof reg.dispose === "function" ? reg : undefined))
+          .catch(() => undefined);
         const results = await Promise.allSettled([
           Promise.resolve().then(() => this.ctx.permission.hook("evaluate", (e) => this.evaluatePermission(e))),
           Promise.resolve().then(() => this.ctx.session.hook("context", (e) => this.prepareChildContext(e))),

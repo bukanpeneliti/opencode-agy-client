@@ -41,7 +41,7 @@ export function isExecutableFile(filePath: string, isWin = process.platform === 
 }
 
 /** Searches PATH directories for the first existing executable matching one of `candidates`. */
-export function findExecutableInPath(candidates: readonly string[], env: NodeJS.ProcessEnv = process.env, isWin = process.platform === "win32"): string | undefined {
+function findExecutableInPath(candidates: readonly string[], env: NodeJS.ProcessEnv = process.env, isWin = process.platform === "win32"): string | undefined {
   for (const dirEntry of (env.PATH ?? env.Path ?? "").split(path.delimiter)) {
     const dir = dirEntry.trim().replace(/^"(.*)"$/, "$1");
     if (!dir) continue;
@@ -60,7 +60,7 @@ const agyBinaryCache = new Map<string, { readonly path: string; checkedAt: numbe
 const agyBinaryNegativeCache = new Map<string, number>();
 
 /** Drops cached `agy` resolutions pointing at `binaryPath`, after a spawn ENOENT for that path. */
-export function invalidateAgyBinaryCacheForPath(binaryPath: string): void {
+function invalidateAgyBinaryCacheForPath(binaryPath: string): void {
   for (const [key, entry] of agyBinaryCache) if (entry.path === binaryPath) agyBinaryCache.delete(key);
 }
 

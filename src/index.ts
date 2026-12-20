@@ -91,6 +91,8 @@ const extractCommandArgs = (input: any): string =>
   typeof input?.prompt?.text === "string" ? input.prompt.text : typeof input?.text === "string" ? input.text : typeof input?.arguments === "string" ? input.arguments : "";
 const errStr = (err: unknown) => scrubSecrets(err instanceof Error ? err.message : String(err));
 
+const QUOTA_RPC_SWR_MS = 300_000;
+
 export default Plugin.define({
   id: PLUGIN_ID,
   async setup(ctx: Plugin.Context) {
@@ -115,26 +117,12 @@ export default Plugin.define({
       legacyOptionsNotice = "OpenCode no longer reads Antigravity options from opencode.json(c). Use Antigravity Settings and remove that block.";
     }
     let effectiveSettings = mergeEffectiveSettings(storedOverrides, envQuotaPort()), settingsUpdatedAt = Date.now();
-    let stopped = false, bridgeRef: AgySessionBridge | undefined, openCodeMcpServers: ReadonlyArray<readonly [string, any]> = [];
+    let stopped = false, bridgeReady = false, bridgeRef: AgySessionBridge | undefined, openCodeMcpServers: ReadonlyArray<readonly [string, any]> = [];
     let websearchDisabled = false, todoToolEnabled = false;
     const registrations: Array<{ dispose(): Promise<void> }> = [];
     const trackRegistration = (reg: { dispose(): Promise<void> } | undefined | void) => {
       if (reg && typeof reg.dispose === "function") registrations.push(reg);
     };
-    for (const reg of await Promise.all([
-      ctx.mcp.transform((ed) => {
-        openCodeMcpServers = ed.list().map(([n, cfg]) => { try { return [n, structuredClone(cfg)] as const; } catch { return [n, cfg] as const; } });
-        if (bridgeRef && !stopped) void bridgeRef.reconcileCodeModeMcpClients().catch(() => {});
-      }),
-      ctx.websearch.transform((ed) => {
-        websearchDisabled = ed.default.get() === false;
-        if (bridgeRef && !stopped) void bridgeRef.refreshCodeModeWebsearchState().catch(() => {});
-      }),
-      ctx.tool.transform((ed) => {
-        todoToolEnabled = ed.list().some((t) => t.id === "todowrite" || t.name === "todowrite");
-        if (bridgeRef && !stopped) bridgeRef.invalidateCodeModeMcpTools();
-      }),
-    ])) trackRegistration(reg);
 
     const resolveSessionProviderID = async (sessionID: string): Promise<string | undefined> => {
       const session = await ctx.session.get({ sessionID }).catch(() => undefined);
@@ -184,11 +172,6 @@ export default Plugin.define({
     bridgeRef = bridge;
     if (legacyOptionsNotice) bridge.addStartupWarning("config", legacyOptionsNotice);
     for (const w of legacyWarnings) bridge.addStartupWarning("quota bridge", w);
-    await Promise.all([
-      bridge.hydrateCatalog().catch((err) => bridge.addStartupWarning("model catalog", errStr(err))),
-      bridge.refreshCodeModeWebsearchState().catch(() => {}),
-      subagentBroker ? subagentBroker.hydrateReloadCancelledChildren().catch(() => {}) : Promise.resolve(),
-    ]);
 
     let quotaBridgeHandle: AgyQuotaBridgeHandle | undefined, appliedQbToken: string | undefined, appliedQbPort: number | undefined;
     const externalEnvQuotaToken = () => {
@@ -232,44 +215,37 @@ export default Plugin.define({
     let quotaBridgeStartupPromise: Promise<void> | undefined = reconcileQuotaBridge({ recordStartupWarning: true }).catch((err) => { bridge.addStartupWarning("quota bridge", errStr(err)); }).finally(() => {
       quotaBridgeStartupPromise = undefined;
     });
-    const [shellHookReg, integrationReg, initialActiveConnection] = await Promise.all([
-      (async () => {
-        try {
-          if (typeof (ctx as any)?.shell?.hook === "function") {
-            return await ctx.shell.hook("create.before", async (invocation) => {
-              if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
-              const quotaBridge = quotaBridgeHandle;
-              if (quotaBridge?.wroteEnvToken !== true || !quotaBridge.token) return;
-              const env = invocation?.env;
-              if (!env || typeof env !== "object") return;
-              const caseInsensitive = process.platform === "win32";
-              for (const key of Object.keys(env)) {
-                const matches = caseInsensitive ? key.toLowerCase() === QUOTA_BRIDGE_TOKEN_ENV.toLowerCase() : key === QUOTA_BRIDGE_TOKEN_ENV;
-                if (matches && env[key] === quotaBridge.token) delete env[key];
-              }
-            });
-          }
-        } catch {}
-        return undefined;
-      })(),
-      ctx.integration.transform((ed) => {
-        ed.update(ACP_PROVIDER_ID, (intg) => { intg.name = "Antigravity Client (ACP)"; });
-        for (const method of AUTH_METHODS) {
-          if ("id" in method) ed.method.update({ integrationID: ACP_PROVIDER_ID, method: { id: method.id, type: "external", label: method.label } });
-          else ed.method.update({ integrationID: ACP_PROVIDER_ID, method: { type: "key", label: method.label } });
-        }
-      }),
-      ctx.integration?.connection?.active?.(ACP_PROVIDER_ID).catch(() => undefined) ?? Promise.resolve(undefined),
-    ]);
-    const legacyMigration = await bridge.migrateLegacyIntegrationConnection({ activeConnection: initialActiveConnection }).catch(() => ({ fallbackEnabled: false }));
-    const postMigrationConnOpt = initialActiveConnection !== undefined ? { activeConnection: initialActiveConnection } : undefined;
-    trackRegistration(shellHookReg);
-    trackRegistration(integrationReg);
-    let providerFallbackEnabled = legacyMigration.fallbackEnabled;
-    await Promise.all([
-      bridge.resolveAuth(postMigrationConnOpt).catch(() => {}),
-      bridge.refreshDuplicateConnectionWarning(postMigrationConnOpt).catch(() => {}),
-    ]);
+
+    let providerFallbackEnabled = false;
+    const settingsMutationQueue = createSettingsMutationQueue();
+    const buildCurrentSettingsSnapshot = async (signal?: AbortSignal): Promise<AgySettingsSnapshot> => {
+      if (signal?.aborted) throw abortError(signal);
+      if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
+      if (signal?.aborted) throw abortError(signal);
+      const extTok = externalEnvQuotaToken(), extPort = envQuotaPort();
+      const [liveList, liveTools, duplicateConnectionsNotice] = await Promise.all([
+        ctx.mcp.list(undefined, signal ? { signal } : undefined).catch(() => undefined),
+        ctx.tool?.list?.().catch(() => []) ?? Promise.resolve([]),
+        bridge.refreshDuplicateConnectionWarning().catch(() => bridge.getDuplicateConnectionWarning()),
+      ]);
+      const liveToolNamespaces = [...new Set(
+        (Array.isArray(liveTools) ? liveTools : [])
+          .filter((tool: any) => tool?.options?.codemode !== false && typeof tool?.options?.namespace === "string" && tool.options.namespace.trim())
+          .map((tool: any) => tool.options.namespace.trim()),
+      )];
+      if (signal?.aborted) throw abortError(signal);
+      return {
+        effective: mergeEffectiveSettings(storedOverrides, extPort),
+        overrides: toPublicOverrides(storedOverrides),
+        quotaBridgeToken: resolveQuotaBridgeTokenState(storedOverrides, extTok).info,
+        quotaBridgePort: resolveQuotaBridgePortState(storedOverrides, extPort).info,
+        ...(legacyOptionsNotice ? { legacyOptionsNotice } : {}),
+        ...(duplicateConnectionsNotice ? { duplicateConnectionsNotice } : {}),
+        availableMcpServers: buildAvailableMcpServers(openCodeMcpServers, liveList, liveToolNamespaces),
+        updatedAt: settingsUpdatedAt,
+      };
+    };
+
     const reconcileProviderAuthActivation = async (opts?: { readonly refreshCredentials?: boolean; readonly integrationID?: string; readonly emitNoticeChange?: boolean }) => {
       if (opts?.integrationID && opts.integrationID !== ACP_PROVIDER_ID) return;
       if (opts?.refreshCredentials) { clearAgyQuotaCache(); bridge.invalidateAuthCache(); }
@@ -287,145 +263,28 @@ export default Plugin.define({
       }
     };
 
-    trackRegistration(await ctx.provider.transform((ed) => {
-      const pp = bridge.getPricingProviderId(), pModels = pp ? ed.get(pp)?.models : undefined;
-      const gModels = pp === "google" ? pModels : ed.get("google")?.models;
-      if (ed.get(ACP_PROVIDER_ID)) ed.remove(ACP_PROVIDER_ID);
-      const sourceConnection = bridge.getSourceConnection() as Parameters<typeof ed.add>[0]["sourceConnection"];
-      ed.add({
-        info: { id: ACP_PROVIDER_ID as Provider.ID, name: "Antigravity Client (ACP)", activation: providerFallbackEnabled ? "enabled" : "auto", integrationID: ACP_PROVIDER_ID as Integration.ID, package: "aisdk:agy-client" },
-        models: buildModelEntries(bridge.getModels(), bridgeGeneration, { pricingProviderId: pp, pricingModels: pModels, referenceModels: gModels }),
-        ...(sourceConnection ? { sourceConnection } : {}),
-      });
-      bridge.markCatalogApplied();
-    }));
-    await bridge.syncConnectionHealth(postMigrationConnOpt).catch(() => {});
-
-    const FORK_SESSION_ID_CACHE_MAX = 256;
-    const forkSessionIdCache = new Map<string, string | null>();
-    const setCachedForkSessionId = (sid: string, forkID: string | null) => {
-      if (forkSessionIdCache.has(sid)) forkSessionIdCache.delete(sid);
-      else if (forkSessionIdCache.size >= FORK_SESSION_ID_CACHE_MAX) {
-        const oldest = forkSessionIdCache.keys().next().value;
-        if (oldest !== undefined) forkSessionIdCache.delete(oldest);
-      }
-      forkSessionIdCache.set(sid, forkID);
-    };
-
-    const hookRegs = await Promise.all([
-      ctx.aisdk.hook("sdk", (input) => { input.sdk = { languageModel: (id: string) => bridge.createLanguageModel(id) }; }, { providerID: ACP_PROVIDER_ID }),
-      ctx.aisdk.hook("language", (input) => { input.language = bridge.createLanguageModel(String(input.model.modelID ?? input.model.id)); }, { providerID: ACP_PROVIDER_ID }),
-      ctx.session.hook("context", async (input) => {
-        stripLocalReports(input);
-        if (input.model?.providerID !== ACP_PROVIDER_ID) { sanitizeForNonAcpModel(input.messages); return; }
-        flagAcpToolErrors(input.messages);
-        sanitizeForAcpModel(input.messages);
-        const sid = String(input.sessionID ?? ""), agentID = String(input.agent ?? "build"), cwd = sid ? bridge.getSessionCwd(sid) : undefined;
-        const instructions = extractOpenCodeInstructions(input.system, { cwd, includeMcpGuidance: effectiveSettings.codeMode.enabled }), skills = extractOpenCodeSkillEntries(input.system, input.messages), date = extractOpenCodeDate(input.system);
-        const agentSystem = await resolveAgentSystem(ctx.agent, agentID, cwd);
-        bridge.setSessionAgent(sid, agentID);
-        bridge.setSessionInstructions(sid, instructions);
-        bridge.setSessionSkills(sid, skills);
-        bridge.setSessionDate(sid, date);
-        writeAcpTurnContext(input.options, { agent: agentID, agentSystem, instructions, skills, date });
-        input.system = [];
-        input.tools = {};
-      }),
-      ctx.session.hook("model.request", async (input) => {
-        input.headers["x-opencode-session-id"] = input.sessionID;
-        input.headers["x-opencode-request-kind"] = input.kind;
-        input.headers["x-opencode-agent"] = input.agent;
-        input.headers["x-opencode-variant"] = input.model?.variant ?? "";
-        if (input.kind === "primary") {
-          let forkID = forkSessionIdCache.get(input.sessionID);
-          if (forkID === undefined) {
-            forkID = (await ctx.session.get({ sessionID: input.sessionID }).catch(() => undefined))?.fork?.sessionID?.trim() || null;
-            setCachedForkSessionId(input.sessionID, forkID);
-          }
-          if (forkID) input.headers["x-opencode-fork-session-id"] = forkID;
-        }
-      }, { providerID: ACP_PROVIDER_ID }),
-      ctx.session.hook("prompt", (input) => {
-        bridge.handlePromptAdmitted({ sessionID: input.sessionID, messageID: input.messageID, delivery: input.delivery });
-      }),
-      ctx.session.hook("generate", (input) => { stripLocalReports(input); }),
-      (async () => {
-        const first = await ctx.session.hook("title", (input) => {
-          if (!stripLocalReports(input) || input.result !== undefined) return;
-          const hasText = input.messages.some((m) => Array.isArray(m?.content) && m.content.some((p) => p?.type === "text" && typeof p?.text === "string" && p.text.trim() !== ""));
-          if (!hasText) input.result = "";
-        });
-        const second = await ctx.session.hook("title", (input) => {
-          if (input.result !== undefined) return;
-          const sid = typeof input.sessionID === "string" && input.sessionID ? input.sessionID : undefined;
-          const known = bridge.getKnownAcpTitle(sid);
-          if (known) { input.result = known; return; }
-          const fallback = summarizeTitleFromMessages(input.messages);
-          if (fallback) { bridge.markAutoTitle(sid, fallback); input.result = fallback; }
-        }, { providerID: ACP_PROVIDER_ID });
-        return [first, second];
-      })(),
-      (async () => {
-        const first = await ctx.session.hook("compaction", (input) => { stripLocalReports(input); });
-        const second = await ctx.session.hook("compaction", async (input) => {
-          if (input.result) return;
-          const res = await bridge.compactSession(input.sessionID).catch(() => ({ compacted: false, summary: "", tokens: undefined }));
-          input.result = res.compacted
-            ? { summary: res.summary, metadata: { [ACP_PROVIDER_ID]: { localStatus: true, nativeCompacted: true } }, ...(res.tokens ? { tokens: res.tokens } : {}) }
-            : { summary: "Antigravity manages conversation context directly. Local compaction was skipped.", metadata: { [ACP_PROVIDER_ID]: { localStatus: true, compactionSkipped: true } } };
-        }, { providerID: ACP_PROVIDER_ID });
-        return [first, second];
-      })(),
-      ctx.session.hook("retry", (input) => { input.decision = { retry: false }; }, { providerID: ACP_PROVIDER_ID }),
-      ctx.session.hook("experimental.idle", async (input) => {
-        const sid = typeof input?.sessionID === "string" ? input.sessionID : "";
-        const ownBackground = Array.isArray(input?.background) ? input.background.filter((item) => item?.sessionID === sid).length : 0;
-        await bridge.retireIdleChildSession(sid, ownBackground).catch(() => {});
-      }).catch(() => {}),
-      (async () => {
-        try {
-          return await ctx.session.hook("fork", async (input) => {
-            const sid = typeof input?.sessionID === "string" ? input.sessionID.trim() : "";
-            if (!sid) return;
-            const sess = await ctx.session.get({ sessionID: sid }).catch(() => undefined);
-            const fork = sess?.fork;
-            const parentID = typeof fork?.sessionID === "string" && fork.sessionID.trim() ? fork.sessionID.trim() : typeof fork?.parentID === "string" ? fork.parentID.trim() : "";
-            if (!parentID) return;
-            const cwd = typeof sess?.location?.directory === "string" ? sess.location.directory.trim() : "";
-            await bridge.handleSessionForked(sid, { parentID, boundary: fork?.boundary && typeof fork.boundary === "object" ? fork.boundary : undefined, ...(cwd ? { cwd } : {}) }).catch(() => {});
-          }).catch(() => {});
-        } catch { return undefined; }
-      })(),
-      (async () => {
-        try {
-          if (typeof (ctx as any)?.experimental?.push?.hook === "function") {
-            return await ctx.experimental.push.hook("send", (input) => {
-              if (input?.type !== "turn" || input?.data?.outcome !== "failed") return;
-              const status = input.data?.error?.status;
-              if (status !== 401 && status !== 403) return;
-              const sessionID = input?.sessionID;
-              if (typeof sessionID !== "string" || !sessionID || !bridge.hasSession(sessionID)) return;
-              input.attention = true;
-            }).catch(() => {});
-          }
-        } catch {}
-        return undefined;
-      })(),
-    ]);
-    for (const item of hookRegs) {
-      if (Array.isArray(item)) for (const reg of item) trackRegistration(reg);
-      else trackRegistration(item);
-    }
-
-    const fetchAndBroadcastQuota = async (options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }) => {
+    const fetchAndBroadcastQuota = async (options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal; readonly force?: boolean }) => {
       if (options?.signal?.aborted) throw abortError(options.signal);
       const auth = await bridge.resolveAuth().catch(() => undefined);
       const block = await bridge.checkGlobalBlockState(auth?.identity).catch(() => ({ kind: "none" as const }));
       if (options?.signal?.aborted) throw abortError(options.signal);
       if (block.kind !== "none") return { ok: false as const, blocked: true as const, block, message: block.message ?? "Antigravity quota check is paused." };
       const authMethod = auth?.method ?? (effectiveSettings.authMethod || undefined);
+      const force = options?.force === true;
       try {
-        const snap = await fetchAgyQuotaStructured({ authMethod, apiKey: auth?.apiKey, agyVersion: bridge.getAgyVersion(), ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}), signal: options?.signal });
+        const snap = await fetchAgyQuotaStructured({
+          authMethod,
+          apiKey: auth?.apiKey,
+          agyVersion: bridge.getAgyVersion(),
+          ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+          ...(force
+            ? { forceRefresh: true }
+            : {
+                staleWhileRevalidateMs: QUOTA_RPC_SWR_MS,
+                canBackgroundRefresh: () => !stopped && bridge.getGlobalBlockState(auth?.identity).kind === "none",
+              }),
+          signal: options?.signal,
+        });
         const text = snap.text ?? formatAgyQuotaBuckets(snap.buckets);
         const entries = toQuotaV1Payload(snap.buckets).entries.map((e) => ({ name: e.name, percentRemaining: e.percentRemaining, label: e.label, ...(e.resetTimeIso !== undefined ? { resetTimeIso: e.resetTimeIso } : {}) }));
         await emitQuotaUpdated(entries, text);
@@ -446,71 +305,6 @@ export default Plugin.define({
       }
       await ctx.session.wait({ sessionID }).catch(() => {});
       await ctx.session.prompt({ sessionID, text: `/${commandName}\n\n${text}`, metadata: { [ACP_PROVIDER_ID]: { localStatus: true, command: commandName } }, delivery: "steer", resume: false }).catch(() => {});
-    };
-
-    const commandTargets: Array<{ name: string; acpCommand: string; description: string }> = ACP_WORKFLOW_COMMANDS.map(([name, acpCommand, description]) => ({ name, acpCommand, description }));
-    trackRegistration(await ctx.command.transform((ed) => {
-      const addCmd = (name: string, description: string, execute: Parameters<typeof ed.add>[0]["execute"]) => ed.add({ name, description, execute });
-      addCmd("agy-status", "Show Antigravity status. Add 'verbose' for full details.", async (input) => {
-        if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
-        await Promise.all([
-          bridge.resolveAuth({ bypassCache: true }).catch(() => {}),
-          bridge.refreshDuplicateConnectionWarning().catch(() => {}),
-        ]);
-        await emitCommandOutput(input?.sessionID, "agy-status", bridge.getStatusMarkdown(input?.sessionID, { verbose: /(?:^|\s)(?:--verbose|-v|verbose)(?:\s|$)/i.test(extractCommandArgs(input).trim()) }));
-      });
-      addCmd("agy-quota", "Show remaining Antigravity model quota.", async (input) => {
-        const r = await fetchAndBroadcastQuota({ timeoutMs: 10_000 });
-        await emitCommandOutput(input?.sessionID, "agy-quota", r.ok ? r.text : r.blocked ? r.message : `Failed to fetch Antigravity quota: ${r.message}`);
-      });
-      addCmd("agy-refresh", "Restart the Antigravity session and keep your chat history.", async (input) => {
-        bridge.invalidateAuthCache();
-        if (input?.sessionID) await bridge.resetSession(input.sessionID, { reason: "Refreshed by /agy-refresh" });
-        if (!stopped) void bridge.probeCatalogAndHealth({ force: true }).catch(() => {});
-        await emitCommandOutput(input?.sessionID, "agy-refresh", "Session refreshed. OpenCode keeps your chat history. Your next message starts a new Antigravity session.");
-      });
-      for (const { name, acpCommand, description } of commandTargets) {
-        const get = (ed as { readonly get?: (name: string) => unknown }).get;
-        if (typeof get === "function" && get.call(ed, name)) continue;
-        addCmd(name, description, async (input) => {
-          const sid = input?.sessionID;
-          if (typeof sid !== "string" || !sid) return;
-          const prov = await resolveSessionProviderID(sid);
-          if (prov !== ACP_PROVIDER_ID) { await emitCommandOutput(sid, name, `/${name} requires an Antigravity model. Switch to an Antigravity model to run /${acpCommand}.`, prov); return; }
-          const args = extractCommandArgs(input).trim(), text = args ? `/${acpCommand} ${args}` : `/${acpCommand}`;
-          const promptInput = input?.prompt && typeof input.prompt === "object" ? input.prompt : undefined;
-          await ctx.session.prompt({ ...promptInput, sessionID: sid, text, ...(input?.delivery !== undefined ? { delivery: input.delivery } : {}) }).catch(() => {});
-        });
-      }
-    }));
-
-    const settingsMutationQueue = createSettingsMutationQueue();
-    const buildCurrentSettingsSnapshot = async (signal?: AbortSignal): Promise<AgySettingsSnapshot> => {
-      if (signal?.aborted) throw abortError(signal);
-      if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
-      if (signal?.aborted) throw abortError(signal);
-      const extTok = externalEnvQuotaToken(), extPort = envQuotaPort();
-      const [liveList, liveTools, duplicateConnectionsNotice] = await Promise.all([
-        ctx.mcp.list(undefined, signal ? { signal } : undefined).catch(() => undefined),
-        typeof ctx.tool?.list === "function" ? ctx.tool.list().catch(() => []) : Promise.resolve([]),
-        bridge.refreshDuplicateConnectionWarning().catch(() => bridge.getDuplicateConnectionWarning()),
-      ]);
-      const liveToolNamespaces = [...new Set(
-        (Array.isArray(liveTools) ? liveTools : [])
-          .filter((tool: any) => tool?.options?.codemode !== false && typeof tool?.options?.namespace === "string" && tool.options.namespace.trim())
-          .map((tool: any) => tool.options.namespace.trim()),
-      )];
-      if (signal?.aborted) throw abortError(signal);
-      return {
-        effective: mergeEffectiveSettings(storedOverrides, extPort),
-        overrides: toPublicOverrides(storedOverrides),
-        quotaBridgeToken: resolveQuotaBridgeTokenState(storedOverrides, extTok).info,
-        quotaBridgePort: resolveQuotaBridgePortState(storedOverrides, extPort).info,
-        ...(legacyOptionsNotice ? { legacyOptionsNotice } : {}),
-        ...(duplicateConnectionsNotice ? { duplicateConnectionsNotice } : {}),
-        availableMcpServers: buildAvailableMcpServers(openCodeMcpServers, liveList, liveToolNamespaces),
-        updatedAt: settingsUpdatedAt,
-      };
     };
 
     type SettingsMutationRpcContext = RpcCallContext<typeof AgyRpc["methods"]["updateSettings" | "resetSettings"]>;
@@ -556,50 +350,267 @@ export default Plugin.define({
       });
     };
 
-    try {
-      rpcRegistration = await ctx.rpc.register(AgyRpc, {
-        status: async (input: any, rpcCtx) => {
-          if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
+    const FORK_SESSION_ID_CACHE_MAX = 256;
+    const forkSessionIdCache = new Map<string, string | null>();
+    const setCachedForkSessionId = (sid: string, forkID: string | null) => {
+      if (forkSessionIdCache.has(sid)) forkSessionIdCache.delete(sid);
+      else if (forkSessionIdCache.size >= FORK_SESSION_ID_CACHE_MAX) {
+        const oldest = forkSessionIdCache.keys().next().value;
+        if (oldest !== undefined) forkSessionIdCache.delete(oldest);
+      }
+      forkSessionIdCache.set(sid, forkID);
+    };
+
+    const commandTargets: Array<{ name: string; acpCommand: string; description: string }> = ACP_WORKFLOW_COMMANDS.map(([name, acpCommand, description]) => ({ name, acpCommand, description }));
+    const [
+      mcpReg, websearchReg, toolReg,
+      , ,
+      shellHookReg, integrationReg, initialActiveConnection,
+      hookRegs, commandReg,
+    ] = await Promise.all([
+      ctx.mcp.transform((ed) => {
+        openCodeMcpServers = ed.list().map(([n, cfg]) => { try { return [n, structuredClone(cfg)] as const; } catch { return [n, cfg] as const; } });
+        if (bridgeReady && bridgeRef && !stopped) void bridgeRef.reconcileCodeModeMcpClients().catch(() => {});
+      }),
+      ctx.websearch.transform((ed) => {
+        websearchDisabled = ed.default.get() === false;
+        if (bridgeReady && bridgeRef && !stopped) void bridgeRef.refreshCodeModeWebsearchState().catch(() => {});
+      }),
+      ctx.tool.transform((ed) => {
+        todoToolEnabled = ed.list().some((t) => t.id === "todowrite" || t.name === "todowrite");
+        if (bridgeReady && bridgeRef && !stopped) bridgeRef.invalidateCodeModeMcpTools();
+      }),
+      bridge.hydrateCatalog().catch((err) => bridge.addStartupWarning("model catalog", errStr(err))),
+      subagentBroker ? subagentBroker.hydrateReloadCancelledChildren().catch(() => {}) : Promise.resolve(),
+      (async () => {
+        try {
+          return await ctx.shell?.hook?.("create.before", async (invocation) => {
+            if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
+            const quotaBridge = quotaBridgeHandle;
+            if (quotaBridge?.wroteEnvToken !== true || !quotaBridge.token) return;
+            const env = invocation?.env;
+            if (!env || typeof env !== "object") return;
+            const caseInsensitive = process.platform === "win32";
+            for (const key of Object.keys(env)) {
+              const matches = caseInsensitive ? key.toLowerCase() === QUOTA_BRIDGE_TOKEN_ENV.toLowerCase() : key === QUOTA_BRIDGE_TOKEN_ENV;
+              if (matches && env[key] === quotaBridge.token) delete env[key];
+            }
+          });
+        } catch { return undefined; }
+      })(),
+      ctx.integration.transform((ed) => {
+        ed.update(ACP_PROVIDER_ID, (intg) => { intg.name = "Antigravity Client (ACP)"; });
+        for (const method of AUTH_METHODS) {
+          if ("id" in method) ed.method.update({ integrationID: ACP_PROVIDER_ID, method: { id: method.id, type: "external", label: method.label } });
+          else ed.method.update({ integrationID: ACP_PROVIDER_ID, method: { type: "key", label: method.label } });
+        }
+      }),
+      ctx.integration?.connection?.active?.(ACP_PROVIDER_ID).catch(() => undefined) ?? Promise.resolve(undefined),
+      Promise.all([
+        ctx.aisdk.hook("sdk", (input) => { input.sdk = { languageModel: (id: string) => bridge.createLanguageModel(id) }; }, { providerID: ACP_PROVIDER_ID }),
+        ctx.aisdk.hook("language", (input) => { input.language = bridge.createLanguageModel(String(input.model.modelID ?? input.model.id)); }, { providerID: ACP_PROVIDER_ID }),
+        ctx.session.hook("context", async (input) => {
+          stripLocalReports(input);
+          if (input.model?.providerID !== ACP_PROVIDER_ID) { sanitizeForNonAcpModel(input.messages); return; }
+          flagAcpToolErrors(input.messages);
+          sanitizeForAcpModel(input.messages);
+          const sid = String(input.sessionID ?? ""), agentID = String(input.agent ?? "build"), cwd = sid ? bridge.getSessionCwd(sid) : undefined;
+          const instructions = extractOpenCodeInstructions(input.system, { cwd, includeMcpGuidance: effectiveSettings.codeMode.enabled }), skills = extractOpenCodeSkillEntries(input.system, input.messages), date = extractOpenCodeDate(input.system);
+          const agentSystem = await resolveAgentSystem(ctx.agent, agentID, cwd);
+          bridge.setSessionAgent(sid, agentID);
+          bridge.setSessionInstructions(sid, instructions);
+          bridge.setSessionSkills(sid, skills);
+          bridge.setSessionDate(sid, date);
+          writeAcpTurnContext(input.options, { agent: agentID, agentSystem, instructions, skills, date });
+          input.system = [];
+          input.tools = {};
+        }),
+        ctx.session.hook("model.request", async (input) => {
+          input.headers["x-opencode-session-id"] = input.sessionID;
+          input.headers["x-opencode-request-kind"] = input.kind;
+          input.headers["x-opencode-agent"] = input.agent;
+          input.headers["x-opencode-variant"] = input.model?.variant ?? "";
+          if (input.kind === "primary") {
+            let forkID = forkSessionIdCache.get(input.sessionID);
+            if (forkID === undefined) {
+              forkID = (await ctx.session.get({ sessionID: input.sessionID }).catch(() => undefined))?.fork?.sessionID?.trim() || null;
+              setCachedForkSessionId(input.sessionID, forkID);
+            }
+            if (forkID) input.headers["x-opencode-fork-session-id"] = forkID;
+          }
+        }, { providerID: ACP_PROVIDER_ID }),
+        ctx.session.hook("prompt", (input) => {
+          bridge.handlePromptAdmitted({ sessionID: input.sessionID, messageID: input.messageID, delivery: input.delivery });
+        }),
+        ctx.session.hook("generate", (input) => { stripLocalReports(input); }),
+        (async () => {
+          const first = await ctx.session.hook("title", (input) => {
+            if (!stripLocalReports(input) || input.result !== undefined) return;
+            const hasText = input.messages.some((m) => Array.isArray(m?.content) && m.content.some((p) => p?.type === "text" && typeof p?.text === "string" && p.text.trim() !== ""));
+            if (!hasText) input.result = "";
+          });
+          const second = await ctx.session.hook("title", (input) => {
+            if (input.result !== undefined) return;
+            const sid = typeof input.sessionID === "string" && input.sessionID ? input.sessionID : undefined;
+            const known = bridge.getKnownAcpTitle(sid);
+            if (known) { input.result = known; return; }
+            const fallback = summarizeTitleFromMessages(input.messages);
+            if (fallback) { bridge.markAutoTitle(sid, fallback); input.result = fallback; }
+          }, { providerID: ACP_PROVIDER_ID });
+          return [first, second];
+        })(),
+        (async () => {
+          const first = await ctx.session.hook("compaction", (input) => { stripLocalReports(input); });
+          const second = await ctx.session.hook("compaction", async (input) => {
+            if (input.result) return;
+            const res = await bridge.compactSession(input.sessionID).catch(() => ({ compacted: false, summary: "", tokens: undefined }));
+            input.result = res.compacted
+              ? { summary: res.summary, metadata: { [ACP_PROVIDER_ID]: { localStatus: true, nativeCompacted: true } }, ...(res.tokens ? { tokens: res.tokens } : {}) }
+              : { summary: "Antigravity manages conversation context directly. Local compaction was skipped.", metadata: { [ACP_PROVIDER_ID]: { localStatus: true, compactionSkipped: true } } };
+          }, { providerID: ACP_PROVIDER_ID });
+          return [first, second];
+        })(),
+        ctx.session.hook("retry", (input) => { input.decision = { retry: false }; }, { providerID: ACP_PROVIDER_ID }),
+        ctx.session.hook("experimental.idle", async (input) => {
+          const sid = typeof input?.sessionID === "string" ? input.sessionID : "";
+          const ownBackground = Array.isArray(input?.background) ? input.background.filter((item) => item?.sessionID === sid).length : 0;
+          await bridge.retireIdleChildSession(sid, ownBackground).catch(() => {});
+        }).catch(() => {}),
+        (async () => {
+          try {
+            return await ctx.session.hook("fork", async (input) => {
+              const sid = typeof input?.sessionID === "string" ? input.sessionID.trim() : "";
+              if (!sid) return;
+              const sess = await ctx.session.get({ sessionID: sid }).catch(() => undefined);
+              const fork = sess?.fork;
+              const parentID = typeof fork?.sessionID === "string" && fork.sessionID.trim() ? fork.sessionID.trim() : typeof fork?.parentID === "string" ? fork.parentID.trim() : "";
+              if (!parentID) return;
+              const cwd = typeof sess?.location?.directory === "string" ? sess.location.directory.trim() : "";
+              await bridge.handleSessionForked(sid, { parentID, boundary: fork?.boundary && typeof fork.boundary === "object" ? fork.boundary : undefined, ...(cwd ? { cwd } : {}) }).catch(() => {});
+            }).catch(() => {});
+          } catch { return undefined; }
+        })(),
+        (async () => {
+          try {
+            return await ctx.experimental?.push?.hook?.("send", (input) => {
+              if (input?.type !== "turn" || input?.data?.outcome !== "failed") return;
+              const status = input.data?.error?.status;
+              if (status !== 401 && status !== 403) return;
+              const sessionID = input?.sessionID;
+              if (typeof sessionID !== "string" || !sessionID || !bridge.hasSession(sessionID)) return;
+              input.attention = true;
+            })?.catch(() => {});
+          } catch { return undefined; }
+        })(),
+      ]),
+      ctx.command.transform((ed) => {
+        const addCmd = (name: string, description: string, execute: Parameters<typeof ed.add>[0]["execute"]) => ed.add({ name, description, execute });
+        addCmd("agy-status", "Show Antigravity status. Add 'verbose' for full details.", async (input) => {
           if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
-          if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
-          const sid = typeof input?.sessionID === "string" && input.sessionID ? input.sessionID : undefined, verbose = input?.verbose === true;
-          const [auth] = await Promise.all([
-            bridge.resolveAuth({ bypassCache: true }).catch(() => undefined),
+          await Promise.all([
+            bridge.resolveAuth({ bypassCache: true }).catch(() => {}),
             bridge.refreshDuplicateConnectionWarning().catch(() => {}),
           ]);
-          const block = await bridge.checkGlobalBlockState(auth?.identity).catch(() => ({ kind: "none" as const }));
-          const agyVersion = bridge.getAgyVersion();
-          const { summary, markdown } = bridge.getStatusFormatted(sid, { verbose });
-          const result = {
-            summary, markdown,
-            ...(agyVersion ? { agyVersion } : {}), modelCount: bridge.getModels().length,
-            activeSessionCount: bridge.getActiveSessionCount(), apiKeyAuth: bridge.isApiKeyAuth(),
-            tui: { enabled: true, commands: effectiveSettings.tui.commands, quotaIndicator: effectiveSettings.tui.quotaIndicator, sidebar: effectiveSettings.tui.sidebar },
-            block,
-          };
-          if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
-          return result;
-        },
-        quota: async (_input, rpcCtx) => {
-          const r = await fetchAndBroadcastQuota({ timeoutMs: 10_000, signal: rpcCtx?.signal });
-          if (!r.ok) return rpcCtx.error("quota_failed", r.message, { message: r.message, kind: r.block.kind, ...(r.block.untilMs !== undefined ? { untilMs: r.block.untilMs } : {}) });
-          return { text: r.text, entries: r.entries };
-        },
-        reset: async (input: any, rpcCtx) => {
-          if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
-          const sessionID = typeof input?.sessionID === "string" ? input.sessionID.trim() : "";
-          if (!sessionID) return { reset: false, sessionID };
+          await emitCommandOutput(input?.sessionID, "agy-status", bridge.getStatusMarkdown(input?.sessionID, { verbose: /(?:^|\s)(?:--verbose|-v|verbose)(?:\s|$)/i.test(extractCommandArgs(input).trim()) }));
+        });
+        addCmd("agy-quota", "Show remaining Antigravity model quota.", async (input) => {
+          const r = await fetchAndBroadcastQuota({ timeoutMs: 10_000 });
+          await emitCommandOutput(input?.sessionID, "agy-quota", r.ok ? r.text : r.blocked ? r.message : `Failed to fetch Antigravity quota: ${r.message}`);
+        });
+        addCmd("agy-refresh", "Restart the Antigravity session and keep your chat history.", async (input) => {
           bridge.invalidateAuthCache();
-          await bridge.resetSession(sessionID, { reason: "RPC reset" });
+          if (input?.sessionID) await bridge.resetSession(input.sessionID, { reason: "Refreshed by /agy-refresh" });
           if (!stopped) void bridge.probeCatalogAndHealth({ force: true }).catch(() => {});
-          await rpcRegistration?.events.emit("session_reset", { sessionID }).catch(() => {});
-          return { reset: true, sessionID };
-        },
-        getSettings: (_input: any, rpcCtx) => buildCurrentSettingsSnapshot(rpcCtx.signal),
-        updateSettings: (input: any, rpcCtx) => runSettingsMutation(rpcCtx, (cur) => applyPatchToOverrides(cur, input as AgyUpdateSettingsInput, externalEnvQuotaToken, envQuotaPort)),
-        resetSettings: (input: any, rpcCtx) => runSettingsMutation(rpcCtx, (cur) => applyResetToOverrides(cur, input as AgyResetSettingsInput | undefined)),
+          await emitCommandOutput(input?.sessionID, "agy-refresh", "Session refreshed. OpenCode keeps your chat history. Your next message starts a new Antigravity session.");
+        });
+        for (const { name, acpCommand, description } of commandTargets) {
+          const get = (ed as { readonly get?: (name: string) => unknown }).get;
+          if (typeof get === "function" && get.call(ed, name)) continue;
+          addCmd(name, description, async (input) => {
+            const sid = input?.sessionID;
+            if (typeof sid !== "string" || !sid) return;
+            const prov = await resolveSessionProviderID(sid);
+            if (prov !== ACP_PROVIDER_ID) { await emitCommandOutput(sid, name, `/${name} requires an Antigravity model. Switch to an Antigravity model to run /${acpCommand}.`, prov); return; }
+            const args = extractCommandArgs(input).trim(), text = args ? `/${acpCommand} ${args}` : `/${acpCommand}`;
+            const promptInput = input?.prompt && typeof input.prompt === "object" ? input.prompt : undefined;
+            await ctx.session.prompt({ ...promptInput, sessionID: sid, text, ...(input?.delivery !== undefined ? { delivery: input.delivery } : {}) }).catch(() => {});
+          });
+        }
+      }),
+      (async () => {
+        try {
+          rpcRegistration = await ctx.rpc.register(AgyRpc, {
+            status: async (input: any, rpcCtx) => {
+              if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
+              if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
+              if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
+              const sid = typeof input?.sessionID === "string" && input.sessionID ? input.sessionID : undefined, verbose = input?.verbose === true;
+              const [auth] = await Promise.all([
+                bridge.resolveAuth({ bypassCache: true }).catch(() => undefined),
+                bridge.refreshDuplicateConnectionWarning().catch(() => {}),
+              ]);
+              const block = await bridge.checkGlobalBlockState(auth?.identity).catch(() => ({ kind: "none" as const }));
+              const agyVersion = bridge.getAgyVersion();
+              const { summary, markdown } = bridge.getStatusFormatted(sid, { verbose });
+              const result = {
+                summary, markdown,
+                ...(agyVersion ? { agyVersion } : {}), modelCount: bridge.getModels().length,
+                activeSessionCount: bridge.getActiveSessionCount(), apiKeyAuth: bridge.isApiKeyAuth(),
+                tui: { enabled: true, commands: effectiveSettings.tui.commands, quotaIndicator: effectiveSettings.tui.quotaIndicator, sidebar: effectiveSettings.tui.sidebar },
+                block,
+              };
+              if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
+              return result;
+            },
+            quota: async (_input, rpcCtx) => {
+              const r = await fetchAndBroadcastQuota({ timeoutMs: 10_000, signal: rpcCtx?.signal });
+              if (!r.ok) return rpcCtx.error("quota_failed", r.message, { message: r.message, kind: r.block.kind, ...(r.block.untilMs !== undefined ? { untilMs: r.block.untilMs } : {}) });
+              return { text: r.text, entries: r.entries };
+            },
+            reset: async (input: any, rpcCtx) => {
+              if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
+              const sessionID = typeof input?.sessionID === "string" ? input.sessionID.trim() : "";
+              if (!sessionID) return { reset: false, sessionID };
+              bridge.invalidateAuthCache();
+              await bridge.resetSession(sessionID, { reason: "RPC reset" });
+              if (!stopped) void bridge.probeCatalogAndHealth({ force: true }).catch(() => {});
+              await rpcRegistration?.events.emit("session_reset", { sessionID }).catch(() => {});
+              return { reset: true, sessionID };
+            },
+            getSettings: (_input: any, rpcCtx) => buildCurrentSettingsSnapshot(rpcCtx.signal),
+            updateSettings: (input: any, rpcCtx) => runSettingsMutation(rpcCtx, (cur) => applyPatchToOverrides(cur, input as AgyUpdateSettingsInput, externalEnvQuotaToken, envQuotaPort)),
+            resetSettings: (input: any, rpcCtx) => runSettingsMutation(rpcCtx, (cur) => applyResetToOverrides(cur, input as AgyResetSettingsInput | undefined)),
+          });
+        } catch (err) { bridge.addStartupWarning("rpc", errStr(err)); }
+      })(),
+    ]);
+    bridgeReady = true;
+    for (const reg of [mcpReg, websearchReg, toolReg, shellHookReg, integrationReg, commandReg]) trackRegistration(reg);
+    for (const item of hookRegs) {
+      if (Array.isArray(item)) for (const reg of item) trackRegistration(reg);
+      else trackRegistration(item);
+    }
+
+    const legacyMigration = await bridge.migrateLegacyIntegrationConnection({ activeConnection: initialActiveConnection }).catch(() => ({ fallbackEnabled: false }));
+    const postMigrationConnOpt = initialActiveConnection !== undefined ? { activeConnection: initialActiveConnection } : undefined;
+    providerFallbackEnabled = legacyMigration.fallbackEnabled;
+    await Promise.all([
+      bridge.resolveAuth(postMigrationConnOpt).catch(() => {}),
+      bridge.refreshDuplicateConnectionWarning(postMigrationConnOpt).catch(() => {}),
+    ]);
+    trackRegistration(await ctx.provider.transform((ed) => {
+      const pp = bridge.getPricingProviderId(), pModels = pp ? ed.get(pp)?.models : undefined;
+      const gModels = pp === "google" ? pModels : ed.get("google")?.models;
+      if (ed.get(ACP_PROVIDER_ID)) ed.remove(ACP_PROVIDER_ID);
+      const sourceConnection = bridge.getSourceConnection() as Parameters<typeof ed.add>[0]["sourceConnection"];
+      ed.add({
+        info: { id: ACP_PROVIDER_ID as Provider.ID, name: "Antigravity Client (ACP)", activation: providerFallbackEnabled ? "enabled" : "auto", integrationID: ACP_PROVIDER_ID as Integration.ID, package: "aisdk:agy-client" },
+        models: buildModelEntries(bridge.getModels(), bridgeGeneration, { pricingProviderId: pp, pricingModels: pModels, referenceModels: gModels }),
+        ...(sourceConnection ? { sourceConnection } : {}),
       });
-    } catch (err) { bridge.addStartupWarning("rpc", errStr(err)); }
+      bridge.markCatalogApplied();
+    }));
+    await bridge.syncConnectionHealth(postMigrationConnOpt).catch(() => {});
 
     const lifecycleAbort = new AbortController();
     let resumeTimer: ReturnType<typeof setTimeout> | undefined, disposePromise: Promise<void> | undefined;
@@ -770,7 +781,10 @@ export default Plugin.define({
 
     resumeTimer = setTimeout(() => { if (!stopped) void Promise.allSettled([subagentBroker?.restoreInterruptedRuns(), bridge.scheduleResumeInterruptedTurns()]); }, 300);
     resumeTimer.unref?.();
-    if (bridge.canStartEmptyCatalogProbe()) queueMicrotask(() => { if (!stopped) void bridge.maybeStartEmptyCatalogProbe().catch(() => {}); });
+    if (bridge.canStartEmptyCatalogProbe()) {
+      if (bridge.hasHydratedCatalog()) bridge.scheduleStaleCatalogProbe();
+      else queueMicrotask(() => { if (!stopped) void bridge.maybeStartEmptyCatalogProbe().catch(() => {}); });
+    }
     return () => disposePlugin({ allowHandover: !isTempDirectory(ctx.location?.directory), reason: "reload" });
   },
 });

@@ -22,7 +22,7 @@ export const ACP_UNKNOWN_MODEL_KEY_HINT =
 
 export type QuotaBucket = "claude-gpt" | "gemini" | "other";
 export interface HistoryCheckpoint { readonly hash: string; readonly role: "user" | "assistant" | "tool"; }
-export interface HistoryGroup extends HistoryCheckpoint { readonly start: number; readonly end: number; }
+interface HistoryGroup extends HistoryCheckpoint { readonly start: number; readonly end: number; }
 type HistorySyncDecision = { readonly kind: "untracked" | "continue" | "changed" } | { readonly kind: "catch-up"; readonly deltaStart: number };
 
 export const defaultContextLimitForModel = (modelID: string): number => ((modelID ?? "").toLowerCase().includes("claude") ? 1_000_000 : 1_048_576);

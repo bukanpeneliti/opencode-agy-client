@@ -293,6 +293,9 @@ function mapStrings(value: unknown, fn: (s: string) => string): unknown {
 
 export const scrubUnknownValue = (value: unknown, scrub: boolean): unknown => (scrub ? mapStrings(value, scrubSecrets) : value);
 
+/** Scrubs secrets across a structured value while bounding oversized strings via head+tail pre-capping. */
+export const scrubUnknownValueBounded = (value: unknown): unknown => mapStrings(value, scrubAndTruncateToolOutput);
+
 function preCapStringForScrub(value: string, cap: number): string {
   const limit = cap + SCRUB_BOUNDARY_MARGIN_CHARS;
   if (value.length <= limit) return value;

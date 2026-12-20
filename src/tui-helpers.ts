@@ -702,7 +702,7 @@ export const applySettingsToTuiOptions = (cur: AgyTuiOptions, tui: AgyTuiSetting
   cur.enabled ? { enabled: true, commands: tui.commands, quotaIndicator: tui.quotaIndicator, sidebar: tui.sidebar } : { enabled: false, commands: false, quotaIndicator: false, sidebar: false };
 
 export const formatQuotaIndicatorLabel = (v: AgyQuotaIndicatorSetting) => (v === "auto" ? "Auto" : v ? "On" : "Off");
-export const formatGuiQuotaPillLabel = (v: AgyGuiQuotaPillSetting | boolean) => {
+const formatGuiQuotaPillLabel = (v: AgyGuiQuotaPillSetting | boolean) => {
   const mode = normalizeGuiQuotaPillSetting(v);
   return mode === "always" ? "Always" : mode === "off" ? "Off" : "Auto";
 };

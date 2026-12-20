@@ -38,7 +38,7 @@ import {
 import {
   DEFAULT_TOOL_INPUT_MAX_CHARS, GENERIC_CALL_MCP_TITLE_RE, QUESTION_TOOL_DISPLAY_NAME, SUPPRESSED_ACP_UI_TOOLS, TOOL_OUTPUT_MAX_CHARS,
   buildCodeModeInstructionBlock, deriveToolTitle, extractStepsFromPayload, extractToolContentText, extractToolExitCode,
-  formatCodeModeToolOutput, formatStepsChecklist, formatStepsTitle, joinHeadTailWithCap, normalizeToolDisplayName, normalizeToolInput, scrubAndTruncateToolOutput, scrubUnknownValue,
+  formatCodeModeToolOutput, formatStepsChecklist, formatStepsTitle, joinHeadTailWithCap, normalizeToolDisplayName, normalizeToolInput, scrubAndTruncateToolOutput, scrubUnknownValueBounded,
   serializeCappedToolInput, stepsSignature, toOpenCodeTodos, truncateToolOutput, unwrapLazyMcpToolCall, type NormalizedStep,
 } from "./session-tools.js";
 import {
@@ -83,9 +83,10 @@ interface AgyBridgeOptions {
 interface QuotaBridgeStatusInfo { readonly enabled: boolean; readonly active: boolean; readonly port?: number; readonly url?: string; readonly requestedPort?: number; readonly fallback?: boolean; }
 interface PermissionWaitLogEntry { readonly tool: string; readonly durationMs: number; readonly outcome: "allowed" | "denied" | "cancelled"; }
 interface ResolvedQuestionResult { readonly action: "accept" | "cancel"; readonly items: readonly ResolvedQuestionItem[]; }
+type PromptGroupFingerprint = ReturnType<typeof fingerprintPromptGroups>[number];
 interface ActiveNativeToolState {
   readonly displayName: string; readonly isCodeMode: boolean; title?: string; readonly rawQuestions?: readonly string[];
-  readonly chunks: string[]; chunkChars: number; readonly tailChunks: string[]; tailChars: number; droppedChunkChars: number;
+  readonly chunks: string[]; chunkChars: number; readonly tailChunks: string[]; tailHeadIndex: number; tailChars: number; droppedChunkChars: number;
   readonly startedAt: number; lastHeartbeatAt?: number;
 }
 interface ActiveTurn {
@@ -120,6 +121,7 @@ interface BridgeSession {
   revertStaged?: boolean; pendingRevertCommitAck?: boolean;
   historyCheckpoints?: readonly HistoryCheckpoint[]; historyInterrupted?: boolean; pendingHistorySave?: Promise<void>;
   historyPrefix?: { readonly count: number; readonly digest: string; readonly messages: number };
+  capturedPriorGroups?: { readonly prompt: readonly any[]; readonly groups: readonly PromptGroupFingerprint[]; readonly summarized?: boolean; readonly prefixLength?: number };
   suppressedBackgroundCounts?: ReadonlyMap<string, number>;
   compactCapture?: string[]; activeTurn?: ActiveTurn;
   preparingTurn?: { readonly abortSignal?: AbortSignal; cancelled: boolean; cleanup?: () => void };
@@ -2826,7 +2828,7 @@ export class AgySessionBridge {
     const token = Symbol("acp-permission"), assertedAt = Date.now();
     const assertP = this.ctx.permission.assert({
       sessionID: s.sessionID, agent: s.agent, action: mappedAction, resources: resources.map((r) => scrubSecrets(r)), ...(save?.length ? { save } : {}),
-      metadata: { tool: effectiveName, title: scrubSecrets(title), ...(warningText ? { securityWarning: warningText } : {}), ...(codeMode ? { readOnly: true, network: true } : { rawInput: scrubUnknownValue(normalizeToolInput(effectiveInput, displayName), true) }) },
+      metadata: { tool: effectiveName, title: scrubSecrets(title), ...(warningText ? { securityWarning: warningText } : {}), ...(codeMode ? { readOnly: true, network: true } : { rawInput: scrubUnknownValueBounded(normalizeToolInput(effectiveInput, displayName)) }) },
     });
     return new Promise<AcpPermissionOutcome>((resolve) => {
       let settled = false, timer: ReturnType<typeof setTimeout> | undefined;
@@ -3112,7 +3114,7 @@ export class AgySessionBridge {
         if (s.lastContextUsed === undefined) s.lastContextUsed = prevUsed;
         return { compacted: false, summary: "" };
       }
-      s.historyCheckpoints = s.historyInterrupted = s.historyPrefix = s.injectedAgentInstructions = undefined;
+      s.historyCheckpoints = s.historyInterrupted = s.historyPrefix = s.capturedPriorGroups = s.injectedAgentInstructions = undefined;
       if (s.systemPromptAppendedHash) await this.clearSessionKeys(sessionID, [KEY_PREFIX.history, KEY_PREFIX.agent]);
       else {
         s.injectedOpenCodeInstructionsHash = s.injectedBaseInstructionsHash = s.injectedBridgeInstructionsHash = s.injectedBaseChunkHashes = undefined;
@@ -3225,7 +3227,7 @@ export class AgySessionBridge {
       Object.assign(s, {
         availableCommands: undefined, resumeFallbackWarning: undefined, subagentOmittedForCatalog: undefined, subagentAgent: undefined,
         injectedAgentInstructions: undefined, injectedOpenCodeInstructionsHash: undefined, injectedBaseInstructionsHash: undefined, injectedBridgeInstructionsHash: undefined, injectedBaseChunkHashes: undefined, systemPromptAppendedHash: undefined, lastOpenCodeDate: undefined, compactCapture: undefined,
-        revertStaged: false, historyCheckpoints: undefined, historyInterrupted: undefined, historyPrefix: undefined,
+        revertStaged: false, historyCheckpoints: undefined, historyInterrupted: undefined, historyPrefix: undefined, capturedPriorGroups: undefined,
         lastContextUsed: undefined, lastContextSize: undefined, lastSteps: undefined, lastStepsSignature: undefined, permissionAutoContinuesInUserTurn: 0, lastError: null,
         ...(!options?.preserveRevertCommitAck ? { pendingRevertCommitAck: false } : {}),
         ...(options?.clearTitle || options?.clearSuppressedBg ? { suppressedBackgroundCounts: undefined } : {}),
@@ -3443,7 +3445,7 @@ export class AgySessionBridge {
       : parseHistoryCheckpoints(await this.storeGet(`${KEY_PREFIX.history}${parentID}`));
     if (hist.checkpoints.length === 0) return;
     const pfx = hist.prefixCount && hist.prefixDigest && hist.prefixMessages ? { count: hist.prefixCount, digest: hist.prefixDigest, messages: hist.prefixMessages } : undefined;
-    if (target) { target.historyCheckpoints = hist.checkpoints; target.historyInterrupted = hist.interrupted; target.historyPrefix = pfx; }
+    if (target) { target.historyCheckpoints = hist.checkpoints; target.historyInterrupted = hist.interrupted; target.historyPrefix = pfx; target.capturedPriorGroups = undefined; }
     await this.storeSet(`${KEY_PREFIX.history}${childID}`, { checkpoints: hist.checkpoints, interrupted: hist.interrupted, ...(pfx ? { prefixCount: pfx.count, prefixDigest: pfx.digest, prefixMessages: pfx.messages } : {}) });
   }
 
@@ -3998,7 +4000,7 @@ export class AgySessionBridge {
       const isCodeMode = isCodeModeToolName(effectiveName), displayName = normalizeToolDisplayName(effectiveName, typeof update.kind === "string" ? update.kind : undefined);
       const effectiveUpdate = unwrapped ? { ...update, name: effectiveName, rawInput: effectiveInput, args: undefined, ...(typeof update.title === "string" && GENERIC_CALL_MCP_TITLE_RE.test(update.title.trim()) ? { title: undefined } : {}) } : update;
       const title = deriveToolTitle(effectiveUpdate, displayName, isCodeMode), rawQuestions = displayName === QUESTION_TOOL_DISPLAY_NAME ? extractRawQuestionTexts(effectiveInput) : undefined;
-      toolState = { displayName, isCodeMode, title, ...(rawQuestions ? { rawQuestions } : {}), chunks: [], chunkChars: 0, tailChunks: [], tailChars: 0, droppedChunkChars: 0, startedAt: Date.now() };
+      toolState = { displayName, isCodeMode, title, ...(rawQuestions ? { rawQuestions } : {}), chunks: [], chunkChars: 0, tailChunks: [], tailHeadIndex: 0, tailChars: 0, droppedChunkChars: 0, startedAt: Date.now() };
       turn.activeNativeTools.set(callId, toolState); this.ensureToolHeartbeatTimer(s, turn);
       this.emitToolCall(turn, callId, displayName, serializeCappedToolInput(normalizeToolInput(effectiveInput ?? {}, displayName), { scrub: true, maxChars: DEFAULT_TOOL_INPUT_MAX_CHARS }), title);
     } else {
@@ -4023,22 +4025,29 @@ export class AgySessionBridge {
             if (remainder.length >= tailLimit) {
               toolState.droppedChunkChars += toolState.tailChars + (remainder.length - tailLimit);
               toolState.tailChunks.length = 0;
+              toolState.tailHeadIndex = 0;
               toolState.tailChunks.push(remainder.slice(remainder.length - tailLimit));
               toolState.tailChars = tailLimit;
             } else {
               toolState.tailChunks.push(remainder);
               toolState.tailChars += remainder.length;
-              while (toolState.tailChars > tailLimit && toolState.tailChunks.length > 0) {
+              while (toolState.tailChars > tailLimit && toolState.tailHeadIndex < toolState.tailChunks.length) {
                 const excess = toolState.tailChars - tailLimit;
-                if (toolState.tailChunks[0]!.length <= excess) {
-                  const dropped = toolState.tailChunks.shift()!.length;
-                  toolState.tailChars -= dropped;
-                  toolState.droppedChunkChars += dropped;
+                const head = toolState.tailChunks[toolState.tailHeadIndex]!;
+                if (head.length <= excess) {
+                  toolState.tailChunks[toolState.tailHeadIndex] = "";
+                  toolState.tailHeadIndex += 1;
+                  toolState.tailChars -= head.length;
+                  toolState.droppedChunkChars += head.length;
                 } else {
-                  toolState.tailChunks[0] = toolState.tailChunks[0]!.slice(excess);
+                  toolState.tailChunks[toolState.tailHeadIndex] = head.slice(excess);
                   toolState.tailChars -= excess;
                   toolState.droppedChunkChars += excess;
                 }
+              }
+              if (toolState.tailHeadIndex > 64 && toolState.tailHeadIndex * 2 >= toolState.tailChunks.length) {
+                toolState.tailChunks.splice(0, toolState.tailHeadIndex);
+                toolState.tailHeadIndex = 0;
               }
             }
           }
@@ -4073,10 +4082,11 @@ export class AgySessionBridge {
     }
 
     const hasDirect = update.rawOutput !== undefined || (Array.isArray(update.content) && update.content.length > 0);
-    const streamedOutput = toolState.chunks.length > 0 || toolState.tailChunks.length > 0
+    const tailText = toolState.tailHeadIndex > 0 ? toolState.tailChunks.slice(toolState.tailHeadIndex).join("") : toolState.tailChunks.join("");
+    const streamedOutput = toolState.chunks.length > 0 || toolState.tailHeadIndex < toolState.tailChunks.length
       ? toolState.droppedChunkChars > 0
-        ? joinHeadTailWithCap(toolState.chunks.join(""), toolState.tailChunks.join(""), toolState.droppedChunkChars)
-        : `${toolState.chunks.join("")}${toolState.tailChunks.join("")}`
+        ? joinHeadTailWithCap(toolState.chunks.join(""), tailText, toolState.droppedChunkChars)
+        : `${toolState.chunks.join("")}${tailText}`
       : undefined;
     const rawPayload = hasDirect ? extractToolContentText(update) : streamedOutput !== undefined ? streamedOutput : { status, title: toolState.title ?? update.title };
     const exitCode = toolState.displayName === "shell" ? extractToolExitCode(update, rawPayload) : undefined;
@@ -4448,15 +4458,39 @@ export class AgySessionBridge {
         const priorGroupsCache = new WeakMap<object, ReturnType<typeof fingerprintPromptGroups>>();
         let fullPriorGroups: ReturnType<typeof fingerprintPromptGroups> | undefined;
         let capturedPriorGroups: { readonly summarized: boolean; readonly checkpoints?: readonly HistoryCheckpoint[]; readonly groups: ReturnType<typeof fingerprintPromptGroups> } | undefined;
+        const canReuseCachedPriorGroups = (
+          cached: NonNullable<BridgeSession["capturedPriorGroups"]>,
+          summarized: boolean,
+          prefix: readonly HistoryCheckpoint[],
+        ): boolean => {
+          if ((cached.summarized === true) !== summarized) return false;
+          if (summarized) return true;
+          const limit = Math.min(cached.groups.length, prefix.length);
+          for (let i = 0; i < limit; i++) {
+            if (cached.groups[i].hash !== prefix[i].hash || cached.groups[i].role !== prefix[i].role) return false;
+          }
+          return cached.groups.length <= prefix.length || (cached.prefixLength ?? 0) <= prefix.length;
+        };
         const evalDecision = (sh: PersistedHistoryCheckpoints) => {
           if (!sh.prefixCount && sh.checkpoints.length > 0) {
             let groups = priorGroupsCache.get(sh.checkpoints);
-            if (!groups) { groups = fingerprintPromptGroups(priorPrompt, sh.checkpoints); priorGroupsCache.set(sh.checkpoints, groups); }
+            if (!groups) {
+              const cached = s.capturedPriorGroups;
+              groups = cached && canReuseCachedPriorGroups(cached, false, sh.checkpoints)
+                ? extendPromptGroupFingerprints(priorPrompt, cached.prompt, cached.groups, sh.checkpoints)
+                : fingerprintPromptGroups(priorPrompt, sh.checkpoints);
+              priorGroupsCache.set(sh.checkpoints, groups);
+            }
             capturedPriorGroups = { summarized: false, checkpoints: sh.checkpoints, groups };
             return decideHistorySync(priorPrompt, sh.checkpoints, { interrupted: sh.interrupted, prefixCount: sh.prefixCount, prefixDigest: sh.prefixDigest, prefixMessages: sh.prefixMessages, groups });
           }
           if (posInt(sh.prefixCount) > 0 && sh.checkpoints.length > 0) {
-            fullPriorGroups ??= fingerprintPromptGroups(priorPrompt, []);
+            if (!fullPriorGroups) {
+              const cached = s.capturedPriorGroups;
+              fullPriorGroups = cached && canReuseCachedPriorGroups(cached, true, [])
+                ? extendPromptGroupFingerprints(priorPrompt, cached.prompt, cached.groups, [])
+                : fingerprintPromptGroups(priorPrompt, []);
+            }
             capturedPriorGroups = { summarized: true, groups: fullPriorGroups };
             return decideHistorySync(priorPrompt, sh.checkpoints, { interrupted: sh.interrupted, prefixCount: sh.prefixCount, prefixDigest: sh.prefixDigest, prefixMessages: sh.prefixMessages, fullGroups: fullPriorGroups });
           }
@@ -4554,6 +4588,18 @@ export class AgySessionBridge {
           ? (capturedPriorGroups?.summarized ? capturedPriorGroups.groups : undefined)
           : (capturedPriorGroups && !capturedPriorGroups.summarized && capturedPriorGroups.checkpoints === pfxSaved ? capturedPriorGroups.groups : undefined);
         const promptGroups = priorGroupsForEffective ? extendPromptGroupFingerprints(effectivePrompt, priorPrompt, priorGroupsForEffective, pfxSaved) : fingerprintPromptGroups(effectivePrompt, pfxSaved);
+        if (promptGroups.length > 0) {
+          let leadSys = 0;
+          while (leadSys < effectivePrompt.length && effectivePrompt[leadSys]?.role === "system") leadSys++;
+          s.capturedPriorGroups = {
+            prompt: leadSys > 0 ? effectivePrompt.slice(leadSys) : effectivePrompt,
+            groups: leadSys > 0 ? promptGroups.map(({ hash, role, start, end }) => ({ hash, role, start: start - leadSys, end: end - leadSys })) : promptGroups,
+            summarized: isSummarized,
+            prefixLength: pfxSaved.length,
+          };
+        } else {
+          s.capturedPriorGroups = undefined;
+        }
         const rebuilt = buildHistoryCheckpointWindow(effectivePrompt, { savedPrefix: pfxSaved, groups: promptGroups });
         const submittedHistory = flushBufferedOnly ? undefined : historyRebuilt || ensured.sessionState === "fresh" ? capHistoryWindowAtToolBoundary(effectivePrompt, rebuilt, { savedPrefix: pfxSaved, groups: promptGroups }) : rebuilt;
         const turn: ActiveTurn = {

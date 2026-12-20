@@ -13,7 +13,7 @@ export const CODE_MODE_MAX_FOREGROUND_TIMEOUT_MS = 170_000;
 export const CODE_MODE_BACKGROUND_TIMEOUT_MS = 900_000;
 export const CODE_MODE_MAX_OUTPUT_BYTES = 512 * 1024;
 export const CODE_MODE_MAX_FILE_BYTES = 2 * 1024 * 1024;
-export const RESERVED_MCP_NAMES = new Set([CODE_MODE_SERVER_NAME, "opencode", "opencode-code-mode", "opencode-skill", "opencode-subagent", "opencode-delegate", "opencode-worktree"]);
+const RESERVED_MCP_NAMES = new Set([CODE_MODE_SERVER_NAME, "opencode", "opencode-code-mode", "opencode-skill", "opencode-subagent", "opencode-delegate", "opencode-worktree"]);
 const CODE_MODE_BUILTIN_NAMES = new Set(["search", "read", "glob", "grep", "webfetch", "fetch", "builtin"]);
 
 export function getRootMcpNamespace(name: string): string {
@@ -192,7 +192,7 @@ function probeCodeModeRuntime(binaryPath: string): CodeModeRuntimeProbeResult {
 }
 
 /** Asynchronously probes a Node.js or Bun executable for Code Mode minimum version compatibility. */
-export async function probeCodeModeRuntimeAsync(binaryPath: string): Promise<CodeModeRuntimeProbeResult> {
+async function probeCodeModeRuntimeAsync(binaryPath: string): Promise<CodeModeRuntimeProbeResult> {
   let cacheKey: string | undefined;
   try {
     const stat = await fs.promises.stat(binaryPath);

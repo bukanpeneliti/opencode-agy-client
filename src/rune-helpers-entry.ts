@@ -13,7 +13,6 @@ export {
   extractBlockStateFromRpcError as extractRpcError,
   extractPluginList,
   formatLocalInstallMessage,
-  formatGuiQuotaPillLabel,
   formatQuotaDialogMessage,
   formatRpcError,
   formatSettingsError,

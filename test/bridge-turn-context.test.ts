@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { ACP_PROVIDER_ID, buildHistoryCheckpointWindow, fingerprintPromptGroups } from "../src/prompt-guard.js";
 import { buildModelCatalog, resolveAcpModelTarget } from "../src/acp-client.js";
-import { TOOL_OUTPUT_MAX_CHARS } from "../src/session-tools.js";
+import { joinHeadTailWithCap, scrubUnknownValueBounded, TOOL_OUTPUT_MAX_CHARS } from "../src/session-tools.js";
 import {
   ACP_TURN_CONTEXT_KEYS,
   AgySessionBridge,
@@ -3997,6 +3997,196 @@ describe("summarized history checkpoint reuse in doStream", () => {
         expect(await (bridge as any).sessionConfirmedMissing("ses_compat")).toBe(true);
         getError = new Error("transient network timeout");
         expect(await (bridge as any).sessionConfirmedMissing("ses_compat")).toBe(false);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("bounds permission.assert metadata.rawInput scrubbing with head+tail elision and preserves structure", async () => {
+    await withTempDir("agy-perm-rawinput-bound-", async (directory) => {
+      const headSecret = `ghp_${"A".repeat(20)}`;
+      const middleSecret = `ghp_${"B".repeat(20)}`;
+      const tailSecret = `ghp_${"C".repeat(20)}`;
+      const huge = `${headSecret} ${"x".repeat(90_000)} ${middleSecret} ${"y".repeat(90_000)} ${tailSecret}`;
+      expect(huge.length).toBeGreaterThan(TOOL_OUTPUT_MAX_CHARS + 65_536);
+
+      const direct = scrubUnknownValueBounded({
+        content: huge,
+        nested: { list: [1, true, null, "ok"] },
+      }) as Record<string, any>;
+      expect(typeof direct.content).toBe("string");
+      expect(direct.content.length).toBe(TOOL_OUTPUT_MAX_CHARS);
+      expect(direct.content).not.toContain(headSecret);
+      expect(direct.content).not.toContain(middleSecret);
+      expect(direct.content).not.toContain(tailSecret);
+      expect(direct.content.startsWith("[REDACTED] ")).toBe(true);
+      expect(direct.content.endsWith(" [REDACTED]")).toBe(true);
+      expect(direct.content).toMatch(/\n\.\.\.\[truncated \d+ chars by agy-client at 65536 chars\]\.\.\.\n/);
+      expect(direct.nested).toEqual({ list: [1, true, null, "ok"] });
+
+      const asserted: any[] = [];
+      const harness = createBridgeHarness(directory, {
+        onPrompt: async ({ sessionId, handlers }) => {
+          await handlers.onPermissionRequest?.({
+            sessionId,
+            toolCall: {
+              toolCallId: "tc_perm_huge",
+              kind: "edit",
+              name: "write_file",
+              title: "Write large file",
+              locations: [{ path: path.join(directory, "big.txt") }],
+              rawInput: { Path: path.join(directory, "big.txt"), Content: huge },
+            },
+            options: [
+              { optionId: "allow_once", kind: "allow_once", name: "Allow" },
+              { optionId: "reject_once", kind: "reject_once", name: "Deny" },
+            ],
+          });
+          return { stopReason: "end_turn" };
+        },
+      });
+      const { bridge } = harness;
+      const origAssert = (bridge as any).ctx.permission.assert;
+      (bridge as any).ctx.permission.assert = async (input: any) => {
+        asserted.push(input);
+        return origAssert(input);
+      };
+      try {
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const { stream } = await model.doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "write file" }] }],
+          headers: primaryHeaders("ses_perm_huge", "build"),
+        } as any);
+        await drainStream(stream);
+
+        expect(asserted).toHaveLength(1);
+        expect(asserted[0].resources).toEqual([path.join(directory, "big.txt")]);
+        const rawInput = asserted[0].metadata.rawInput;
+        expect(rawInput.path).toBe(path.join(directory, "big.txt"));
+        expect(rawInput.content.length).toBe(TOOL_OUTPUT_MAX_CHARS);
+        expect(rawInput.content).not.toContain(headSecret);
+        expect(rawInput.content).not.toContain(middleSecret);
+        expect(rawInput.content).not.toContain(tailSecret);
+        expect(rawInput.content.startsWith("[REDACTED] ")).toBe(true);
+        expect(rawInput.content.endsWith(" [REDACTED]")).toBe(true);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("tailChunks cursor trimming matches exact head+tail truncation across many small chunks", async () => {
+    await withTempDir("agy-tail-cursor-", async (directory) => {
+      const headLimit = Math.floor(TOOL_OUTPUT_MAX_CHARS / 2);
+      const tailLimit = TOOL_OUTPUT_MAX_CHARS - headLimit;
+      const chunks: string[] = [];
+      for (let i = 0; i < 400; i++) {
+        chunks.push(`C${String(i).padStart(4, "0")}-${"z".repeat(250)}`);
+      }
+      const fullText = chunks.join("\n");
+      expect(fullText.length).toBeGreaterThan(TOOL_OUTPUT_MAX_CHARS + 30_000);
+      const expectedHead = fullText.slice(0, headLimit);
+      const expectedTail = fullText.slice(fullText.length - tailLimit);
+      const expectedDropped = fullText.length - headLimit - tailLimit;
+      const expectedOutput = joinHeadTailWithCap(expectedHead, expectedTail, expectedDropped);
+
+      const harness = createBridgeHarness(directory, {
+        onPrompt: async ({ sessionId, handlers }) => {
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_cursor",
+            name: "read",
+            title: "Stream many chunks",
+            rawInput: { path: "stream.log" },
+          });
+          for (const chunk of chunks) {
+            handlers.onUpdate?.(sessionId, {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "tc_cursor",
+              status: "in_progress",
+              content: [{ type: "text", text: chunk }],
+            });
+          }
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc_cursor",
+            status: "completed",
+          });
+          return { stopReason: "end_turn" };
+        },
+      });
+      const { bridge } = harness;
+      try {
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const { stream } = await model.doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "stream chunks" }] }],
+          headers: primaryHeaders("ses_tail_cursor", "build"),
+        } as any);
+        const parts = await drainStream(stream);
+        const toolResult = parts.find((part) => part.type === "tool-result" && part.toolCallId === "tc_cursor");
+        expect(toolResult).toBeDefined();
+        const outText = typeof toolResult.result === "string" ? toolResult.result : toolResult.result?.value;
+        expect(outText).toBe(expectedOutput);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("cross-turn capturedPriorGroups matches full fingerprinting, falls back on mismatch, and clears on reset", async () => {
+    await withTempDir("agy-captured-prior-groups-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge, newSessionCalls } = harness;
+      const sid = "ses_captured_prior_groups";
+      try {
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const sys = { role: "system", content: "System instructions" };
+        const u1 = { role: "user", content: [{ type: "text", text: "turn 1" }] };
+        const a1 = { role: "assistant", providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } }, content: [{ type: "text", text: "reply 1" }] };
+        const u2 = { role: "user", content: [{ type: "text", text: "turn 2" }] };
+        const a2 = { role: "assistant", providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } }, content: [{ type: "text", text: "reply 2" }] };
+        const u3 = { role: "user", content: [{ type: "text", text: "turn 3" }] };
+
+        // Turn 1 populates session.capturedPriorGroups.
+        const p1 = [sys, u1];
+        const s1 = await model.doStream({ prompt: p1, headers: primaryHeaders(sid, "build") } as any);
+        await drainStream(s1.stream);
+        const session = (bridge as any).sessions.get(sid);
+        expect(newSessionCalls).toHaveLength(1);
+        expect(session.capturedPriorGroups).toBeDefined();
+        expect(session.capturedPriorGroups.prompt).toEqual([u1]);
+        expect(session.capturedPriorGroups.groups).toEqual(fingerprintPromptGroups([u1], []));
+
+        // Turn 2 reuses prefix from Turn 1.
+        const p2 = [sys, u1, a1, u2];
+        const s2 = await model.doStream({ prompt: p2, headers: primaryHeaders(sid, "build") } as any);
+        await drainStream(s2.stream);
+        expect(newSessionCalls).toHaveLength(1);
+        expect(session.capturedPriorGroups.groups).toEqual(fingerprintPromptGroups([u1, a1, u2], []));
+        const saved2 = await (bridge as any).loadHistoryCheckpoints(session);
+        expect(saved2.checkpoints).toEqual(buildHistoryCheckpointWindow(p2).checkpoints);
+
+        // Turn 3 reuses prefix from Turn 2.
+        const p3 = [sys, u1, a1, u2, a2, u3];
+        const s3 = await model.doStream({ prompt: p3, headers: primaryHeaders(sid, "build") } as any);
+        await drainStream(s3.stream);
+        expect(newSessionCalls).toHaveLength(1);
+        expect(session.capturedPriorGroups.groups).toEqual(fingerprintPromptGroups([u1, a1, u2, a2, u3], []));
+        const saved3 = await (bridge as any).loadHistoryCheckpoints(session);
+        expect(saved3.checkpoints).toEqual(buildHistoryCheckpointWindow(p3).checkpoints);
+
+        // Mutating an earlier message forces fallback and session rebuild.
+        const mutated = [sys, { role: "user", content: [{ type: "text", text: "turn 1 edited" }] }, a1, u2, a2, u3];
+        const s4 = await model.doStream({ prompt: mutated, headers: primaryHeaders(sid, "build") } as any);
+        await drainStream(s4.stream);
+        expect(newSessionCalls).toHaveLength(2);
+        const saved4 = await (bridge as any).loadHistoryCheckpoints(session);
+        expect(saved4.checkpoints).toEqual(buildHistoryCheckpointWindow(mutated).checkpoints);
+
+        // resetSession clears capturedPriorGroups.
+        await bridge.resetSession(sid, { reason: "test reset" });
+        expect(session.capturedPriorGroups).toBeUndefined();
       } finally {
         await bridge.disposeAll({ allowHandover: false });
       }

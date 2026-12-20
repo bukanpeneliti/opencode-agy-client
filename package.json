@@ -7,7 +7,8 @@
   "files": [
     "src",
     "!src/rune/tsconfig.json",
-    "!src/rune-helpers-entry.ts"
+    "!src/rune-helpers-entry.ts",
+    "!src/gui-helpers.ts"
   ],
   "exports": {
     ".": "./src/index.ts",

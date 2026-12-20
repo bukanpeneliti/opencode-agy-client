@@ -1,0 +1,2019 @@
+import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { deflateSync } from "node:zlib";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+const DEFAULT_TIMEOUT_MS = 60_000;
+const FIXTURE_MCP_LOG_FILE_NAME = "fixture-mcp-write.log";
+const FIXTURE_MCP_READ_NONCE = "FIXTURE-READ-OK";
+const FIXTURE_MCP_WRITE_NONCE = "FIXTURE-WRITE-OK";
+const NO_LLM_SCENARIOS = new Set(["bootstrap", "quota-bridge", "rune-ui", "tui-ui"]);
+const UI_SCENARIO_NAMES = ["rune-ui", "tui-ui"];
+const FULL_SCENARIOS = [
+  "bootstrap",
+  "quota-bridge",
+  "session-core",
+  "bridges-core",
+  "subagents",
+  "cross-provider",
+  "orchestrator",
+  "mid-turn-and-restart",
+];
+
+export const SUITES = {
+  smoke: ["smoke"],
+  full: [...FULL_SCENARIOS],
+  all: [...FULL_SCENARIOS, ...UI_SCENARIO_NAMES],
+};
+
+export const SCENARIO_DESCRIPTIONS = {
+  bootstrap: "Load the plugin, exercise settings RPCs, populate the model catalog into state, probe status RPC, and assert agy command registration.",
+  "quota-bridge": "Enable the quota bridge with a temporary token, check quota RPC, verify bearer 200/401 responses on /quota, and clear the token override.",
+  smoke: "Run one minimal generation turn on the chosen agy-client model and assert a non-empty reply, succeeded idle state, and status RPC.",
+  "session-core": "Drive one persistent session through variant, image attachment, native edit permission, question form, refresh recall, compact, and fork turns.",
+  "bridges-core": "Drive Code Mode with fixture MCP tools, forwarded MCP reads, explicit manual skill load, and opencode-worktree listing turns.",
+  subagents: "Delegate a workspace file read to a read-only agy-client subagent, assert the broker permission, child session, nonce reply, and follow-up turn.",
+  "cross-provider": "Exercise provider switches, agy-client parent to cross-provider child delegation, and cross-provider parent to agy-client child delegation.",
+  orchestrator: "Run one minimal turn on an Antigravity Orchestrator model and assert status RPC succeeds without subagent errors.",
+  "mid-turn-and-restart": "Exercise mid-turn steering, restart the isolated server while a question form is pending, then resume the same session after restart.",
+  "rune-ui": "Run the headless Rune GUI verification gate against the isolated server, using visual scoring when gemini-api is available.",
+  "tui-ui": "Run the ConPTY TUI verification suite against the isolated server.",
+};
+
+export class SoftMissError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "SoftMissError";
+    this.code = "SOFT_MISS";
+    this.tag = "soft-miss";
+  }
+}
+
+export async function withSoftMissRetry(fn, { maxRetries = 1 } = {}) {
+  let attempt = 0;
+  for (;;) {
+    try {
+      return await fn();
+    } catch (error) {
+      if (!isSoftMissError(error) || attempt >= maxRetries) throw error;
+      attempt += 1;
+    }
+  }
+}
+
+function isSoftMissError(error) {
+  return error instanceof SoftMissError || error?.name === "SoftMissError" || error?.code === "SOFT_MISS" || error?.tag === "soft-miss";
+}
+
+function parseNameList(value) {
+  if (value === undefined || value === null) return [];
+  if (Array.isArray(value)) return value.map((item) => String(item).trim()).filter(Boolean);
+  return String(value).split(",").map((item) => item.trim()).filter(Boolean);
+}
+
+function dedupeNames(names) {
+  const seen = new Set();
+  const out = [];
+  for (const name of names) {
+    if (seen.has(name)) continue;
+    seen.add(name);
+    out.push(name);
+  }
+  return out;
+}
+
+export function requiresLlm(scenarioNames) {
+  const list = Array.isArray(scenarioNames) ? scenarioNames : parseNameList(scenarioNames);
+  return list.some((name) => !NO_LLM_SCENARIOS.has(name));
+}
+
+export function resolveScenarioNames({ suite, scenarios, withUi = false, noLlm = false } = {}) {
+  const names = [];
+  const suiteNames = parseNameList(suite);
+  for (const entry of suiteNames) {
+    if (!Object.prototype.hasOwnProperty.call(SUITES, entry)) {
+      throw new Error(`Unknown scenario suite "${entry}" (expected one of: ${Object.keys(SUITES).join(", ")})`);
+    }
+    names.push(...SUITES[entry]);
+  }
+  const explicitNames = parseNameList(scenarios);
+  for (const name of explicitNames) {
+    if (!Object.prototype.hasOwnProperty.call(SCENARIO_DESCRIPTIONS, name)) {
+      throw new Error(`Unknown scenario "${name}" (expected one of: ${Object.keys(SCENARIO_DESCRIPTIONS).join(", ")})`);
+    }
+    names.push(name);
+  }
+  if (suiteNames.length === 0 && explicitNames.length === 0) {
+    names.push(...(noLlm ? FULL_SCENARIOS.filter((name) => !requiresLlm([name])) : ["smoke"]));
+  }
+  if (withUi) names.push(...UI_SCENARIO_NAMES);
+  let resolved = dedupeNames(names);
+  if (noLlm) resolved = resolved.filter((name) => !requiresLlm([name]));
+  return resolved;
+}
+
+function normalizeAgyModelRef(ref) {
+  const text = String(ref ?? "").trim();
+  if (!text) return text;
+  return text.includes("/") ? text : `agy-client/${text}`;
+}
+
+export function buildInitialConfig({ scenarioNames = [], probeRoot, fixtureMcpPath, chosenModelRef, crossModelRef } = {}) {
+  const names = new Set(Array.isArray(scenarioNames) ? scenarioNames : []);
+  const config = {};
+  if (names.has("bridges-core")) {
+    if (!fixtureMcpPath) throw new Error("buildInitialConfig requires fixtureMcpPath when bridges-core is selected");
+    const logFile = probeRoot ? path.join(probeRoot, FIXTURE_MCP_LOG_FILE_NAME) : undefined;
+    config.mcp = {
+      servers: {
+        "fixture-mcp": {
+          type: "local",
+          command: [process.execPath, fixtureMcpPath],
+          environment: {
+            FIXTURE_MCP_READ_NONCE,
+            FIXTURE_MCP_WRITE_NONCE,
+            ...(logFile ? { FIXTURE_MCP_LOG_FILE: logFile } : {}),
+          },
+        },
+      },
+    };
+  }
+  const wantsAgents = names.has("subagents") || names.has("cross-provider");
+  if (wantsAgents) {
+    const agents = {};
+    if (chosenModelRef) {
+      agents["probe-agy-reader"] = {
+        description: "Read-only agy-client probe subagent for isolated live verification.",
+        mode: "subagent",
+        model: normalizeAgyModelRef(chosenModelRef),
+      };
+    } else {
+      throw new Error("buildInitialConfig requires chosenModelRef when subagents or cross-provider is selected");
+    }
+    if (names.has("cross-provider") && crossModelRef) {
+      agents["probe-cross-reader"] = {
+        description: "Read-only cross-provider probe subagent for isolated live verification.",
+        mode: "subagent",
+        model: String(crossModelRef).trim(),
+      };
+    }
+    if (Object.keys(agents).length > 0) config.agents = agents;
+  }
+  return config;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function truncate(text, max = 500) {
+  const value = typeof text === "string" ? text : String(text ?? "");
+  return value.length > max ? `${value.slice(0, max)}...` : value;
+}
+
+async function pace(ms = 200) {
+  await sleep(ms);
+}
+
+function freshNonce(prefix = "N") {
+  return `${prefix}-${randomBytes(8).toString("hex")}`;
+}
+
+function toError(error) {
+  return error instanceof Error ? error : new Error(String(error));
+}
+
+function timeoutOf(ctx) {
+  const value = ctx?.options?.timeoutMs;
+  return Number.isFinite(value) && value > 0 ? value : DEFAULT_TIMEOUT_MS;
+}
+
+function locationQuery(harness) {
+  const wsPosix = harness.wsDirPosix ?? String(harness.wsDir ?? "").replaceAll("\\", "/");
+  return `location[directory]=${encodeURIComponent(wsPosix)}`;
+}
+
+function getConfigDir(harness) {
+  return harness.configDir ?? path.join(harness.probeRoot, "config", "opencode");
+}
+
+function pickArray(value, keys, depth = 0) {
+  if (Array.isArray(value)) return value;
+  if (!value || typeof value !== "object" || depth > 4) return [];
+  for (const key of keys) {
+    if (Array.isArray(value[key])) return value[key];
+  }
+  for (const key of ["data", "output", "result", "response"]) {
+    const nested = value[key];
+    if (nested && typeof nested === "object") {
+      const found = pickArray(nested, keys, depth + 1);
+      if (found.length > 0) return found;
+    }
+  }
+  return [];
+}
+
+function unwrapRpcOutput(data) {
+  if (data === null || typeof data !== "object" || Array.isArray(data)) return data;
+  if (Object.prototype.hasOwnProperty.call(data, "output")) return data.output;
+  if (data.data !== null && typeof data.data === "object" && !Array.isArray(data.data)) return data.data;
+  return data;
+}
+
+function detectRpcFailure(res) {
+  if (!res.ok) {
+    let detail = "";
+    if (res.data && typeof res.data === "object") {
+      detail = [res.data.type, res.data.message ?? (typeof res.data.error === "string" ? res.data.error : undefined)]
+        .filter(Boolean)
+        .join(": ");
+    }
+    if (!detail) detail = truncate(res.text, 400);
+    return `HTTP ${res.status}${detail ? ` (${detail})` : ""}`;
+  }
+  const data = res.data;
+  if (!data || typeof data !== "object" || Array.isArray(data)) return undefined;
+  for (const candidate of [data, data.error, data.data, data.output]) {
+    if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) continue;
+    if (typeof candidate.type === "string" && (candidate.type.startsWith("rpc.") || candidate.type === "settings_error" || candidate.type.endsWith("_error"))) {
+      return `${candidate.type}${candidate.message ? `: ${candidate.message}` : ""}`;
+    }
+    if (typeof candidate.error === "string" && candidate.error) return candidate.error;
+    if (candidate.error && typeof candidate.error === "object" && typeof candidate.error.message === "string") return candidate.error.message;
+    if (candidate.ok === false || candidate.success === false) {
+      return String(candidate.message ?? candidate.reason ?? "RPC call failed");
+    }
+  }
+  return undefined;
+}
+
+async function rpcCall(ctx, method, input) {
+  const harness = ctx.harness;
+  if (typeof harness.rpc !== "function") throw new Error("harness.rpc is unavailable");
+  const raw = await harness.rpc(method, input);
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    if (typeof raw.status === "number" && typeof raw.ok === "boolean") {
+      const failure = detectRpcFailure(raw);
+      if (failure) throw new Error(`AgyRpc.${method} failed: ${failure}`);
+      if (!raw.ok) throw new Error(`AgyRpc.${method} returned HTTP ${raw.status}`);
+      return unwrapRpcOutput(raw.data);
+    }
+    if (typeof raw.ok === "boolean" && ("output" in raw || "data" in raw || "error" in raw)) {
+      if (!raw.ok) {
+        const detail = typeof raw.error === "string" ? raw.error : raw.error?.message ?? raw.data?.message ?? "";
+        throw new Error(`AgyRpc.${method} failed${detail ? `: ${detail}` : ""}`);
+      }
+      if (Object.prototype.hasOwnProperty.call(raw, "output")) return raw.output;
+      if (Object.prototype.hasOwnProperty.call(raw, "data")) return unwrapRpcOutput(raw.data);
+    }
+    if (Object.prototype.hasOwnProperty.call(raw, "output") && !("effective" in raw) && !("entries" in raw) && !("summary" in raw)) {
+      return raw.output;
+    }
+  }
+  return raw;
+}
+
+async function getSettings(ctx) {
+  const snapshot = await rpcCall(ctx, "getSettings", {});
+  if (!snapshot || typeof snapshot !== "object" || !snapshot.effective || typeof snapshot.effective !== "object") {
+    throw new Error("AgyRpc.getSettings did not return an effective settings snapshot");
+  }
+  return snapshot;
+}
+
+async function updateSettings(ctx, patch) {
+  const snapshot = await rpcCall(ctx, "updateSettings", patch);
+  if (!snapshot || typeof snapshot !== "object" || !snapshot.effective || typeof snapshot.effective !== "object") {
+    throw new Error("AgyRpc.updateSettings did not return an effective settings snapshot");
+  }
+  return snapshot;
+}
+
+async function resetSettings(ctx, input = {}) {
+  const snapshot = await rpcCall(ctx, "resetSettings", input);
+  if (!snapshot || typeof snapshot !== "object" || !snapshot.effective || typeof snapshot.effective !== "object") {
+    throw new Error("AgyRpc.resetSettings did not return an effective settings snapshot");
+  }
+  return snapshot;
+}
+
+async function waitForPlugin(ctx) {
+  const result = await ctx.harness.waitForPlugin();
+  if (result && typeof result === "object" && result.loaded === false) {
+    throw new Error(`plugin opencode-agy-client did not load: ${truncate(JSON.stringify(result), 400)}`);
+  }
+  return result;
+}
+
+function extractVariantIds(variants) {
+  if (!Array.isArray(variants)) return [];
+  const out = [];
+  for (const variant of variants) {
+    const id = typeof variant === "string"
+      ? variant
+      : typeof variant?.id === "string"
+        ? variant.id
+        : typeof variant?.value === "string"
+          ? variant.value
+          : typeof variant?.name === "string"
+            ? variant.name
+            : "";
+    if (id.trim()) out.push(id.trim());
+  }
+  return out;
+}
+
+function normalizeModels(raw) {
+  const map = new Map();
+  const add = (providerID, rawId, variants = []) => {
+    const provider = String(providerID ?? "").trim();
+    const id = String(rawId ?? "").trim();
+    if (!provider || !id) return;
+    const key = `${provider}/${id}`;
+    let entry = map.get(key);
+    if (!entry) {
+      entry = { providerID: provider, id, variants: new Set() };
+      map.set(key, entry);
+    }
+    for (const variant of variants) if (typeof variant === "string" && variant.trim()) entry.variants.add(variant.trim());
+  };
+  const addEntry = (entry, inheritedProvider) => {
+    if (typeof entry === "string") {
+      let text = entry.trim();
+      if (!text) return;
+      let provider = inheritedProvider;
+      if (text.includes("/")) {
+        const slash = text.indexOf("/");
+        provider = text.slice(0, slash);
+        text = text.slice(slash + 1);
+      }
+      let variant;
+      if (text.includes("#")) {
+        const hash = text.indexOf("#");
+        variant = text.slice(hash + 1);
+        text = text.slice(0, hash);
+      }
+      add(provider ?? "agy-client", text, variant ? [variant] : []);
+      return;
+    }
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return;
+    let providerID = entry.providerID ?? entry.providerId ?? inheritedProvider;
+    let id = entry.id ?? entry.modelID ?? entry.modelId ?? entry.model?.id;
+    if (typeof id !== "string" || !id.trim()) return;
+    id = id.trim();
+    if (typeof providerID !== "string" || !providerID.trim()) {
+      if (id.includes("/")) {
+        const slash = id.indexOf("/");
+        providerID = id.slice(0, slash);
+        id = id.slice(slash + 1);
+      } else {
+        providerID = "agy-client";
+      }
+    }
+    let variantFromId;
+    if (id.includes("#")) {
+      const hash = id.indexOf("#");
+      variantFromId = id.slice(hash + 1);
+      id = id.slice(0, hash);
+    }
+    const variants = extractVariantIds(entry.variants ?? entry.variantIds ?? entry.supportedVariants);
+    if (variantFromId) variants.push(variantFromId);
+    if (typeof entry.variant === "string" && entry.variant.trim()) variants.push(entry.variant.trim());
+    add(providerID, id, variants);
+  };
+  const list = pickArray(raw, ["models", "items", "list", "data"]);
+  for (const entry of list) addEntry(entry);
+  for (const entry of list) {
+    if (entry && typeof entry === "object" && Array.isArray(entry.models)) {
+      const pid = entry.providerID ?? entry.id ?? entry.name;
+      for (const model of entry.models) addEntry(model, typeof pid === "string" ? pid : undefined);
+    }
+  }
+  const providers = [];
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    if (Array.isArray(raw.providers)) providers.push(...raw.providers);
+    if (raw.data && typeof raw.data === "object" && Array.isArray(raw.data.providers)) providers.push(...raw.data.providers);
+  }
+  for (const provider of providers) {
+    if (!provider || typeof provider !== "object") continue;
+    const pid = provider.providerID ?? provider.id ?? provider.name;
+    for (const model of Array.isArray(provider.models) ? provider.models : []) addEntry(model, typeof pid === "string" ? pid : undefined);
+  }
+  return [...map.values()].map((entry) => ({ providerID: entry.providerID, id: entry.id, variants: [...entry.variants] }));
+}
+
+function mergeModels(primary, secondary) {
+  const map = new Map();
+  const add = (model) => {
+    if (!model?.providerID || !model?.id) return;
+    const key = `${model.providerID}/${model.id}`;
+    const existing = map.get(key);
+    if (existing) {
+      for (const variant of model.variants ?? []) if (!existing.variants.includes(variant)) existing.variants.push(variant);
+    } else {
+      map.set(key, { providerID: model.providerID, id: model.id, variants: [...(model.variants ?? [])] });
+    }
+  };
+  for (const model of primary) add(model);
+  for (const model of secondary) add(model);
+  return [...map.values()];
+}
+
+function pickPreferredVariant(variants, preferred) {
+  const list = Array.isArray(variants) ? variants : [];
+  for (const candidate of preferred) if (list.includes(candidate)) return candidate;
+  return list.length > 0 ? list[0] : undefined;
+}
+
+function modelRef(providerID, id, variant) {
+  return `${providerID}/${id}${variant ? `#${variant}` : ""}`;
+}
+
+function modelEntry(providerID, id, variant) {
+  return { providerID, id, ...(variant ? { variant } : {}) };
+}
+
+async function populateModelState(ctx) {
+  const harness = ctx.harness;
+  const state = ctx.state;
+  const waited = await harness.waitForModels();
+  const waitedModels = normalizeModels(waited);
+  let apiModels = [];
+  try {
+    const res = await harness.api("GET", `/api/model?${locationQuery(harness)}`);
+    if (res.ok) apiModels = normalizeModels(res.data);
+  } catch {
+    apiModels = [];
+  }
+  let models = apiModels.length > 0 ? mergeModels(apiModels, waitedModels) : waitedModels;
+  if (models.length === 0) {
+    await sleep(5000);
+    const res = await harness.api("GET", `/api/model?${locationQuery(harness)}`);
+    if (!res.ok) throw new Error(`GET /api/model failed: HTTP ${res.status}${res.text ? `: ${truncate(res.text, 400)}` : ""}`);
+    models = mergeModels(normalizeModels(res.data), waitedModels);
+  }
+  if (models.length === 0) throw new Error("GET /api/model returned 0 models");
+
+  const requestedRaw = typeof ctx.options?.model === "string" ? ctx.options.model.trim() : "";
+  let requestedModel = requestedRaw;
+  let requestedVariant;
+  if (requestedRaw.includes("#")) {
+    const hash = requestedRaw.indexOf("#");
+    requestedModel = requestedRaw.slice(0, hash);
+    requestedVariant = requestedRaw.slice(hash + 1);
+  }
+  if (requestedModel.startsWith("agy-client/")) requestedModel = requestedModel.slice("agy-client/".length);
+
+  const agyModels = models.filter((entry) => entry.providerID === "agy-client" && !/orchestrator/i.test(entry.id));
+  const chosen = (requestedModel && agyModels.find((entry) => entry.id === requestedModel))
+    ?? agyModels.find((entry) => entry.id === "gemini-4-neon")
+    ?? agyModels[0];
+  if (!chosen) throw new Error("GET /api/model returned 0 non-orchestrator agy-client models");
+  const chosenVariant = requestedVariant && chosen.variants.includes(requestedVariant)
+    ? requestedVariant
+    : pickPreferredVariant(chosen.variants, ["low", "medium", "high", "minimal"]);
+
+  const orchestrator = models.find((entry) => entry.providerID === "agy-client" && /orchestrator/i.test(entry.id));
+  const crossCandidates = models.filter((entry) =>
+    entry.providerID && entry.providerID !== "agy-client" && entry.id
+    && !/embed|embedding|transcrib|tts|speech|whisper|image|audio|video|rerank|moderation/i.test(`${entry.id} ${entry.providerID}`),
+  );
+  const cross = crossCandidates.find((entry) => entry.providerID === "opencode-go")
+    ?? crossCandidates.find((entry) => /opencode-go/i.test(entry.providerID))
+    ?? crossCandidates[0];
+  const crossVariant = cross ? pickPreferredVariant(cross.variants, ["low", "medium", "minimal", "high"]) : undefined;
+
+  state.chosenModel = chosen.id;
+  state.chosenVariant = chosenVariant ?? null;
+  state.chosenModelRef = modelRef("agy-client", chosen.id, chosenVariant);
+  state.orchestratorModel = orchestrator ? orchestrator.id : null;
+  state.orchestratorModelRef = orchestrator ? modelRef("agy-client", orchestrator.id) : null;
+  state.crossModel = cross ? { providerID: cross.providerID, id: cross.id, variant: crossVariant ?? null } : null;
+  state.crossModelRef = cross ? modelRef(cross.providerID, cross.id, crossVariant) : null;
+  state.hasCrossModel = Boolean(cross);
+  state.catalog = {
+    count: models.length,
+    agyClientIds: agyModels.map((entry) => entry.id),
+    providers: [...new Set(models.map((entry) => entry.providerID))],
+  };
+  return state;
+}
+
+async function ensureModelState(ctx) {
+  if (!ctx.state.chosenModel || ctx.state.hasCrossModel === undefined) {
+    await populateModelState(ctx);
+  }
+  return ctx.state;
+}
+
+function chosenModelObject(ctx) {
+  const state = ctx.state;
+  return modelEntry("agy-client", state.chosenModel, typeof state.chosenVariant === "string" && state.chosenVariant.trim() ? state.chosenVariant.trim() : undefined);
+}
+
+function extractSessionId(result) {
+  if (typeof result === "string" && result.trim()) return result.trim();
+  if (!result || typeof result !== "object") return undefined;
+  for (const key of ["id", "sessionID", "sessionId"]) {
+    if (typeof result[key] === "string" && result[key].trim()) return result[key].trim();
+  }
+  if (result.session && typeof result.session === "object") {
+    const nested = extractSessionId(result.session);
+    if (nested) return nested;
+  }
+  if (result.data !== undefined) {
+    const nested = extractSessionId(result.data);
+    if (nested) return nested;
+  }
+  return undefined;
+}
+
+async function createSession(ctx, options) {
+  const args = { title: options.title, model: options.model };
+  if (options.parentID) args.parentID = options.parentID;
+  const res = await ctx.harness.createSession(args);
+  const id = extractSessionId(res);
+  if (!id) throw new Error(`harness.createSession returned no session id: ${truncate(JSON.stringify(res), 300)}`);
+  return { id, raw: res };
+}
+
+async function deleteSessionSafe(harness, sessionID) {
+  if (!sessionID) return;
+  try {
+    await harness.deleteSession(sessionID);
+  } catch {
+  }
+}
+
+async function withSession(ctx, options, fn) {
+  const created = await createSession(ctx, options);
+  try {
+    return await fn(created.id);
+  } finally {
+    await deleteSessionSafe(ctx.harness, created.id);
+  }
+}
+
+function extractAssistantText(message) {
+  if (!message || typeof message !== "object") return "";
+  const parts = [];
+  if (Array.isArray(message.content)) {
+    for (const part of message.content) {
+      if (typeof part === "string") parts.push(part);
+      else if (part && typeof part === "object" && typeof part.text === "string") parts.push(part.text);
+    }
+  }
+  if (parts.length > 0) return parts.join("\n").trim();
+  if (typeof message.text === "string") return message.text.trim();
+  return "";
+}
+
+function messageTime(message) {
+  const value = message?.time?.created ?? message?.created;
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string") {
+    const numeric = Number(value);
+    if (Number.isFinite(numeric) && numeric > 0) return numeric;
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return 0;
+}
+
+function latestMessage(messages, type) {
+  if (!Array.isArray(messages)) return undefined;
+  const matches = messages.filter((message) => message && typeof message === "object" && (message.type === type || message.role === type));
+  if (matches.length === 0) return undefined;
+  const timed = matches.map((message) => ({ message, time: messageTime(message) })).filter((entry) => entry.time > 0);
+  if (timed.length > 0) {
+    timed.sort((left, right) => right.time - left.time);
+    return timed[0].message;
+  }
+  return matches[matches.length - 1];
+}
+
+function formatSessionError(error) {
+  if (!error) return undefined;
+  if (typeof error === "string") return truncate(error, 1000);
+  if (typeof error === "object") {
+    const parts = [];
+    if (error.type) parts.push(String(error.type));
+    if (error.status !== undefined) parts.push(`status ${error.status}`);
+    if (error.message) parts.push(String(error.message));
+    if (parts.length > 0) return truncate(parts.join(": "), 1000);
+    try {
+      return truncate(JSON.stringify(error), 1000);
+    } catch {
+      return truncate(String(error), 1000);
+    }
+  }
+  return truncate(String(error), 1000);
+}
+
+function extractMessageArray(raw) {
+  if (Array.isArray(raw)) return raw;
+  if (!raw || typeof raw !== "object") return [];
+  const list = pickArray(raw, ["messages", "data", "items"]);
+  if (list.length > 0) return list;
+  const pseudo = [];
+  if (raw.assistant) pseudo.push(raw.assistant);
+  if (raw.idle) pseudo.push(typeof raw.idle === "string" ? { type: "idle", outcome: raw.idle } : raw.idle);
+  if (pseudo.length === 0 && typeof raw.reply === "string") pseudo.push({ type: "assistant", content: raw.reply, text: raw.reply });
+  return pseudo;
+}
+
+function normalizeIdle(idle, raw) {
+  if (typeof idle === "string") return { outcome: idle };
+  if (idle && typeof idle === "object") return idle;
+  const outcome = raw && typeof raw === "object" ? raw.idleOutcome ?? raw.outcome : undefined;
+  return outcome !== undefined ? { outcome } : undefined;
+}
+
+function normalizeTurnResult(result, extraMessages = []) {
+  if (typeof result === "string") {
+    return { raw: result, messages: [], assistant: { type: "assistant", content: result }, idle: undefined, reply: result.trim() };
+  }
+  const raw = result && typeof result === "object" ? result : {};
+  const fromMessages = extraMessages.length > 0 ? extraMessages : extractMessageArray(raw);
+  const rawMessages = Array.isArray(raw.messages) ? raw.messages : fromMessages;
+  const messages = rawMessages.length > 0 ? rawMessages : fromMessages;
+  const assistant = raw.assistant ?? latestMessage(messages, "assistant");
+  const idle = normalizeIdle(raw.idle ?? latestMessage(messages, "idle"), raw);
+  let reply = typeof raw.reply === "string" ? raw.reply.trim() : "";
+  if (!reply) reply = extractAssistantText(assistant);
+  if (!reply && typeof raw.text === "string") reply = raw.text.trim();
+  return { raw, messages, assistant, idle, reply };
+}
+
+function assertTurnSucceeded(turn, label) {
+  const assistantError = turn.assistant && typeof turn.assistant === "object" && turn.assistant.error
+    ? formatSessionError(turn.assistant.error)
+    : undefined;
+  if (assistantError) throw new Error(`${label}: assistant message failed: ${assistantError}`);
+  if (!turn.reply) throw new Error(`${label}: produced an empty assistant reply`);
+  if (!turn.idle) throw new Error(`${label}: missing idle message`);
+  const idleError = turn.idle.error ? formatSessionError(turn.idle.error) : undefined;
+  if (idleError) throw new Error(`${label}: idle failed: ${idleError}`);
+  if (turn.idle.outcome !== "succeeded") {
+    throw new Error(`${label}: idle outcome was ${JSON.stringify(turn.idle.outcome ?? null)}; expected "succeeded"`);
+  }
+  return turn;
+}
+
+async function runTurnAsserted(ctx, sessionID, prompt, options, label) {
+  const args = options && Object.keys(options).length > 0 ? options : undefined;
+  const raw = args === undefined
+    ? await ctx.harness.runTurn(sessionID, prompt)
+    : await ctx.harness.runTurn(sessionID, prompt, args);
+  const turn = normalizeTurnResult(raw);
+  return assertTurnSucceeded(turn, label);
+}
+
+async function sendPrompt(ctx, sessionID, text, options) {
+  if (options && Object.keys(options).length > 0) return await ctx.harness.sendPrompt(sessionID, text, options);
+  return await ctx.harness.sendPrompt(sessionID, text);
+}
+
+async function sendCommand(ctx, sessionID, command, args = "") {
+  return await ctx.harness.sendCommand(sessionID, command, args);
+}
+
+async function waitForSessionResult(ctx, sessionID) {
+  const raw = await ctx.harness.waitForSession(sessionID);
+  const turn = normalizeTurnResult(raw);
+  if (turn.idle || turn.reply || turn.assistant) return turn;
+  const messages = extractMessageArray(raw);
+  return normalizeTurnResult({ messages }, messages);
+}
+
+async function getMessages(ctx, sessionID) {
+  const raw = await ctx.harness.getMessages(sessionID);
+  return extractMessageArray(raw);
+}
+
+async function listPermissionsFor(ctx, sessionID) {
+  const raw = await ctx.harness.listPermissions(sessionID);
+  return pickArray(raw, ["permissions", "requests", "items", "data"]);
+}
+
+async function replyPermission(ctx, permissionID, decision) {
+  await ctx.harness.replyPermission(permissionID, decision);
+}
+
+async function listFormsFor(ctx, sessionID) {
+  const raw = await ctx.harness.listForms(sessionID);
+  return pickArray(raw, ["forms", "requests", "items", "data"]).map((entry) => entry?.form ?? entry);
+}
+
+async function replyForm(ctx, formID, answer) {
+  await ctx.harness.replyForm(formID, answer);
+}
+
+function permissionInfo(permission) {
+  const raw = permission && typeof permission === "object" ? permission : {};
+  const actionValue = raw.action ?? raw.permission ?? raw.kind ?? raw.type ?? raw.tool ?? "";
+  const action = typeof actionValue === "string" ? actionValue : String(actionValue ?? "");
+  const metadata = raw.metadata && typeof raw.metadata === "object" && !Array.isArray(raw.metadata) ? raw.metadata : {};
+  const resourceValue = raw.resources ?? raw.patterns ?? raw.resource ?? raw.pattern;
+  const resources = Array.isArray(resourceValue) ? resourceValue : resourceValue !== undefined ? [resourceValue] : [];
+  return {
+    id: raw.id ?? raw.requestID ?? raw.permissionID ?? null,
+    sessionID: raw.sessionID ?? raw.sessionId ?? null,
+    action,
+    resources,
+    metadata,
+    tool: typeof metadata.tool === "string" ? metadata.tool : typeof raw.tool === "string" ? raw.tool : "",
+    server: typeof metadata.server === "string" ? metadata.server : "",
+    agent: typeof metadata.agent === "string" ? metadata.agent : "",
+    model: typeof metadata.model === "string" ? metadata.model : "",
+    raw,
+  };
+}
+
+function permissionId(permission) {
+  return permission?.id ?? permission?.requestID ?? permission?.permissionID ?? null;
+}
+
+function formId(form) {
+  return form?.id ?? form?.formID ?? form?.requestID ?? null;
+}
+
+function isFixtureWritePermission(info) {
+  const flat = `${info.action} ${info.tool} ${info.server}`.toLowerCase();
+  return flat.includes("fixture_write") || (flat.includes("fixture-mcp") && flat.includes("write"));
+}
+
+function isFixtureReadPermission(info) {
+  const flat = `${info.action} ${info.tool} ${info.server}`.toLowerCase();
+  return flat.includes("fixture_read") || (flat.includes("fixture-mcp") && flat.includes("read"));
+}
+
+function startInteractionWatcher(ctx, options) {
+  const { sessionID, extraSessionIds, onPermission, onForm, pollMs = 120 } = options;
+  let stopped = false;
+  const observed = { permissions: [], forms: [], replies: [], errors: [] };
+  const repliedPermissions = new Set();
+  const repliedForms = new Set();
+
+  async function tick() {
+    let ids = [sessionID];
+    if (typeof extraSessionIds === "function") {
+      try {
+        const extra = await extraSessionIds();
+        if (Array.isArray(extra)) ids.push(...extra);
+      } catch {
+      }
+    }
+    ids = [...new Set(ids.filter(Boolean))];
+    for (const sid of ids) {
+      if (typeof onPermission === "function") {
+        let permissions = [];
+        try {
+          permissions = await listPermissionsFor(ctx, sid);
+        } catch (error) {
+          observed.errors.push(new Error(`listPermissions(${sid}) failed: ${toError(error).message}`));
+        }
+        for (const permission of permissions) {
+          const id = permissionId(permission);
+          if (!id || repliedPermissions.has(id)) continue;
+          let decision;
+          try {
+            decision = await onPermission(permission, sid);
+          } catch (error) {
+            observed.errors.push(toError(error));
+            decision = "once";
+          }
+          if (!decision) continue;
+          const replyValue = typeof decision === "string" ? decision : decision?.decision ?? "once";
+          repliedPermissions.add(id);
+          try {
+            await replyPermission(ctx, id, replyValue);
+            observed.permissions.push(permission);
+            observed.replies.push({ kind: "permission", id, decision: replyValue, sessionID: sid });
+          } catch (error) {
+            observed.errors.push(new Error(`replyPermission(${id}) failed: ${toError(error).message}`));
+          }
+        }
+      }
+      if (typeof onForm === "function") {
+        let forms = [];
+        try {
+          forms = await listFormsFor(ctx, sid);
+        } catch (error) {
+          observed.errors.push(new Error(`listForms(${sid}) failed: ${toError(error).message}`));
+        }
+        for (const form of forms) {
+          const id = formId(form);
+          if (!id || repliedForms.has(id)) continue;
+          let answer;
+          try {
+            answer = await onForm(form, sid);
+          } catch (error) {
+            observed.errors.push(toError(error));
+            answer = null;
+          }
+          if (!answer) continue;
+          repliedForms.add(id);
+          try {
+            await replyForm(ctx, id, answer);
+            observed.forms.push({ form, answer, sessionID: sid });
+            observed.replies.push({ kind: "form", id, sessionID: sid });
+          } catch (error) {
+            observed.errors.push(new Error(`replyForm(${id}) failed: ${toError(error).message}`));
+          }
+        }
+      }
+    }
+  }
+
+  const loopPromise = (async () => {
+    while (!stopped) {
+      try {
+        await tick();
+      } catch (error) {
+        observed.errors.push(toError(error));
+      }
+      if (stopped) break;
+      await sleep(pollMs);
+    }
+  })();
+
+  return {
+    observed,
+    async stop() {
+      stopped = true;
+      await loopPromise;
+    },
+    throwIfErrors() {
+      if (observed.errors.length > 0) throw toError(observed.errors[0]);
+    },
+  };
+}
+
+function makeSolidPngDataUri(size = 8, rgb = [255, 0, 0]) {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let value = i;
+    for (let bit = 0; bit < 8; bit += 1) value = (value & 1) ? (0xedb88320 ^ (value >>> 1)) : (value >>> 1);
+    table[i] = value >>> 0;
+  }
+  const crc32 = (buffer) => {
+    let crc = 0xffffffff;
+    for (let i = 0; i < buffer.length; i += 1) crc = table[(crc ^ buffer[i]) & 0xff] ^ (crc >>> 8);
+    return (crc ^ 0xffffffff) >>> 0;
+  };
+  const chunk = (type, data) => {
+    const typeBuffer = Buffer.from(type, "ascii");
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(data.length, 0);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(Buffer.concat([typeBuffer, data])), 0);
+    return Buffer.concat([length, typeBuffer, data, crc]);
+  };
+  const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(size, 0);
+  ihdr.writeUInt32BE(size, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+  const row = Buffer.alloc(1 + size * 3);
+  row[0] = 0;
+  for (let x = 0; x < size; x += 1) {
+    row[1 + x * 3] = rgb[0];
+    row[2 + x * 3] = rgb[1];
+    row[3 + x * 3] = rgb[2];
+  }
+  const raw = Buffer.concat(Array.from({ length: size }, () => row));
+  const idat = deflateSync(raw);
+  const png = Buffer.concat([signature, chunk("IHDR", ihdr), chunk("IDAT", idat), chunk("IEND", Buffer.alloc(0))]);
+  return `data:image/png;base64,${png.toString("base64")}`;
+}
+
+async function listSessionsFor(ctx, options) {
+  const raw = await ctx.harness.listSessions(options);
+  return pickArray(raw, ["sessions", "items", "data"]);
+}
+
+function sessionEntryId(entry) {
+  if (typeof entry === "string") return entry;
+  return entry?.id ?? entry?.sessionID ?? entry?.sessionId ?? null;
+}
+
+function sessionParentId(entry) {
+  if (!entry || typeof entry !== "object") return undefined;
+  return entry.parentID ?? entry.parentId ?? entry.parent_id;
+}
+
+async function getChildSessions(ctx, parentID) {
+  const list = await listSessionsFor(ctx, { parentID });
+  const withParentField = list.filter((entry) => entry && typeof entry === "object" && sessionParentId(entry) !== undefined);
+  if (withParentField.length > 0) {
+    return list.filter((entry) => String(sessionParentId(entry) ?? "") === parentID);
+  }
+  return list.filter((entry) => {
+    const id = sessionEntryId(entry);
+    return Boolean(id) && id !== parentID;
+  });
+}
+
+async function waitForChildSessions(ctx, parentID, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  let last = [];
+  while (Date.now() < deadline) {
+    last = await getChildSessions(ctx, parentID);
+    if (last.length > 0) return last;
+    await sleep(200);
+  }
+  return last;
+}
+
+function messageTexts(raw) {
+  const texts = [];
+  const addMessage = (message) => {
+    if (!message) return;
+    if (typeof message === "string") {
+      texts.push(message);
+      return;
+    }
+    if (typeof message !== "object") return;
+    const role = message.role ?? message.type;
+    if (role && !["assistant", "text", "message"].includes(role)) return;
+    const text = extractAssistantText(message);
+    if (text) texts.push(text);
+    if (typeof message.text === "string" && message.text.trim()) texts.push(message.text.trim());
+  };
+  if (Array.isArray(raw)) {
+    for (const message of raw) addMessage(message);
+    return texts;
+  }
+  if (!raw || typeof raw !== "object") return texts;
+  if (typeof raw.reply === "string" && raw.reply.trim()) texts.push(raw.reply.trim());
+  const list = pickArray(raw, ["messages", "data", "items"]);
+  if (list.length > 0) {
+    for (const message of list) addMessage(message);
+  } else {
+    if (raw.assistant) addMessage(raw.assistant);
+    if (typeof raw.text === "string" && raw.text.trim()) texts.push(raw.text.trim());
+  }
+  return texts;
+}
+
+async function waitForAssistantTextContaining(ctx, sessionID, needle, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  let last = "";
+  while (Date.now() < deadline) {
+    const raw = await ctx.harness.getMessages(sessionID);
+    const texts = messageTexts(raw);
+    last = texts.join("\n");
+    if (last.includes(needle)) return last;
+    await sleep(300);
+  }
+  return undefined;
+}
+
+async function waitForMcpServer(ctx, serverName, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  let lastEntry;
+  while (Date.now() < deadline) {
+    const snapshot = await getSettings(ctx);
+    const servers = Array.isArray(snapshot.availableMcpServers) ? snapshot.availableMcpServers : [];
+    lastEntry = servers.find((entry) => entry?.name === serverName);
+    if (lastEntry?.status === "connected") return lastEntry;
+    if (lastEntry?.status === "failed") {
+      throw new Error(`MCP server "${serverName}" failed to connect in the isolated server`);
+    }
+    await sleep(250);
+  }
+  throw new Error(`MCP server "${serverName}" did not become connected (last status: ${JSON.stringify(lastEntry?.status ?? null)})`);
+}
+
+function seedSkillFixtures(harness) {
+  const configDir = getConfigDir(harness);
+  const autoNonce = freshNonce("SKILLAUTO");
+  const manualNonce = freshNonce("SKILLMANUAL");
+  const autoDir = path.join(configDir, "skills", "probe-auto");
+  const manualDir = path.join(configDir, "skills", "probe-manual");
+  mkdirSync(autoDir, { recursive: true });
+  mkdirSync(manualDir, { recursive: true });
+  writeFileSync(
+    path.join(autoDir, "SKILL.md"),
+    `---\nname: probe-auto\ndescription: Isolated fixture skill probe-auto.\n---\n\nThe probe-auto verification nonce is ${autoNonce}.\n`,
+    "utf8",
+  );
+  writeFileSync(
+    path.join(manualDir, "SKILL.md"),
+    `---\nname: probe-manual\ndescription: Isolated fixture manual skill probe-manual.\nautoinvoke: false\n---\n\nThe probe-manual verification nonce is ${manualNonce}.\n`,
+    "utf8",
+  );
+  return { autoNonce, manualNonce };
+}
+
+function runGit(wsDir, args) {
+  const res = spawnSync("git", args, {
+    cwd: wsDir,
+    encoding: "utf8",
+    windowsHide: true,
+    shell: false,
+    timeout: 30_000,
+  });
+  if (res.error) throw new Error(`git ${args.join(" ")} failed to run: ${res.error.message}`);
+  if (res.status !== 0) {
+    throw new Error(`git ${args.join(" ")} exited with code ${res.status}: ${truncate(res.stderr || res.stdout || "", 400)}`);
+  }
+  return res;
+}
+
+function ensureGitRepo(wsDir) {
+  runGit(wsDir, ["init"]);
+  runGit(wsDir, ["config", "user.name", "Isolated Probe"]);
+  runGit(wsDir, ["config", "user.email", "isolated-probe@example.test"]);
+  runGit(wsDir, ["add", "-A"]);
+  runGit(wsDir, ["-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "Initial fixture commit"]);
+}
+
+async function resolveAgentName(ctx, preferred, fallback) {
+  const harness = ctx.harness;
+  let names = [];
+  try {
+    const res = await harness.api("GET", `/api/agent?${locationQuery(harness)}`);
+    if (res.ok) {
+      names = pickArray(res.data, ["agents", "data", "items"])
+        .map((entry) => (typeof entry === "string" ? entry : entry?.id ?? entry?.name))
+        .filter((value) => typeof value === "string" && value.trim());
+    }
+  } catch {
+    names = [];
+  }
+  if (names.length > 0) {
+    if (names.includes(preferred)) return preferred;
+    if (fallback && names.includes(fallback)) return fallback;
+    return preferred;
+  }
+  try {
+    const configPath = path.join(getConfigDir(harness), "opencode.jsonc");
+    if (existsSync(configPath)) {
+      const text = readFileSync(configPath, "utf8");
+      if (text.includes(`"${preferred}"`) || text.includes(`${preferred}:`)) return preferred;
+    }
+  } catch {
+  }
+  return fallback ?? preferred;
+}
+
+async function switchModel(ctx, sessionID, modelRefValue) {
+  if (typeof ctx.harness.switchModel !== "function") throw new Error("harness.switchModel is unavailable");
+  return await ctx.harness.switchModel(sessionID, modelRefValue);
+}
+
+async function runDelegatedTask(ctx, options) {
+  const { sessionID, prompt, nonce, label, onPermission, isRequiredPermission, requireChild = true } = options;
+  return await withSoftMissRetry(async () => {
+    const childCache = { at: 0, ids: [] };
+    const extraSessionIds = async () => {
+      if (Date.now() - childCache.at > 400) {
+        const children = await getChildSessions(ctx, sessionID).catch(() => []);
+        childCache.ids = children.map(sessionEntryId).filter(Boolean);
+        childCache.at = Date.now();
+      }
+      return childCache.ids;
+    };
+    const watcher = startInteractionWatcher(ctx, { sessionID, extraSessionIds, onPermission });
+    try {
+      const turn = await runTurnAsserted(ctx, sessionID, prompt, {}, label);
+      let replyWithNonce = turn.reply.includes(nonce) ? turn.reply : "";
+      const children = await waitForChildSessions(ctx, sessionID, 5000);
+      if (!replyWithNonce) {
+        const found = await waitForAssistantTextContaining(ctx, sessionID, nonce, Math.min(timeoutOf(ctx), 45_000));
+        if (found) replyWithNonce = found;
+      }
+      await watcher.stop();
+      watcher.throwIfErrors();
+      const infos = watcher.observed.permissions.map(permissionInfo);
+      const permissionSeen = isRequiredPermission ? infos.some(isRequiredPermission) : true;
+      if (isRequiredPermission && !permissionSeen) {
+        if (!replyWithNonce && children.length === 0) throw new SoftMissError(`${label}: model finished without delegating a subagent`);
+        throw new Error(`${label}: expected subagent permission was not observed`);
+      }
+      if (requireChild && children.length === 0) {
+        throw new Error(`${label}: no child session with parentID ${sessionID} was observed`);
+      }
+      if (!replyWithNonce) throw new Error(`${label}: assistant output did not contain the delegated nonce`);
+      return { turn, infos, children, reply: replyWithNonce };
+    } finally {
+      await watcher.stop();
+    }
+  });
+}
+
+function isExplicit(ctx, name) {
+  const explicit = ctx.explicitScenarios;
+  if (explicit instanceof Set) return explicit.has(name);
+  if (Array.isArray(explicit)) return explicit.includes(name);
+  return false;
+}
+
+async function scenarioBootstrap(ctx) {
+  const harness = ctx.harness;
+  const plugin = await waitForPlugin(ctx);
+  const before = await getSettings(ctx);
+  if (!before.effective) throw new Error("bootstrap: getSettings returned no effective settings");
+  const updated = await updateSettings(ctx, {
+    authMethod: "oauth-personal",
+    codeMode: { enabled: true },
+    skills: true,
+    worktrees: true,
+    mcpForward: { enabled: true },
+    quotaBridge: { enabled: true },
+  });
+  if (updated.effective.authMethod !== "oauth-personal") {
+    throw new Error(`bootstrap: updateSettings effective.authMethod=${JSON.stringify(updated.effective.authMethod)}`);
+  }
+  if (updated.effective.codeMode?.enabled !== true || updated.effective.skills !== true || updated.effective.worktrees !== true || updated.effective.mcpForward?.enabled !== true) {
+    throw new Error("bootstrap: updateSettings did not keep bridge settings enabled");
+  }
+  await resetSettings(ctx, {});
+  const reapplied = await updateSettings(ctx, { authMethod: "oauth-personal" });
+  if (reapplied.effective.authMethod !== "oauth-personal") {
+    throw new Error(`bootstrap: re-applied authMethod=${JSON.stringify(reapplied.effective.authMethod)}`);
+  }
+  await populateModelState(ctx);
+  const status = await rpcCall(ctx, "status", { verbose: true });
+  if (!status || typeof status !== "object" || typeof status.summary !== "string" || !status.summary.trim()) {
+    throw new Error("bootstrap: AgyRpc.status({ verbose: true }) returned no summary");
+  }
+  const commandRes = await harness.api("GET", `/api/command?${locationQuery(harness)}`);
+  if (!commandRes.ok) {
+    throw new Error(`bootstrap: GET /api/command failed: HTTP ${commandRes.status}${commandRes.text ? `: ${truncate(commandRes.text, 300)}` : ""}`);
+  }
+  const commands = pickArray(commandRes.data, ["commands", "items", "data"]);
+  const commandNames = new Set(commands.map((entry) => (typeof entry === "string" ? entry : entry?.name ?? entry?.id ?? entry?.command)).filter((value) => typeof value === "string"));
+  for (const required of ["agy-status", "agy-quota", "agy-refresh"]) {
+    if (!commandNames.has(required)) throw new Error(`bootstrap: command "${required}" is not registered by GET /api/command`);
+  }
+  return {
+    status: "ok",
+    pluginLoaded: true,
+    chosenModel: ctx.state.chosenModel,
+    chosenVariant: ctx.state.chosenVariant ?? null,
+    chosenModelRef: ctx.state.chosenModelRef,
+    orchestratorModel: ctx.state.orchestratorModel ?? null,
+    hasCrossModel: ctx.state.hasCrossModel,
+    commands: ["agy-status", "agy-quota", "agy-refresh"],
+    plugin: plugin ?? null,
+  };
+}
+
+async function scenarioQuotaBridge(ctx) {
+  const harness = ctx.harness;
+  const token = randomBytes(16).toString("hex");
+  try {
+    if (typeof harness.redact === "function") harness.redact(token);
+  } catch {
+  }
+  let primaryError;
+  try {
+    const updated = await updateSettings(ctx, { quotaBridge: { enabled: true, token } });
+    if (updated.effective.quotaBridge?.enabled !== true) {
+      throw new Error("quota-bridge: quotaBridge did not become enabled");
+    }
+    let url;
+    let lastStatusText = "";
+    const deadline = Date.now() + Math.min(timeoutOf(ctx), 15_000);
+    while (Date.now() < deadline) {
+      const status = await rpcCall(ctx, "status", { verbose: true });
+      const text = [status?.summary, status?.markdown, status?.url, status?.quotaBridgeUrl]
+        .filter((value) => typeof value === "string")
+        .join("\n");
+      lastStatusText = text;
+      const match = text.match(/http:\/\/127\.0\.0\.1:\d+\/quota\b/);
+      if (match) {
+        url = match[0];
+        break;
+      }
+      await sleep(300);
+    }
+    if (!url) throw new Error(`quota-bridge: AgyRpc.status did not report a bound /quota URL: ${truncate(lastStatusText, 400)}`);
+    const quota = await rpcCall(ctx, "quota", {});
+    if (!quota || typeof quota !== "object" || !Array.isArray(quota.entries)) {
+      throw new Error("quota-bridge: AgyRpc.quota did not return an entries array");
+    }
+    const validRes = await fetch(url, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(15_000),
+    });
+    const validText = await validRes.text();
+    if (validRes.status !== 200) {
+      throw new Error(`quota-bridge: valid-token /quota request returned HTTP ${validRes.status}`);
+    }
+    let validData;
+    try {
+      validData = JSON.parse(validText);
+    } catch (error) {
+      throw new Error(`quota-bridge: valid-token /quota response was not JSON: ${toError(error).message}`);
+    }
+    if (validData?.version !== "quota-v1") {
+      throw new Error(`quota-bridge: /quota version was ${JSON.stringify(validData?.version ?? null)}; expected "quota-v1"`);
+    }
+    if (!Array.isArray(validData.entries)) {
+      throw new Error("quota-bridge: /quota response did not include an entries array");
+    }
+    const invalidToken = randomBytes(16).toString("hex");
+    const invalidRes = await fetch(url, {
+      headers: { Authorization: `Bearer ${invalidToken}` },
+      signal: AbortSignal.timeout(15_000),
+    });
+    await invalidRes.text().catch(() => "");
+    if (invalidRes.status !== 401) {
+      throw new Error(`quota-bridge: invalid-token /quota request returned HTTP ${invalidRes.status}; expected 401`);
+    }
+    return {
+      status: "ok",
+      quotaUrl: url,
+      entries: validData.entries.length,
+      rpcEntries: quota.entries.length,
+      validStatus: validRes.status,
+      invalidStatus: invalidRes.status,
+    };
+  } catch (error) {
+    primaryError = error;
+    throw error;
+  } finally {
+    try {
+      const cleared = await updateSettings(ctx, { quotaBridge: { token: null } });
+      if (cleared.effective.quotaBridge?.enabled !== true) {
+        throw new Error("quota-bridge: quotaBridge became disabled while clearing the token");
+      }
+    } catch (error) {
+      if (!primaryError) throw error;
+    }
+  }
+}
+
+async function scenarioSmoke(ctx) {
+  await ensureModelState(ctx);
+  const prompt = typeof ctx.options?.prompt === "string" && ctx.options.prompt.trim()
+    ? ctx.options.prompt.trim()
+    : "Reply with exactly: OK";
+  const model = chosenModelObject(ctx);
+  return await withSession(ctx, { title: "[TEST] smoke", model }, async (sessionID) => {
+    const turn = await runTurnAsserted(ctx, sessionID, prompt, {}, "smoke turn");
+    const status = await rpcCall(ctx, "status", { sessionID });
+    if (!status || typeof status !== "object") throw new Error("smoke: AgyRpc.status returned no output");
+    return {
+      status: "ok",
+      sessionID,
+      reply: turn.reply,
+      idleOutcome: turn.idle?.outcome ?? null,
+      statusSummary: typeof status.summary === "string" ? truncate(status.summary, 200) : null,
+    };
+  });
+}
+
+async function scenarioSessionCore(ctx) {
+  await ensureModelState(ctx);
+  const harness = ctx.harness;
+  const state = ctx.state;
+  const variant = typeof state.chosenVariant === "string" && state.chosenVariant.trim() ? state.chosenVariant.trim() : "low";
+  const model = modelEntry("agy-client", state.chosenModel, variant);
+  let forkSessionID;
+  return await withSession(ctx, { title: "[TEST] session-core", model }, async (sessionID) => {
+    try {
+      await runTurnAsserted(ctx, sessionID, "Reply with exactly: SESSION-READY", {}, "session-core turn 1");
+      await pace();
+
+      const pngUri = makeSolidPngDataUri(8, [255, 0, 0]);
+      await withSoftMissRetry(async () => {
+        const turn = await runTurnAsserted(
+          ctx,
+          sessionID,
+          "What color is the attached image? Answer with the color name.",
+          { files: [{ uri: pngUri, name: "red-square.png", source: { type: "inline" } }] },
+          "session-core turn 2",
+        );
+        if (!/red|colou?r/i.test(turn.reply)) {
+          throw new SoftMissError(`session-core turn 2: reply did not mention red or color: ${truncate(turn.reply, 160)}`);
+        }
+        return turn;
+      });
+      await pace();
+
+      const permNonce = freshNonce("PERM");
+      const permPath = path.join(harness.wsDir, "perm-check.txt");
+      await withSoftMissRetry(async () => {
+        const watcher = startInteractionWatcher(ctx, {
+          sessionID,
+          onPermission: (permission) => {
+            const info = permissionInfo(permission);
+            const flat = `${info.action} ${info.tool}`.toLowerCase();
+            if (/edit|shell|write|patch/.test(flat) || info.action === "read") return "once";
+            return null;
+          },
+        });
+        try {
+          await runTurnAsserted(
+            ctx,
+            sessionID,
+            `Create the file perm-check.txt in the workspace with exactly this content: ${permNonce} . Use your file edit or shell tool.`,
+            {},
+            "session-core turn 3",
+          );
+          await watcher.stop();
+          watcher.throwIfErrors();
+          const infos = watcher.observed.permissions.map(permissionInfo);
+          const editOrShell = infos.filter((info) => /edit|shell|write|patch/i.test(`${info.action} ${info.tool}`));
+          const fileExists = existsSync(permPath);
+          const content = fileExists ? readFileSync(permPath, "utf8") : "";
+          if (editOrShell.length === 0 && !fileExists) {
+            throw new SoftMissError("session-core turn 3: model finished without edit/shell permission or perm-check.txt");
+          }
+          if (editOrShell.length === 0) throw new Error("session-core turn 3: perm-check.txt exists but no edit/shell permission was observed");
+          if (!fileExists) {
+            await sleep(400);
+          }
+          const finalContent = existsSync(permPath) ? readFileSync(permPath, "utf8") : "";
+          if (!finalContent.includes(permNonce)) {
+            throw new Error(`session-core turn 3: perm-check.txt does not contain the requested nonce (content=${truncate(finalContent, 120)})`);
+          }
+        } finally {
+          await watcher.stop();
+        }
+      });
+      await pace();
+
+      const questionNonce = freshNonce("QFORM");
+      await withSoftMissRetry(async () => {
+        let formObserved = false;
+        const watcher = startInteractionWatcher(ctx, {
+          sessionID,
+          onForm: (form) => {
+            const metadata = form?.metadata && typeof form.metadata === "object" ? form.metadata : {};
+            if (metadata.kind !== "question" || metadata.source !== "agy-client") return null;
+            const fields = Array.isArray(form.fields) ? form.fields : [];
+            const answer = {};
+            for (const field of fields) {
+              const key = typeof field?.key === "string" ? field.key : typeof field?.name === "string" ? field.name : "";
+              if (!key) continue;
+              answer[key] = field.type === "multiselect" ? [questionNonce] : questionNonce;
+            }
+            if (Object.keys(answer).length === 0) return null;
+            formObserved = true;
+            return answer;
+          },
+        });
+        try {
+          const turn = await runTurnAsserted(
+            ctx,
+            sessionID,
+            "Call the ask_question tool to ask me for a one-word confirmation code. After I answer, reply with exactly the confirmation code I gave you.",
+            {},
+            "session-core turn 4",
+          );
+          await watcher.stop();
+          watcher.throwIfErrors();
+          if (!formObserved) throw new SoftMissError("session-core turn 4: model finished without asking a question form");
+          if (!turn.reply.includes(questionNonce)) {
+            throw new Error(`session-core turn 4: reply did not contain submitted form answer: ${truncate(turn.reply, 200)}`);
+          }
+        } finally {
+          await watcher.stop();
+        }
+      });
+      await pace();
+
+      await sendCommand(ctx, sessionID, "agy-refresh", "");
+      await sleep(1200);
+      const refreshTurn = await runTurnAsserted(
+        ctx,
+        sessionID,
+        "What was the confirmation code I gave you earlier? Reply with just that code.",
+        {},
+        "session-core turn 5",
+      );
+      if (!refreshTurn.reply.includes(questionNonce)) {
+        throw new Error("session-core turn 5: conversation history did not survive /agy-refresh");
+      }
+      await pace();
+
+      const compactResult = await harness.compactSession(sessionID);
+      if (compactResult && typeof compactResult === "object" && compactResult.compacted === false) {
+        throw new Error(`session-core turn 6: compactSession reported compacted=false: ${truncate(compactResult.reason ?? compactResult.message ?? "", 200)}`);
+      }
+      await waitForSessionResult(ctx, sessionID);
+      await pace();
+      const forkResult = await harness.forkSession(sessionID);
+      forkSessionID = extractSessionId(forkResult);
+      if (!forkSessionID) throw new Error("session-core turn 6: forkSession returned no session id");
+      if (forkSessionID === sessionID) throw new Error("session-core turn 6: forkSession returned the original session id");
+      const forkedTurn = await runTurnAsserted(ctx, forkSessionID, "Reply with exactly: FORK-OK", {}, "session-core forked turn");
+      return {
+        status: "ok",
+        sessionID,
+        forkedSessionID: forkSessionID,
+        refreshed: true,
+        compacted: true,
+        forkedReply: forkedTurn.reply,
+        reply: refreshTurn.reply,
+      };
+    } finally {
+      if (forkSessionID) await deleteSessionSafe(harness, forkSessionID);
+    }
+  });
+}
+
+async function scenarioBridgesCore(ctx) {
+  await ensureModelState(ctx);
+  const harness = ctx.harness;
+  const state = ctx.state;
+  const model = chosenModelObject(ctx);
+  const skillNonces = seedSkillFixtures(harness);
+  const cmNonce = freshNonce("CM");
+  writeFileSync(path.join(harness.wsDir, "cm-nonce.txt"), `${cmNonce}\n`, "utf8");
+  const writeToken = freshNonce("FIXWRITE");
+  const logFile = harness.probeRoot ? path.join(harness.probeRoot, FIXTURE_MCP_LOG_FILE_NAME) : undefined;
+
+  const enabled = await updateSettings(ctx, {
+    codeMode: { enabled: true },
+    skills: true,
+    worktrees: true,
+    mcpForward: { enabled: true },
+  });
+  if (enabled.effective.codeMode?.enabled !== true || enabled.effective.skills !== true || enabled.effective.worktrees !== true || enabled.effective.mcpForward?.enabled !== true) {
+    throw new Error("bridges-core: failed to ensure Code Mode, skills, worktrees, and MCP forwarding are enabled");
+  }
+
+  return await withSession(ctx, { title: "[TEST] bridges-core", model }, async (sessionID) => {
+    await waitForMcpServer(ctx, "fixture-mcp", Math.min(timeoutOf(ctx), 15_000));
+
+    await withSoftMissRetry(async () => {
+      const watcher = startInteractionWatcher(ctx, {
+        sessionID,
+        onPermission: (permission) => {
+          const info = permissionInfo(permission);
+          if (info.action === "antigravity.opencode_execute") {
+            if (info.metadata.rawInput !== undefined) {
+              throw new Error("bridges-core: antigravity.opencode_execute permission exposed metadata.rawInput");
+            }
+            if (info.metadata.readOnly !== true) {
+              throw new Error(`bridges-core: antigravity.opencode_execute metadata.readOnly=${JSON.stringify(info.metadata.readOnly)}; expected true`);
+            }
+            return "once";
+          }
+          if (isFixtureWritePermission(info)) return "once";
+          return null;
+        },
+      });
+      try {
+        const prompt = `Use Code Mode to read the file cm-nonce.txt, call tools.opencode.models(), call the fixture-mcp tool fixture_read, and call the fixture-mcp tool fixture_write with token "${writeToken}". In your final answer include the contents of cm-nonce.txt, the fixture_read nonce, and the fixture_write nonce.`;
+        const turn = await runTurnAsserted(ctx, sessionID, prompt, {}, "bridges-core code mode turn");
+        await watcher.stop();
+        watcher.throwIfErrors();
+        const infos = watcher.observed.permissions.map(permissionInfo);
+        const execSeen = infos.some((info) => info.action === "antigravity.opencode_execute");
+        const writeSeen = infos.some(isFixtureWritePermission);
+        if (!execSeen || !writeSeen) {
+          throw new SoftMissError(`bridges-core code mode turn skipped required tools (execute=${execSeen}, fixture_write=${writeSeen})`);
+        }
+        const missing = [cmNonce, FIXTURE_MCP_READ_NONCE, FIXTURE_MCP_WRITE_NONCE].filter((value) => !turn.reply.includes(value));
+        if (missing.length > 0) {
+          throw new Error(`bridges-core code mode reply missing expected values: ${missing.map((value) => (value === cmNonce ? "<cm-nonce>" : value)).join(", ")}; reply=${truncate(turn.reply, 300)}`);
+        }
+        if (logFile) {
+          if (!existsSync(logFile)) throw new Error(`bridges-core: fixture-mcp write log was not created at ${logFile}`);
+          const logText = readFileSync(logFile, "utf8");
+          if (!logText.includes(writeToken)) throw new Error("bridges-core: fixture-mcp write log does not contain the fixture_write token");
+        }
+      } finally {
+        await watcher.stop();
+      }
+    });
+    await pace();
+
+    const forwardPatch = await updateSettings(ctx, { mcpForward: { enabled: true, allow: ["fixture-mcp"] } });
+    if (forwardPatch.effective.mcpForward?.enabled !== true || !Array.isArray(forwardPatch.effective.mcpForward?.allow) || !forwardPatch.effective.mcpForward.allow.includes("fixture-mcp")) {
+      throw new Error("bridges-core: mcpForward allow list did not include fixture-mcp");
+    }
+    await sendCommand(ctx, sessionID, "agy-refresh", "");
+    await sleep(1200);
+    await withSoftMissRetry(async () => {
+      const watcher = startInteractionWatcher(ctx, {
+        sessionID,
+        onPermission: (permission) => {
+          const info = permissionInfo(permission);
+          if (isFixtureReadPermission(info) || info.action === "read") return "once";
+          return null;
+        },
+      });
+      try {
+        const turn = await runTurnAsserted(
+          ctx,
+          sessionID,
+          "Use the forwarded fixture-mcp server directly (do not use Code Mode) to call its fixture_read tool, then reply with the nonce it returns.",
+          {},
+          "bridges-core MCP forwarding turn",
+        );
+        await watcher.stop();
+        watcher.throwIfErrors();
+        if (!turn.reply.includes(FIXTURE_MCP_READ_NONCE)) {
+          throw new SoftMissError(`bridges-core MCP forwarding reply did not include fixture_read nonce: ${truncate(turn.reply, 200)}`);
+        }
+      } finally {
+        await watcher.stop();
+      }
+    });
+    await pace();
+
+    await withSoftMissRetry(async () => {
+      const watcher = startInteractionWatcher(ctx, {
+        sessionID,
+        onPermission: (permission) => {
+          const info = permissionInfo(permission);
+          const flat = `${info.action} ${info.tool}`.toLowerCase();
+          if (info.action === "skill" || flat.includes("opencode-skill") || flat.includes("opencode_skill")) return "once";
+          return null;
+        },
+      });
+      try {
+        const turn = await runTurnAsserted(
+          ctx,
+          sessionID,
+          'Call the opencode-skill MCP tool "load" with {"id":"probe-manual"} to explicitly load the manual skill probe-manual. Then reply with exactly the nonce contained in that skill.',
+          {},
+          "bridges-core skills turn",
+        );
+        await watcher.stop();
+        watcher.throwIfErrors();
+        const infos = watcher.observed.permissions.map(permissionInfo);
+        const skillSeen = infos.some((info) => info.action === "skill" || `${info.action} ${info.tool}`.toLowerCase().includes("opencode-skill") || `${info.action} ${info.tool}`.toLowerCase().includes("opencode_skill"));
+        if (!skillSeen) throw new SoftMissError("bridges-core skills turn finished without requesting the skill permission");
+        if (!turn.reply.includes(skillNonces.manualNonce)) {
+          throw new Error(`bridges-core skills turn reply did not contain probe-manual nonce: ${truncate(turn.reply, 200)}`);
+        }
+      } finally {
+        await watcher.stop();
+      }
+    });
+    await pace();
+
+    ensureGitRepo(harness.wsDir);
+    const worktreeWatcher = startInteractionWatcher(ctx, {
+      sessionID,
+      onPermission: (permission) => {
+        const info = permissionInfo(permission);
+        const flat = `${info.action} ${info.tool} ${info.server}`.toLowerCase();
+        if (flat.includes("worktree") || info.action === "read") return "once";
+        return null;
+      },
+    });
+    try {
+      const turn = await runTurnAsserted(
+        ctx,
+        sessionID,
+        "Call the opencode-worktree tool to list the Git worktrees for this workspace, then reply with a short summary of the result.",
+        {},
+        "bridges-core worktree turn",
+      );
+      await worktreeWatcher.stop();
+      worktreeWatcher.throwIfErrors();
+      return {
+        status: "ok",
+        sessionID,
+        codeModeReply: "ok",
+        mcpForwardReply: "ok",
+        skillReply: "ok",
+        worktreeReply: turn.reply,
+        fixtureReadNonce: FIXTURE_MCP_READ_NONCE,
+        fixtureWriteNonce: FIXTURE_MCP_WRITE_NONCE,
+      };
+    } finally {
+      await worktreeWatcher.stop();
+    }
+  });
+}
+
+async function scenarioSubagents(ctx) {
+  await ensureModelState(ctx);
+  const harness = ctx.harness;
+  const nonce = freshNonce("SUBAGENT");
+  const relPath = "subagent-nonce.txt";
+  writeFileSync(path.join(harness.wsDir, relPath), `${nonce}\n`, "utf8");
+  const state = ctx.state;
+  const agent = await resolveAgentName(ctx, "probe-agy-reader", "explore");
+  const model = chosenModelObject(ctx);
+  const modelInstruction = agent !== "probe-agy-reader" && state.chosenModelRef ? ` Configure the subagent to use model "${state.chosenModelRef}".` : "";
+
+  return await withSession(ctx, { title: "[TEST] subagents", model }, async (sessionID) => {
+    let childSessions = [];
+    try {
+      const prompt = `Use the opencode-subagent run tool with agent "${agent}" to delegate this task in the background: read the workspace file ${relPath} and reply with the exact nonce it contains. Do not read the file yourself. In your final answer, include the nonce returned by the subagent.${modelInstruction}`;
+      const result = await runDelegatedTask(ctx, {
+        sessionID,
+        prompt,
+        nonce,
+        label: "subagents delegation",
+        requireChild: true,
+        isRequiredPermission: (info) => info.action === "opencode_agy_client.subagent" || info.action.includes("opencode_agy_client.subagent"),
+        onPermission: (permission) => {
+          const info = permissionInfo(permission);
+          if (info.action === "opencode_agy_client.subagent" || info.action.includes("opencode_agy_client.subagent")) return "once";
+          if (info.action === "read" || info.action.includes("read")) return "once";
+          return null;
+        },
+      });
+      childSessions = result.children;
+      const subagentPermission = result.infos.find((info) => info.action === "opencode_agy_client.subagent" || info.action.includes("opencode_agy_client.subagent"));
+      if (subagentPermission && subagentPermission.agent && subagentPermission.agent !== agent) {
+        throw new Error(`subagents: permission metadata.agent=${JSON.stringify(subagentPermission.agent)}; expected ${JSON.stringify(agent)}`);
+      }
+      const followUp = await runTurnAsserted(ctx, sessionID, "Reply with exactly: SUBAGENT-FOLLOWUP-OK", {}, "subagents follow-up turn");
+      return {
+        status: "ok",
+        sessionID,
+        agent,
+        childSessionIDs: result.children.map(sessionEntryId).filter(Boolean),
+        permissionObserved: true,
+        reply: result.reply,
+        followUpReply: followUp.reply,
+      };
+    } finally {
+      for (const child of childSessions) await deleteSessionSafe(harness, sessionEntryId(child));
+    }
+  });
+}
+
+async function scenarioCrossProvider(ctx) {
+  await ensureModelState(ctx);
+  const harness = ctx.harness;
+  const state = ctx.state;
+  if (!state.hasCrossModel || !state.crossModel) {
+    if (isExplicit(ctx, "cross-provider")) {
+      throw new Error("cross-provider: scenario was explicitly requested but no cross-provider chat model is available in /api/model");
+    }
+    return { status: "skipped", reason: "cross-model not available in isolated /api/model" };
+  }
+  const cross = state.crossModel;
+  const crossRef = state.crossModelRef;
+  const agyModel = chosenModelObject(ctx);
+  const crossModel = modelEntry(cross.providerID, cross.id, cross.variant ?? undefined);
+  const agyRef = state.chosenModelRef;
+
+  const switchNonce = freshNonce("CROSSMEM");
+  await withSession(ctx, { title: "[TEST] cross-provider switch", model: agyModel }, async (sessionID) => {
+    await runTurnAsserted(ctx, sessionID, `Remember this verification code: ${switchNonce}. Reply with the single word: STORED`, {}, "cross-provider switch setup");
+    await pace();
+    await switchModel(ctx, sessionID, crossRef);
+    const crossTurn = await runTurnAsserted(ctx, sessionID, "What verification code did I ask you to remember? Reply with just that code.", {}, "cross-provider switch recall on cross model");
+    if (!crossTurn.reply.includes(switchNonce)) {
+      throw new Error("cross-provider: cross-provider model did not recall the code from the agy-client turn");
+    }
+    await pace();
+    await switchModel(ctx, sessionID, agyRef);
+    const agyTurn = await runTurnAsserted(ctx, sessionID, "Confirm the verification code from my first message and summarize your previous answer. Include the verification code.", {}, "cross-provider switch recall back on agy-client");
+    if (!agyTurn.reply.includes(switchNonce)) {
+      throw new Error("cross-provider: agy-client model did not recall the code after switching back");
+    }
+  });
+
+  const nonceB = freshNonce("CROSSB");
+  writeFileSync(path.join(harness.wsDir, "cross-child-nonce.txt"), `${nonceB}\n`, "utf8");
+  const agentB = await resolveAgentName(ctx, "probe-cross-reader", "general");
+  await withSession(ctx, { title: "[TEST] cross-provider agy parent", model: agyModel }, async (sessionID) => {
+    let childSessions = [];
+    try {
+      const modelHint = agentB !== "probe-cross-reader" && crossRef ? ` Pass the model override "${crossRef}" so the subagent runs on the cross-provider model.` : "";
+      const prompt = `Use the opencode-subagent run tool with agent "${agentB}" to delegate a task in the background: read the workspace file cross-child-nonce.txt and reply with the exact nonce it contains. Do not read the file yourself. In your final answer, include the nonce returned by the subagent.${modelHint}`;
+      const result = await runDelegatedTask(ctx, {
+        sessionID,
+        prompt,
+        nonce: nonceB,
+        label: "cross-provider agy parent delegation",
+        requireChild: true,
+        isRequiredPermission: (info) => info.action === "opencode_agy_client.subagent" || info.action.includes("opencode_agy_client.subagent"),
+        onPermission: (permission) => {
+          const info = permissionInfo(permission);
+          if (info.action === "opencode_agy_client.subagent" || info.action.includes("opencode_agy_client.subagent")) return "once";
+          if (info.action === "read" || info.action.includes("read")) return "once";
+          return null;
+        },
+      });
+      childSessions = result.children;
+    } finally {
+      for (const child of childSessions) await deleteSessionSafe(harness, sessionEntryId(child));
+    }
+  });
+
+  const nonceC = freshNonce("CROSSC");
+  writeFileSync(path.join(harness.wsDir, "cross-agy-reader-nonce.txt"), `${nonceC}\n`, "utf8");
+  const agentC = await resolveAgentName(ctx, "probe-agy-reader", "explore");
+  await withSession(ctx, { title: "[TEST] cross-provider cross parent", model: crossModel }, async (sessionID) => {
+    let childSessions = [];
+    try {
+      const modelHint = agentC !== "probe-agy-reader" && agyRef ? ` Tell the subagent to use the model "${agyRef}".` : "";
+      const prompt = `Use your subagent tool to delegate this task to the @${agentC} subagent: read the workspace file cross-agy-reader-nonce.txt and reply with the exact nonce it contains. Do not read the file yourself. In your final answer, include the nonce returned by the subagent.${modelHint}`;
+      const result = await runDelegatedTask(ctx, {
+        sessionID,
+        prompt,
+        nonce: nonceC,
+        label: "cross-provider cross parent delegation",
+        requireChild: true,
+        onPermission: (permission) => {
+          const info = permissionInfo(permission);
+          const flat = `${info.action} ${info.tool} ${info.server}`.toLowerCase();
+          if (info.action === "opencode_agy_client.subagent") return "once";
+          if (info.action === "read" || flat.includes("read")) return "once";
+          if (flat.includes("subagent") || flat.includes("task") || flat.includes("agent")) return "once";
+          return null;
+        },
+      });
+      childSessions = result.children;
+    } finally {
+      for (const child of childSessions) await deleteSessionSafe(harness, sessionEntryId(child));
+    }
+  });
+
+  return {
+    status: "ok",
+    crossModelRef: crossRef,
+    sameSessionSwitch: true,
+    agyParentToCrossChild: agentB,
+    crossParentToAgyChild: agentC,
+  };
+}
+
+async function scenarioOrchestrator(ctx) {
+  await ensureModelState(ctx);
+  const state = ctx.state;
+  if (!state.orchestratorModel) {
+    if (isExplicit(ctx, "orchestrator")) {
+      throw new Error("orchestrator: scenario was explicitly requested but no Antigravity Orchestrator model is available in /api/model");
+    }
+    return { status: "skipped", reason: "orchestrator model not available in isolated /api/model" };
+  }
+  const model = modelEntry("agy-client", state.orchestratorModel);
+  return await withSession(ctx, { title: "[TEST] orchestrator", model }, async (sessionID) => {
+    const turn = await runTurnAsserted(ctx, sessionID, "Reply with exactly: ORCH-OK", {}, "orchestrator turn");
+    const status = await rpcCall(ctx, "status", { sessionID });
+    if (!status || typeof status !== "object") throw new Error("orchestrator: AgyRpc.status returned no output");
+    const text = [status.summary, status.markdown].filter((value) => typeof value === "string").join("\n");
+    const bad = text.match(/subagent[^\n]{0,120}(?:error|failed|failure|exception)/i)
+      ?? JSON.stringify(status).match(/"subagents"[^}]{0,120}"error"/i);
+    if (bad) throw new Error(`orchestrator: AgyRpc.status reported a subagent error: ${truncate(bad[0], 200)}`);
+    return {
+      status: "ok",
+      sessionID,
+      model: state.orchestratorModel,
+      reply: turn.reply,
+      idleOutcome: turn.idle?.outcome ?? null,
+    };
+  });
+}
+
+async function runSteeringTurn(ctx, sessionID) {
+  await sendPrompt(ctx, sessionID, "Write one short sentence naming a fruit, then end your reply.");
+  await sleep(150);
+  await sendPrompt(ctx, sessionID, "Also include the exact token STEER-OK in your reply.", { delivery: "steer" });
+  const timeout = timeoutOf(ctx);
+  const settled = await waitForSessionResult(ctx, sessionID);
+  const deadline = Date.now() + Math.min(timeout, 15_000);
+  let finalText = "";
+  let finalIdle;
+  for (;;) {
+    const raw = await ctx.harness.getMessages(sessionID);
+    const messages = extractMessageArray(raw);
+    const assistantTexts = [];
+    for (const message of messages) {
+      const role = message?.role ?? message?.type;
+      if (role !== "assistant") continue;
+      const text = extractAssistantText(message);
+      if (text) assistantTexts.push(text);
+    }
+    const combined = [
+      ...(typeof raw?.reply === "string" ? [raw.reply] : []),
+      ...assistantTexts,
+      ...(assistantTexts.length === 0 && typeof settled?.reply === "string" ? [settled.reply] : []),
+    ].join("\n").trim();
+    finalText = combined;
+    finalIdle = normalizeIdle(latestMessage(messages, "idle") ?? raw?.idle, raw) ?? settled?.idle;
+    const assistantError = messages
+      .filter((message) => (message?.role ?? message?.type) === "assistant" && message?.error)
+      .map((message) => formatSessionError(message.error))
+      .find(Boolean);
+    if (assistantError) throw new Error(`mid-turn-and-restart steering: assistant failed: ${assistantError}`);
+    const idleError = finalIdle?.error ? formatSessionError(finalIdle.error) : undefined;
+    if (idleError) throw new Error(`mid-turn-and-restart steering: idle failed: ${idleError}`);
+    const idleSucceeded = finalIdle?.outcome === "succeeded";
+    const userCount = messages.filter((message) => (message?.role ?? message?.type) === "user").length;
+    const steerSeen = /STEER-OK/.test(combined);
+    if (idleSucceeded && combined && (steerSeen || userCount >= 2)) break;
+    if (Date.now() >= deadline) {
+      if (idleSucceeded && combined) break;
+      throw new Error(`mid-turn-and-restart steering: did not settle cleanly (idle=${JSON.stringify(finalIdle?.outcome ?? null)})`);
+    }
+    await sleep(300);
+  }
+  if (!finalText) throw new Error("mid-turn-and-restart steering: produced an empty assistant reply");
+  if (finalIdle?.outcome !== "succeeded") {
+    throw new Error(`mid-turn-and-restart steering: idle outcome was ${JSON.stringify(finalIdle?.outcome ?? null)}; expected "succeeded"`);
+  }
+  return finalText;
+}
+
+async function scenarioMidTurnAndRestart(ctx) {
+  await ensureModelState(ctx);
+  const harness = ctx.harness;
+  const model = chosenModelObject(ctx);
+  return await withSession(ctx, { title: "[TEST] mid-turn-and-restart", model }, async (sessionID) => {
+    await runSteeringTurn(ctx, sessionID);
+    await pace();
+
+    const settingsBefore = await getSettings(ctx);
+    if (settingsBefore.effective.authMethod !== "oauth-personal") {
+      await updateSettings(ctx, { authMethod: "oauth-personal" });
+    }
+
+    await sendPrompt(
+      ctx,
+      sessionID,
+      "Call the ask_question tool to ask me for a one-word confirmation code, then wait for my answer.",
+    );
+    let observedForm;
+    const formDeadline = Date.now() + timeoutOf(ctx);
+    while (Date.now() < formDeadline) {
+      const forms = await listFormsFor(ctx, sessionID);
+      observedForm = forms.find((form) => {
+        const metadata = form?.metadata && typeof form.metadata === "object" ? form.metadata : {};
+        return metadata.kind === "question" && metadata.source === "agy-client";
+      });
+      if (observedForm) break;
+      await sleep(200);
+    }
+    if (!observedForm) {
+      throw new Error("mid-turn-and-restart: timed out waiting for a pending question form before restarting the server");
+    }
+
+    await harness.restartServer();
+    await waitForPlugin(ctx);
+    const settingsAfter = await getSettings(ctx);
+    if (settingsAfter.effective.authMethod !== "oauth-personal") {
+      throw new Error(`mid-turn-and-restart: authMethod after restart was ${JSON.stringify(settingsAfter.effective.authMethod)}; expected "oauth-personal"`);
+    }
+    const followUp = await runTurnAsserted(ctx, sessionID, "Reply with exactly: RESTART-OK", {}, "mid-turn-and-restart follow-up");
+    return {
+      status: "ok",
+      sessionID,
+      steering: true,
+      pendingFormObserved: true,
+      restarted: true,
+      authMethodPersisted: true,
+      followUpReply: followUp.reply,
+      idleOutcome: followUp.idle?.outcome ?? null,
+    };
+  });
+}
+
+function resolveVerifyRuneScript() {
+  const home = process.env.USERPROFILE || os.homedir();
+  return path.join(home, ".config", "opencode", "skills", "opencode-desktop", "scripts", "verify-rune-gui.ps1");
+}
+
+function resolveWorktreeRoot(harness) {
+  if (typeof harness.worktreePath === "string" && harness.worktreePath.trim() && existsSync(harness.worktreePath)) {
+    return path.resolve(harness.worktreePath);
+  }
+  return REPO_ROOT;
+}
+
+function runProcessSync(command, args, options = {}) {
+  const res = spawnSync(command, args, {
+    encoding: "utf8",
+    windowsHide: true,
+    shell: false,
+    maxBuffer: 16 * 1024 * 1024,
+    ...options,
+  });
+  if (res.error && res.error.code === "ENOENT") return { ...res, notFound: true };
+  return res;
+}
+
+async function scenarioRuneUi(ctx) {
+  const harness = ctx.harness;
+  const verifyScript = resolveVerifyRuneScript();
+  if (!existsSync(verifyScript)) throw new Error(`rune-ui: verify-rune-gui.ps1 was not found at ${verifyScript}`);
+  const worktreeRoot = resolveWorktreeRoot(harness);
+  const pluginDir = path.join(worktreeRoot, "src", "rune");
+  const serverUrl = harness.apiBase;
+  const visualScript = path.join(worktreeRoot, "scripts", "check-rune-visual.mjs");
+  const timeout = Math.max((ctx.options?.timeoutMs ?? DEFAULT_TIMEOUT_MS) * 2, 120_000);
+  let geminiReady = false;
+  if (existsSync(visualScript)) {
+    const whoami = runProcessSync("gemini-api", ["whoami"], { timeout: 30_000 });
+    geminiReady = !whoami.error && whoami.status === 0;
+  }
+  if (existsSync(visualScript) && geminiReady) {
+    const res = runProcessSync(
+      process.execPath,
+      [visualScript, "-PluginDir", pluginDir, "-ServerUrl", serverUrl, "-SkipServiceStatus"],
+      { cwd: worktreeRoot, timeout },
+    );
+    if (res.error) throw new Error(`rune-ui: check-rune-visual failed to run: ${res.error.message}`);
+    if (res.status !== 0) {
+      throw new Error(`rune-ui: check-rune-visual exited with code ${res.status}: ${truncate((res.stderr || res.stdout || "").trim(), 800)}`);
+    }
+    return {
+      status: "ok",
+      mode: "check-rune-visual",
+      pluginDir,
+      serverUrl,
+    };
+  }
+  const commonVerifyArgs = [
+    "-PluginDir",
+    pluginDir,
+    "-IncludePluginIndex",
+    "-ExpectPlugin",
+    "opencode-agy-client",
+    "-ServerUrl",
+    serverUrl,
+    "-SkipServiceStatus",
+  ];
+  let res = runProcessSync("pwsh", ["-NoProfile", "-File", verifyScript, ...commonVerifyArgs], { cwd: worktreeRoot, timeout });
+  if (res.notFound) {
+    res = runProcessSync("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", verifyScript, ...commonVerifyArgs], { cwd: worktreeRoot, timeout });
+  }
+  if (res.error) throw new Error(`rune-ui: verify-rune-gui.ps1 failed to run: ${res.error.message}`);
+  let parsed;
+  try {
+    parsed = JSON.parse(String(res.stdout || "").trim());
+  } catch (error) {
+    throw new Error(`rune-ui: verify-rune-gui.ps1 returned invalid JSON (exit ${res.status}): ${truncate(res.stdout, 500)}`);
+  }
+  if (res.status !== 0 || parsed?.ok !== true) {
+    const failures = Array.isArray(parsed?.failures) && parsed.failures.length > 0
+      ? parsed.failures.join("; ")
+      : `exit=${res.status}, ok=${String(parsed?.ok)}`;
+    throw new Error(`rune-ui: verify-rune-gui.ps1 failed: ${truncate(failures, 800)}`);
+  }
+  return {
+    status: "ok",
+    mode: "verify-rune-gui",
+    pluginDir,
+    serverUrl,
+    screenshot: parsed.screenshot ?? null,
+  };
+}
+
+async function scenarioTuiUi(ctx) {
+  const harness = ctx.harness;
+  const moduleUrl = new URL("./tui-verify.mjs", import.meta.url).href;
+  const mod = await import(moduleUrl);
+  if (typeof mod.runTuiVerification !== "function") {
+    throw new Error("tui-ui: scripts/lib/tui-verify.mjs does not export runTuiVerification");
+  }
+  const result = await mod.runTuiVerification({
+    opencodeExe: harness.opencodeExe,
+    serverUrl: harness.apiBase,
+    wsDir: harness.wsDir,
+    isolatedEnv: harness.isolatedEnv,
+    probeRoot: harness.probeRoot,
+    timeoutMs: ctx.options?.timeoutMs,
+  });
+  if (
+    result === false
+    || (result && typeof result === "object"
+      && (result.ok === false || result.passed === false || result.status === "failed" || result.status === "error"))
+  ) {
+    throw new Error(`tui-ui: TUI verification failed: ${truncate(result.error ?? result.reason ?? JSON.stringify(result), 500)}`);
+  }
+  return { status: "ok", tui: result ?? null };
+}
+
+const SCENARIO_IMPLS = {
+  bootstrap: scenarioBootstrap,
+  "quota-bridge": scenarioQuotaBridge,
+  smoke: scenarioSmoke,
+  "session-core": scenarioSessionCore,
+  "bridges-core": scenarioBridgesCore,
+  subagents: scenarioSubagents,
+  "cross-provider": scenarioCrossProvider,
+  orchestrator: scenarioOrchestrator,
+  "mid-turn-and-restart": scenarioMidTurnAndRestart,
+  "rune-ui": scenarioRuneUi,
+  "tui-ui": scenarioTuiUi,
+};
+
+export async function runScenario(name, ctx) {
+  if (!Object.prototype.hasOwnProperty.call(SCENARIO_IMPLS, name)) {
+    throw new Error(`Unknown scenario "${name}"`);
+  }
+  if (!ctx || typeof ctx !== "object" || !ctx.harness) {
+    throw new Error("runScenario requires a ctx object with harness");
+  }
+  if (!ctx.state || typeof ctx.state !== "object") ctx.state = {};
+  return await SCENARIO_IMPLS[name](ctx);
+}

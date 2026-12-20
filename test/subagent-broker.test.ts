@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -2590,6 +2590,26 @@ describe("SubagentBroker node tests", () => {
       await failing.dispose();
     } finally {
       fs.rmSync(root2, { recursive: true, force: true });
+    }
+  });
+
+  test("resolveValidatedParent and discoverAgentCatalog avoid sync realpathSync.native calls", async () => {
+    const root = process.cwd();
+    const harness = createHarness(root);
+    const realpathSpy = spyOn(fs.realpathSync, "native");
+    try {
+      const parent = await (harness.broker as any).resolveValidatedParent("p1", root, "build");
+      expect(parent.resolvedAgent).toBe("build");
+      expect(parent.boundCwd).toBe(await fs.promises.realpath(root));
+      expect(realpathSpy).not.toHaveBeenCalled();
+
+      const c1 = await (harness.broker as any).discoverAgentCatalog(root);
+      const c2 = await (harness.broker as any).discoverAgentCatalog(root);
+      expect(c1).toBe(c2);
+      expect(realpathSpy).not.toHaveBeenCalled();
+    } finally {
+      realpathSpy.mockRestore();
+      await harness.broker.dispose();
     }
   });
 });

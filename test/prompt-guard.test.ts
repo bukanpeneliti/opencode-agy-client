@@ -3485,3 +3485,55 @@ describe("createNdjsonLineParser large single-line streaming", () => {
     expect(boundedLines).toEqual(['{"after":true}']);
   });
 });
+
+describe("decideHistorySync slice-free tool-call boundary checks", () => {
+  test("avoids slicing priorPrompt for prefix and delta unmatched tool-call checks", () => {
+    const u1 = userMessage("u1");
+    const a1 = acpAssistant([{ type: "tool-call", toolCallId: "tc-1", toolName: "read", input: {} }]);
+    const tr1 = { role: "tool", content: [{ type: "tool-result", toolCallId: "tc-1", output: { type: "text", value: "ok" } }] };
+    const a2 = acpAssistant([{ type: "text", text: "done-1" }]);
+    const u2 = userMessage("u2");
+    const a3 = acpAssistant([{ type: "tool-call", toolCallId: "tc-2", toolName: "read", input: {} }]);
+    const base = [u1, a1, tr1, a2];
+    const saved = buildHistoryCheckpointWindow(base);
+
+    const wrapNoPrefixSlice = (arr: any[]) => {
+      let prefixSliceCalls = 0;
+      const origSlice = arr.slice.bind(arr);
+      Object.defineProperty(arr, "slice", {
+        value: (start?: number, end?: number) => {
+          if (start === 0 && end !== undefined) prefixSliceCalls += 1;
+          return origSlice(start, end);
+        },
+      });
+      return { arr, getPrefixSliceCalls: () => prefixSliceCalls };
+    };
+
+    const cont = wrapNoPrefixSlice([...base]);
+    expect(decideHistorySync(cont.arr, saved.checkpoints)).toEqual({ kind: "continue" });
+    expect(cont.getPrefixSliceCalls()).toBe(0);
+
+    const catchUp = wrapNoPrefixSlice([...base, u2]);
+    expect(decideHistorySync(catchUp.arr, saved.checkpoints)).toEqual({ kind: "catch-up", deltaStart: base.length });
+    expect(catchUp.getPrefixSliceCalls()).toBe(0);
+
+    const pendingInDelta = wrapNoPrefixSlice([...base, a3, u2]);
+    expect(decideHistorySync(pendingInDelta.arr, saved.checkpoints)).toEqual({ kind: "changed" });
+    expect(pendingInDelta.getPrefixSliceCalls()).toBe(0);
+
+    const a4 = acpAssistant([{ type: "tool-call", toolCallId: "tc-2", toolName: "read", input: {} }, { type: "tool-result", toolCallId: "tc-2", output: { type: "text", value: "ok2" } }]);
+    const balancedTrailing = wrapNoPrefixSlice([...base, a4]);
+    expect(decideHistorySync(balancedTrailing.arr, saved.checkpoints)).toEqual({ kind: "continue" });
+    expect(balancedTrailing.getPrefixSliceCalls()).toBe(0);
+
+    const pendingAtEnd = wrapNoPrefixSlice([...base, a3]);
+    expect(decideHistorySync(pendingAtEnd.arr, saved.checkpoints)).toEqual({ kind: "changed" });
+    expect(pendingAtEnd.getPrefixSliceCalls()).toBe(0);
+
+    const pendingInPrefix = [u1, a1];
+    const prefixSaved = buildHistoryCheckpointWindow(pendingInPrefix);
+    const prefixWrapped = wrapNoPrefixSlice([...pendingInPrefix]);
+    expect(decideHistorySync(prefixWrapped.arr, prefixSaved.checkpoints)).toEqual({ kind: "changed" });
+    expect(prefixWrapped.getPrefixSliceCalls()).toBe(0);
+  });
+});

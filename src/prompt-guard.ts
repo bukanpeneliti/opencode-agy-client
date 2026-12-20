@@ -650,13 +650,17 @@ export function buildHistoryCheckpointWindow(prompt: readonly any[], options?: {
   return { checkpoints: checkpoints.slice(prefixCount), prefixCount, prefixDigest: sha256Hex({ messages: prefixHashes }), prefixMessages: prefixHashes.length };
 }
 
-function applyToolCallBalance(pending: Set<string>, messages: readonly any[]): void {
-  for (const m of messages) for (const p of Array.isArray(m?.content) ? m.content : []) {
-    if (p?.type === "tool-call" && typeof p.toolCallId === "string") pending.add(p.toolCallId);
-    else if (p?.type === "tool-result" && typeof p.toolCallId === "string") pending.delete(p.toolCallId);
+function applyToolCallBalance(pending: Set<string>, messages: readonly any[], startIndex = 0, endIndex = messages.length): void {
+  const limit = Math.min(endIndex, messages.length);
+  for (let i = Math.max(0, startIndex); i < limit; i++) {
+    const m = messages[i];
+    for (const p of Array.isArray(m?.content) ? m.content : []) {
+      if (p?.type === "tool-call" && typeof p.toolCallId === "string") pending.add(p.toolCallId);
+      else if (p?.type === "tool-result" && typeof p.toolCallId === "string") pending.delete(p.toolCallId);
+    }
   }
 }
-const hasUnmatchedToolCall = (msgs: readonly any[]) => { const p = new Set<string>(); applyToolCallBalance(p, msgs); return p.size > 0; };
+const hasUnmatchedToolCall = (msgs: readonly any[], endIndex?: number) => { const p = new Set<string>(); applyToolCallBalance(p, msgs, 0, endIndex); return p.size > 0; };
 
 function isSyntheticAbortedToolResult(part: any): boolean {
   const raw = part?.output ?? part?.result;
@@ -709,7 +713,7 @@ export function decideHistorySync(
     ?? fingerprintPromptGroups(scoped, summarized ? [] : saved);
   if (groups.length < saved.length || saved.some((c, i) => groups[i].hash !== c.hash || groups[i].role !== c.role)) return { kind: "changed" };
   const matchedEnd = groupOffset + (groups[saved.length - 1]?.end ?? 0);
-  if (matchedEnd > 0 && hasUnmatchedToolCall(priorPrompt.slice(0, matchedEnd))) return { kind: "changed" };
+  if (matchedEnd > 0 && hasUnmatchedToolCall(priorPrompt, matchedEnd)) return { kind: "changed" };
   let idx = saved.length;
   while (idx < groups.length && groups[idx].role === "assistant") {
     const nonLocal = scoped.slice(groups[idx].start, groups[idx].end).filter((m: any) => !isLocalStatusMessage(m));
@@ -717,9 +721,17 @@ export function decideHistorySync(
     else if (!nonLocal.every((m: any) => hasAcpMarker(m))) break;
     idx++;
   }
-  if (idx >= groups.length) return hasUnmatchedToolCall(priorPrompt) ? { kind: "changed" } : { kind: "continue" };
+  if (idx >= groups.length) {
+    if (matchedEnd >= priorPrompt.length) return { kind: "continue" };
+    const pending = new Set<string>();
+    applyToolCallBalance(pending, priorPrompt, matchedEnd, priorPrompt.length);
+    return pending.size > 0 ? { kind: "changed" } : { kind: "continue" };
+  }
   const deltaStart = groupOffset + groups[idx].start;
-  return deltaStart > 0 && hasUnmatchedToolCall(priorPrompt.slice(0, deltaStart)) ? { kind: "changed" } : { kind: "catch-up", deltaStart };
+  if (deltaStart <= matchedEnd) return { kind: "catch-up", deltaStart };
+  const pending = new Set<string>();
+  applyToolCallBalance(pending, priorPrompt, matchedEnd, deltaStart);
+  return pending.size > 0 ? { kind: "changed" } : { kind: "catch-up", deltaStart };
 }
 
 interface SafeSyncBoundary { readonly start: number; readonly matchedGroups: number; readonly history: readonly HistoryCheckpoint[]; }

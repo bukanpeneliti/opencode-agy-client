@@ -8,7 +8,7 @@ import { abortError, clearAgyQuotaCache, fetchAgyQuotaStructured, formatAgyQuota
 import { prewarmCodeModeRuntime } from "./code-mode-config.js";
 import { isValidQuotaBridgeToken, parseEnvQuotaBridgePort, QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV, startAgyQuotaBridge, toQuotaV1Payload, type AgyQuotaBridgeHandle } from "./quota-bridge.js";
 import { ACP_PROVIDER_ID, defaultContextLimitForModel, flagAcpToolErrors, PLUGIN_ID, sanitizeForAcpModel, sanitizeForNonAcpModel, summarizeTitleFromMessages } from "./prompt-guard.js";
-import { AgySessionBridge, clearReloadHandoverForLocation, extractOpenCodeDate, extractOpenCodeInstructions, isTempDirectory, resolveAgentSystem, writeAcpTurnContext } from "./session-bridge.js";
+import { AgySessionBridge, clearReloadHandoverForLocation, extractOpenCodeDate, extractOpenCodeInstructionsAsync, isTempDirectory, resolveAgentSystem, writeAcpTurnContext } from "./session-bridge.js";
 import { extractOpenCodeSkillEntries } from "./skill-bridge.js";
 import { AgyRpc, type AgyBlockState, type AgyResetSettingsInput, type AgySettingsSnapshot, type AgyUpdateSettingsInput } from "./rpc.js";
 import {
@@ -416,8 +416,11 @@ export default Plugin.define({
           flagAcpToolErrors(input.messages);
           sanitizeForAcpModel(input.messages);
           const sid = String(input.sessionID ?? ""), agentID = String(input.agent ?? "build"), cwd = sid ? bridge.getSessionCwd(sid) : undefined;
-          const instructions = extractOpenCodeInstructions(input.system, { cwd, includeMcpGuidance: effectiveSettings.codeMode.enabled }), skills = extractOpenCodeSkillEntries(input.system, input.messages), date = extractOpenCodeDate(input.system);
-          const agentSystem = await resolveAgentSystem(ctx.agent, agentID, cwd);
+          const skills = extractOpenCodeSkillEntries(input.system, input.messages), date = extractOpenCodeDate(input.system);
+          const [instructions, agentSystem] = await Promise.all([
+            extractOpenCodeInstructionsAsync(input.system, { cwd, includeMcpGuidance: effectiveSettings.codeMode.enabled }),
+            resolveAgentSystem(ctx.agent, agentID, cwd),
+          ]);
           bridge.setSessionAgent(sid, agentID);
           bridge.setSessionInstructions(sid, instructions);
           bridge.setSessionSkills(sid, skills);

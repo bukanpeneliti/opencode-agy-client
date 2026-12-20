@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -10,6 +10,8 @@ import {
   AgySessionBridge,
   buildTokenUsage,
   buildUsage,
+  clearInstructionRuleCache,
+  extractOpenCodeInstructionsAsync,
   formatStatusMarkdown,
   formatStatusPlain,
   isPromptTextAlreadyContained,
@@ -4187,6 +4189,143 @@ describe("summarized history checkpoint reuse in doStream", () => {
         // resetSession clears capturedPriorGroups.
         await bridge.resetSession(sid, { reason: "test reset" });
         expect(session.capturedPriorGroups).toBeUndefined();
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("extractOpenCodeInstructionsAsync scans native rules and section hashes asynchronously without sync FS calls", async () => {
+    clearInstructionRuleCache();
+    await withTempDir("agy-async-rules-", async (root) => {
+      const repoRoot = path.join(root, "repo");
+      const homeDir = path.join(root, "home");
+      fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
+      fs.mkdirSync(homeDir, { recursive: true });
+      const nativeFile = path.join(repoRoot, "AGENTS.md");
+      const duplicateSection = "## Shared Rule\nAlways run typecheck.";
+      const extraSection = "## Unique Rule\nKeep edits focused.";
+      fs.writeFileSync(nativeFile, `# Native\n\n${duplicateSection}\n`, "utf8");
+      const otherFile = path.join(root, "extra.md");
+      fs.writeFileSync(otherFile, `${duplicateSection}\n\n${extraSection}\n`, "utf8");
+      const system = [
+        { role: "system", text: "base" },
+        {
+          role: "system",
+          metadata: {
+            experimental: {
+              instructions: [
+                {
+                  key: "core/instructions",
+                  text: `Instructions from: ${nativeFile}\n# Native\n\n${duplicateSection}\n\nInstructions from: ${otherFile}\n${duplicateSection}\n\n${extraSection}`,
+                },
+              ],
+            },
+          },
+        },
+      ];
+
+      const readdirSpy = spyOn(fs, "readdirSync");
+      const statSpy = spyOn(fs, "statSync");
+      const openSpy = spyOn(fs, "openSync");
+      const readSpy = spyOn(fs, "readSync");
+      const realpathSpy = spyOn(fs.realpathSync, "native");
+      try {
+        const result = await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir });
+        expect(result).toContain("Unique Rule");
+        expect(result).not.toContain("Shared Rule");
+        expect(readdirSpy).not.toHaveBeenCalled();
+        expect(statSpy).not.toHaveBeenCalled();
+        expect(openSpy).not.toHaveBeenCalled();
+        expect(readSpy).not.toHaveBeenCalled();
+        expect(realpathSpy).not.toHaveBeenCalled();
+
+        // After clearInstructionRuleCache(), cold miss stays async and reflects deleted native rule.
+        fs.unlinkSync(nativeFile);
+        clearInstructionRuleCache();
+        const afterClear = await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir });
+        expect(afterClear).toContain("Shared Rule");
+        expect(afterClear).toContain("Unique Rule");
+        expect(readdirSpy).not.toHaveBeenCalled();
+        expect(statSpy).not.toHaveBeenCalled();
+        expect(openSpy).not.toHaveBeenCalled();
+        expect(readSpy).not.toHaveBeenCalled();
+        expect(realpathSpy).not.toHaveBeenCalled();
+      } finally {
+        readdirSpy.mockRestore();
+        statSpy.mockRestore();
+        openSpy.mockRestore();
+        readSpy.mockRestore();
+        realpathSpy.mockRestore();
+        clearInstructionRuleCache();
+      }
+    });
+  });
+
+  test("resolveSessionSkillsCached reuses stored openCodeSkillsSignature without JSON.stringify when entries match", async () => {
+    await withTempDir("agy-reuse-sig-", async (directory) => {
+      writeSkill(directory, "sig-skill");
+      const { bridge } = createBridgeHarness(directory);
+      try {
+        const sid = "ses_reuse_sig";
+        const entries = [{ id: "sig-skill", description: "sig skill" }];
+        bridge.setSessionSkills(sid, entries);
+        const session = (bridge as any).getOrCreateSession(sid);
+        const stringifySpy = spyOn(JSON, "stringify");
+        try {
+          const resolved = await (bridge as any).resolveSessionSkillsCached(session, session.openCodeSkills, directory);
+          expect(resolved).toHaveLength(1);
+          expect(stringifySpy).not.toHaveBeenCalled();
+        } finally {
+          stringifySpy.mockRestore();
+        }
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("hasManualOpenCodeSkillsCached reuses skillBridgeHost.listCatalogSkillsCached and invalidates on invalidateSkillCache", async () => {
+    await withTempDir("agy-manual-host-cache-", async (directory) => {
+      let listCalls = 0;
+      const ctx: any = {
+        location: { directory, project: { id: "proj_manual_host" } },
+        storage: createStorage(),
+        skill: {
+          list: async () => {
+            listCalls += 1;
+            return { data: [{ id: "manual-skill", description: "Manual", autoinvoke: false, path: path.join(directory, "SKILL.md") }] };
+          },
+        },
+      };
+      const bridge = new AgySessionBridge(ctx, directory, {
+        disableHandover: true,
+        codeMode: { enabled: false },
+        skills: true,
+        worktrees: false,
+      });
+      try {
+        const host = (bridge as any).skillBridgeHost;
+        expect(host).toBeDefined();
+        const catalogSpy = spyOn(host, "listCatalogSkillsCached");
+        try {
+          expect(await (bridge as any).hasManualOpenCodeSkillsCached(directory)).toBe(true);
+          expect(await (bridge as any).hasManualOpenCodeSkillsCached(directory)).toBe(true);
+          expect(catalogSpy).toHaveBeenCalledTimes(1);
+          expect(listCalls).toBe(1);
+
+          // Share the host's cached catalog across direct catalog callers and manual skill checks.
+          await host.listCatalogSkillsCached(directory);
+          expect(listCalls).toBe(1);
+
+          // Advancing catalog generation via invalidateSkillCache invalidates manualOpenCodeSkillsCache too.
+          bridge.invalidateSkillCache();
+          expect(await (bridge as any).hasManualOpenCodeSkillsCached(directory)).toBe(true);
+          expect(catalogSpy).toHaveBeenCalledTimes(3);
+          expect(listCalls).toBe(2);
+        } finally {
+          catalogSpy.mockRestore();
+        }
       } finally {
         await bridge.disposeAll({ allowHandover: false });
       }

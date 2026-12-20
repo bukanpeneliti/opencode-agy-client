@@ -16,7 +16,7 @@ import { normalizePathKey } from "./mcp-http.js";
 import { isPathInsideRoot, isSensitiveResource } from "./security.mjs";
 import { WorktreeBridgeHost, buildOpenCodeWorktreeInstructionBlock, isOpenCodeWorktreeToolName } from "./worktree-bridge.js";
 import {
-  SkillBridgeHost, buildOpenCodeSkillsInstructionBlock, hasManualOpenCodeSkills, isOpenCodeSkillToolName,
+  SkillBridgeHost, buildOpenCodeSkillsInstructionBlockAsync, hasManualOpenCodeSkills, isOpenCodeSkillToolName,
   normalizeSkillId, resolveOpenCodeSkills, type OpenCodeSkillEntry, type ResolvedOpenCodeSkill,
 } from "./skill-bridge.js";
 import type { AgyBlockState } from "./rpc.js";
@@ -204,6 +204,12 @@ const canonicalPathForCompare = (dir: string): string => {
   try { canonical = fs.realpathSync.native(resolved); } catch {}
   return process.platform === "win32" ? canonical.toLowerCase() : canonical;
 };
+const canonicalPathForCompareAsync = async (dir: string): Promise<string> => {
+  const resolved = path.resolve(dir);
+  let canonical = resolved;
+  try { canonical = await fs.promises.realpath(resolved); } catch {}
+  return process.platform === "win32" ? canonical.toLowerCase() : canonical;
+};
 const handoverLocationKey = (dir: string) => canonicalPathForCompare(dir);
 let cachedTmpDirRaw: string | undefined;
 let cachedTmpDirCanonical: string | undefined;
@@ -372,11 +378,13 @@ const EXTRACTED_INSTRUCTIONS_CACHE_MAX = 64;
 interface NativeRuleCacheEntry {
   readonly paths: ReadonlySet<string>;
   sectionHashes?: ReadonlySet<string>;
+  sectionHashesPromise?: Promise<ReadonlySet<string>>;
   readonly checkedAt: number;
 }
 let instructionRuleCacheGeneration = 0;
 const nativeRuleCache = new Map<string, NativeRuleCacheEntry>();
 const nativeRuleRefreshInFlight = new Map<string, number>();
+const nativeRuleScanInFlight = new Map<string, Promise<NativeRuleCacheEntry>>();
 const extractedInstructionsCache = new Map<string, { readonly value: string | undefined; readonly checkedAt: number }>();
 let lastExtractedInstructionsMemo: {
   readonly cwd: string | undefined; readonly homeDir: string; readonly includeMcpGuidance: boolean; readonly generation: number;
@@ -398,6 +406,7 @@ export function clearInstructionRuleCache(): void {
   instructionRuleCacheGeneration += 1;
   nativeRuleCache.clear();
   nativeRuleRefreshInFlight.clear();
+  nativeRuleScanInFlight.clear();
   extractedInstructionsCache.clear();
   lastExtractedInstructionsMemo = undefined;
 }
@@ -417,7 +426,7 @@ async function collectAlwaysOnRuleDirAsync(dirPath: string, out: Set<string>): P
         const { bytesRead } = await handle.read(buf, 0, buf.length, 0);
         const head = buf.subarray(0, bytesRead).toString("utf8").replace(/^\uFEFF/, "");
         const fm = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(head);
-        if (!fm || /^\s*trigger\s*:\s*["']?always_on["']?\s*$/im.test(fm[1])) out.add(canonicalPathForCompare(full));
+        if (!fm || /^\s*trigger\s*:\s*["']?always_on["']?\s*$/im.test(fm[1])) out.add(await canonicalPathForCompareAsync(full));
       } finally { await handle.close(); }
     } catch {}
   }
@@ -425,7 +434,7 @@ async function collectAlwaysOnRuleDirAsync(dirPath: string, out: Set<string>): P
 
 async function addExistingRuleFilesAsync(files: readonly string[], out: Set<string>): Promise<void> {
   await Promise.all(files.map(async (f) => {
-    try { if ((await fs.promises.stat(f)).isFile()) out.add(canonicalPathForCompare(f)); } catch {}
+    try { if ((await fs.promises.stat(f)).isFile()) out.add(await canonicalPathForCompareAsync(f)); } catch {}
   }));
 }
 
@@ -481,14 +490,45 @@ function refreshNativeRuleCacheEntryAsync(key: string, cwd: string | undefined, 
   if (nativeRuleRefreshInFlight.has(key)) return;
   nativeRuleRefreshInFlight.set(key, gen);
   void scanNativeRulePathsAsync(cwd, homeDir)
-    .then((paths) => {
+    .then(async (paths) => {
       if (instructionRuleCacheGeneration !== gen) return;
-      setBounded(nativeRuleCache, key, { paths, checkedAt: Date.now() }, INSTRUCTION_RULE_CACHE_MAX);
+      const sectionHashes = await collectNativeRuleSectionHashesAsync(paths);
+      if (instructionRuleCacheGeneration !== gen) return;
+      setBounded(nativeRuleCache, key, { paths, sectionHashes, checkedAt: Date.now() }, INSTRUCTION_RULE_CACHE_MAX);
     })
     .catch(() => {})
     .finally(() => {
       if (nativeRuleRefreshInFlight.get(key) === gen) nativeRuleRefreshInFlight.delete(key);
     });
+}
+
+async function getNativeRuleCacheEntryAsync(cwd: string | undefined, homeDir: string): Promise<NativeRuleCacheEntry> {
+  const key = `${cwd ?? ""}\0${homeDir}`;
+  const now = Date.now();
+  const gen = instructionRuleCacheGeneration;
+  const cached = nativeRuleCache.get(key);
+  if (cached) {
+    if (now - cached.checkedAt >= INSTRUCTION_RULE_CACHE_TTL_MS) {
+      refreshNativeRuleCacheEntryAsync(key, cwd, homeDir, gen);
+    }
+    return cached;
+  }
+  const inflightKey = `${gen}\0${key}`;
+  const inflight = nativeRuleScanInFlight.get(inflightKey);
+  if (inflight) return inflight;
+  const promise = scanNativeRulePathsAsync(cwd, homeDir)
+    .then((paths) => {
+      const entry: NativeRuleCacheEntry = { paths, checkedAt: Date.now() };
+      if (instructionRuleCacheGeneration === gen) {
+        setBounded(nativeRuleCache, key, entry, INSTRUCTION_RULE_CACHE_MAX);
+      }
+      return entry;
+    })
+    .finally(() => {
+      if (nativeRuleScanInFlight.get(inflightKey) === promise) nativeRuleScanInFlight.delete(inflightKey);
+    });
+  nativeRuleScanInFlight.set(inflightKey, promise);
+  return promise;
 }
 
 function scanNativeRulePathsSync(cwd: string | undefined, homeDir: string): ReadonlySet<string> {
@@ -581,6 +621,27 @@ function splitMarkdownSections(body: string): { readonly preamble: string; reado
   return { preamble: preambleLines.join("\n").trim(), sections };
 }
 
+function extractRuleSectionHashesFromBuffer(buf: Buffer, readBytes: number, fileSize: number, hashes: Set<string>): void {
+  let end = readBytes;
+  if (fileSize > ANTIGRAVITY_NATIVE_RULE_MAX_BYTES && end > 0) {
+    let i = end - 1;
+    while (i >= 0 && (buf[i] & 0xc0) === 0x80) i -= 1;
+    if (i >= 0) {
+      const lead = buf[i];
+      const expected = (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : (lead & 0xf8) === 0xf0 ? 4 : 1;
+      if (end - i < expected) end = i;
+    }
+  }
+  const raw = buf.subarray(0, end).toString("utf8").replace(/^\uFEFF/, "");
+  const stripped = raw.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "");
+  const normalizedBody = normalizeRuleText(stripped);
+  if (!normalizedBody) return;
+  hashes.add(hashNormalizedText(normalizedBody));
+  const { preamble, sections } = splitMarkdownSections(normalizedBody);
+  if (preamble) hashes.add(hashNormalizedText(preamble));
+  for (const section of sections) hashes.add(hashNormalizedText(section));
+}
+
 function collectNativeRuleSectionHashes(nativeRulePaths: ReadonlySet<string>): ReadonlySet<string> {
   const hashes = new Set<string>();
   for (const filePath of nativeRulePaths) {
@@ -594,26 +655,47 @@ function collectNativeRuleSectionHashes(nativeRulePaths: ReadonlySet<string>): R
         buf = Buffer.alloc(Math.min(stat.size, ANTIGRAVITY_NATIVE_RULE_MAX_BYTES));
         end = fs.readSync(fd, buf, 0, buf.length, 0);
       } finally { fs.closeSync(fd); }
-      if (stat.size > ANTIGRAVITY_NATIVE_RULE_MAX_BYTES && end > 0) {
-        let i = end - 1;
-        while (i >= 0 && (buf[i] & 0xc0) === 0x80) i -= 1;
-        if (i >= 0) {
-          const lead = buf[i];
-          const expected = (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : (lead & 0xf8) === 0xf0 ? 4 : 1;
-          if (end - i < expected) end = i;
-        }
-      }
-      const raw = buf.subarray(0, end).toString("utf8").replace(/^\uFEFF/, "");
-      const stripped = raw.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "");
-      const normalizedBody = normalizeRuleText(stripped);
-      if (!normalizedBody) continue;
-      hashes.add(hashNormalizedText(normalizedBody));
-      const { preamble, sections } = splitMarkdownSections(normalizedBody);
-      if (preamble) hashes.add(hashNormalizedText(preamble));
-      for (const section of sections) hashes.add(hashNormalizedText(section));
+      extractRuleSectionHashesFromBuffer(buf, end, stat.size, hashes);
     } catch {}
   }
   return hashes;
+}
+
+async function collectNativeRuleSectionHashesAsync(nativeRulePaths: ReadonlySet<string>): Promise<ReadonlySet<string>> {
+  const hashes = new Set<string>();
+  await Promise.all(
+    [...nativeRulePaths].map(async (filePath) => {
+      try {
+        const stat = await fs.promises.stat(filePath);
+        if (!stat.isFile()) return;
+        const handle = await fs.promises.open(filePath, "r");
+        let end: number;
+        let buf: Buffer;
+        try {
+          buf = Buffer.alloc(Math.min(stat.size, ANTIGRAVITY_NATIVE_RULE_MAX_BYTES));
+          const read = await handle.read(buf, 0, buf.length, 0);
+          end = read.bytesRead;
+        } finally { await handle.close(); }
+        extractRuleSectionHashesFromBuffer(buf, end, stat.size, hashes);
+      } catch {}
+    }),
+  );
+  return hashes;
+}
+
+async function getNativeRuleSectionHashesAsync(entry: NativeRuleCacheEntry): Promise<ReadonlySet<string>> {
+  if (entry.sectionHashes) return entry.sectionHashes;
+  if (entry.sectionHashesPromise) return entry.sectionHashesPromise;
+  const promise = collectNativeRuleSectionHashesAsync(entry.paths)
+    .then((hashes) => {
+      entry.sectionHashes = hashes;
+      return hashes;
+    })
+    .finally(() => {
+      if (entry.sectionHashesPromise === promise) entry.sectionHashesPromise = undefined;
+    });
+  entry.sectionHashesPromise = promise;
+  return promise;
 }
 
 function deduplicateMarkdownSections(body: string, rawPath: string, nativeSectionHashes: ReadonlySet<string>): string {
@@ -648,6 +730,12 @@ function extractNativeRuleTailContinuation(body: string, rawPath: string): strin
   return tail ? `Continuation of ${rawPath} (truncated by Antigravity native rule loader):\n${tail}` : undefined;
 }
 
+function resolveInstructionChunkPath(rawPath: string, cwd: string | undefined, homeDir: string): string {
+  return rawPath.startsWith("~/") || rawPath.startsWith("~\\")
+    ? path.join(homeDir, rawPath.slice(2))
+    : path.isAbsolute(rawPath) ? path.resolve(rawPath) : cwd ? path.resolve(cwd, rawPath) : path.resolve(rawPath);
+}
+
 function deduplicateFileBackedInstructions(
   text: string,
   nativeRulePaths: ReadonlySet<string>,
@@ -662,8 +750,7 @@ function deduplicateFileBackedInstructions(
     if (!trimmed) continue;
     const nl = trimmed.indexOf("\n"), firstLine = nl === -1 ? trimmed : trimmed.slice(0, nl), rawPath = firstLine.startsWith("Instructions from: ") ? firstLine.slice(19).trim() : "";
     if (!rawPath) { kept.push(trimmed); continue; }
-    const resolved = rawPath.startsWith("~/") || rawPath.startsWith("~\\") ? path.join(homeDir, rawPath.slice(2))
-      : path.isAbsolute(rawPath) ? path.resolve(rawPath) : cwd ? path.resolve(cwd, rawPath) : path.resolve(rawPath);
+    const resolved = resolveInstructionChunkPath(rawPath, cwd, homeDir);
     if (!nativeRulePaths.has(canonicalPathForCompare(resolved))) {
       if (nl !== -1 && getNativeSectionHashes) {
         const deduped = deduplicateMarkdownSections(trimmed.slice(nl + 1), rawPath, getNativeSectionHashes());
@@ -679,7 +766,57 @@ function deduplicateFileBackedInstructions(
   return kept.join("\n\n").trim();
 }
 
-export function extractOpenCodeInstructions(system: unknown, options?: { readonly cwd?: string; readonly homeDir?: string; readonly includeMcpGuidance?: boolean }): string | undefined {
+async function deduplicateFileBackedInstructionsAsync(
+  text: string,
+  nativeRulePaths: ReadonlySet<string>,
+  cwd: string | undefined,
+  homeDir: string,
+  getNativeSectionHashesAsync: () => Promise<ReadonlySet<string>>,
+): Promise<string> {
+  if (nativeRulePaths.size === 0 || !text.includes("Instructions from: ")) return text;
+  const kept: string[] = [];
+  for (const chunk of text.split(/\n\n(?=Instructions from: )/)) {
+    const trimmed = chunk.trim();
+    if (!trimmed) continue;
+    const nl = trimmed.indexOf("\n"), firstLine = nl === -1 ? trimmed : trimmed.slice(0, nl), rawPath = firstLine.startsWith("Instructions from: ") ? firstLine.slice(19).trim() : "";
+    if (!rawPath) { kept.push(trimmed); continue; }
+    const resolved = resolveInstructionChunkPath(rawPath, cwd, homeDir);
+    if (!nativeRulePaths.has(await canonicalPathForCompareAsync(resolved))) {
+      if (nl !== -1) {
+        const deduped = deduplicateMarkdownSections(trimmed.slice(nl + 1), rawPath, await getNativeSectionHashesAsync());
+        if (deduped) kept.push(deduped);
+      } else {
+        kept.push(trimmed);
+      }
+    } else if (nl !== -1) {
+      const continuation = extractNativeRuleTailContinuation(trimmed.slice(nl + 1), rawPath);
+      if (continuation) kept.push(continuation);
+    }
+  }
+  return kept.join("\n\n").trim();
+}
+
+interface ParsedOpenCodeInstructions {
+  readonly cwd: string | undefined;
+  readonly homeDir: string;
+  readonly includeMcpGuidance: boolean;
+  readonly priority: readonly string[];
+  readonly coreItems: readonly { readonly fileBacked: boolean; readonly text: string }[];
+  readonly hasFileBacked: boolean;
+}
+
+function formatOpenCodeInstructions(parts: readonly string[]): string | undefined {
+  const joined = parts.join("\n\n").trim();
+  if (!joined) return undefined;
+  if (joined.length <= OPENCODE_INSTRUCTIONS_MAX_CHARS) return joined;
+  const budget = OPENCODE_INSTRUCTIONS_MAX_CHARS - OPENCODE_INSTRUCTIONS_TRUNCATION_NOTICE.length;
+  return `${joined.slice(0, budget).trimEnd()}${OPENCODE_INSTRUCTIONS_TRUNCATION_NOTICE}`;
+}
+
+function parseOpenCodeInstructions(
+  system: unknown,
+  options?: { readonly cwd?: string; readonly homeDir?: string; readonly includeMcpGuidance?: boolean },
+): ParsedOpenCodeInstructions | undefined {
   if (!Array.isArray(system) || system.length <= 1) return undefined;
   const cwd = typeof options?.cwd === "string" && options.cwd.trim() ? options.cwd.trim() : undefined;
   const homeDir = typeof options?.homeDir === "string" && options.homeDir.trim() ? options.homeDir.trim() : os.homedir();
@@ -703,41 +840,88 @@ export function extractOpenCodeInstructions(system: unknown, options?: { readonl
       }
     } else if (typeof part?.text === "string" && part.text.trim()) priority.push(part.text.trim());
   }
-  const formatOutput = (parts: readonly string[]): string | undefined => {
-    const joined = parts.join("\n\n").trim();
-    if (!joined) return undefined;
-    if (joined.length <= OPENCODE_INSTRUCTIONS_MAX_CHARS) return joined;
-    const budget = OPENCODE_INSTRUCTIONS_MAX_CHARS - OPENCODE_INSTRUCTIONS_TRUNCATION_NOTICE.length;
-    return `${joined.slice(0, budget).trimEnd()}${OPENCODE_INSTRUCTIONS_TRUNCATION_NOTICE}`;
-  };
-  if (!hasFileBacked) return formatOutput([...priority, ...coreItems.map((item) => item.text)]);
+  return { cwd, homeDir, includeMcpGuidance, priority, coreItems, hasFileBacked };
+}
+
+function matchesExtractedInstructionsMemo(parsed: ParsedOpenCodeInstructions, gen: number, now: number): boolean {
+  const memo = lastExtractedInstructionsMemo;
+  return Boolean(
+    memo && now - memo.checkedAt < INSTRUCTION_RULE_CACHE_TTL_MS && memo.generation === gen
+    && memo.cwd === parsed.cwd && memo.homeDir === parsed.homeDir && memo.includeMcpGuidance === parsed.includeMcpGuidance
+    && memo.priority.length === parsed.priority.length && memo.coreItems.length === parsed.coreItems.length
+    && memo.priority.every((text, i) => text === parsed.priority[i])
+    && memo.coreItems.every((item, i) => item.fileBacked === parsed.coreItems[i].fileBacked && item.text === parsed.coreItems[i].text),
+  );
+}
+
+function buildExtractedInstructionsKey(parsed: ParsedOpenCodeInstructions, gen: number): string {
+  const rawHash = hashNormalizedText(JSON.stringify([parsed.priority, parsed.coreItems.map((item) => [item.fileBacked ? 1 : 0, item.text])]));
+  return `${parsed.cwd ?? ""}\0${parsed.homeDir}\0${parsed.includeMcpGuidance ? 1 : 0}\0${rawHash}\0${gen}`;
+}
+
+export function extractOpenCodeInstructions(system: unknown, options?: { readonly cwd?: string; readonly homeDir?: string; readonly includeMcpGuidance?: boolean }): string | undefined {
+  const parsed = parseOpenCodeInstructions(system, options);
+  if (!parsed) return undefined;
+  if (!parsed.hasFileBacked) return formatOpenCodeInstructions([...parsed.priority, ...parsed.coreItems.map((item) => item.text)]);
 
   const now = Date.now();
-  const memo = lastExtractedInstructionsMemo;
-  if (memo && now - memo.checkedAt < INSTRUCTION_RULE_CACHE_TTL_MS && memo.generation === instructionRuleCacheGeneration && memo.cwd === cwd && memo.homeDir === homeDir && memo.includeMcpGuidance === includeMcpGuidance
-    && memo.priority.length === priority.length && memo.coreItems.length === coreItems.length
-    && memo.priority.every((text, i) => text === priority[i])
-    && memo.coreItems.every((item, i) => item.fileBacked === coreItems[i].fileBacked && item.text === coreItems[i].text)) return memo.value;
-  const rawHash = hashNormalizedText(JSON.stringify([priority, coreItems.map((item) => [item.fileBacked ? 1 : 0, item.text])]));
-  const extKey = `${cwd ?? ""}\0${homeDir}\0${includeMcpGuidance ? 1 : 0}\0${rawHash}\0${instructionRuleCacheGeneration}`;
+  const gen = instructionRuleCacheGeneration;
+  if (matchesExtractedInstructionsMemo(parsed, gen, now)) return lastExtractedInstructionsMemo!.value;
+  const extKey = buildExtractedInstructionsKey(parsed, gen);
   const cached = extractedInstructionsCache.get(extKey);
   if (cached && now - cached.checkedAt < INSTRUCTION_RULE_CACHE_TTL_MS) {
-    lastExtractedInstructionsMemo = { cwd, homeDir, includeMcpGuidance, generation: instructionRuleCacheGeneration, priority, coreItems, value: cached.value, checkedAt: now };
+    lastExtractedInstructionsMemo = { cwd: parsed.cwd, homeDir: parsed.homeDir, includeMcpGuidance: parsed.includeMcpGuidance, generation: gen, priority: parsed.priority, coreItems: parsed.coreItems, value: cached.value, checkedAt: now };
     return cached.value;
   }
 
-  const ruleEntry = getNativeRuleCacheEntry(cwd, homeDir);
+  const ruleEntry = getNativeRuleCacheEntry(parsed.cwd, parsed.homeDir);
   const getNativeSectionHashes = () => (ruleEntry.sectionHashes ??= collectNativeRuleSectionHashes(ruleEntry.paths));
   const core: string[] = [];
-  for (const item of coreItems) {
+  for (const item of parsed.coreItems) {
     const out = item.fileBacked
-      ? deduplicateFileBackedInstructions(item.text, ruleEntry.paths, cwd, homeDir, getNativeSectionHashes)
+      ? deduplicateFileBackedInstructions(item.text, ruleEntry.paths, parsed.cwd, parsed.homeDir, getNativeSectionHashes)
       : item.text;
     if (out) core.push(out);
   }
-  const value = formatOutput([...priority, ...core]);
+  const value = formatOpenCodeInstructions([...parsed.priority, ...core]);
   setBounded(extractedInstructionsCache, extKey, { value, checkedAt: now }, EXTRACTED_INSTRUCTIONS_CACHE_MAX);
-  lastExtractedInstructionsMemo = { cwd, homeDir, includeMcpGuidance, generation: instructionRuleCacheGeneration, priority, coreItems, value, checkedAt: now };
+  lastExtractedInstructionsMemo = { cwd: parsed.cwd, homeDir: parsed.homeDir, includeMcpGuidance: parsed.includeMcpGuidance, generation: gen, priority: parsed.priority, coreItems: parsed.coreItems, value, checkedAt: now };
+  return value;
+}
+
+export async function extractOpenCodeInstructionsAsync(
+  system: unknown,
+  options?: { readonly cwd?: string; readonly homeDir?: string; readonly includeMcpGuidance?: boolean },
+): Promise<string | undefined> {
+  const parsed = parseOpenCodeInstructions(system, options);
+  if (!parsed) return undefined;
+  if (!parsed.hasFileBacked) return formatOpenCodeInstructions([...parsed.priority, ...parsed.coreItems.map((item) => item.text)]);
+
+  const now = Date.now();
+  const gen = instructionRuleCacheGeneration;
+  if (matchesExtractedInstructionsMemo(parsed, gen, now)) return lastExtractedInstructionsMemo!.value;
+  const extKey = buildExtractedInstructionsKey(parsed, gen);
+  const cached = extractedInstructionsCache.get(extKey);
+  if (cached && now - cached.checkedAt < INSTRUCTION_RULE_CACHE_TTL_MS) {
+    lastExtractedInstructionsMemo = { cwd: parsed.cwd, homeDir: parsed.homeDir, includeMcpGuidance: parsed.includeMcpGuidance, generation: gen, priority: parsed.priority, coreItems: parsed.coreItems, value: cached.value, checkedAt: now };
+    return cached.value;
+  }
+
+  const ruleEntry = await getNativeRuleCacheEntryAsync(parsed.cwd, parsed.homeDir);
+  const getNativeSectionHashesAsync = () => getNativeRuleSectionHashesAsync(ruleEntry);
+  const core: string[] = [];
+  for (const item of parsed.coreItems) {
+    const out = item.fileBacked
+      ? await deduplicateFileBackedInstructionsAsync(item.text, ruleEntry.paths, parsed.cwd, parsed.homeDir, getNativeSectionHashesAsync)
+      : item.text;
+    if (out) core.push(out);
+  }
+  const value = formatOpenCodeInstructions([...parsed.priority, ...core]);
+  if (instructionRuleCacheGeneration === gen) {
+    const storedAt = Date.now();
+    setBounded(extractedInstructionsCache, extKey, { value, checkedAt: storedAt }, EXTRACTED_INSTRUCTIONS_CACHE_MAX);
+    lastExtractedInstructionsMemo = { cwd: parsed.cwd, homeDir: parsed.homeDir, includeMcpGuidance: parsed.includeMcpGuidance, generation: gen, priority: parsed.priority, coreItems: parsed.coreItems, value, checkedAt: storedAt };
+  }
   return value;
 }
 
@@ -1322,7 +1506,7 @@ export class AgySessionBridge {
   private lastCatalogSourceConnKey?: string;
   private lastCatalogSourceSyncedAt?: number;
   private pendingPermissions = new Map<symbol, { readonly sessionID: string; readonly cancel: () => void }>();
-  private readonly manualOpenCodeSkillsCache = new Map<string, { readonly value: boolean; readonly at: number }>();
+  private readonly manualOpenCodeSkillsCache = new Map<string, { readonly value: boolean; readonly at: number; readonly gen: number }>();
   private readonly pendingForks = new Map<string, Promise<void>>();
   private readonly deletedSessionIds = new Set<string>();
   private readonly explicitlyCancelledIds = new Set<string>();
@@ -2112,7 +2296,9 @@ export class AgySessionBridge {
   private async resolveSessionSkillsCached(s: BridgeSession, entries: readonly OpenCodeSkillEntry[], cwd: string): Promise<readonly ResolvedOpenCodeSkill[]> {
     if (entries.length === 0) return [];
     const gen = this.getSkillCatalogGeneration();
-    const sig = JSON.stringify(entries.map((sk) => [sk.id, sk.description]));
+    const sig = entries === s.openCodeSkills && s.openCodeSkillsSignature !== undefined
+      ? s.openCodeSkillsSignature
+      : JSON.stringify(entries.map((sk) => [sk.id, sk.description]));
     if (s.resolvedOpenCodeSkills !== undefined && s.openCodeSkillsSignature === sig && s.resolvedOpenCodeSkillsGeneration === gen) {
       return s.resolvedOpenCodeSkills;
     }
@@ -2145,6 +2331,8 @@ export class AgySessionBridge {
     const skAttached = bridgeFlags?.skillBridgeAttached ?? (s.skillBridgeAttached === true);
     const needsMcpRefresh = Boolean(this.codeModeEnabled && this.codeModeHost && !this.codeModeWarning);
     const skillsTurn = turnCtx?.skills ?? storedCtx?.skills;
+    const skillsGenBefore = this.getSkillCatalogGeneration();
+    const skillsSigBefore = skillsTurn && skillsTurn === s.openCodeSkills ? s.openCodeSkillsSignature : undefined;
     const needsSkills = Boolean(skillsTurn?.length && this.isSkillBridgeEnabled());
     const [proxiedMcpNames, resolvedSk] = await Promise.all([
       needsMcpRefresh
@@ -2158,7 +2346,14 @@ export class AgySessionBridge {
     ]);
     const codeBlock = proxiedMcpNames && this.codeModeHost ? buildCodeModeInstructionBlock(proxiedMcpNames, this.codeModeHost.getOpenCodeToolNames()) : undefined;
     const wtBlock = wtAttached && this.worktreesEnabled && !this.worktreeBridgeWarning && this.worktreeBridgeHost ? buildOpenCodeWorktreeInstructionBlock(this.worktreeBridgeHost.getAvailableToolNames()) : undefined;
-    const skBlock = resolvedSk?.length ? buildOpenCodeSkillsInstructionBlock(resolvedSk, s.cwd, { useMcp: skAttached && !this.skillBridgeWarning }) : undefined;
+    const stableSkillsSig = skillsSigBefore !== undefined && s.openCodeSkills === skillsTurn && s.openCodeSkillsSignature === skillsSigBefore && this.getSkillCatalogGeneration() === skillsGenBefore ? skillsSigBefore : undefined;
+    const skBlock = resolvedSk?.length
+      ? await buildOpenCodeSkillsInstructionBlockAsync(resolvedSk, s.cwd, {
+          useMcp: skAttached && !this.skillBridgeWarning,
+          catalogGen: this.getSkillCatalogGeneration(),
+          ...(stableSkillsSig !== undefined ? { signature: stableSkillsSig } : {}),
+        })
+      : undefined;
     const bridgeText = [codeBlock, wtBlock, skBlock].filter(Boolean).join("\n\n") || undefined;
     const baseText = (turnCtx?.instructions ?? storedCtx?.instructions)?.trim() || undefined;
     const text = [bridgeText, baseText].filter(Boolean).join("\n\n") || undefined;
@@ -2464,9 +2659,13 @@ export class AgySessionBridge {
     return this.sessions.get(sessionID)?.acpSessionId;
   }
 
-  invalidateManualSkillsCache = () => { this.manualOpenCodeSkillsCache.clear(); };
+  invalidateManualSkillsCache = () => {
+    this.manualOpenCodeSkillsCache.clear();
+    this.invalidateSkillCache();
+  };
   invalidateSkillCache = () => {
     this.skillCatalogGeneration += 1;
+    this.manualOpenCodeSkillsCache.clear();
     this.skillBridgeHost?.invalidateSkillCache();
   };
   clearInstructionRuleCache = () => { clearInstructionRuleCache(); };
@@ -2475,10 +2674,22 @@ export class AgySessionBridge {
   private async hasManualOpenCodeSkillsCached(cwd: string): Promise<boolean> {
     const key = normalizePathKey(path.resolve(cwd));
     const now = Date.now();
+    const gen = this.getSkillCatalogGeneration();
     const cached = this.manualOpenCodeSkillsCache.get(key);
-    if (cached && now - cached.at < 30_000) return cached.value;
-    const value = await hasManualOpenCodeSkills(cwd, this.ctx.skill);
-    this.manualOpenCodeSkillsCache.set(key, { value, at: Date.now() });
+    if (cached && cached.gen === gen && now - cached.at < 30_000) return cached.value;
+    let value: boolean;
+    if (typeof this.skillBridgeHost?.listCatalogSkillsCached === "function") {
+      try {
+        value = (await this.skillBridgeHost.listCatalogSkillsCached(cwd)).some((sk) => sk.autoinvoke === false);
+      } catch {
+        return false;
+      }
+    } else {
+      value = await hasManualOpenCodeSkills(cwd, this.ctx.skill);
+    }
+    if (this.getSkillCatalogGeneration() === gen) {
+      this.manualOpenCodeSkillsCache.set(key, { value, at: Date.now(), gen });
+    }
     return value;
   }
 

@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,6 +9,7 @@ import { AgySessionBridge, unwrapLazyMcpToolCall } from "../src/session-bridge.j
 import {
   SkillBridgeHost,
   buildOpenCodeSkillsInstructionBlock,
+  buildOpenCodeSkillsInstructionBlockAsync,
   clearNativeSkillCaches,
   extractOpenCodeSkillEntries,
   hasManualOpenCodeSkills,
@@ -1929,6 +1930,100 @@ describe("skill bridge perf caches and async companion walk", () => {
         expect(listCalls).toBe(2);
       } finally {
         await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("buildOpenCodeSkillsInstructionBlockAsync scans native dirs asynchronously with SWR and caches rendered blocks", async () => {
+    await withTempDir("agy-skill-async-swr-", async (root) => {
+      clearNativeSkillCaches();
+      const home = path.join(root, "home");
+      const nativeDir = path.join(home, ".gemini", "config", "skills", "swr-skill");
+      fs.mkdirSync(nativeDir, { recursive: true });
+      const nativeFile = path.join(nativeDir, "SKILL.md");
+      fs.writeFileSync(nativeFile, "---\nname: swr-skill\n---\nBody\n", "utf8");
+      const skills = [{ id: "swr-skill", description: "SWR skill", content: "Body" }];
+
+      const realNow = Date.now;
+      let fakeNow = realNow();
+      const nowSpy = spyOn(Date, "now").mockImplementation(() => fakeNow);
+      const readdirSpy = spyOn(fs, "readdirSync");
+      const statSpy = spyOn(fs, "statSync");
+      const readSpy = spyOn(fs, "readFileSync");
+      const realpathSpy = spyOn(fs.realpathSync, "native");
+      try {
+        const first = await buildOpenCodeSkillsInstructionBlockAsync(skills, root, { homeDir: home, catalogGen: 1, signature: "sig-1" });
+        expect(first).toContain("Mirrored OpenCode skills");
+        expect(readdirSpy).not.toHaveBeenCalled();
+        expect(statSpy).not.toHaveBeenCalled();
+        expect(readSpy).not.toHaveBeenCalled();
+        expect(realpathSpy).not.toHaveBeenCalled();
+        expect(skillBridgeCacheSizesForTests().instructionBlocks).toBe(1);
+
+        // Cache hit on same (cwd, homeDir, catalogGen, useMcp, signature) returns immediately.
+        const second = await buildOpenCodeSkillsInstructionBlockAsync(skills, root, { homeDir: home, catalogGen: 1, signature: "sig-1" });
+        expect(second).toBe(first);
+        expect(readdirSpy).not.toHaveBeenCalled();
+
+        // Advance past TTL and add a new native skill; stale dir cache is served while SWR refreshes in background.
+        const addedDir = path.join(home, ".gemini", "config", "skills", "swr-added");
+        fs.mkdirSync(addedDir, { recursive: true });
+        fs.writeFileSync(path.join(addedDir, "SKILL.md"), "---\nname: swr-added\n---\nAdded\n", "utf8");
+        fakeNow += 31_000;
+        const addedSkills = [{ id: "swr-added", description: "Added", content: "Added" }];
+        const stale = await buildOpenCodeSkillsInstructionBlockAsync(addedSkills, root, { homeDir: home, catalogGen: 1, signature: "sig-added" });
+        expect(stale).toContain("- swr-added:");
+        expect(stale).not.toContain("Mirrored OpenCode skills");
+        expect(readdirSpy).not.toHaveBeenCalled();
+
+        await new Promise((r) => setTimeout(r, 50));
+        const refreshed = await buildOpenCodeSkillsInstructionBlockAsync(addedSkills, root, { homeDir: home, catalogGen: 2, signature: "sig-added" });
+        expect(refreshed).toContain("Mirrored OpenCode skills");
+        expect(readdirSpy).not.toHaveBeenCalled();
+
+        clearNativeSkillCaches();
+        expect(skillBridgeCacheSizesForTests().instructionBlocks).toBe(0);
+        expect(skillBridgeCacheSizesForTests().nativeSkillDirs).toBe(0);
+      } finally {
+        nowSpy.mockRestore();
+        readdirSpy.mockRestore();
+        statSpy.mockRestore();
+        readSpy.mockRestore();
+        realpathSpy.mockRestore();
+        clearNativeSkillCaches();
+      }
+    });
+  });
+
+  test("bounds rendered skill instruction block cache and reuses cached realpathKey on unchanged files", async () => {
+    await withTempDir("agy-skill-block-bound-", async (root) => {
+      clearNativeSkillCaches();
+      const home = path.join(root, "home");
+      const nativeDir = path.join(home, ".gemini", "config", "skills", "rp-skill");
+      const ocDir = path.join(root, "oc", "rp-skill");
+      fs.mkdirSync(nativeDir, { recursive: true });
+      fs.mkdirSync(ocDir, { recursive: true });
+      const nativeFile = path.join(nativeDir, "SKILL.md");
+      const ocFile = path.join(ocDir, "SKILL.md");
+      fs.writeFileSync(nativeFile, "shared body\n", "utf8");
+      fs.writeFileSync(ocFile, "shared body\n", "utf8");
+
+      const realpathSpy = spyOn(fs.realpathSync, "native");
+      try {
+        // Different signatures bypass the block cache so realpathKey caching is exercised directly.
+        buildOpenCodeSkillsInstructionBlock([{ id: "rp-skill", description: "First", path: ocFile }], root, { homeDir: home, signature: "rp-1" });
+        const afterFirst = realpathSpy.mock.calls.length;
+        expect(afterFirst).toBe(2);
+        buildOpenCodeSkillsInstructionBlock([{ id: "rp-skill", description: "Second", path: ocFile }], root, { homeDir: home, signature: "rp-2" });
+        expect(realpathSpy.mock.calls.length).toBe(afterFirst);
+
+        for (let i = 0; i < 80; i += 1) {
+          buildOpenCodeSkillsInstructionBlock([{ id: `blk-${i}`, description: `Desc ${i}`, content: `Body ${i}` }], root, { homeDir: home, signature: `blk-${i}` });
+        }
+        expect(skillBridgeCacheSizesForTests().instructionBlocks).toBeLessThanOrEqual(64);
+      } finally {
+        realpathSpy.mockRestore();
+        clearNativeSkillCaches();
       }
     });
   });

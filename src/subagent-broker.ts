@@ -5,7 +5,7 @@ import type { Plugin } from "@opencode/plugin";
 import { scrubSecrets } from "./binary.js";
 import type { AcpHttpMcpServer } from "./code-mode-config.js";
 import {
-  LoopbackMcpHttpServer, RpcError, assertCapabilityActive, canonicalizePath, dispatchMcpRpc,
+  LoopbackMcpHttpServer, RpcError, assertCapabilityActive, canonicalizePath, canonicalizePathAsync, dispatchMcpRpc,
   mcpObjectSchema, mcpTextResult, normalizePathKey, readToolArguments, revokeSessionCapability,
   type McpSessionCapability,
 } from "./mcp-http.js";
@@ -492,10 +492,10 @@ export class SubagentBroker {
   private async resolveValidatedParent(parentSessionID: string, cwd: string, parentAgent?: string) {
     if (!parentSessionID) throw new SubagentFailure("INVALID_PARENT", "A parent session ID is required");
     if (typeof cwd !== "string" || !cwd.trim()) throw new SubagentFailure("INVALID_WORKSPACE", "A workspace directory is required");
-    const norm = canonicalizePath(cwd);
+    const norm = await canonicalizePathAsync(cwd);
     if (!isPathInsideRoot(this.workspaceRoot, norm)) throw new SubagentFailure("INVALID_WORKSPACE", "SubagentRun directory is outside the plugin workspace");
-    const parent = await this.revalidateParent({ parentSessionID, parentCwd: norm });
-    return { resolvedAgent: nonEmpty(parentAgent) || nonEmpty(parent.agent) || "build", boundCwd: canonicalizePath(parent.location!.directory) };
+    const { info: parent, canonicalDir } = await this.revalidateParent({ parentSessionID, parentCwd: norm }, { parentCwdCanonical: true });
+    return { resolvedAgent: nonEmpty(parentAgent) || nonEmpty(parent.agent) || "build", boundCwd: canonicalDir };
   }
 
   private capabilityOptions(parentSessionID: string, boundCwd: string, resolvedAgent: string) {
@@ -682,7 +682,7 @@ export class SubagentBroker {
   }
 
   private discoverAgentCatalog(cwd: string) {
-    const key = canonicalizePath(cwd), cached = this.agentCatalogCache.get(key);
+    const key = normalizePathKey(path.resolve(cwd)), cached = this.agentCatalogCache.get(key);
     if (cached && cached.expiresAt > Date.now()) return Promise.resolve(cached.data);
     const inflight = this.agentCatalogInFlight.get(key);
     if (inflight) return inflight;
@@ -1030,10 +1030,11 @@ export class SubagentBroker {
         seen.add(childSessionID);
 
         const resolvedProv = this.resolveSessionProviderID ? await this.resolveSessionProviderID(parentSessionID).catch(() => undefined) : undefined;
-        const parent = await this.revalidateParent({ parentSessionID, parentCwd }, { resolvedProviderID: resolvedProv, revokeOnFailure: false }).catch(() => undefined);
+        const parentResult = await this.revalidateParent({ parentSessionID, parentCwd }, { resolvedProviderID: resolvedProv, revokeOnFailure: false }).catch(() => undefined);
+        const parent = parentResult?.info;
         const child = parent ? await this.ctx.session.get({ sessionID: childSessionID }).catch(() => undefined) : undefined;
         const childDir = child?.location?.directory;
-        const childInWorkspace = typeof childDir === "string" && isPathInsideRoot(this.workspaceRoot, canonicalizePath(childDir));
+        const childInWorkspace = typeof childDir === "string" && isPathInsideRoot(this.workspaceRoot, await canonicalizePathAsync(childDir));
         const recordedAgent = nonEmpty(isRecord(child?.metadata?.opencodeAgyClientSubagent) ? child.metadata.opencodeAgyClientSubagent.agent : undefined);
         if (!parent || !child || !childInWorkspace || child.time?.archived || child.parentID !== parentSessionID || this.detectChildDrift({ agent, model }, child) || (recordedAgent !== "" && recordedAgent !== agent)) { await dropItem(item); continue; }
         if (model.providerID.toLowerCase() === ACP_PROVIDER_ID && this.checkAgyModelBlocked?.(model.id)) { await dropItem(item); continue; }
@@ -1211,7 +1212,7 @@ export class SubagentBroker {
         if (blocked) throw new SubagentFailure("MODEL_BLOCKED", blocked);
       }
       await this.requestApproval(run);
-      const parent = await this.revalidateParent(run);
+      const { info: parent } = await this.revalidateParent(run);
       this.throwIfAborted(run);
 
       let child: SessionInfo, priorAssistantCount = 0;
@@ -1332,8 +1333,8 @@ export class SubagentBroker {
 
   private async revalidateParent(
     ref: { readonly parentSessionID: string; readonly parentCwd: string },
-    options?: { readonly resolvedProviderID?: string; readonly revokeOnFailure?: boolean },
-  ): Promise<SessionInfo> {
+    options?: { readonly resolvedProviderID?: string; readonly revokeOnFailure?: boolean; readonly parentCwdCanonical?: boolean },
+  ): Promise<{ readonly info: SessionInfo; readonly canonicalDir: string }> {
     try {
       const info = await this.ctx.session.get({ sessionID: ref.parentSessionID }).catch(() => undefined);
       if (!info || info.id !== ref.parentSessionID) throw new SubagentFailure("INVALID_PARENT", "Parent session was not found");
@@ -1346,9 +1347,11 @@ export class SubagentBroker {
       if (providerID !== ACP_PROVIDER_ID) throw new SubagentFailure("PROVIDER_MISMATCH", `Parent session must use the ${ACP_PROVIDER_ID} provider`);
       if (isOrchestratorModel(model?.id ?? model?.modelID)) throw new SubagentFailure("MODEL_UNSUPPORTED", "OpenCode subagent is disabled for Antigravity Orchestrator models");
       const dir = info.location?.directory;
-      if (typeof dir !== "string" || !isPathInsideRoot(this.workspaceRoot, canonicalizePath(dir))) throw new SubagentFailure("WORKSPACE_MISMATCH", "Parent session is outside this plugin workspace");
-      if (!isPathInsideRoot(canonicalizePath(dir), canonicalizePath(ref.parentCwd))) throw new SubagentFailure("WORKSPACE_MISMATCH", "SubagentRun directory is outside the parent session directory");
-      return info;
+      const canonicalDir = typeof dir === "string" ? await canonicalizePathAsync(dir) : "";
+      if (!canonicalDir || !isPathInsideRoot(this.workspaceRoot, canonicalDir)) throw new SubagentFailure("WORKSPACE_MISMATCH", "Parent session is outside this plugin workspace");
+      const canonicalParentCwd = options?.parentCwdCanonical ? ref.parentCwd : await canonicalizePathAsync(ref.parentCwd);
+      if (!isPathInsideRoot(canonicalDir, canonicalParentCwd)) throw new SubagentFailure("WORKSPACE_MISMATCH", "SubagentRun directory is outside the parent session directory");
+      return { info, canonicalDir };
     } catch (err) {
       if (options?.revokeOnFailure !== false) await this.revokeSession(ref.parentSessionID).catch(() => {});
       throw err;

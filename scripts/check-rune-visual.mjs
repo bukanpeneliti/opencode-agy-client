@@ -15,7 +15,7 @@ const VISUAL_NOUL_PASS_THRESHOLD = 0.8;
 const VISUAL_SCORE_PASS_THRESHOLD = 1.5;
 const VISUAL_CONFIDENCE_MIN_THRESHOLD = 0.7;
 
-export const SURFACE_REQUIRED_QUESTIONS = {
+const SURFACE_REQUIRED_QUESTIONS = {
   default: ["no_overlap_or_clipping", "clean_layout_render", "contrast_and_legibility"],
   popover: [
     "no_overlap_or_clipping",

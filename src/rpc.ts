@@ -20,7 +20,7 @@ export type AgyGuiQuotaPillSetting = (typeof GUI_QUOTA_PILL_MODES)[number];
 export type AgyQuotaBridgeTokenSource = (typeof TOKEN_SOURCES)[number];
 export type AgyQuotaBridgePortSource = (typeof PORT_SOURCES)[number];
 export type AgySettingsSection = (typeof SETTINGS_SECTIONS)[number];
-export type AgyAvailableMcpServerType = (typeof MCP_TYPES)[number];
+type AgyAvailableMcpServerType = (typeof MCP_TYPES)[number];
 export type AgyAvailableMcpServerStatus = (typeof MCP_STATUSES)[number];
 export type AgySettingsErrorCode = (typeof SETTINGS_ERROR_CODES)[number];
 

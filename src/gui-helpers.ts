@@ -54,8 +54,8 @@ export interface GuiComposerPillInput {
   };
 }
 
-export const formatGuiPillLabel = (badge: QuotaBadgeView): string => `${badge.prefix.trim()}${badge.pctText}${badge.resetText}`;
-export const formatGuiQuotaRowDetail = (badge: QuotaBadgeView): string => `${badge.pctText.trim()}${badge.resetText}`;
+const formatGuiPillLabel = (badge: QuotaBadgeView): string => `${badge.prefix.trim()}${badge.pctText}${badge.resetText}`;
+const formatGuiQuotaRowDetail = (badge: QuotaBadgeView): string => `${badge.pctText.trim()}${badge.resetText}`;
 
 export type GuiComposerPillCapsuleInput = Omit<GuiComposerPillInput, "actions">;
 

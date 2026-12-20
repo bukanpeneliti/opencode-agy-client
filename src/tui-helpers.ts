@@ -164,7 +164,7 @@ function isPluginEntry(v: unknown): v is PluginEntry {
   return s.type === "builtin" || s.type === "sdk" || (s.type === "package" && typeof s.target === "string") || (s.type === "local" && typeof s.path === "string");
 }
 
-export function extractPluginList(plugins: unknown): PluginEntry[] {
+function extractPluginList(plugins: unknown): PluginEntry[] {
   let cur: unknown = plugins;
   for (let i = 0; i < 3; i += 1) {
     if (Array.isArray(cur)) return cur.filter(isPluginEntry);
@@ -550,7 +550,7 @@ export function shouldRunAutoUpdateCheck(prefs: { readonly autoCheck?: boolean; 
 }
 
 export const formatUpdateAvailableMessage = (v?: string): string => v ? `Update available for Antigravity plugin (current: ${v}).` : "Update available for Antigravity plugin.";
-export const formatUpToDateMessage = (v?: string): string => v ? `Antigravity plugin is up to date (${v}).` : "Antigravity plugin is up to date.";
+const formatUpToDateMessage = (v?: string): string => v ? `Antigravity plugin is up to date (${v}).` : "Antigravity plugin is up to date.";
 export const formatLocalInstallMessage = (p?: string): string => p ? `Antigravity plugin loads from a local folder (${p}). Automatic updates work only for npm installs.` : "Antigravity plugin loads from a local folder. Automatic updates work only for npm installs.";
 
 interface AgyUpdateFlowAdapter {
@@ -721,7 +721,7 @@ const formatGuiQuotaPillLabel = (v: AgyGuiQuotaPillSetting | boolean) => {
   return mode === "always" ? "Always" : mode === "off" ? "Off" : "Auto";
 };
 export const formatAuthMethodLabel = (v: AgyAuthMethodSetting) => AUTH_METHOD_SELECT_OPTIONS.find((o) => o.value === v)?.label ?? v;
-export const formatBooleanLabel = (v: boolean) => (v ? "On" : "Off");
+const formatBooleanLabel = (v: boolean) => (v ? "On" : "Off");
 export const formatMcpListSummary = (names: readonly string[], emptyLabel = "None"): string =>
   names.length === 0 ? emptyLabel : names.length <= 2 ? names.join(", ") : `${names.length} selected (${names.slice(0, 2).join(", ")}, …)`;
 
@@ -876,8 +876,8 @@ export const hasAnySettingsOverride = (overrides: AgySettingsOverrides | undefin
 
 type GuiSectionKey = "desktop-tui" | "updates" | "bridges" | "mcp-forward" | "quota-bridge";
 type TuiQuotaIndicatorSelectValue = "auto" | "true" | "false";
-export const quotaIndicatorToSelectValue = (v: AgyQuotaIndicatorSetting): TuiQuotaIndicatorSelectValue => (v === true ? "true" : v === false ? "false" : "auto");
-export const selectValueToQuotaIndicator = (v: string): AgyQuotaIndicatorSetting => (v === "true" ? true : v === "false" ? false : "auto");
+const quotaIndicatorToSelectValue = (v: AgyQuotaIndicatorSetting): TuiQuotaIndicatorSelectValue => (v === true ? "true" : v === false ? "false" : "auto");
+const selectValueToQuotaIndicator = (v: string): AgyQuotaIndicatorSetting => (v === "true" ? true : v === "false" ? false : "auto");
 
 const GUI_QUOTA_PILL_SELECT_OPTIONS: ReadonlyArray<{ readonly value: AgyGuiQuotaPillSetting; readonly label: string }> = [
   { value: "auto", label: "Auto" },

@@ -11,7 +11,6 @@ export {
   countSettingsOverrides,
   createQuotaSequenceGuard,
   extractBlockStateFromRpcError as extractRpcError,
-  extractPluginList,
   formatLocalInstallMessage,
   formatQuotaDialogMessage,
   formatRpcError,

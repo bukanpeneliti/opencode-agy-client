@@ -28,13 +28,13 @@ const SECONDARY_COPY_FILES = [
   "src/settings-store.ts",
 ];
 
-export const ALL_COPY_FILES = [...PRIMARY_COPY_FILES, ...SECONDARY_COPY_FILES];
-export const EXCLUDED_FILES = new Set(["src/rune/helpers.js"]);
+const ALL_COPY_FILES = [...PRIMARY_COPY_FILES, ...SECONDARY_COPY_FILES];
+const EXCLUDED_FILES = new Set(["src/rune/helpers.js"]);
 
-export const COPY_BATCH_SIZE = 30;
+const COPY_BATCH_SIZE = 30;
 const MIN_COPY_BATCH_SIZE = 20;
 const MAX_COPY_BATCH_SIZE = 50;
-export const DRIFT_BATCH_SIZE = 16;
+const DRIFT_BATCH_SIZE = 16;
 
 const JARGON_FLAG_THRESHOLD = 0.5;
 const CLARITY_FLAG_THRESHOLD = 1.5;
@@ -292,7 +292,7 @@ export function extractPluginTomlStrings(text, filePath = "src/rune/plugin.toml"
 /**
  * Extracts structured `[[settings_search]]` entries from `src/rune/plugin.toml`.
  */
-export function extractPluginTomlSearchEntries(text) {
+function extractPluginTomlSearchEntries(text) {
   const entries = [];
   let current = null;
   const lines = String(text).split(/\r?\n/);
@@ -333,7 +333,7 @@ function readStaticString(node) {
 /**
  * Extracts `AGY_SETTINGS_CONTROL_ROWS` definitions from `src/tui-helpers.ts`.
  */
-export function extractSettingsControlRows(text, filePath = "src/tui-helpers.ts") {
+function extractSettingsControlRows(text, filePath = "src/tui-helpers.ts") {
   const sf = ts.createSourceFile(filePath, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
   const rows = [];
 
@@ -392,7 +392,7 @@ export function extractSettingsControlRows(text, filePath = "src/tui-helpers.ts"
 /**
  * Joins `AGY_SETTINGS_CONTROL_ROWS` against `[[settings_search]]` entries by `id`.
  */
-export function buildSettingsDriftPairs(controlRows, tomlEntries) {
+function buildSettingsDriftPairs(controlRows, tomlEntries) {
   const byId = new Map(tomlEntries.map((entry) => [entry.id, entry]));
   return controlRows.map((row) => {
     const match = byId.get(row.id);

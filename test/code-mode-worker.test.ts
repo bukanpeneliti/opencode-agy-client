@@ -1806,6 +1806,267 @@ describe("iterateSafeFiles fast path parity for glob and grep", () => {
     },
     WORKER_TEST_TIMEOUT_MS,
   );
+
+  test(
+    "glob and grep under nested canonical directories block sensitive files and directories while returning safe siblings",
+    async () => {
+      await withWorkerFixture(
+        async (worker, root) => {
+          const write = (rel: string, content: string) => {
+            const target = path.join(root, ...rel.split("/"));
+            fs.mkdirSync(path.dirname(target), { recursive: true });
+            fs.writeFileSync(target, content, "utf8");
+          };
+          write("nested/proj/keep.ts", "needle keep\n");
+          write("nested/proj/nested/deep/util.ts", "needle deep\n");
+          write("nested/proj/.env.example", "needle envexample\n");
+          write("nested/proj/.env", "needle env\n");
+          write("nested/proj/.env.local", "needle envlocal\n");
+          write("nested/proj/.git/config", "needle gitconfig\n");
+          write("nested/proj/.ssh/id_rsa", "needle sshkey\n");
+          write("nested/proj/.aws/credentials", "needle awscreds\n");
+          write("nested/proj/service-account-prod.json", "needle sacct\n");
+          write("nested/proj/token.json", "needle token\n");
+          write("nested/proj/terraform.tfstate", "needle tfstate\n");
+          write("nested/proj/cert.pem", "needle pem\n");
+          write("nested/proj/nested/deep/.env", "needle deepenv\n");
+          write("nested/proj/nested/deep/server.pem", "needle deeppem\n");
+          write("nested/proj/nested/deep/token.json", "needle deeptoken\n");
+          const code = [
+            'const paths = (r) => r.files.map((f) => (typeof f === "string" ? f : f.path)).sort();',
+            'const mpaths = (r) => r.matches.map((m) => m.path).sort();',
+            "return {",
+            '  tsFromRoot: paths(await tools.glob({ pattern: "**/*.ts" })),',
+            '  tsFromNested: paths(await tools.glob({ pattern: "*.ts", path: "nested/proj" })),',
+            '  env: paths(await tools.glob({ pattern: ".env" })),',
+            '  envLocal: paths(await tools.glob({ pattern: ".env.local" })),',
+            '  envExample: paths(await tools.glob({ pattern: ".env.example" })),',
+            '  gitConfig: paths(await tools.glob({ pattern: "config" })),',
+            '  sshKey: paths(await tools.glob({ pattern: "id_rsa" })),',
+            '  awsCreds: paths(await tools.glob({ pattern: "credentials" })),',
+            '  serviceAccount: paths(await tools.glob({ pattern: "service-account-prod.json" })),',
+            '  tokenJson: paths(await tools.glob({ pattern: "token.json" })),',
+            '  tfstate: paths(await tools.glob({ pattern: "terraform.tfstate" })),',
+            '  pem: paths(await tools.glob({ pattern: "*.pem" })),',
+            '  grepTs: mpaths(await tools.grep({ pattern: "needle", include: "*.ts" })),',
+            '  grepNestedTs: mpaths(await tools.grep({ pattern: "needle", path: "nested/proj", include: "*.ts" })),',
+            '  grepEnvExample: mpaths(await tools.grep({ pattern: "needle", include: ".env.example" })),',
+            '  grepEnv: mpaths(await tools.grep({ pattern: "needle", include: ".env" })),',
+            '  grepEnvLocal: mpaths(await tools.grep({ pattern: "needle", include: ".env.local" })),',
+            '  grepGitConfig: mpaths(await tools.grep({ pattern: "needle", include: "config" })),',
+            '  grepSshKey: mpaths(await tools.grep({ pattern: "needle", include: "id_rsa" })),',
+            '  grepAwsCreds: mpaths(await tools.grep({ pattern: "needle", include: "credentials" })),',
+            '  grepJson: mpaths(await tools.grep({ pattern: "needle", include: "*.json" })),',
+            '  grepTfstate: mpaths(await tools.grep({ pattern: "needle", include: "terraform.tfstate" })),',
+            '  grepPem: mpaths(await tools.grep({ pattern: "needle", include: "*.pem" })),',
+            "};",
+          ].join("\n");
+          worker.send({ type: "run", code });
+          const done = await worker.next((message) => message.type === "done");
+          const exit = await worker.exited;
+          expect(exit.timedOut).toBe(false);
+          expect(exit.code).toBe(0);
+          expect(done.ok).toBe(true);
+          const result = done.output.result;
+          const expectedTs = ["nested/proj/keep.ts", "nested/proj/nested/deep/util.ts"];
+          expect(result.tsFromRoot).toEqual(expectedTs);
+          expect(result.tsFromNested).toEqual(expectedTs);
+          expect(result.env).toEqual([]);
+          expect(result.envLocal).toEqual([]);
+          expect(result.envExample).toEqual(["nested/proj/.env.example"]);
+          expect(result.gitConfig).toEqual([]);
+          expect(result.sshKey).toEqual([]);
+          expect(result.awsCreds).toEqual([]);
+          expect(result.serviceAccount).toEqual([]);
+          expect(result.tokenJson).toEqual([]);
+          expect(result.tfstate).toEqual([]);
+          expect(result.pem).toEqual([]);
+          expect(result.grepTs).toEqual(expectedTs);
+          expect(result.grepNestedTs).toEqual(expectedTs);
+          expect(result.grepEnvExample).toEqual(["nested/proj/.env.example"]);
+          expect(result.grepEnv).toEqual([]);
+          expect(result.grepEnvLocal).toEqual([]);
+          expect(result.grepGitConfig).toEqual([]);
+          expect(result.grepSshKey).toEqual([]);
+          expect(result.grepAwsCreds).toEqual([]);
+          expect(result.grepJson).toEqual([]);
+          expect(result.grepTfstate).toEqual([]);
+          expect(result.grepPem).toEqual([]);
+        },
+        {
+          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: "65536",
+          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "4096",
+        },
+      );
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "the .gemini/config/skills exception works from explicit starts and nested walks while blocking sensitive entries",
+    async () => {
+      await withWorkerFixture(
+        async (worker, root) => {
+          const write = (rel: string, content: string) => {
+            const target = path.join(root, ...rel.split("/"));
+            fs.mkdirSync(path.dirname(target), { recursive: true });
+            fs.writeFileSync(target, content, "utf8");
+          };
+          write(".gemini/config/skills/keep.ts", "needle keep\n");
+          write(".gemini/config/skills/notes.md", "needle notes\n");
+          write(".gemini/config/skills/.env.example", "needle envexample\n");
+          write(".gemini/config/skills/.env", "needle env\n");
+          write(".gemini/config/skills/token.json", "needle token\n");
+          write(".gemini/config/skills/cert.pem", "needle pem\n");
+          write(".gemini/config/skills/nested/inner.ts", "needle inner\n");
+          write(".gemini/config/skills/nested/.env", "needle nestedenv\n");
+          write(".gemini/config/skills/nested/credentials", "needle creds\n");
+          write(".gemini/config/other.ts", "needle other\n");
+          const code = [
+            'const paths = (r) => r.files.map((f) => (typeof f === "string" ? f : f.path)).sort();',
+            'const mpaths = (r) => r.matches.map((m) => m.path).sort();',
+            "const out = {};",
+            'out.skillsTs = paths(await tools.glob({ pattern: "**/*.ts", path: ".gemini/config/skills" }));',
+            'out.nestedTs = paths(await tools.glob({ pattern: "*.ts", path: ".gemini/config/skills/nested" }));',
+            'out.fileStart = paths(await tools.glob({ pattern: "*.ts", path: ".gemini/config/skills/keep.ts" }));',
+            'out.rootTs = paths(await tools.glob({ pattern: "**/*.ts" }));',
+            'out.env = paths(await tools.glob({ pattern: ".env", path: ".gemini/config/skills" }));',
+            'out.tokenJson = paths(await tools.glob({ pattern: "token.json", path: ".gemini/config/skills" }));',
+            'out.pem = paths(await tools.glob({ pattern: "*.pem", path: ".gemini/config/skills" }));',
+            'out.envExample = paths(await tools.glob({ pattern: ".env.example", path: ".gemini/config/skills" }));',
+            'out.nestedCreds = paths(await tools.glob({ pattern: "credentials", path: ".gemini/config/skills/nested" }));',
+            'out.grepTs = mpaths(await tools.grep({ pattern: "needle", path: ".gemini/config/skills", include: "*.ts" }));',
+            'out.grepEnv = mpaths(await tools.grep({ pattern: "needle", path: ".gemini/config/skills", include: ".env" }));',
+            'out.grepToken = mpaths(await tools.grep({ pattern: "needle", path: ".gemini/config/skills", include: "token.json" }));',
+            'out.grepPem = mpaths(await tools.grep({ pattern: "needle", path: ".gemini/config/skills", include: "*.pem" }));',
+            'out.grepEnvExample = mpaths(await tools.grep({ pattern: "needle", path: ".gemini/config/skills", include: ".env.example" }));',
+            'out.configDenied = null;',
+            'try { await tools.glob({ pattern: "**/*.ts", path: ".gemini/config" }); out.configDenied = "resolved"; } catch (e) { out.configDenied = String(e && e.message || e); }',
+            'out.skillEnvDenied = null;',
+            'try { await tools.glob({ pattern: "*.env", path: ".gemini/config/skills/.env" }); out.skillEnvDenied = "resolved"; } catch (e) { out.skillEnvDenied = String(e && e.message || e); }',
+            "return out;",
+          ].join("\n");
+          worker.send({ type: "run", code });
+          const done = await worker.next((message) => message.type === "done");
+          const exit = await worker.exited;
+          expect(exit.timedOut).toBe(false);
+          expect(exit.code).toBe(0);
+          expect(done.ok).toBe(true);
+          const result = done.output.result;
+          const expectedTs = [".gemini/config/skills/keep.ts", ".gemini/config/skills/nested/inner.ts"];
+          expect(result.skillsTs).toEqual(expectedTs);
+          expect(result.nestedTs).toEqual([".gemini/config/skills/nested/inner.ts"]);
+          expect(result.fileStart).toEqual([".gemini/config/skills/keep.ts"]);
+          expect(result.rootTs).toEqual([]);
+          expect(result.env).toEqual([]);
+          expect(result.tokenJson).toEqual([]);
+          expect(result.pem).toEqual([]);
+          expect(result.envExample).toEqual([".gemini/config/skills/.env.example"]);
+          expect(result.nestedCreds).toEqual([]);
+          expect(result.grepTs).toEqual(expectedTs);
+          expect(result.grepEnv).toEqual([]);
+          expect(result.grepToken).toEqual([]);
+          expect(result.grepPem).toEqual([]);
+          expect(result.grepEnvExample).toEqual([".gemini/config/skills/.env.example"]);
+          expect(result.configDenied).toContain("sensitive");
+          expect(result.skillEnvDenied).toContain("sensitive");
+        },
+        {
+          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: "65536",
+          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "4096",
+        },
+      );
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "symlinked directories and files remain skipped in walks and validated when used as explicit starts",
+    async () => {
+      const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "code-mode-link-"));
+      let dirLinkCreated = false;
+      let outsideLinkCreated = false;
+      let fileLinkCreated = false;
+      let sensitiveLinkCreated = false;
+      try {
+        await withWorkerFixture(
+          async (worker, root) => {
+            const write = (rel: string, content: string) => {
+              const target = path.join(root, ...rel.split("/"));
+              fs.mkdirSync(path.dirname(target), { recursive: true });
+              fs.writeFileSync(target, content, "utf8");
+            };
+            write("real/sub/keep.ts", "needle keep\n");
+            write("real/sub/nested/inner.ts", "needle inner\n");
+            write("real/sub/.env", "needle env\n");
+            write("real/sub/token.json", "needle token\n");
+            write("sensitive/.env", "needle rootenv\n");
+            write("sensitive/token.json", "needle roottoken\n");
+            fs.writeFileSync(path.join(outsideDir, "escape.ts"), "needle escape\n", "utf8");
+            const linkdir = path.join(root, "linkdir");
+            const linkout = path.join(root, "linkout");
+            const linkFile = path.join(root, "link.ts");
+            const linkEnv = path.join(root, "link.env");
+            try { fs.symlinkSync(path.join(root, "real", "sub"), linkdir, "junction"); dirLinkCreated = true; } catch {}
+            try { fs.symlinkSync(outsideDir, linkout, "junction"); outsideLinkCreated = true; } catch {}
+            try { fs.symlinkSync(path.join(root, "real", "sub", "keep.ts"), linkFile); fileLinkCreated = true; } catch {}
+            try { fs.symlinkSync(path.join(root, "sensitive", ".env"), linkEnv); sensitiveLinkCreated = true; } catch {}
+            try {
+              const code = [
+                'const paths = (r) => r.files.map((f) => (typeof f === "string" ? f : f.path)).sort();',
+                'const mpaths = (r) => r.matches.map((m) => m.path).sort();',
+                "const out = {};",
+                'out.walkTs = paths(await tools.glob({ pattern: "**/*.ts" }));',
+                'out.grepTs = mpaths(await tools.grep({ pattern: "needle", include: "*.ts" }));',
+                'out.dirLinkStart = paths(await tools.glob({ pattern: "*.ts", path: "linkdir" }));',
+                'out.dirLinkGrep = mpaths(await tools.grep({ pattern: "needle", path: "linkdir", include: "*.ts" }));',
+                'out.dirLinkEnv = paths(await tools.glob({ pattern: ".env", path: "linkdir" }));',
+                'out.outsideStart = null;',
+                'try { await tools.glob({ pattern: "**/*.ts", path: "linkout" }); out.outsideStart = "resolved"; } catch (e) { out.outsideStart = String(e && e.message || e); }',
+                ...(fileLinkCreated ? ['out.fileStart = paths(await tools.glob({ pattern: "*.ts", path: "link.ts" }));'] : []),
+                ...(sensitiveLinkCreated
+                  ? [
+                      'out.sensitiveStart = null;',
+                      'try { await tools.glob({ pattern: "**/*.ts", path: "link.env" }); out.sensitiveStart = "resolved"; } catch (e) { out.sensitiveStart = String(e && e.message || e); }',
+                    ]
+                  : []),
+                "return out;",
+              ].join("\n");
+              worker.send({ type: "run", code });
+              const done = await worker.next((message) => message.type === "done");
+              const exit = await worker.exited;
+              expect(exit.timedOut).toBe(false);
+              expect(exit.code).toBe(0);
+              expect(done.ok).toBe(true);
+              expect(dirLinkCreated).toBe(true);
+              expect(outsideLinkCreated).toBe(true);
+              const result = done.output.result;
+              const expectedTs = ["real/sub/keep.ts", "real/sub/nested/inner.ts"];
+              expect(result.walkTs).toEqual(expectedTs);
+              expect(result.grepTs).toEqual(expectedTs);
+              expect(result.dirLinkStart).toEqual(expectedTs);
+              expect(result.dirLinkGrep).toEqual(expectedTs);
+              expect(result.dirLinkEnv).toEqual([]);
+              expect(result.outsideStart).toContain("outside the workspace");
+              if (fileLinkCreated) expect(result.fileStart).toEqual(["real/sub/keep.ts"]);
+              if (sensitiveLinkCreated) expect(result.sensitiveStart).toContain("sensitive");
+            } finally {
+              for (const link of [linkdir, linkout, linkFile, linkEnv]) {
+                try { fs.unlinkSync(link); } catch { try { fs.rmdirSync(link); } catch {} }
+              }
+            }
+          },
+          {
+            OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: "65536",
+            OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "4096",
+          },
+        );
+      } finally {
+        fs.rmSync(outsideDir, { recursive: true, force: true });
+      }
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
 });
 
 describe("code-mode-mcp polish: search shorthand, read/glob/grep, and warnings", () => {

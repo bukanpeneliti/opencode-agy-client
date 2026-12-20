@@ -192,6 +192,12 @@ async function* iterateSafeFiles(root, start, pattern, options) {
   const globIsExt = globTail?.startsWith("*.") === true;
   const globIsExact = globTail !== undefined && !globIsExt;
   const globExtSuffix = globIsExt ? `.${globTail.slice(2)}` : undefined;
+  const rootPrefix = root.endsWith(path.sep) ? root : `${root}${path.sep}`;
+  const relativeFromRoot = (target) => {
+    if (target === root) return "";
+    if (target.startsWith(rootPrefix)) return target.slice(rootPrefix.length);
+    return path.relative(root, target);
+  };
   const startRel = path.relative(root, start);
   const startPrefixPosix = startRel ? `${startRel.split(path.sep).join("/")}/` : "";
   const queue = [start];
@@ -200,26 +206,29 @@ async function* iterateSafeFiles(root, start, pattern, options) {
     const batchResults = await Promise.all(batchDirs.map(async (dir) => {
       const dirReal = await resolveDirReal(dir);
       if (dirReal === undefined || !isPathInsideRoot(root, dirReal)) return undefined;
-      if (isSensitiveRelativePath(path.relative(root, dirReal), { blockGitDir: true })) return undefined;
+      const dirRealRel = relativeFromRoot(dirReal);
+      if (isSensitiveRelativePath(dirRealRel, { blockGitDir: true })) return undefined;
       let entries;
       try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return undefined; }
-      return { dir, dirReal, entries };
+      return { dir, dirReal, dirRealRel, entries };
     }));
     const candidates = [];
     for (const result of batchResults) {
       if (!result) continue;
-      const { dir, dirReal, entries } = result;
-      const dirRel = path.relative(root, dir);
-      const dirRelPosix = dirRel ? dirRel.split(path.sep).join("/") : "";
+      const { dir, dirReal, dirRealRel, entries } = result;
       const dirIsCanonical = dirReal === dir;
+      const dirRel = dirIsCanonical ? dirRealRel : relativeFromRoot(dir);
+      const dirRelPosix = dirRel ? dirRel.split(path.sep).join("/") : "";
+      const dirPrefix = dir.endsWith(path.sep) ? dir : `${dir}${path.sep}`;
+      const dirRealPrefix = dirIsCanonical ? dirPrefix : (dirReal.endsWith(path.sep) ? dirReal : `${dirReal}${path.sep}`);
       for (const entry of entries) {
         if (entry.isSymbolicLink()) continue;
         if (IGNORED_BASENAMES.has(entry.name)) continue;
-        const full = path.join(dir, entry.name);
-        const relative = dirRel ? `${dirRel}${path.sep}${entry.name}` : entry.name;
+        const full = `${dirPrefix}${entry.name}`;
+        const relative = dirIsCanonical ? undefined : (dirRel ? `${dirRel}${path.sep}${entry.name}` : entry.name);
         const relPosix = dirRelPosix ? `${dirRelPosix}/${entry.name}` : entry.name;
         if (entry.isDirectory()) {
-          if (isSensitiveRelativePath(relative, { blockGitDir: true })) continue;
+          if (isSensitiveRelativePath(dirIsCanonical ? entry.name : relative, { blockGitDir: true })) continue;
           queue.push(full);
           continue;
         }
@@ -237,12 +246,12 @@ async function* iterateSafeFiles(root, start, pattern, options) {
           globMatched = path.matchesGlob(relToStart, pattern);
         }
         if (!globMatched) continue;
-        if (isSensitiveRelativePath(relative, { blockGitDir: true })) continue;
+        if (isSensitiveRelativePath(dirIsCanonical ? entry.name : relative, { blockGitDir: true })) continue;
         if (!dirIsCanonical) {
-          const real = path.join(dirReal, entry.name);
-          if (!isPathInsideRoot(root, real) || isSensitiveRelativePath(path.relative(root, real), { blockGitDir: true })) continue;
+          const real = `${dirRealPrefix}${entry.name}`;
+          if (!isPathInsideRoot(root, real) || isSensitiveRelativePath(relativeFromRoot(real), { blockGitDir: true })) continue;
         }
-        if (skipBinaryExtensions && BINARY_EXTENSIONS.has(path.extname(full).toLowerCase())) { onSkipped?.(); continue; }
+        if (skipBinaryExtensions && BINARY_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) { onSkipped?.(); continue; }
         candidates.push({ full, rel: relPosix });
       }
     }

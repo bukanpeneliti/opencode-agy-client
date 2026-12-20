@@ -1,6 +1,6 @@
 import { describe, expect, mock, test } from "bun:test";
 import { AGY_RPC_EVENT_TYPES } from "../src/rpc-events.js";
-import { AGY_COMMAND_DESCRIPTORS, SESSION_RESET_TOAST_MESSAGE, filterSelectOptions } from "../src/tui-helpers.js";
+import { SESSION_RESET_TOAST_MESSAGE, filterSelectOptions } from "../src/tui-helpers.js";
 
 const coreState = { calls: [] as Array<{ styles: Record<string, unknown>; scene: unknown }>, styles: [] as Array<{ destroyCount: number; destroy: () => void }> };
 mock.module("@opentui/core", () => ({
@@ -51,6 +51,26 @@ function deferred<T>() {
 
 function globalCommand(h: ReturnType<typeof createHarness>, id: string) {
   return h.layers.find((layer) => layer.mode === "global").commands.find((c: any) => c.id === id);
+}
+
+function installResizeTracking(h: ReturnType<typeof createHarness>) {
+  const resizeHandlers = new Set<(width?: unknown, height?: unknown) => void>();
+  const counts = { on: 0, off: 0 };
+  h.context.renderer.width = 80;
+  h.context.renderer.height = 40;
+  h.context.renderer.on = (event: string, handler: (width?: unknown, height?: unknown) => void) => {
+    if (event === "resize") { counts.on += 1; resizeHandlers.add(handler); }
+  };
+  h.context.renderer.off = (event: string, handler: (width?: unknown, height?: unknown) => void) => {
+    if (event === "resize") { counts.off += 1; resizeHandlers.delete(handler); }
+  };
+  return {
+    resizeHandlers,
+    counts,
+    resize: (width: number, height: number) => {
+      for (const handler of [...resizeHandlers]) handler(width, height);
+    },
+  };
 }
 
 async function flushMicrotasks(count = 15) {
@@ -106,16 +126,22 @@ describe("src/tui.tsx", () => {
       expect(h.slots.map((claim) => claim.append).sort()).toEqual(["home.footer.status", "prompt.footer", "session.composer.top", "sidebar.content"]);
       const globalLayer = h.layers.find((layer) => layer.mode === "global");
       expect(globalLayer).toBeDefined();
-      for (const id of ["agy-client.settings", ...AGY_COMMAND_DESCRIPTORS.map((d) => `agy-client.${d.id}`)]) {
+      const expectedCommands: Array<[string, string]> = [
+        ["agy-client.settings", "Configure Antigravity settings, quota display, and updates"],
+        ["agy-client.status", "Show Antigravity connection and session status"],
+        ["agy-client.status.verbose", "Show detailed Antigravity diagnostics and session state"],
+        ["agy-client.quota", "Show remaining Antigravity model quota"],
+        ["agy-client.refresh", "Restart the Antigravity session and keep your chat history"],
+        ["agy-client.update.check", "Check for Antigravity plugin updates on npm"],
+        ["agy-client.update.auto", "Turn daily Antigravity plugin update checks on or off"],
+      ];
+      expect(globalLayer.commands.map((c: any) => c.id).toSorted()).toEqual(expectedCommands.map(([id]) => id).toSorted());
+      for (const [id, description] of expectedCommands) {
         const command = globalLayer.commands.find((c: any) => c.id === id);
         expect(command).toBeDefined();
         expect(typeof command.run).toBe("function");
         expect(command).not.toHaveProperty("slash");
-        expect(command.description).toBe(
-          id === "agy-client.settings"
-            ? "Configure Antigravity settings, quota display, and updates"
-            : AGY_COMMAND_DESCRIPTORS.find((d) => `agy-client.${d.id}` === id)?.description,
-        );
+        expect(command.description).toBe(description);
       }
       expect(coreState.calls).toHaveLength(0);
       await globalLayer.commands.find((c: any) => c.id === "agy-client.status").run();
@@ -179,52 +205,34 @@ describe("src/tui.tsx", () => {
 
   test("terminal resize listener is shared across dialogs, updates dialog height, and detaches on dispose", async () => {
     const h = createHarness();
-    const resizeHandlers = new Set<(width?: unknown, height?: unknown) => void>();
-    let onCalls = 0;
-    let offCalls = 0;
-    h.context.renderer.width = 80;
-    h.context.renderer.height = 40;
-    h.context.renderer.on = (event: string, handler: (width?: unknown, height?: unknown) => void) => {
-      if (event === "resize") { onCalls += 1; resizeHandlers.add(handler); }
-    };
-    h.context.renderer.off = (event: string, handler: (width?: unknown, height?: unknown) => void) => {
-      if (event === "resize") { offCalls += 1; resizeHandlers.delete(handler); }
-    };
+    const { resizeHandlers, counts, resize } = installResizeTracking(h);
     const cleanup = await plugin.setup(h.context);
     try {
-      expect(onCalls).toBe(1);
+      expect(counts.on).toBe(1);
       expect(resizeHandlers.size).toBe(1);
       h.rpc.status = async () => ({ ...baseStatus, markdown: "## Status\nBody" });
       const commands = new Map(h.layers.find((layer) => layer.mode === "global").commands.map((c: any) => [c.id, c]));
       await commands.get("agy-client.status").run();
       await commands.get("agy-client.quota").run();
       await commands.get("agy-client.status").run();
-      expect(onCalls).toBe(1);
+      expect(counts.on).toBe(1);
       expect(resizeHandlers.size).toBe(1);
-      expect(h.dialogShows.length).toBeGreaterThanOrEqual(3);
+      expect(h.dialogShows.length).toBe(3);
       expect(findAll(h.dialogShows[0]!(), "scrollbox")[0]?.props.maxHeight).toBe(32);
-      for (const handler of [...resizeHandlers]) handler(100, 50);
+      resize(100, 50);
       expect(findAll(h.dialogShows.at(-1)!(), "scrollbox")[0]?.props.maxHeight).toBe(42);
-      expect(onCalls).toBe(1);
+      expect(counts.on).toBe(1);
     } finally {
       cleanup();
       await Promise.resolve();
     }
     expect(resizeHandlers.size).toBe(0);
-    expect(offCalls).toBe(1);
+    expect(counts.off).toBe(1);
   });
 
   test("showTextDialog scrollbox maxHeight and PageUp/PageDown fallback track terminal resize within the same dialog render", async () => {
     const h = createHarness();
-    const resizeHandlers = new Set<(width?: unknown, height?: unknown) => void>();
-    h.context.renderer.width = 80;
-    h.context.renderer.height = 40;
-    h.context.renderer.on = (event: string, handler: (width?: unknown, height?: unknown) => void) => {
-      if (event === "resize") resizeHandlers.add(handler);
-    };
-    h.context.renderer.off = (event: string, handler: (width?: unknown, height?: unknown) => void) => {
-      if (event === "resize") resizeHandlers.delete(handler);
-    };
+    const { resizeHandlers, resize } = installResizeTracking(h);
     const cleanup = await plugin.setup(h.context);
     try {
       h.rpc.status = async () => ({ ...baseStatus, markdown: "## Status\nBody" });
@@ -237,12 +245,18 @@ describe("src/tui.tsx", () => {
       modal.commands.find((c: any) => c.bind === "pageup").run();
       modal.commands.find((c: any) => c.bind === "pagedown").run();
       expect(deltas).toEqual([-32, 32]);
-      for (const handler of [...resizeHandlers]) handler(100, 50);
+      resize(100, 50);
       modal.commands.find((c: any) => c.bind === "pageup").run();
       modal.commands.find((c: any) => c.bind === "pagedown").run();
       expect(deltas).toEqual([-32, 32, -42, 42]);
       expect(findAll(h.dialogShows.at(-1)!(), "scrollbox")[0]?.props.maxHeight).toBe(42);
-      for (const handler of [...resizeHandlers]) handler(80, 20);
+      const viewportTree = h.dialogShows.at(-1)!();
+      findAll(viewportTree, "scrollbox")[0].props.ref({ scrollBy: (d: number) => deltas.push(d), viewportHeight: 25, scrollHeight: 999 });
+      const viewportModal = h.layers.filter((layer) => layer.mode === "modal").at(-1);
+      viewportModal.commands.find((c: any) => c.bind === "pageup").run();
+      viewportModal.commands.find((c: any) => c.bind === "pagedown").run();
+      expect(deltas).toEqual([-32, 32, -42, 42, -25, 25]);
+      resize(80, 20);
       expect(findAll(h.dialogShows.at(-1)!(), "scrollbox")[0]?.props.maxHeight).toBe(12);
       expect(resizeHandlers.size).toBe(1);
     } finally {
@@ -252,14 +266,24 @@ describe("src/tui.tsx", () => {
     expect(resizeHandlers.size).toBe(0);
   });
 
-  test("setup failure before the first markdown dialog creates no markdown style", async () => {
-    coreState.calls = []; coreState.styles = [];
-    const h = createHarness();
-    h.context.ui.slot = () => { throw new Error("slot boom"); };
-    await expect(plugin.setup(h.context)).rejects.toThrow("slot boom");
-    await flushMicrotasks(25);
-    expect(coreState.calls).toHaveLength(0);
-    expect(coreState.styles).toHaveLength(0);
+  test("setup failure on the first or second slot creates no markdown style and runs prior slot cleanups", async () => {
+    for (const failAt of [1, 2]) {
+      coreState.calls = []; coreState.styles = [];
+      const h = createHarness();
+      const slotCleanups: number[] = [];
+      let slotCount = 0;
+      h.context.ui.slot = () => {
+        slotCount += 1;
+        if (slotCount === failAt) throw new Error("slot boom");
+        const slotNumber = slotCount;
+        return () => { slotCleanups.push(slotNumber); };
+      };
+      await expect(plugin.setup(h.context)).rejects.toThrow("slot boom");
+      await flushMicrotasks(25);
+      expect(slotCleanups).toEqual(failAt === 1 ? [] : [1]);
+      expect(coreState.calls).toHaveLength(0);
+      expect(coreState.styles).toHaveLength(0);
+    }
   });
 
   test("quota bridge port 0 and empty submit null with Auto toast", async () => {
@@ -385,35 +409,7 @@ describe("src/tui.tsx", () => {
     } finally { cleanup(); await Promise.resolve(); }
   });
 
-  test("setup clears stale memory block and alert when status reports kind none", async () => {
-    const h = createHarness();
-    const sharedMemory: any = { entries: [], block: { kind: "tos_disabled", message: "stale" }, alert: "stale" };
-    h.context.storage.memory = () => [sharedMemory, (mutate: (d: any) => void) => { mutate(sharedMemory); }];
-    h.rpc.status = async () => ({ ...baseStatus, block: { kind: "none" } });
-    const cleanup = await plugin.setup(h.context);
-    try {
-      await flushMicrotasks(25);
-      expect(sharedMemory.block).toBeUndefined();
-      expect(sharedMemory.alert).toBeUndefined();
-    } finally { cleanup(); await Promise.resolve(); }
-  });
 
-  test("setup failure on second slot cleanup runs first slot cleanup and style destroy", async () => {
-    coreState.calls = []; coreState.styles = [];
-    const h = createHarness();
-    const slotCleanups: number[] = [];
-    let slotCount = 0;
-    h.context.ui.slot = () => {
-      slotCount += 1;
-      if (slotCount === 1) return () => slotCleanups.push(1);
-      throw new Error("slot2 boom");
-    };
-    await expect(plugin.setup(h.context)).rejects.toThrow("slot2 boom");
-    await flushMicrotasks(25);
-    expect(slotCleanups).toEqual([1]);
-    expect(coreState.calls).toHaveLength(0);
-    expect(coreState.styles).toHaveLength(0);
-  });
 
   test("style cleanup tolerates throwing destroy and idle", async () => {
     coreState.calls = []; coreState.styles = [];
@@ -709,8 +705,10 @@ describe("src/tui.tsx", () => {
     } finally { cleanup(); await Promise.resolve(); }
   });
 
-  test("settings dialog binds Reset all action to ctrl+r", async () => {
+  test("settings dialog Reset all action (ctrl+r) clears the dialog when triggered", async () => {
     const h = createHarness();
+    let clears = 0;
+    h.context.ui.dialog.clear = () => { clears += 1; };
     const cleanup = await plugin.setup(h.context);
     try {
       let actions: any[] = [];
@@ -720,7 +718,10 @@ describe("src/tui.tsx", () => {
       };
       await globalCommand(h, "agy-client.settings").run();
       expect(actions).toHaveLength(1);
-      expect(actions[0]).toMatchObject({ bind: "ctrl+r", title: "Reset all" });
+      expect(actions[0]).toMatchObject({ bind: "ctrl+r", title: "Reset all", side: "right", selection: "none" });
+      expect(typeof actions[0].onTrigger).toBe("function");
+      actions[0].onTrigger();
+      expect(clears).toBe(1);
     } finally { cleanup(); await Promise.resolve(); }
   });
 
@@ -881,7 +882,7 @@ describe("src/tui.tsx", () => {
     } finally { cleanup(); await flushMicrotasks(); }
   });
 
-  test("themeMode change rebuilds the markdown style from new tokens, destroys the old style after idle, and dialogs use the new style", async () => {
+  test("markdown style rebuilds on same-mode token swap and themeMode change, destroys old styles, and dialogs use the latest style", async () => {
     coreState.calls = []; coreState.styles = []; solidState.effects = [];
     const h = createHarness();
     const cleanup = await plugin.setup(h.context);
@@ -894,26 +895,36 @@ describe("src/tui.tsx", () => {
       expect(coreState.calls[0]?.styles["markup.heading"]).toEqual({ bold: true, fg: "#0ff" });
       const markdownEffect = solidState.effects.at(-1);
       expect(markdownEffect).toBeDefined();
+      h.context.theme.markdown.heading = "#newheading";
+      h.context.theme.markdown.code = "#newcode";
+      markdownEffect!();
+      await flushMicrotasks(20);
+      expect(coreState.calls).toHaveLength(2);
+      expect(coreState.calls[1]?.styles["markup.heading"]).toEqual({ bold: true, fg: "#newheading" });
+      expect(coreState.calls[1]?.styles["markup.raw.inline"]).toEqual({ dim: true, fg: "#newcode" });
+      expect(coreState.styles[0]?.destroyCount).toBe(1);
+      expect(coreState.styles[1]?.destroyCount).toBe(0);
       h.context.themeMode = "light";
       h.context.theme.markdown.heading = "#f00";
       h.context.theme.markdown.code = "#0a0";
       markdownEffect!();
       await flushMicrotasks(20);
-      expect(coreState.calls).toHaveLength(2);
-      expect(coreState.calls[1]?.styles["markup.heading"]).toEqual({ bold: true, fg: "#f00" });
-      expect(coreState.calls[1]?.styles["markup.raw.inline"]).toEqual({ dim: true, fg: "#0a0" });
-      expect(coreState.styles[0]?.destroyCount).toBe(1);
-      expect(coreState.styles[1]?.destroyCount).toBe(0);
+      expect(coreState.calls).toHaveLength(3);
+      expect(coreState.calls[2]?.styles["markup.heading"]).toEqual({ bold: true, fg: "#f00" });
+      expect(coreState.calls[2]?.styles["markup.raw.inline"]).toEqual({ dim: true, fg: "#0a0" });
+      expect(coreState.styles[1]?.destroyCount).toBe(1);
+      expect(coreState.styles[2]?.destroyCount).toBe(0);
       h.rpc.status = async () => ({ ...baseStatus, markdown: "## Status\nBody" });
       await globalCommand(h, "agy-client.status").run();
       const tree = h.dialogShows.at(-1)!();
-      expect(findAll(tree, "markdown")[0]?.props.syntaxStyle).toBe(coreState.styles[1]);
+      expect(findAll(tree, "markdown")[0]?.props.syntaxStyle).toBe(coreState.styles[2]);
     } finally {
       cleanup();
       await flushMicrotasks(20);
     }
-    expect(coreState.styles[1]?.destroyCount).toBe(1);
+    expect(coreState.styles[2]?.destroyCount).toBe(1);
     expect(coreState.styles[0]?.destroyCount).toBe(1);
+    expect(coreState.styles[1]?.destroyCount).toBe(1);
   });
 
   test("markdown styles fall back to boolean attributes when theme markdown tokens are absent", async () => {
@@ -983,7 +994,7 @@ describe("src/tui.tsx", () => {
     } finally { cleanup(); await flushMicrotasks(); }
   });
 
-  test("setup registers commands and slots while initial RPCs are still pending and adds no slash commands", async () => {
+  test("setup registers commands and slots while initial RPCs are still pending and adds no legacy settings command ids", async () => {
     const h = createHarness();
     const statusPending = deferred<any>();
     const settingsPending = deferred<any>();
@@ -991,15 +1002,9 @@ describe("src/tui.tsx", () => {
     h.rpc.getSettings = () => settingsPending.promise;
     const cleanup = await plugin.setup(h.context);
     try {
-      expect(h.slots.map((claim) => claim.append).sort()).toEqual(["home.footer.status", "prompt.footer", "session.composer.top", "sidebar.content"]);
-      const globalLayer = h.layers.find((layer) => layer.mode === "global");
-      expect(globalLayer).toBeDefined();
-      for (const id of ["agy-client.settings", ...AGY_COMMAND_DESCRIPTORS.map((d) => `agy-client.${d.id}`)]) {
-        const command = globalLayer.commands.find((c: any) => c.id === id);
-        expect(command).toBeDefined();
-        expect(command).not.toHaveProperty("slash");
-      }
-      expect(globalLayer.commands.some((c: any) => String(c.id).includes("agy-settings") || String(c.id).includes("antigravity-settings"))).toBe(false);
+      expect(h.slots).toHaveLength(4);
+      expect(h.layers.find((layer) => layer.mode === "global")?.commands).toHaveLength(7);
+      expect(h.layers.find((layer) => layer.mode === "global").commands.some((c: any) => String(c.id).includes("agy-settings") || String(c.id).includes("antigravity-settings"))).toBe(false);
       statusPending.resolve(baseStatus);
       settingsPending.resolve(baseSettings);
       await flushMicrotasks(25);
@@ -1018,7 +1023,7 @@ describe("src/tui.tsx", () => {
     try {
       await flushMicrotasks(30);
       const callsAfterSetup = listCalls;
-      expect(callsAfterSetup).toBeGreaterThan(0);
+      expect(callsAfterSetup).toBe(1);
       const updateCommand = globalCommand(h, "agy-client.update.check");
       expect(updateCommand.title).toBe("Antigravity: Check for updates (update available)");
       expect(updateCommand.suggested).toBe(true);
@@ -1027,7 +1032,7 @@ describe("src/tui.tsx", () => {
       handler!({});
       expect(prefs.updateAvailable).toBe(false);
       await flushMicrotasks(25);
-      expect(listCalls).toBeGreaterThan(callsAfterSetup);
+      expect(listCalls).toBe(callsAfterSetup + 1);
       expect(updateCommand.title).toBe("Antigravity: Check for updates");
       expect(updateCommand.suggested).toBe(false);
       cleanup();
@@ -1077,29 +1082,6 @@ describe("src/tui.tsx", () => {
     } finally { cleanup(); await flushMicrotasks(10); }
   });
 
-  test("same-mode markdown token swap rebuilds the markdown style", async () => {
-    coreState.calls = []; coreState.styles = []; solidState.effects = [];
-    const h = createHarness();
-    const cleanup = await plugin.setup(h.context);
-    try {
-      await flushMicrotasks(25);
-      expect(coreState.calls).toHaveLength(0);
-      await globalCommand(h, "agy-client.status").run();
-      await flushMicrotasks(25);
-      expect(coreState.calls).toHaveLength(1);
-      const markdownEffect = solidState.effects.at(-1);
-      expect(markdownEffect).toBeDefined();
-      expect(h.context.themeMode).toBe("dark");
-      h.context.theme.markdown.heading = "#newheading";
-      h.context.theme.markdown.code = "#newcode";
-      markdownEffect!();
-      await flushMicrotasks(25);
-      expect(coreState.calls).toHaveLength(2);
-      expect(coreState.calls[1]?.styles["markup.heading"]).toEqual({ bold: true, fg: "#newheading" });
-      expect(coreState.calls[1]?.styles["markup.raw.inline"]).toEqual({ dim: true, fg: "#newcode" });
-      expect(coreState.styles[0]?.destroyCount).toBe(1);
-    } finally { cleanup(); await flushMicrotasks(10); }
-  });
 
   test("dialog c copies NUL-stripped text with Copied feedback, falls back when unsupported, and clears feedback on close", async () => {
     const h = createHarness();
@@ -1138,61 +1120,30 @@ describe("src/tui.tsx", () => {
     } finally { cleanup2(); await flushMicrotasks(10); }
   });
 
-  test("dialog PageUp and PageDown scroll by scrollbox viewport height with dialog-height fallback", async () => {
-    const h = createHarness();
-    h.context.renderer.height = 40;
-    const cleanup = await plugin.setup(h.context);
-    try {
-      await flushMicrotasks(25);
-      h.rpc.status = async () => ({ ...baseStatus, markdown: "Body" });
-      await globalCommand(h, "agy-client.status").run();
-      let tree = h.dialogShows.at(-1)!();
-      const deltas: number[] = [];
-      findAll(tree, "scrollbox")[0].props.ref({ scrollBy: (d: number) => deltas.push(d), viewportHeight: 25, scrollHeight: 999 });
-      let modal = h.layers.filter((layer) => layer.mode === "modal").at(-1);
-      modal.commands.find((c: any) => c.bind === "pageup").run();
-      modal.commands.find((c: any) => c.bind === "pagedown").run();
-      expect(deltas).toEqual([-25, 25]);
-
-      tree = h.dialogShows.at(-1)!();
-      const fallbackDeltas: number[] = [];
-      findAll(tree, "scrollbox")[0].props.ref({ scrollBy: (d: number) => fallbackDeltas.push(d), scrollHeight: 999 });
-      modal = h.layers.filter((layer) => layer.mode === "modal").at(-1);
-      modal.commands.find((c: any) => c.bind === "pageup").run();
-      modal.commands.find((c: any) => c.bind === "pagedown").run();
-      expect(fallbackDeltas).toEqual([-32, 32]);
-    } finally { cleanup(); await flushMicrotasks(10); }
-  });
 
   test("prompt.footer badge compacts for narrow terminals at 64, 44..63, and below 44 columns", async () => {
     const h = createHarness({ type: "session", sessionID: "sess-1" });
-    const resizeHandlers = new Set<(width?: unknown, height?: unknown) => void>();
-    h.context.renderer.width = 80;
-    h.context.renderer.height = 40;
-    h.context.renderer.on = (event: string, handler: (width?: unknown, height?: unknown) => void) => { if (event === "resize") resizeHandlers.add(handler); };
-    h.context.renderer.off = (event: string, handler: (width?: unknown, height?: unknown) => void) => { if (event === "resize") resizeHandlers.delete(handler); };
+    const { resize } = installResizeTracking(h);
     h.rpc.status = async () => ({ ...baseStatus, tui: { ...baseStatus.tui, quotaIndicator: true } });
     h.rpc.getSettings = async () => ({ ...baseSettings, effective: { ...baseSettings.effective, tui: { ...baseSettings.effective.tui, quotaIndicator: true } } });
     h.context.ui.model.current = () => ({ providerID: "agy-client", modelID: "gemini-3" });
     const cleanup = await plugin.setup(h.context);
     try {
       await flushMicrotasks(25);
+      const resetBase = Math.floor(Date.now() / 60_000) * 60_000;
       h.handlers.get(AGY_RPC_EVENT_TYPES.quotaUpdated)?.[0]?.({
-        data: { entries: [{ name: "gemini", label: "Gemini", percentRemaining: 40, resetTimeIso: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString() }], updatedAt: 123 },
+        data: { entries: [{ name: "gemini", label: "Gemini", percentRemaining: 40, resetTimeIso: new Date(resetBase + 5 * 24 * 60 * 60_000 + 3 * 60 * 60_000 + 30 * 60_000).toISOString() }], updatedAt: 123 },
       });
       const claim = h.slots.find((entry) => entry.append === "prompt.footer");
       const whenFor = () => claim.render({ mode: "normal", showDetails: true })?.props?.when;
-      const resize = (width: number) => { for (const handler of [...resizeHandlers]) handler(width, 40); };
-      expect(whenFor()).toMatchObject({ prefix: "AGY " });
-      expect(whenFor().resetText).toContain("·");
-      resize(64);
-      expect(whenFor()).toMatchObject({ prefix: "AGY " });
-      expect(whenFor().resetText).toContain("·");
-      resize(63);
+      expect(whenFor()).toMatchObject({ prefix: "AGY ", filled: "██", empty: "░░░", pctText: " 40%", resetText: " · 5d3h" });
+      resize(64, 40);
+      expect(whenFor()).toMatchObject({ prefix: "AGY ", filled: "██", empty: "░░░", pctText: " 40%", resetText: " · 5d3h" });
+      resize(63, 40);
       expect(whenFor()).toMatchObject({ prefix: "AGY ", resetText: "" });
-      resize(44);
+      resize(44, 40);
       expect(whenFor()).toMatchObject({ prefix: "AGY ", resetText: "" });
-      resize(43);
+      resize(43, 40);
       expect(whenFor()).toMatchObject({ prefix: "", resetText: "", pctText: " 40%" });
     } finally { cleanup(); await flushMicrotasks(10); }
   });
@@ -1311,8 +1262,8 @@ describe("src/tui.tsx", () => {
       const dialogsBaseline = h.dialogShows.length;
       blocked.props.onMouseUp();
       await flushMicrotasks(25);
-      expect(statusCalls).toBeGreaterThan(statusBaseline);
-      expect(h.dialogShows.length).toBeGreaterThan(dialogsBaseline);
+      expect(statusCalls).toBe(statusBaseline + 1);
+      expect(h.dialogShows.length).toBe(dialogsBaseline + 1);
       expect(resetCalls).toBe(0);
       h.handlers.get(AGY_RPC_EVENT_TYPES.stateChanged)?.[0]?.({ data: { kind: "none" } });
       expect(claim.render({ sessionID: "sess-1" })?.props?.when).toMatchObject({ kind: "refresh" });
@@ -1429,30 +1380,34 @@ describe("src/tui.tsx", () => {
     } finally { cleanup(); await flushMicrotasks(10); }
   });
 
-  test("hydrateInitialState clears active block to undefined when status becomes inactive", async () => {
-    const h = createHarness({ type: "home" });
-    const storedQuota = {
-      entries: [] as any[],
-      alert: "Antigravity cooldown active." as string | undefined,
-      block: { kind: "cooldown", untilMs: Date.now() + 60_000, message: "Antigravity cooldown active." } as any,
-    };
-    let quotaUpdates = 0;
-    const origMemory = h.context.storage.memory;
-    h.context.storage.memory = (key: string, opts: any) => {
-      if (key === "agy-quota-indicator") {
-        return [storedQuota, (mutate: (d: any) => void) => { quotaUpdates += 1; mutate(storedQuota); }];
-      }
-      return origMemory(key, opts);
-    };
-    h.rpc.status = async () => ({ ...baseStatus, block: { kind: "none" } });
-
-    const cleanup = await plugin.setup(h.context);
-    try {
-      await flushMicrotasks(20);
-      expect(quotaUpdates).toBe(1);
-      expect(storedQuota.block).toBeUndefined();
-      expect(storedQuota.alert).toBeUndefined();
-    } finally { cleanup(); await flushMicrotasks(10); }
+  test("hydrateInitialState clears stale memory block and alert when status reports kind none", async () => {
+    for (const staleBlock of [
+      { kind: "tos_disabled", message: "stale" },
+      { kind: "cooldown", untilMs: Date.now() + 60_000, message: "Antigravity cooldown active." },
+    ]) {
+      const h = createHarness({ type: "home" });
+      const storedQuota = {
+        entries: [] as any[],
+        alert: "stale alert" as string | undefined,
+        block: staleBlock as any,
+      };
+      let quotaUpdates = 0;
+      const origMemory = h.context.storage.memory;
+      h.context.storage.memory = (key: string, opts: any) => {
+        if (key === "agy-quota-indicator") {
+          return [storedQuota, (mutate: (d: any) => void) => { quotaUpdates += 1; mutate(storedQuota); }];
+        }
+        return origMemory(key, opts);
+      };
+      h.rpc.status = async () => ({ ...baseStatus, block: { kind: "none" } });
+      const cleanup = await plugin.setup(h.context);
+      try {
+        await flushMicrotasks(20);
+        expect(quotaUpdates).toBe(1);
+        expect(storedQuota.block).toBeUndefined();
+        expect(storedQuota.alert).toBeUndefined();
+      } finally { cleanup(); await flushMicrotasks(10); }
+    }
   });
 
   test("background quota polling waits for hydrated settings and manual quota still runs immediately", async () => {
@@ -1540,9 +1495,13 @@ describe("src/tui.tsx", () => {
     } finally { cleanup(); await flushMicrotasks(10); }
   });
 
-  test("markdown style loads on the first markdown dialog, not at setup or on a plain-text quota dialog, and picks up pre-load theme changes", async () => {
+  test("markdown style loads lazily on the first markdown dialog and rebuilds only for new token references", async () => {
     coreState.calls = []; coreState.styles = []; solidState.effects = [];
     const h = createHarness();
+    let headingReads = 0;
+    const headingToken: Record<string, string> = {};
+    Object.defineProperty(headingToken, "color", { enumerable: true, get: () => { headingReads += 1; return "#abc"; } });
+    h.context.theme.markdown.heading = headingToken;
     const cleanup = await plugin.setup(h.context);
     try {
       await flushMicrotasks(25);
@@ -1551,8 +1510,6 @@ describe("src/tui.tsx", () => {
       await flushMicrotasks(10);
       expect(coreState.calls).toHaveLength(0);
       expect(findAll(h.dialogShows.at(-1)!(), "markdown")).toHaveLength(0);
-      h.context.themeMode = "light";
-      h.context.theme.markdown.heading = "#pre";
       solidState.effects.at(-1)!();
       await flushMicrotasks(10);
       expect(coreState.calls).toHaveLength(0);
@@ -1560,13 +1517,26 @@ describe("src/tui.tsx", () => {
       await globalCommand(h, "agy-client.status").run();
       await flushMicrotasks(10);
       expect(coreState.calls).toHaveLength(1);
-      expect(coreState.calls[0]?.styles["markup.heading"]).toEqual({ bold: true, fg: "#pre" });
+      expect(coreState.calls[0]?.styles["markup.heading"]).toEqual({ bold: true, fg: { color: "#abc" } });
       const tree = h.dialogShows.at(-1)!();
       expect(findAll(tree, "markdown")).toHaveLength(1);
       expect(findAll(tree, "markdown")[0]?.props.syntaxStyle).toBe(coreState.styles[0]);
       await globalCommand(h, "agy-client.status").run();
       await flushMicrotasks(10);
       expect(coreState.calls).toHaveLength(1);
+      const readsAfterLoad = headingReads;
+      expect(readsAfterLoad).toBeGreaterThan(0);
+      const markdownEffect = solidState.effects.at(-1)!;
+      markdownEffect();
+      markdownEffect();
+      await flushMicrotasks(10);
+      expect(headingReads).toBe(readsAfterLoad);
+      expect(coreState.calls).toHaveLength(1);
+      h.context.theme.markdown.heading = { color: "#def" };
+      markdownEffect();
+      await flushMicrotasks(10);
+      expect(coreState.calls).toHaveLength(2);
+      expect(coreState.calls[1]?.styles["markup.heading"]).toEqual({ bold: true, fg: { color: "#def" } });
     } finally { cleanup(); await flushMicrotasks(10); }
   });
 
@@ -1632,35 +1602,6 @@ describe("src/tui.tsx", () => {
     }
   });
 
-  test("unchanged theme token references skip fingerprint recomputation while a new token reference rebuilds the style", async () => {
-    coreState.calls = []; coreState.styles = []; solidState.effects = [];
-    const h = createHarness();
-    let headingReads = 0;
-    const headingValue = "#abc";
-    const headingToken: Record<string, string> = {};
-    Object.defineProperty(headingToken, "color", { enumerable: true, get: () => { headingReads += 1; return headingValue; } });
-    h.context.theme.markdown.heading = headingToken;
-    const cleanup = await plugin.setup(h.context);
-    try {
-      await flushMicrotasks(25);
-      await globalCommand(h, "agy-client.status").run();
-      await flushMicrotasks(10);
-      expect(coreState.calls).toHaveLength(1);
-      const readsAfterLoad = headingReads;
-      expect(readsAfterLoad).toBeGreaterThan(0);
-      const markdownEffect = solidState.effects.at(-1)!;
-      markdownEffect();
-      markdownEffect();
-      await flushMicrotasks(10);
-      expect(headingReads).toBe(readsAfterLoad);
-      expect(coreState.calls).toHaveLength(1);
-      h.context.theme.markdown.heading = { color: "#def" };
-      markdownEffect();
-      await flushMicrotasks(10);
-      expect(coreState.calls).toHaveLength(2);
-      expect(coreState.calls[1]?.styles["markup.heading"]).toEqual({ bold: true, fg: { color: "#def" } });
-    } finally { cleanup(); await flushMicrotasks(10); }
-  });
 
   test("cooldown wake-up arms only while the agy model is active on an active quota surface", async () => {
     solidState.effects = [];

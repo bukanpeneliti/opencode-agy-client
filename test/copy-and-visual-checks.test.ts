@@ -3,17 +3,10 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 
 import {
-  ALL_COPY_FILES,
-  COPY_BATCH_SIZE,
-  DRIFT_BATCH_SIZE,
-  EXCLUDED_FILES,
-  buildSettingsDriftPairs,
   evaluateCopyItem,
   evaluateDriftPair,
   extractCodeStrings,
-  extractPluginTomlSearchEntries,
   extractPluginTomlStrings,
-  extractSettingsControlRows,
   isVersionAtLeast,
   packCopyBatches,
   packDriftBatches,
@@ -22,7 +15,6 @@ import {
   preflightGeminiApi,
 } from "../scripts/check-copy.mjs";
 import {
-  SURFACE_REQUIRED_QUESTIONS,
   buildVerifyRuneArgs,
   evaluateVisualDecision,
   parseVerifyRuneOutput,
@@ -33,8 +25,6 @@ const repoRoot = path.resolve(import.meta.dir, "..");
 
 describe("check-copy string extraction and diff parsing", () => {
   test("excludes generated src/rune/helpers.js even if passed directly", () => {
-    expect(EXCLUDED_FILES.has("src/rune/helpers.js")).toBe(true);
-    expect(ALL_COPY_FILES.includes("src/rune/helpers.js")).toBe(false);
     const items = extractCodeStrings('const msg = "Show the Antigravity quota pill.";', "src/rune/helpers.js");
     expect(items).toEqual([]);
   });
@@ -84,26 +74,6 @@ describe("check-copy string extraction and diff parsing", () => {
     ]);
   });
 
-  test("extracts all 12 AGY_SETTINGS_CONTROL_ROWS and matches plugin.toml settings_search", () => {
-    const tuiHelpers = readFileSync(path.join(repoRoot, "src/tui-helpers.ts"), "utf8");
-    const pluginToml = readFileSync(path.join(repoRoot, "src/rune/plugin.toml"), "utf8");
-
-    const rows = extractSettingsControlRows(tuiHelpers);
-    const tomlEntries = extractPluginTomlSearchEntries(pluginToml);
-    const pairs = buildSettingsDriftPairs(rows, tomlEntries);
-
-    expect(rows.length).toBe(12);
-    expect(pairs.length).toBe(12);
-    expect(pairs.filter((p) => p.missingInToml)).toEqual([]);
-
-    const missingPairs = buildSettingsDriftPairs(
-      [...rows, { line: 999, id: "agy-missing-id", title: "Missing", description: "Missing desc", searchDesc: null }],
-      tomlEntries,
-    );
-    const missing = missingPairs.find((p) => p.id === "agy-missing-id");
-    expect(missing?.missingInToml).toBe(true);
-    expect(evaluateDriftPair(missing!, null).failed).toBe(true);
-  });
 
   test("parses git diff -U0 hunks for single-line edits, multi-line additions, and pure deletions", () => {
     const diff = [
@@ -134,12 +104,12 @@ describe("check-copy string extraction and diff parsing", () => {
     ];
     const batches = packCopyBatches(items);
     expect(batches).toHaveLength(1);
-    expect(batches[0].slots).toBe(COPY_BATCH_SIZE);
-    expect(Object.keys(batches[0].body.questions)).toHaveLength(COPY_BATCH_SIZE * 2);
+    expect(batches[0].slots).toBe(30);
+    expect(Object.keys(batches[0].body.questions)).toHaveLength(60);
     expect(batches[0].body.model).toBe("gemini-decision-2");
     expect(batches[0].body.questions.jargon_01.type).toBe("noul");
     expect(batches[0].body.questions.clarity_30.type).toBe("score");
-    expect(batches[0].stdinText.trim().split("\n")).toHaveLength(COPY_BATCH_SIZE);
+    expect(batches[0].stdinText.trim().split("\n")).toHaveLength(30);
     expect(batches[0].stdinText).toContain("4. [unused slot]");
 
     const driftBatches = packDriftBatches([
@@ -157,8 +127,8 @@ describe("check-copy string extraction and diff parsing", () => {
       },
     ]);
     expect(driftBatches).toHaveLength(1);
-    expect(Object.keys(driftBatches[0].body.questions)).toHaveLength(DRIFT_BATCH_SIZE);
-    expect(driftBatches[0].stdinText.trim().split("\n")).toHaveLength(DRIFT_BATCH_SIZE);
+    expect(Object.keys(driftBatches[0].body.questions)).toHaveLength(16);
+    expect(driftBatches[0].stdinText.trim().split("\n")).toHaveLength(16);
   });
 });
 
@@ -273,7 +243,14 @@ describe("check-rune-visual spec, argument forwarding, and gates", () => {
   test("ships schema-clean fixed visual spec", () => {
     expect(spec.model).toBe("gemini-decision-2");
     expect(spec.input).toBeUndefined();
-    expect(Object.keys(spec.questions)).toEqual(SURFACE_REQUIRED_QUESTIONS.popover);
+    expect(Object.keys(spec.questions)).toEqual([
+      "no_overlap_or_clipping",
+      "clean_layout_render",
+      "contrast_and_legibility",
+      "popover_visible",
+      "popover_updated_timestamp",
+      "popover_pace_footer_separation",
+    ]);
     expect(spec.questions.contrast_and_legibility.type).toBe("score");
     expect(spec.questions.contrast_and_legibility.criteria).toHaveLength(3);
   });
@@ -323,10 +300,17 @@ describe("check-rune-visual spec, argument forwarding, and gates", () => {
   });
 
   test("gates on verify-rune-gui.ps1 exit code 0 and screenshot.ok === true", () => {
-    expect(parseVerifyRuneOutput(JSON.stringify({ ok: true, screenshot: { ok: true, bytes: 1200 } }), 0).ok).toBe(true);
-    expect(parseVerifyRuneOutput(JSON.stringify({ ok: true, screenshot: { ok: false } }), 0).ok).toBe(false);
-    expect(parseVerifyRuneOutput(JSON.stringify({ ok: false, screenshot: { ok: true }, failures: ["run.exitCode"] }), 1).ok).toBe(false);
-    expect(parseVerifyRuneOutput("not-json", 0).ok).toBe(false);
+    const passed = parseVerifyRuneOutput(JSON.stringify({ ok: true, screenshot: { ok: true, bytes: 1200 } }), 0);
+    expect(passed).toMatchObject({ ok: true, exitCode: 0, reason: "" });
+    const screenshotFailed = parseVerifyRuneOutput(JSON.stringify({ ok: true, screenshot: { ok: false } }), 0);
+    expect(screenshotFailed).toMatchObject({ ok: false, exitCode: 0 });
+    expect(screenshotFailed.reason).toBe("verify-rune-gui.ps1 gate failed (exit 0): ok=true, screenshot.ok=false");
+    const exitFailed = parseVerifyRuneOutput(JSON.stringify({ ok: false, screenshot: { ok: true }, failures: ["run.exitCode"] }), 1);
+    expect(exitFailed).toMatchObject({ ok: false, exitCode: 1 });
+    expect(exitFailed.reason).toBe("verify-rune-gui.ps1 gate failed (exit 1): run.exitCode");
+    const notJson = parseVerifyRuneOutput("not-json", 0);
+    expect(notJson).toMatchObject({ ok: false, exitCode: 0, data: null });
+    expect(notJson.reason).toContain("verify-rune-gui.ps1 output is not valid JSON (exit 0):");
   });
 
   test("gates visual decisions by surface and confidence >= 0.7", () => {
@@ -342,7 +326,11 @@ describe("check-rune-visual spec, argument forwarding, and gates", () => {
 
     const popoverEval = evaluateVisualDecision(defaultOnlyPass, spec, "popover");
     expect(popoverEval.ok).toBe(false);
-    expect(popoverEval.failures).toHaveLength(3);
+    expect(popoverEval.failures).toEqual([
+      "popover_visible: noul=0.02 (< 0.8, conf=0.98)",
+      "popover_updated_timestamp: noul=0.01 (< 0.8, conf=0.99)",
+      "popover_pace_footer_separation: noul=0.01 (< 0.8, conf=0.99)",
+    ]);
 
     const lowConfOnOptional = {
       ...defaultOnlyPass,
@@ -350,7 +338,8 @@ describe("check-rune-visual spec, argument forwarding, and gates", () => {
     };
     const lowConfEval = evaluateVisualDecision(lowConfOnOptional, spec, "default");
     expect(lowConfEval.ok).toBe(false);
-    expect(lowConfEval.lowConfidence).toHaveLength(1);
+    expect(lowConfEval.failures).toEqual([]);
+    expect(lowConfEval.lowConfidence).toEqual(["popover_visible: confidence=0.65 (< 0.7)"]);
 
     const popoverPass = {
       ...defaultOnlyPass,

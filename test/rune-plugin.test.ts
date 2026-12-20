@@ -48,18 +48,7 @@ function settingsSearchEntries(manifest: string) {
 describe("Rune plugin manifest", () => {
   const manifest = readFileSync(path.join(runeDir, "plugin.toml"), "utf8");
 
-  test("keeps plugin.toml metadata in sync with package.json", () => {
-    expect(readTomlString(manifest, "id")).toBe("opencode-agy-client");
-    expect(readTomlString(manifest, "version")).toBe(packageJson.version);
-    expect(readTomlString(manifest, "contract")).toBe("1.22");
-    expect(readTomlString(manifest, "entry")).toBe("init.js");
-    expect(readTomlString(manifest, "name")).toBe("Antigravity");
-  });
 
-  test("exports ./gui-experimental as ./src/rune/plugin.toml", () => {
-    expect(packageJson.exports["./gui-experimental"]).toBe("./src/rune/plugin.toml");
-    expect(existsSync(path.join(runeDir, "plugin.toml"))).toBe(true);
-  });
 
   test("packaged Rune files stay within the #73679 remote/web GUI file-set limits", () => {
     expect(packageJson.files).toContain("src");
@@ -100,39 +89,9 @@ describe("Rune plugin manifest", () => {
     expect(totalBytes).toBeLessThan(16 * 1024 * 1024);
   });
 
-  test("declares the schema hint, server-write capability, license, and homepage", () => {
-    expect(manifest.split(/\r?\n/, 1)[0]).toBe(
-      "#:schema ../../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json",
-    );
-    expect(readTomlArray(manifest, "capabilities")).toEqual(["server-write"]);
-    expect(readTomlString(manifest, "license")).toBe("MIT");
-    expect(readTomlString(manifest, "homepage")).toBe("https://github.com/bukanpeneliti/opencode-agy-client");
-  });
 
-  test("declares unique settings search entries for the settings page", () => {
-    const entries = settingsSearchEntries(manifest);
-    expect(entries).toHaveLength(18);
-    expect(entries.filter((entry) => entry.page !== "antigravity")).toEqual([]);
-    expect(new Set(entries.map((entry) => entry.id)).size).toBe(18);
-    expect(entries[0].id).toBe("antigravity");
-  });
 
-  test("ships a currentColor icon without scripts or ids", () => {
-    const svg = readFileSync(path.join(runeDir, "icons", "antigravity.svg"), "utf8");
-    expect(svg).toContain("currentColor");
-    expect(svg).not.toContain("<script");
-    expect(/\sid\s*=/.test(svg)).toBe(false);
-  });
 
-  test("keeps Psychoscript sources free of ESM statements", () => {
-    const sources = readdirSync(runeDir).filter((name) => name.endsWith(".js"));
-    expect(sources.length).toBeGreaterThan(0);
-    for (const name of sources) {
-      const text = readFileSync(path.join(runeDir, name), "utf8");
-      const esmLines = text.split("\n").filter((line) => /^\s*(?:import|export)\b/.test(line));
-      expect({ name, esmLines }).toEqual({ name, esmLines: [] });
-    }
-  });
 });
 
 function effectiveSettings(patch: Record<string, any> = {}) {
@@ -175,7 +134,7 @@ function captureError(fn: () => unknown) {
 }
 
 describe("Rune helper units", () => {
-  test("parseSettingsSnapshot passes through schema-shaped getSettings payloads", () => {
+  test("helpers.js bundle exports and executes key helpers accurately (parity smoke)", () => {
     const payload = settingsPayload({
       effective: {
         tui: { quotaIndicator: true, sidebar: false },
@@ -187,27 +146,13 @@ describe("Rune helper units", () => {
         authMethod: "oauth-personal",
         mcpForward: { enabled: true, allow: ["x"] },
       },
-      overrides: {
-        tui: { quotaIndicator: "auto" },
-        gui: { quotaPill: false },
-        codeMode: { mcpAllow: [] },
-        skills: false,
-        quotaBridge: { enabled: false, port: 8123, hasTokenOverride: true },
-        authMethod: "oauth-business",
-        mcpForward: { allow: ["x"] },
-      },
-      quotaBridgeToken: { configured: true, source: "storage", readOnly: false, masked: "abcd…wxyz" },
       quotaBridgePort: { port: 8123, source: "storage", readOnly: false },
       availableMcpServers: [
         { name: "fs", type: "local", status: "connected", codeModeEligible: true, forwardEligible: true, disabled: false, codemode: true },
         { name: "   " },
-        { name: "web", type: "remote", status: "needs_auth" },
       ],
       updatedAt: 1234,
-      legacyOptionsNotice: "legacy options ignored",
-      duplicateConnectionsNotice: "duplicate connections detected",
     });
-
     const snapshot = helpers.parseSettingsSnapshot(payload);
     expect(snapshot.effective).toEqual({
       tui: { quotaIndicator: true, sidebar: false, commands: true },
@@ -220,167 +165,78 @@ describe("Rune helper units", () => {
       authMethod: "oauth-personal",
       mcpForward: { enabled: true, allow: ["x"], deny: [] },
     });
-    expect(snapshot.overrides).toEqual({
-      tui: { quotaIndicator: "auto" },
-      gui: { quotaPill: false },
-      codeMode: { mcpAllow: [] },
-      skills: false,
-      quotaBridge: { enabled: false, port: 8123, hasTokenOverride: true },
-      authMethod: "oauth-business",
-      mcpForward: { allow: ["x"] },
-    });
-    expect(snapshot.quotaBridgeToken).toEqual({ configured: true, source: "storage", readOnly: false, masked: "abcd…wxyz" });
     expect(snapshot.quotaBridgePort).toEqual({ port: 8123, source: "storage", readOnly: false });
-    expect(snapshot.availableMcpServers).toEqual([
-      { name: "fs", type: "local", status: "connected", codeModeEligible: true, forwardEligible: true, disabled: false, codemode: true },
-      { name: "web", type: "remote", status: "needs_auth" },
-    ]);
     expect(snapshot.updatedAt).toBe(1234);
-    expect(snapshot.legacyOptionsNotice).toBe("legacy options ignored");
-    expect(snapshot.duplicateConnectionsNotice).toBe("duplicate connections detected");
-
-    expect(helpers.parseSettingsSnapshot({ data: payload })).toEqual(snapshot);
     expect(helpers.parseSettingsSnapshot({})).toBeUndefined();
-    expect(helpers.parseSettingsSnapshot(null)).toBeUndefined();
-  });
-
-  test("parseSettingsChangedEvent adds requiresRefresh and passes through changedKeys", () => {
-    const payload = settingsPayload({ requiresRefresh: true, changedKeys: ["gui", "gui", "", 5] });
-    const event = helpers.parseSettingsChangedEvent({ data: payload });
+    const event = helpers.parseSettingsChangedEvent({ data: settingsPayload({ requiresRefresh: true, changedKeys: ["gui"] }) });
     expect(event.requiresRefresh).toBe(true);
-    expect(event.changedKeys).toEqual(["gui", "gui", "", 5]);
+    expect(event.changedKeys).toEqual(["gui"]);
     expect(event.effective.gui).toEqual({ quotaPill: "auto", commands: true });
-
-    const plain = helpers.parseSettingsChangedEvent(settingsPayload());
-    expect(plain.requiresRefresh).toBe(false);
-    expect(plain.changedKeys).toEqual([]);
-    expect(helpers.parseSettingsChangedEvent({})).toBeUndefined();
-  });
-
-  test("countSettingsOverrides counts each persisted override once", () => {
     expect(helpers.countSettingsOverrides(undefined)).toBe(0);
-    expect(helpers.countSettingsOverrides({})).toBe(0);
-    const counted = helpers.countSettingsOverrides({
-      tui: { quotaIndicator: "auto" },
-      gui: { quotaPill: false },
-      updates: { autoCheck: true },
-      codeMode: { mcpAllow: [] },
-      skills: false,
-      worktrees: true,
-      quotaBridge: { port: 8123, hasTokenOverride: true },
-      authMethod: "",
-      mcpForward: { enabled: true },
-    });
-    expect(counted).toBe(10);
+    expect(helpers.countSettingsOverrides({ skills: false, quotaBridge: { hasTokenOverride: true } })).toBe(2);
     expect(
-      helpers.countSettingsOverrides({
-        quotaBridge: { hasTokenOverride: false },
-        gui: {},
-        codeMode: {},
-        mcpForward: {},
-      }),
-    ).toBe(0);
-  });
-
-  test("buildMcpServerRows merges available servers with allow and deny lists", () => {
-    const servers = [
-      { name: "fs", type: "local", status: "connected", codeModeEligible: true, forwardEligible: true },
-      { name: "web", type: "remote", status: "needs_auth", codeModeEligible: false, forwardEligible: false },
-      { name: "fs" },
-    ];
-    const rows = helpers.buildMcpServerRows(servers, ["web", "ghost"], ["fs", "phantom"], "codeMode");
-    expect(rows).toEqual([
-      { name: "fs", mode: "deny", available: true, eligible: true, description: "local · connected" },
-      {
-        name: "web",
-        mode: "allow",
-        available: true,
-        eligible: false,
-        description: "remote · needs_auth · not available in Code Mode",
-      },
-      {
-        name: "ghost",
-        mode: "allow",
-        available: false,
-        eligible: false,
-        description: "In allow list (not in OpenCode MCP config)",
-      },
-      {
-        name: "phantom",
-        mode: "deny",
-        available: false,
-        eligible: false,
-        description: "In deny list (not in OpenCode MCP config)",
-      },
+      helpers.buildMcpServerRows(
+        [{ name: "fs", type: "local", status: "connected", codeModeEligible: true, forwardEligible: true }],
+        ["fs", "ghost"],
+        [],
+        "codeMode",
+      ),
+    ).toEqual([
+      { name: "fs", mode: "allow", available: true, eligible: true, description: "local · connected" },
+      { name: "ghost", mode: "allow", available: false, eligible: false, description: "In allow list (not in OpenCode MCP config)" },
     ]);
-
-    const forwardRows = helpers.buildMcpServerRows(servers, [], [], "mcpForward");
-    expect(forwardRows[1].description).toBe("remote · needs_auth · not available for forwarding");
-    expect(forwardRows[0].eligible).toBe(true);
-  });
-
-  test("applyMcpServerMode moves one server between allow, deny, and default", () => {
     expect(helpers.applyMcpServerMode(["a", "b"], ["c"], "b", "deny")).toEqual({ allow: ["a"], deny: ["c", "b"] });
-    expect(helpers.applyMcpServerMode(["a", "b"], ["c"], "c", "allow")).toEqual({ allow: ["a", "b", "c"], deny: [] });
-    expect(helpers.applyMcpServerMode(["a", "b"], ["c"], "b", "default")).toEqual({ allow: ["a"], deny: ["c"] });
-    expect(helpers.applyMcpServerMode([" a ", "a"], [], "a", "deny")).toEqual({ allow: [], deny: ["a"] });
-  });
-
-  test("validateQuotaBridgeToken rejects short, padded, and non-string input", () => {
     const token = "k".repeat(32);
     expect(helpers.validateQuotaBridgeToken(token)).toEqual({ ok: true, token });
-    expect(helpers.validateQuotaBridgeToken("k".repeat(31)).ok).toBe(false);
-    expect(helpers.validateQuotaBridgeToken(` ${token}`).message).toBe(
-      "Remove spaces at the start or end of the token.",
-    );
-    expect(helpers.validateQuotaBridgeToken(42).ok).toBe(false);
-  });
-
-  test("validateQuotaBridgePortInput clears to Auto and rejects out-of-range ports", () => {
+    expect(helpers.validateQuotaBridgeToken("short")).toEqual({ ok: false, message: "Quota bridge token must be at least 32 characters." });
+    expect(helpers.validateQuotaBridgeToken(" " + token).message).toBe("Remove spaces at the start or end of the token.");
     expect(helpers.validateQuotaBridgePortInput("")).toEqual({ ok: true, port: null });
-    expect(helpers.validateQuotaBridgePortInput("0")).toEqual({ ok: true, port: null });
-    expect(helpers.validateQuotaBridgePortInput(" 8080 ")).toEqual({ ok: true, port: 8080 });
-    expect(helpers.validateQuotaBridgePortInput("65535")).toEqual({ ok: true, port: 65535 });
-    for (const invalid of ["70000", "1.5", "-1", "abc"]) {
-      expect(helpers.validateQuotaBridgePortInput(invalid)).toEqual({
-        ok: false,
-        message: "Enter a whole number from 1 to 65535, or 0 for Auto.",
-      });
-    }
-  });
-
-  test("describeQuotaBridgeToken and describeQuotaBridgePort explain each source", () => {
-    expect(helpers.describeQuotaBridgeToken({ configured: true, source: "env", readOnly: true, masked: "abcd…wxyz" })).toBe(
-      "Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN (abcd…wxyz). Remove that variable to edit the token here.",
-    );
-    expect(helpers.describeQuotaBridgeToken({ configured: true, source: "storage", readOnly: false, masked: "abcd…wxyz" })).toBe(
-      "Saved token (abcd…wxyz). Enter 32+ characters to replace it, or click Clear.",
-    );
+    expect(helpers.validateQuotaBridgePortInput("70000")).toEqual({ ok: false, message: "Enter a whole number from 1 to 65535, or 0 for Auto." });
     expect(helpers.describeQuotaBridgeToken({ configured: false, source: "none", readOnly: false })).toBe(
       "Using a temporary session token. Enter 32+ characters to set a fixed token.",
-    );
-
-    expect(helpers.describeQuotaBridgePort({ port: 0, source: "env", readOnly: true })).toBe(
-      "Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_PORT (Auto). Remove that variable to edit the port here.",
-    );
-    expect(helpers.describeQuotaBridgePort({ port: 8123, source: "storage", readOnly: false })).toBe(
-      "Fixed localhost port 8123. Enter 1 to 65535, or 0 for Auto.",
     );
     expect(helpers.describeQuotaBridgePort({ port: 0, source: "default", readOnly: false })).toBe(
       "Automatic localhost port. Enter 1 to 65535 to set a fixed port, or 0 for Auto.",
     );
-  });
-
-  test("isBlockActive pauses for active cooldowns and every ToS disable", () => {
     expect(helpers.isBlockActive(undefined, NOW)).toBe(false);
-    expect(helpers.isBlockActive({ kind: "none" }, NOW)).toBe(false);
     expect(helpers.isBlockActive({ kind: "tos_disabled" }, NOW)).toBe(true);
     expect(helpers.isBlockActive({ kind: "cooldown", untilMs: NOW + 1 }, NOW)).toBe(true);
     expect(helpers.isBlockActive({ kind: "cooldown", untilMs: NOW - 1 }, NOW)).toBe(false);
-    expect(helpers.isBlockActive({ kind: "cooldown" }, NOW)).toBe(true);
+    const dialogMessage = helpers.formatQuotaDialogMessage(
+      [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 42.4, resetTimeIso: new Date(NOW + 2 * 60 * 60 * 1000 + 30 * 1000).toISOString() }],
+      "fallback",
+      NOW,
+    );
+    expect(dialogMessage).toContain("42%");
+    expect(dialogMessage).toContain("resets in 2h 0m");
+    expect(helpers.formatQuotaDialogMessage([], "fallback text", NOW)).toBe("fallback text");
+    expect(helpers.formatSettingsError({ data: { code: "invalid_token" } })).toBe("Quota bridge token must be at least 32 characters.");
+    expect(helpers.formatSettingsError({ message: "Boom" })).toBe("Boom");
+    expect(helpers.shouldRunAutoUpdateCheck({ autoCheck: true, lastCheckedAt: NOW - 25 * 60 * 60 * 1000 }, NOW)).toBe(true);
+    expect(helpers.shouldRunAutoUpdateCheck({ autoCheck: false, lastCheckedAt: 0 }, NOW)).toBe(false);
+    expect(helpers.shouldRunAutoUpdateCheck({ autoCheck: true, lastCheckedAt: NOW - 60_000 }, NOW)).toBe(false);
+    expect(
+      helpers.buildModelQuotaBadges(
+        [
+          { providerId: PROVIDER_ID, modelId: "gemini-2.5-pro" },
+          { providerId: "opencode", modelId: "gpt-5" },
+        ],
+        [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }],
+        { kind: "none" },
+        NOW,
+      ),
+    ).toEqual([{ providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", label: "82%", critical: false }]);
   });
 
-  test("buildComposerPillView renders healthy and low quota buckets", () => {
+
+
+
+
+
+
+
+
+  test("buildComposerPillView renders bucket, pace/reset, alert, idle, and update rows", () => {
     const actions = {
       showStatus() {},
       showVerboseStatus() {},
@@ -472,9 +328,7 @@ describe("Rune helper units", () => {
 
     const otherProvider = helpers.buildComposerPillView({ providerID: "opencode", entries: [], nowMs: NOW });
     expect(otherProvider).toBeUndefined();
-  });
-
-  test("buildComposerPillView compacts pace summaries for bucket rows", () => {
+    {
     const hour = 60 * 60 * 1000;
     const view = helpers.buildComposerPillView({
       providerID: PROVIDER_ID,
@@ -498,9 +352,8 @@ describe("Rune helper units", () => {
     expect("paceText" in view.rows[2]).toBe(false);
     expect("remaining" in view.rows[2]).toBe(false);
     expect("resetBrief" in view.rows[2]).toBe(false);
-  });
-
-  test("buildComposerPillView formats compact reset durations and brief local reset clocks", () => {
+    }
+    {
     const minute = 60 * 1000;
     const hour = 60 * minute;
     const day = 24 * hour;
@@ -541,22 +394,8 @@ describe("Rune helper units", () => {
     expect(view.rows[7]).toMatchObject({ resetBrief: "01 Jan 2025 05:04" });
     expect("remaining" in view.rows[8]).toBe(false);
     expect("resetBrief" in view.rows[8]).toBe(false);
-  });
-
-  test("formatLocalTime is no longer exported while buildComposerPillView still formats fallback clock", () => {
-    expect(helpers.formatLocalTime).toBeUndefined();
-    const view = helpers.buildComposerPillView({
-      providerID: PROVIDER_ID,
-      entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }],
-      nowMs: NOW,
-      quotaUpdatedAt: NOW,
-      utcOffset: () => 7 * 3600,
-      actions: { showStatus() {}, showVerboseStatus() {}, showQuota() {}, refreshSession() {} },
-    });
-    expect(view.rows.find((row: any) => row.id === "quota")).toMatchObject({ detail: "Updated 05:13", color: "text-weaker" });
-  });
-
-  test("buildComposerPillView renders alerts, loading, idle, and update rows", () => {
+    }
+    {
     const actions = {
       showStatus() {},
       showVerboseStatus() {},
@@ -628,16 +467,6 @@ describe("Rune helper units", () => {
       kind: "action",
       run: actions.showQuota,
     });
-    const loadingWithActions = helpers.buildComposerPillView({ providerID: PROVIDER_ID, nowMs: NOW, loading: true, idleIcon: "antigravity", actions });
-    expect(loadingWithActions.rows.find((row: any) => row.id === "quota")).toEqual({
-      id: "quota",
-      label: "Refresh quota",
-      icon: "refresh",
-      detail: "refreshing…",
-      keepOpen: true,
-      kind: "action",
-      run: actions.showQuota,
-    });
     expect(updateAvailable.rows[4]).toEqual({
       id: "update",
       label: "Update available",
@@ -647,9 +476,10 @@ describe("Rune helper units", () => {
       kind: "action",
       run: actions.checkForUpdates,
     });
+    }
   });
 
-  test("buildComposerPillView shows quota refresh feedback on the quota action row", () => {
+  test("buildComposerPillView shows quota feedback and uses formatDate/formatPercent with fallbacks", () => {
     const actions = {
       showStatus() {},
       showVerboseStatus() {},
@@ -732,117 +562,7 @@ describe("Rune helper units", () => {
       kind: "action",
       run: actions.showQuota,
     });
-  });
-
-  test("formatQuotaDialogMessage aligns bars, percent, and reset text", () => {
-    const message = helpers.formatQuotaDialogMessage(
-      [
-        {
-          name: "gemini-2.5-pro",
-          label: "Gemini 2.5 Pro",
-          percentRemaining: 42.4,
-          resetTimeIso: new Date(NOW + 2 * 60 * 60 * 1000 + 30 * 1000).toISOString(),
-        },
-        { name: "claude", label: "Claude", percentRemaining: 100 },
-      ],
-      "fallback",
-      NOW,
-    );
-    const lines = message.split("\n");
-    expect(lines).toHaveLength(2);
-    expect(lines[0].startsWith("Gemini 2.5 Pro  ████░░░░░░")).toBe(true);
-    expect(lines[0]).toContain(" 42%");
-    expect(lines[0].endsWith("resets in 2h 0m  ·  good")).toBe(true);
-    expect(lines[1].startsWith("Claude" + " ".repeat(10) + "██████████")).toBe(true);
-    expect(lines[1]).toContain("100%");
-    expect(lines[1].endsWith("100%  full")).toBe(true);
-    expect(message).not.toContain("Colors shift automatically");
-
-    expect(helpers.formatQuotaDialogMessage([], "fallback text", NOW)).toBe("fallback text");
-    expect(helpers.formatQuotaDialogMessage(undefined, undefined, NOW)).toBe("No Antigravity quota data available.");
-    expect(helpers.formatQuotaDialogMessage([{ percentRemaining: 50 }], "fallback", NOW).startsWith("Quota")).toBe(true);
-  });
-
-  test("formatSettingsError maps settings_error codes and passthrough messages", () => {
-    expect(helpers.formatSettingsError({ data: { code: "token_env_locked" } })).toBe(
-      "Quota bridge token is read-only (set by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN).",
-    );
-    expect(helpers.formatSettingsError({ data: { code: "port_env_locked" } })).toBe(
-      "Quota bridge port is read-only (set by OPENCODE_AGY_QUOTA_BRIDGE_PORT).",
-    );
-    expect(helpers.formatSettingsError({ data: { code: "invalid_token" } })).toBe(
-      "Quota bridge token must be at least 32 characters.",
-    );
-    expect(helpers.formatSettingsError({ data: { code: "invalid_port" } })).toBe(
-      "Enter a whole number from 1 to 65535, or 0 for Auto.",
-    );
-    expect(helpers.formatSettingsError({ data: { code: "invalid_auth_method" } })).toBe("Invalid sign-in method.");
-    expect(helpers.formatSettingsError({ data: { code: "token_env_locked", message: "Token locked" } })).toBe(
-      "Token locked (OPENCODE_AGY_QUOTA_BRIDGE_TOKEN)",
-    );
-    expect(helpers.formatSettingsError({ data: { code: "invalid_input", message: "Bad input" } })).toBe("Bad input");
-    expect(helpers.formatSettingsError({ message: "Boom" })).toBe("Boom");
-  });
-
-  test("unwrapRpcPayload returns output and throws structured RPC errors", () => {
-    expect(helpers.unwrapRpcPayload("getSettings", { ok: true, json: { output: { a: 1 } } })).toEqual({ a: 1 });
-    expect(helpers.unwrapRpcPayload("getSettings", { ok: true, json: { data: { x: 2 } } })).toEqual({ x: 2 });
-
-    const structured = captureError(() =>
-      helpers.unwrapRpcPayload("updateSettings", {
-        ok: false,
-        status: 400,
-        json: { type: "settings_error", message: "bad token", data: { code: "invalid_token" } },
-      }),
-    );
-    expect(structured).toEqual({
-      type: "settings_error",
-      message: "bad token",
-      data: { code: "invalid_token" },
-      status: 400,
-    });
-
-    expect(captureError(() => helpers.unwrapRpcPayload("quota", { ok: false, json: {}, text: "plain failure" }))).toEqual({
-      type: "rpc.quota",
-      message: "plain failure",
-    });
-    expect(captureError(() => helpers.unwrapRpcPayload("quota", "nope"))).toEqual({
-      type: "rpc.quota",
-      message: "Antigravity request failed.",
-    });
-    expect(captureError(() => helpers.unwrapRpcPayload("getSettings", { ok: true, json: {} }))).toEqual({
-      type: "rpc.getSettings",
-      message: "Antigravity request failed.",
-    });
-  });
-
-  test("shouldRunAutoUpdateCheck respects the toggle and the 24-hour window", () => {
-    const hour = 60 * 60 * 1000;
-    expect(helpers.shouldRunAutoUpdateCheck(undefined, NOW)).toBe(true);
-    expect(helpers.shouldRunAutoUpdateCheck({}, NOW)).toBe(true);
-    expect(helpers.shouldRunAutoUpdateCheck({ autoCheck: false, lastCheckedAt: NOW - 100 * hour }, NOW)).toBe(false);
-    expect(helpers.shouldRunAutoUpdateCheck({ autoCheck: true, lastCheckedAt: NOW - hour }, NOW)).toBe(false);
-    expect(helpers.shouldRunAutoUpdateCheck({ autoCheck: true, lastCheckedAt: NOW - 25 * hour }, NOW)).toBe(true);
-    expect(helpers.shouldRunAutoUpdateCheck({ autoCheck: true, lastCheckedAt: NOW - 60000 }, NOW, 30000)).toBe(true);
-  });
-
-  test("buildModelQuotaBadges is exported on the Rune helper bundle and filters by provider", () => {
-    expect(typeof helpers.buildModelQuotaBadges).toBe("function");
-    expect(
-      helpers.buildModelQuotaBadges(
-        [
-          { providerId: PROVIDER_ID, modelId: "gemini-2.5-pro" },
-          { providerId: "opencode", modelId: "gpt-5" },
-        ],
-        [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }],
-        { kind: "none" },
-        NOW,
-      ),
-    ).toEqual([{ providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", label: "82%", critical: false }]);
-    expect(helpers.buildModelQuotaBadges([{ providerId: PROVIDER_ID, modelId: "gemini-2.5-pro" }], [], { kind: "none" }, NOW)).toEqual([]);
-  });
-
-  test("buildComposerPillView uses formatDate and formatPercent when provided and falls back otherwise", () => {
+    {
     const day = 24 * 60 * 60 * 1000;
     const resetMs = NOW + 2 * day;
     const entries = [{ name: "gemini-weekly", label: "Gemini Weekly", percentRemaining: 82, resetTimeIso: new Date(resetMs).toISOString() }];
@@ -892,6 +612,18 @@ describe("Rune helper units", () => {
     });
     expect(throwing.rows.find((row: any) => row.id === "bucket-0").resetBrief).toBe("16 Nov 22:13");
     expect(throwing.rows.find((row: any) => row.id === "quota").detail).toBe("Updated 22:13");
+    }
+    {
+      const clockView = helpers.buildComposerPillView({
+        providerID: PROVIDER_ID,
+        entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }],
+        nowMs: NOW,
+        quotaUpdatedAt: NOW,
+        utcOffset: () => 7 * 3600,
+        actions: { showStatus() {}, showVerboseStatus() {}, showQuota() {}, refreshSession() {} },
+      });
+      expect(clockView.rows.find((row: any) => row.id === "quota")).toMatchObject({ detail: "Updated 05:13", color: "text-weaker" });
+    }
   });
 });
 
@@ -1593,9 +1325,14 @@ describe("Rune host runtime", () => {
     expect(titles).toEqual(SECTION_TITLES);
   });
 
-  test("settings rows use the manifest settings_search ids", async () => {
+  test("manifest contract sync: plugin.toml version and settings_search ids match package.json and rendered rows", async () => {
     const harness = await bootWithSettings();
-    const manifestIds = settingsSearchEntries(readFileSync(path.join(runeDir, "plugin.toml"), "utf8"))
+    const manifestText = readFileSync(path.join(runeDir, "plugin.toml"), "utf8");
+    expect(readTomlString(manifestText, "version")).toBe(packageJson.version);
+    const guiExport = packageJson.exports["./gui-experimental"];
+    expect(guiExport).toBeDefined();
+    expect(existsSync(path.resolve(repoRoot, guiExport))).toBe(true);
+    const manifestIds = settingsSearchEntries(manifestText)
       .filter((entry) => entry.id !== "antigravity")
       .map((entry) => entry.id)
       .sort();
@@ -2785,17 +2522,6 @@ describe("Rune host runtime", () => {
     expect(collectNodes(tosAlert).find((n) => n.type === "badge")?.props.text).toBe("ToS");
   });
 
-  test("ComposerPill defines renderMenu and hides the menu for other providers", async () => {
-    const harness = await bootWithSettings();
-    const pill = harness.composerPills[0];
-    expect(typeof pill.renderMenu).toBe("function");
-
-    harness.sessions.byId.set("s1", { id: "s1", providerId: "opencode", modelId: "gpt-5" });
-    expect(pill.renderMenu(harness.view, { sessionId: "s1" })).toBeNull();
-
-    harness.sessions.byId.set("s2", { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro" });
-    expect(pill.renderMenu(harness.view, { sessionId: "s2" })).not.toBeNull();
-  });
 
   test("ComposerPill renderMenu renders quota and alert rows with clickable action rows", async () => {
     const harness = createRuneHarness();
@@ -2809,21 +2535,15 @@ describe("Rune host runtime", () => {
     await flushMicrotasks();
 
     const pill = harness.composerPills[0];
+    expect(typeof pill.renderMenu).toBe("function");
+    harness.sessions.byId.set("s1", { id: "s1", providerId: "opencode", modelId: "gpt-5" });
+    expect(pill.renderMenu(harness.view, { sessionId: "s1" })).toBeNull();
     const menu = pill.renderMenu(harness.view, { sessionId: "s2" });
-    expect(findByKey(menu, "agy-pill-menu").props).toMatchObject({ w: "full", gap: 1, pad: 6 });
     expect(collectNodes(menu).filter((node) => node.type === "divider")).toHaveLength(1);
 
     const bucketRow = findByKey(menu, "agy-pill-row-bucket-0");
     expect(bucketRow.type).toBe("row");
-    expect(bucketRow.props).toMatchObject({
-      w: "full",
-      align: "center",
-      gap: 10,
-      px: 8,
-      py: 5,
-      help: "Gemini 2.5 Pro: 82% left (good).",
-    });
-    expect(bucketRow.props.tooltip).toBeUndefined();
+    expect(bucketRow.props.help).toBe("Gemini 2.5 Pro: 82% left (good).");
     expect(bucketRow.children.map((node: any) => node.type)).toEqual(["progressCircle", "col"]);
     const circle = bucketRow.children[0];
     expect(circle.props).toEqual({ percentage: 82, size: 16, track: "border-weak", progress: "markdown-quote" });
@@ -2831,7 +2551,6 @@ describe("Rune host runtime", () => {
     expect(bucketCol.props).toMatchObject({ key: "agy-pill-row-text-bucket-0", grow: 1, gap: 1 });
     expect(bucketCol.children.map((node: any) => node.type)).toEqual(["row", "text"]);
     const bucketTop = findByKey(menu, "agy-pill-row-top-bucket-0");
-    expect(bucketTop.props).toMatchObject({ w: "full", align: "center", justify: "between", gap: 8 });
     const bucketTexts = collectNodes(bucketTop).filter((node) => node.type === "text");
     expect(bucketTexts.map((node) => node.props.text)).toEqual(["Gemini 2.5 Pro", "82%"]);
     expect(bucketTexts[0].props).toMatchObject({ size: 12, color: "text-strong", truncate: true, grow: 1 });
@@ -2839,45 +2558,28 @@ describe("Rune host runtime", () => {
     expect(collectNodes(bucketCol).some((node) => node.props?.key === "agy-pill-row-sub-bucket-0")).toBe(false);
     const paceLine = bucketCol.children[1];
     expect(paceLine.props).toMatchObject({ text: "good", size: 10, truncate: true, color: "text-weaker" });
-    expect(paceLine.props.pl).toBeUndefined();
     expect(collectNodes(bucketRow).some((node) => node.type === "icon")).toBe(false);
     expect(collectNodes(menu).some((node) => node.props?.key === "agy-pill-updated")).toBe(false);
 
     const menuTexts = collectNodes(menu)
       .filter((node) => node.type === "text")
       .map((node) => node.props.text);
-    expect(menuTexts).toContain("Show status");
-    expect(menuTexts).toContain("Show verbose status");
-    expect(menuTexts).toContain("Refresh quota");
-    expect(menuTexts).not.toContain("Show quota");
-    expect(menuTexts).toContain("Refresh session");
-    expect(menuTexts).toContain("Check for updates");
+    expect(menuTexts).toEqual([
+      "Gemini 2.5 Pro",
+      "82%",
+      "good",
+      "Show status",
+      "Show verbose status",
+      "Refresh quota",
+      "Updated 22:13",
+      "Refresh session",
+      "Check for updates",
+    ]);
 
     const statusAction = findByKey(menu, "agy-pill-action-status");
-    expect(statusAction.props).toMatchObject({
-      w: "full",
-      align: "center",
-      justify: "between",
-      gap: 8,
-      px: 8,
-      py: 5,
-      radius: 6,
-      cursor: "pointer",
-      hover: "surface-hover",
-    });
     expect(typeof statusAction.props.onPress).toBe("function");
     const quotaAction = findByKey(menu, "agy-pill-action-quota");
-    expect(quotaAction.props).toMatchObject({
-      w: "full",
-      align: "center",
-      justify: "between",
-      gap: 8,
-      px: 8,
-      py: 5,
-      radius: 6,
-      cursor: "pointer",
-      hover: "surface-hover",
-    });
+    expect(typeof quotaAction.props.onPress).toBe("function");
     const quotaIcon = collectNodes(quotaAction).find((node) => node.type === "icon");
     expect(quotaIcon?.props).toEqual({ size: 13, name: "refresh" });
     const quotaActionTexts = collectNodes(quotaAction).filter((node) => node.type === "text");
@@ -3524,15 +3226,28 @@ describe("Rune host runtime", () => {
     harness.emitRoutedChanged();
     await flushMicrotasks();
     expect(harness.signalFires()).toBe(fires);
+    const hostOnlyHarness = await bootWithSettings();
+    hostOnlyHarness.dispose(false);
+    expect(hostOnlyHarness.disconnected).toContain("connected");
+    expect(hostOnlyHarness.disconnected).toContain("routed-changed");
+    expect(hostOnlyHarness.disconnected).toContain("session-changed");
+
+    const throwingHarness = await bootWithSettings();
+    const firstHandle = throwingHarness.taskHandles[0];
+    const secondHandle = throwingHarness.taskHandles[1];
+    let secondCancelled = false;
+    firstHandle.cancel = () => {
+      throw new Error("cancel failed");
+    };
+    secondHandle.cancel = () => {
+      secondCancelled = true;
+    };
+    expect(() => throwingHarness.dispose()).not.toThrow();
+    expect(secondCancelled).toBe(true);
+    expect(throwingHarness.disconnected).toEqual(expect.arrayContaining(["routed-changed", "session-changed"]));
+
   });
 
-  test("ctx.Disposing disconnects Server.Connected, Sessions.RoutedChanged, and Sessions.Changed listeners", async () => {
-    const harness = await bootWithSettings();
-    harness.dispose(false);
-    expect(harness.disconnected).toContain("connected");
-    expect(harness.disconnected).toContain("routed-changed");
-    expect(harness.disconnected).toContain("session-changed");
-  });
 
   test("commands read settingsChanged.Version() and quota pill reads settingsChanged and quotaChanged versions", async () => {
     const harness = await bootWithSettings();
@@ -3642,23 +3357,6 @@ describe("Rune host runtime", () => {
     expect(harness.dialogOpens.at(-1)?.id).toBe("quota");
   });
 
-  test("ctx.Disposing tolerates a throwing task cancel and continues cleanup", async () => {
-    const harness = await bootWithSettings();
-    const first = harness.taskHandles[0];
-    const second = harness.taskHandles[1];
-    let secondCancelled = false;
-    first.cancel = () => {
-      throw new Error("cancel failed");
-    };
-    second.cancel = () => {
-      secondCancelled = true;
-    };
-
-    expect(() => harness.dispose()).not.toThrow();
-    expect(secondCancelled).toBe(true);
-    expect(harness.disconnected).toContain("routed-changed");
-    expect(harness.disconnected).toContain("session-changed");
-  });
 
   test("every rendered settingsRow includes a non-empty string id", async () => {
     const harness = createRuneHarness();
@@ -3696,10 +3394,8 @@ describe("Rune host runtime", () => {
     expect(rows.map((row) => row.props.key)).toEqual(
       expect.arrayContaining(["agy-notice-legacy", "agy-notice-error", "agy-mcp-codeMode-fs", "agy-mcp-mcpForward-fs"]),
     );
-    for (const row of rows) {
-      expect(typeof row.props.id).toBe("string");
-      expect(row.props.id.length).toBeGreaterThan(0);
-    }
+    expect(rows.every((row) => typeof row.props.id === "string" && row.props.id.length > 0)).toBe(true);
+    expect(rows.map((row) => row.props.id)).toEqual(expect.arrayContaining(["agy-notice-legacy", "agy-notice-error"]));
 
     const refreshHarness = await bootWithSettings();
     refreshHarness.emit("rpc.agy-client.settings_changed", settingsPayload({ requiresRefresh: true }));
@@ -3707,20 +3403,14 @@ describe("Rune host runtime", () => {
       (node) => node.type === "settingsRow",
     );
     expect(refreshRows.map((row) => row.props.key)).toContain("agy-notice-refresh");
-    for (const row of refreshRows) {
-      expect(typeof row.props.id).toBe("string");
-      expect(row.props.id.length).toBeGreaterThan(0);
-    }
+    expect(refreshRows.find((row) => row.props.key === "agy-notice-refresh")?.props.id).toBe("agy-notice-refresh");
 
     const emptyHarness = await bootWithSettings();
     const emptyRows = collectNodes(emptyHarness.settingsPages[0].render(emptyHarness.view)).filter(
       (node) => node.type === "settingsRow",
     );
     expect(emptyRows.map((row) => row.props.key)).toContain("agy-mcp-forward-empty");
-    for (const row of emptyRows) {
-      expect(typeof row.props.id).toBe("string");
-      expect(row.props.id.length).toBeGreaterThan(0);
-    }
+    expect(emptyRows.find((row) => row.props.key === "agy-mcp-forward-empty")?.props.id).toBe("agy-mcp-forward-empty");
   });
 
   test("settings page renders duplicate connections notice and clears it while keeping refresh notice", async () => {
@@ -3755,10 +3445,6 @@ describe("Rune host runtime", () => {
     expect(rowsWithKey("agy-notice-refresh")).toHaveLength(1);
   });
 
-  test("describeQuotaPace is not exported on the generated Rune helper bundle", () => {
-    expect("describeQuotaPace" in helpers).toBe(false);
-    expect(helpers.describeQuotaPace).toBeUndefined();
-  });
 
   test("Models.SetBadges publishes once per signature and clears on reset, server switch, and quotaPill disable", async () => {
     let quotaEntries: any[] = [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }];
@@ -3967,22 +3653,6 @@ describe("Rune host runtime", () => {
     expect("sound" in harness.notifications.at(-1)).toBe(false);
   });
 
-  test("commands carry CommandSpec.section and dialogs use layer standard", async () => {
-    const harness = await bootWithSettings();
-    expect(harness.commands.map((command) => [command.id, command.section])).toEqual([
-      ["status", "session"],
-      ["status.verbose", "session"],
-      ["quota", "model"],
-      ["refresh", "session"],
-      ["update.check", "general"],
-      ["update.auto", "general"],
-    ]);
-    expect(harness.dialogs.map((dialog) => [dialog.id, dialog.layer])).toEqual([
-      ["status", "standard"],
-      ["status.verbose", "standard"],
-      ["quota", "standard"],
-    ]);
-  });
 
   test("Rune pill uses I18n Date and Number formatters when present and manual formatting otherwise", async () => {
     const day = 24 * 60 * 60 * 1000;

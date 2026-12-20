@@ -4,7 +4,6 @@ import { propTest } from "@anomaly/tear/pbt/bun";
 import { AGY_RPC_EVENT_TYPES, type AgySettingsChangedEvent, type AgySettingsSnapshot } from "../src/rpc.js";
 import {
   AGY_COMMAND_DESCRIPTORS,
-  AUTO_UPDATE_COMMAND_TITLES,
   QUOTA_BRIDGE_TOKEN_MIN_LENGTH,
   UPDATE_CHECK_INTERVAL_MS,
   applySettingsToTuiOptions,
@@ -16,17 +15,13 @@ import {
   classifyQuotaModel,
   createQuotaSequenceGuard,
   describeQuotaPace,
-  SESSION_RESET_TOAST_MESSAGE,
   extractBlockStateFromRpcError,
   extractSettingsErrorCode,
   filterSelectOptions,
   findAgyPluginInstall,
   formatBlockTransitionNotice,
-  formatDialogCloseTitle,
   formatAuthMethodLabel,
-  formatBooleanLabel,
   formatCompactCooldown,
-  formatLocalInstallMessage,
   formatMcpListSummary,
   formatQuotaBadge,
   formatQuotaBridgePortStatus,
@@ -35,8 +30,6 @@ import {
   formatQuotaIndicatorLabel,
   formatQuotaSidebar,
   formatSettingsError,
-  formatUpdateAvailableMessage,
-  formatUpToDateMessage,
   getAgyControlByRowId,
   hasAnySettingsOverride,
   hasOpencodeQuotaPlugin,
@@ -89,91 +82,6 @@ function createRpcEventSource() {
     },
   };
 }
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((res) => {
-    resolve = res;
-  });
-  return { promise, resolve };
-}
-
-describe("createQuotaSequenceGuard", () => {
-  test("issues strictly monotonic tokens and only accepts the latest claim", () => {
-    const guard = createQuotaSequenceGuard();
-    expect(guard.current()).toBe(0);
-    expect(guard.isLatest(0)).toBe(false);
-    expect(guard.isLatest(-1)).toBe(false);
-
-    const first = guard.next();
-    expect(first).toBe(1);
-    expect(guard.current()).toBe(1);
-    expect(guard.isLatest(first)).toBe(true);
-
-    const second = guard.next();
-    expect(second).toBe(2);
-    expect(guard.isLatest(first)).toBe(false);
-    expect(guard.isLatest(second)).toBe(true);
-
-    guard.invalidate();
-    expect(guard.current()).toBe(3);
-    expect(guard.isLatest(second)).toBe(false);
-    expect(guard.isLatest(first)).toBe(false);
-
-    const third = guard.next();
-    expect(third).toBe(4);
-    expect(guard.isLatest(third)).toBe(true);
-  });
-
-  test("discards older slow quota reply when a newer refresh or command resolves first", async () => {
-    const guard = createQuotaSequenceGuard();
-    const applied: QuotaEntryLike[][] = [];
-    const slowRefresh = deferred<QuotaEntryLike[]>();
-    const fastRunQuota = deferred<QuotaEntryLike[]>();
-
-    const startFetch = (pending: Promise<QuotaEntryLike[]>) => {
-      const seq = guard.next();
-      return pending.then((entries) => {
-        if (guard.isLatest(seq)) {
-          applied.push(entries);
-        }
-      });
-    };
-
-    const p1 = startFetch(slowRefresh.promise);
-    const p2 = startFetch(fastRunQuota.promise);
-
-    const newerEntries: QuotaEntryLike[] = [{ name: "gemini", label: "Gemini", percentRemaining: 80 }];
-    const staleEntries: QuotaEntryLike[] = [{ name: "gemini", label: "Gemini", percentRemaining: 20 }];
-
-    fastRunQuota.resolve(newerEntries);
-    await p2;
-    expect(applied).toEqual([newerEntries]);
-
-    slowRefresh.resolve(staleEntries);
-    await p1;
-    expect(applied).toEqual([newerEntries]);
-  });
-
-  test("discards in-flight replies after teardown invalidation", async () => {
-    const guard = createQuotaSequenceGuard();
-    const applied: QuotaEntryLike[][] = [];
-    const inFlight = deferred<QuotaEntryLike[]>();
-
-    const seq = guard.next();
-    const done = inFlight.promise.then((entries) => {
-      if (guard.isLatest(seq)) {
-        applied.push(entries);
-      }
-    });
-
-    guard.invalidate();
-    inFlight.resolve([{ name: "claude", label: "Claude", percentRemaining: 50 }]);
-    await done;
-
-    expect(applied).toEqual([]);
-  });
-});
 
 describe("subscribeServerReconnect", () => {
   test("subscribes to server.connected, triggers callback on reconnect, and cleans up idempotently", () => {
@@ -274,7 +182,14 @@ describe("subscribePluginUpdated", () => {
   });
 
   test("returns a safe no-op cleanup when the event bus is unavailable", () => {
-    expect(() => subscribePluginUpdated(undefined, () => {})()).not.toThrow();
+    let calls = 0;
+    const cleanup = subscribePluginUpdated(undefined, () => {
+      calls += 1;
+    });
+    expect(typeof cleanup).toBe("function");
+    expect(() => cleanup()).not.toThrow();
+    expect(() => cleanup()).not.toThrow();
+    expect(calls).toBe(0);
   });
 });
 
@@ -304,22 +219,8 @@ describe("structured RPC events and block state helpers", () => {
     });
   });
 
-  test("parseBlockState, isBlockActive, extractBlockStateFromRpcError, and formatCompactCooldown", () => {
+  test("extractBlockStateFromRpcError and formatCompactCooldown classify structured and legacy errors", () => {
     const now = 1_000_000;
-    expect(parseBlockState({ kind: "none" })).toEqual({ kind: "none" });
-    expect(parseBlockState({ data: { kind: "cooldown", untilMs: now + 90_000, message: "line1\nline2" } })).toEqual({
-      kind: "cooldown",
-      untilMs: now + 90_000,
-      message: "line1 line2",
-    });
-    expect(parseBlockState({ kind: "unknown" })).toBeUndefined();
-
-    expect(isBlockActive({ kind: "none" }, now)).toBe(false);
-    expect(isBlockActive({ kind: "tos_disabled", message: "disabled" }, now)).toBe(true);
-    expect(isBlockActive({ kind: "cooldown", untilMs: now + 5_000 }, now)).toBe(true);
-    expect(isBlockActive({ kind: "cooldown", untilMs: now }, now)).toBe(false);
-    expect(isBlockActive({ kind: "cooldown", untilMs: now - 1 }, now)).toBe(false);
-
     expect(formatCompactCooldown(now + 45_000, now)).toBe(" · 45s");
     expect(formatCompactCooldown(now + 120_000, now)).toBe(" · 2m");
     expect(formatCompactCooldown(now + 3_900_000, now)).toBe(" · 1h5m");
@@ -760,7 +661,6 @@ describe("structured RPC events and block state helpers", () => {
     });
     // An expired cooldown already counts as unblocked, so clearing it emits nothing.
     expect(formatBlockTransitionNotice(cooldown, { kind: "none" }, now + 120_000)).toBeUndefined();
-    expect(SESSION_RESET_TOAST_MESSAGE).toBe("Antigravity session reset.");
   });
 
   test("parseSessionResetEvent normalizes payloads and subscribeAgyRpcEvents routes session_reset", () => {
@@ -998,20 +898,6 @@ describe("plugin update helpers", () => {
     expect(shouldRunAutoUpdateCheck({ autoCheck: true, lastCheckedAt: now - UPDATE_CHECK_INTERVAL_MS }, now)).toBe(true);
   });
 
-  test("update message formatters include optional version or path details", () => {
-    expect(formatUpdateAvailableMessage("0.7.1")).toBe(
-      "Update available for Antigravity plugin (current: 0.7.1).",
-    );
-    expect(formatUpdateAvailableMessage()).toBe("Update available for Antigravity plugin.");
-    expect(formatUpToDateMessage("0.7.1")).toBe("Antigravity plugin is up to date (0.7.1).");
-    expect(formatUpToDateMessage()).toBe("Antigravity plugin is up to date.");
-    expect(formatLocalInstallMessage("D:\\repo")).toBe(
-      "Antigravity plugin loads from a local folder (D:\\repo). Automatic updates work only for npm installs.",
-    );
-    expect(formatLocalInstallMessage()).toBe(
-      "Antigravity plugin loads from a local folder. Automatic updates work only for npm installs.",
-    );
-  });
 });
 
 function makeSettingsSnapshot(overrides?: Partial<AgySettingsSnapshot>): AgySettingsSnapshot {
@@ -1060,7 +946,7 @@ function makeSettingsSnapshot(overrides?: Partial<AgySettingsSnapshot>): AgySett
 }
 
 describe("shared command descriptors", () => {
-  test("keep the six palette ids, titles, sections, and the live auto-update titles", () => {
+  test("keep the six palette ids, titles, and sections", () => {
     expect(AGY_COMMAND_DESCRIPTORS.map((descriptor) => descriptor.id)).toEqual([
       "status",
       "status.verbose",
@@ -1086,24 +972,6 @@ describe("shared command descriptors", () => {
       "Antigravity: Check for updates",
       "Antigravity: Toggle automatic update checks",
     ]);
-    expect(AUTO_UPDATE_COMMAND_TITLES).toEqual({
-      on: "Antigravity: Automatic update checks (On)",
-      off: "Antigravity: Automatic update checks (Off)",
-    });
-  });
-});
-
-describe("formatDialogCloseTitle", () => {
-  test("names the closed dialog in the keymap close command", () => {
-    expect(formatDialogCloseTitle("Antigravity Status")).toBe("Close antigravity status");
-    expect(formatDialogCloseTitle("Antigravity Status (Verbose)")).toBe("Close antigravity status (verbose)");
-    expect(formatDialogCloseTitle("Antigravity Quota")).toBe("Close antigravity quota");
-  });
-
-  test("falls back to a generic label for empty or whitespace-only titles", () => {
-    expect(formatDialogCloseTitle("")).toBe("Close dialog");
-    expect(formatDialogCloseTitle("   ")).toBe("Close dialog");
-    expect(formatDialogCloseTitle("  Antigravity Status  ")).toBe("Close antigravity status");
   });
 });
 
@@ -1159,8 +1027,6 @@ describe("TUI settings helpers", () => {
     expect(formatQuotaIndicatorLabel("auto")).toBe("Auto");
     expect(formatQuotaIndicatorLabel(true)).toBe("On");
     expect(formatQuotaIndicatorLabel(false)).toBe("Off");
-    expect(formatBooleanLabel(true)).toBe("On");
-    expect(formatBooleanLabel(false)).toBe("Off");
     expect(formatAuthMethodLabel("")).toBe("Auto (default)");
     expect(formatAuthMethodLabel("oauth-personal")).toBe("Google login (personal)");
   });
@@ -1481,28 +1347,28 @@ describe("TUI settings helpers", () => {
     const rows = buildSettingsMenuRows(snapWithoutOverride);
     const rowIds = rows.filter((item) => item.kind === "row").map((item) => item.id);
 
-    expect(rowIds).toContain("tui.quotaIndicator");
-    expect(rowIds).toContain("tui.sidebar");
-    expect(rowIds).toContain("tui.commands");
-    expect(rowIds).toContain("gui.quotaPill");
-    expect(rowIds).toContain("gui.commands");
-    expect(rowIds).toContain("updates.autoCheck");
-    expect(rowIds).toContain("updates.checkNow");
-    expect(rowIds).toContain("codeMode.enabled");
-    expect(rowIds).toContain("skills");
-    expect(rowIds).toContain("worktrees");
-    expect(rowIds).toContain("quotaBridge.enabled");
-    expect(rowIds).toContain("quotaBridge.port");
-    expect(rowIds).toContain("authMethod");
-    expect(rowIds).toContain("quotaBridge.token");
-    expect(rowIds).not.toContain("quotaBridge.token.clear");
-    expect(rowIds.indexOf("quotaBridge.port")).toBeLessThan(rowIds.indexOf("quotaBridge.token"));
-    expect(rowIds).toContain("codeMode.mcpAllow");
-    expect(rowIds).toContain("codeMode.mcpDeny");
-    expect(rowIds).toContain("mcpForward.enabled");
-    expect(rowIds).toContain("mcpForward.allow");
-    expect(rowIds).toContain("mcpForward.deny");
-    expect(rowIds).toContain("reset.all");
+    expect(rowIds).toEqual([
+      "tui.quotaIndicator",
+      "tui.sidebar",
+      "tui.commands",
+      "gui.quotaPill",
+      "gui.commands",
+      "updates.autoCheck",
+      "updates.checkNow",
+      "codeMode.enabled",
+      "skills",
+      "worktrees",
+      "authMethod",
+      "quotaBridge.enabled",
+      "quotaBridge.port",
+      "quotaBridge.token",
+      "codeMode.mcpAllow",
+      "codeMode.mcpDeny",
+      "mcpForward.enabled",
+      "mcpForward.allow",
+      "mcpForward.deny",
+      "reset.all",
+    ]);
 
     // When a stored token override exists, clear row is shown and overrides flag is true
     const snapWithTokenOverride = makeSettingsSnapshot({

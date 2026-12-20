@@ -1,33 +1,18 @@
 import { describe, expect, test } from "bun:test";
-import { AGY_RPC_EVENT_TYPES } from "../src/rpc.js";
 import {
   GUI_PROVIDER_ID,
-  applyMcpServerMode,
   buildMcpServerRows,
   buildModelQuotaBadges,
   computeComposerPillCapsule,
-  formatGuiPillLabel,
-  formatGuiQuotaRowDetail,
   formatQuotaBridgePortDescription,
   formatQuotaBridgeTokenDescription,
   normalizeGuiQuotaPillSetting,
   type IconName,
 } from "../src/gui-helpers.js";
 import {
-  QUOTA_BRIDGE_TOKEN_MIN_LENGTH,
-  classifyQuotaModel,
   countSettingsOverrides,
-  formatSettingsError,
   parseQuotaResponse,
-  parseSettingsChangedEvent,
-  parseSettingsSnapshot,
   parseStatusResponse,
-  quotaIndicatorToSelectValue,
-  selectLowestQuotaEntry,
-  selectValueToQuotaIndicator,
-  subscribeAgyRpcEvents,
-  validateQuotaBridgePortInput,
-  validateQuotaBridgeTokenInput,
   type QuotaEntryLike,
 } from "../src/tui-helpers.js";
 const SAMPLE_ENTRIES: readonly QuotaEntryLike[] = [
@@ -237,26 +222,29 @@ describe("GUI pure helpers", () => {
     expect(lowCapsule!.tone).toBeUndefined();
     expect(lowCapsule!.icon).toBe("status");
     expect(lowCapsule!.quotaDetail).toBe("10%");
-    expect(
-      formatGuiPillLabel({
-        prefix: "AGY ",
-        filled: "████░",
-        empty: "░",
-        pctText: " 80%",
-        resetText: "",
-        level: "ok",
-      }),
-    ).toBe("AGY 80%");
-    expect(
-      formatGuiQuotaRowDetail({
-        prefix: "AGY ",
-        filled: "████░",
-        empty: "░",
-        pctText: " 80%",
-        resetText: " · 1h5m",
-        level: "ok",
-      }),
-    ).toBe("80% · 1h5m");
+    expect(lowCapsule).toEqual({
+      label: "AGY 10%",
+      icon: "status",
+      title: "Antigravity",
+      quotaDetail: "10%",
+      quotaBadge: { prefix: "AGY ", filled: "█", empty: "░░░░", pctText: " 10%", resetText: "", level: "low" },
+    });
+    const brandedCapsule = computeComposerPillCapsule({
+      providerID: GUI_PROVIDER_ID,
+      modelID: "gemini-3-pro",
+      entries: SAMPLE_ENTRIES,
+      loading: false,
+      hasError: false,
+      idleIcon: BRAND_ICON,
+      nowMs: NOW_MS,
+    });
+    expect(brandedCapsule).toEqual({
+      label: "AGY 85% · 2h15m",
+      icon: BRAND_ICON,
+      title: "Antigravity",
+      quotaDetail: "85% · 2h15m",
+      quotaBadge: { prefix: "AGY ", filled: "████", empty: "░", pctText: " 85%", resetText: " · 2h15m", level: "ok" },
+    });
 
     const loadingCapsule = computeComposerPillCapsule({
       providerID: GUI_PROVIDER_ID,
@@ -298,7 +286,7 @@ describe("GUI pure helpers", () => {
     expect(idleCapsule!.quotaDetail).toBeUndefined();
   });
 
-  test("computeComposerPillCapsule uses the declared icon for healthy and idle states while keeping alert semantics", () => {
+  test("computeComposerPillCapsule honors idle icon and quotaPillMode across providers while keeping alert semantics", () => {
     const base = {
       providerID: GUI_PROVIDER_ID,
       modelID: "gemini-3-pro",
@@ -380,17 +368,84 @@ describe("GUI pure helpers", () => {
     expect(errorCapsule!.icon).toBe("warning");
     expect(errorCapsule!.tone).toBe("warning");
     expect(errorCapsule!.quotaDetail).toBe("unavailable");
+    expect(normalizeGuiQuotaPillSetting("always")).toBe("always");
+    expect(normalizeGuiQuotaPillSetting("off")).toBe("off");
+    expect(normalizeGuiQuotaPillSetting(false)).toBe("off");
+    expect(normalizeGuiQuotaPillSetting(true)).toBe("auto");
+    expect(normalizeGuiQuotaPillSetting("auto")).toBe("auto");
+    expect(normalizeGuiQuotaPillSetting(undefined)).toBe("auto");
+
+    const mixedEntries: readonly QuotaEntryLike[] = [
+      { name: "gemini-3-pro", label: "Gemini 3 Pro", percentRemaining: 84 },
+      { name: "claude-sonnet-4-5", label: "Claude Sonnet 4.5", percentRemaining: 32 },
+    ];
+
+    expect(
+      computeComposerPillCapsule({
+        providerID: GUI_PROVIDER_ID,
+        modelID: "gemini-3-pro",
+        quotaPillMode: "off",
+        entries: mixedEntries,
+        loading: false,
+        hasError: false,
+        nowMs: NOW_MS,
+      }),
+    ).toBeUndefined();
+
+    expect(
+      computeComposerPillCapsule({
+        providerID: "google-ai-plan",
+        modelID: "gemini-3-pro",
+        quotaPillMode: "off",
+        entries: mixedEntries,
+        loading: false,
+        hasError: false,
+        nowMs: NOW_MS,
+      }),
+    ).toBeUndefined();
+
+    // In "always" mode on a non-AGY provider, modelID is ignored so the lowest AGY bucket wins.
+    const alwaysNonAgy = computeComposerPillCapsule({
+      providerID: "google-ai-plan",
+      modelID: "gemini-3-pro",
+      quotaPillMode: "always",
+      entries: mixedEntries,
+      loading: false,
+      hasError: false,
+      nowMs: NOW_MS,
+    });
+    expect(alwaysNonAgy?.label).toBe("AGY 32%");
+    expect(alwaysNonAgy?.title).toBe("Antigravity");
+
+    // In "always" mode on a non-AGY provider, active block state still takes precedence.
+    const alwaysBlocked = computeComposerPillCapsule({
+      providerID: "google-ai-plan",
+      modelID: "gemini-3-pro",
+      quotaPillMode: "always",
+      entries: mixedEntries,
+      loading: false,
+      hasError: false,
+      block: { kind: "cooldown", untilMs: NOW_MS + 60_000, message: "Cooldown active." },
+      nowMs: NOW_MS,
+    });
+    expect(alwaysBlocked?.label).toBe("AGY paused \u00b7 1m");
+    expect(alwaysBlocked?.tone).toBe("warning");
+
+    // In "always" mode on agy-client, model-specific matching still applies.
+    const alwaysAgy = computeComposerPillCapsule({
+      providerID: GUI_PROVIDER_ID,
+      modelID: "gemini-3-pro",
+      quotaPillMode: "always",
+      entries: mixedEntries,
+      loading: false,
+      hasError: false,
+      nowMs: NOW_MS,
+    });
+    expect(alwaysAgy?.label).toBe("AGY 84%");
+
   });
 
-  test("quota indicator conversion and override counting cover all settings", () => {
-    expect(quotaIndicatorToSelectValue("auto")).toBe("auto");
-    expect(quotaIndicatorToSelectValue(true)).toBe("true");
-    expect(quotaIndicatorToSelectValue(false)).toBe("false");
-    expect(selectValueToQuotaIndicator("auto")).toBe("auto");
-    expect(selectValueToQuotaIndicator("true")).toBe(true);
-    expect(selectValueToQuotaIndicator("false")).toBe(false);
-    expect(selectValueToQuotaIndicator("other")).toBe("auto");
-
+  test("countSettingsOverrides counts each persisted override once across all settings", () => {
     expect(countSettingsOverrides(undefined)).toBe(0);
     expect(countSettingsOverrides({})).toBe(0);
     expect(
@@ -407,7 +462,7 @@ describe("GUI pure helpers", () => {
     ).toBe(12);
   });
 
-  test("buildMcpServerRows and applyMcpServerMode handle available, ineligible, and orphaned configured servers", () => {
+  test("buildMcpServerRows handles available, ineligible, and orphaned configured servers", () => {
     const available = [
       {
         name: "docs",
@@ -478,149 +533,43 @@ describe("GUI pure helpers", () => {
       eligible: false,
     });
 
-    expect(applyMcpServerMode(["docs", "stale-server"], ["excluded"], "docs", "deny")).toEqual({
-      allow: ["stale-server"],
-      deny: ["excluded", "docs"],
-    });
-    expect(applyMcpServerMode(["docs", "stale-server"], ["excluded"], "stale-server", "default")).toEqual({
-      allow: ["docs"],
-      deny: ["excluded"],
-    });
-    expect(applyMcpServerMode(["docs"], ["excluded"], "excluded", "allow")).toEqual({
-      allow: ["docs", "excluded"],
-      deny: [],
-    });
   });
 
-  test("quota bridge token helpers enforce 32-char minimum, masked descriptions, and structured errors", () => {
+  test("GUI quota bridge descriptions render each source state exactly", () => {
     expect(
       formatQuotaBridgeTokenDescription({
         configured: true,
         source: "env",
         readOnly: true,
-        masked: "env1…9999",
+        masked: "env1\u20269999",
       }),
-    ).toContain("OPENCODE_AGY_QUOTA_BRIDGE_TOKEN (env1…9999)");
-
+    ).toBe("Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN (env1\u20269999). Remove that variable to edit the token here.");
     expect(
       formatQuotaBridgeTokenDescription({
         configured: true,
         source: "storage",
         readOnly: false,
-        masked: "abcd…wxyz",
+        masked: "abcd\u2026wxyz",
       }),
-    ).toContain("Saved token (abcd…wxyz)");
-
+    ).toBe("Saved token (abcd\u2026wxyz). Enter 32+ characters to replace it, or click Clear.");
     expect(
       formatQuotaBridgeTokenDescription({
         configured: false,
         source: "none",
         readOnly: false,
       }),
-    ).toContain("temporary session token");
-
-    expect(formatQuotaBridgePortDescription({ port: 0, source: "default", readOnly: false })).toContain(
-      "Automatic localhost port",
+    ).toBe("Using a temporary session token. Enter 32+ characters to set a fixed token.");
+    expect(formatQuotaBridgePortDescription({ port: 0, source: "default", readOnly: false })).toBe(
+      "Automatic localhost port. Enter 1 to 65535 to set a fixed port, or 0 for Auto.",
     );
-    expect(formatQuotaBridgePortDescription({ port: 47921, source: "storage", readOnly: false })).toContain(
-      "Fixed localhost port 47921",
+    expect(formatQuotaBridgePortDescription({ port: 47921, source: "storage", readOnly: false })).toBe(
+      "Fixed localhost port 47921. Enter 1 to 65535, or 0 for Auto.",
     );
-    expect(formatQuotaBridgePortDescription({ port: 47922, source: "env", readOnly: true })).toContain(
-      "Set by OPENCODE_AGY_QUOTA_BRIDGE_PORT (47922)",
-    );
-
-    expect(validateQuotaBridgePortInput("")).toEqual({ ok: true, port: null });
-    expect(validateQuotaBridgePortInput("0")).toEqual({ ok: true, port: null });
-    expect(validateQuotaBridgePortInput("47921")).toEqual({ ok: true, port: 47921 });
-    expect(validateQuotaBridgePortInput("65536").ok).toBe(false);
-    expect(validateQuotaBridgePortInput("nope").ok).toBe(false);
-
-    const shortCheck = validateQuotaBridgeTokenInput("too-short");
-    expect(shortCheck.ok).toBe(false);
-    if (!shortCheck.ok) {
-      expect(shortCheck.message).toContain(String(QUOTA_BRIDGE_TOKEN_MIN_LENGTH));
-    }
-
-    const validToken = "a".repeat(QUOTA_BRIDGE_TOKEN_MIN_LENGTH);
-    expect(validateQuotaBridgeTokenInput(validToken)).toEqual({
-      ok: true,
-      token: validToken,
-    });
-    expect(validateQuotaBridgeTokenInput(`  ${validToken}`).ok).toBe(false);
-    expect(validateQuotaBridgeTokenInput(`${validToken}  `).ok).toBe(false);
-    expect(validateQuotaBridgeTokenInput(" ".repeat(QUOTA_BRIDGE_TOKEN_MIN_LENGTH)).ok).toBe(false);
-
-    expect(formatSettingsError({ data: { code: "token_env_locked" } })).toContain(
-      "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN",
-    );
-    expect(formatSettingsError({ data: { code: "invalid_token", message: "Token too short." } })).toBe(
-      "Token too short.",
+    expect(formatQuotaBridgePortDescription({ port: 47922, source: "env", readOnly: true })).toBe(
+      "Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_PORT (47922). Remove that variable to edit the port here.",
     );
   });
 
-  test("parseSettingsSnapshot, parseSettingsChangedEvent, and subscribeAgyRpcEvents (settings_changed)", () => {
-    const rawSnapshot = {
-      effective: {
-        tui: { quotaIndicator: "auto", sidebar: true, commands: true },
-        gui: { quotaPill: "auto", commands: false },
-        updates: { autoCheck: false },
-        codeMode: { enabled: true, mcpAllow: ["docs"], mcpDeny: [] },
-        skills: true,
-        worktrees: false,
-        quotaBridge: { enabled: true, port: 0 },
-        authMethod: "oauth-personal",
-        mcpForward: { enabled: true, allow: ["remote-api"], deny: [] },
-      },
-      overrides: { gui: { commands: false } },
-      quotaBridgeToken: { configured: true, source: "storage", readOnly: false, masked: "abcd…1234" },
-      quotaBridgePort: { port: 47921, source: "storage", readOnly: false },
-      legacyOptionsNotice: "Plugin options in opencode.json(c) are no longer read.",
-      availableMcpServers: [
-        { name: "docs", type: "local", status: "connected", codeModeEligible: true, forwardEligible: true },
-      ],
-      updatedAt: 123456,
-    };
-
-    const parsed = parseSettingsSnapshot(rawSnapshot);
-    expect(parsed?.effective.gui.commands).toBe(false);
-    expect(parsed?.effective.quotaBridge.port).toBe(0);
-    expect(parsed?.quotaBridgeToken.masked).toBe("abcd…1234");
-    expect(parsed?.quotaBridgePort).toEqual({ port: 47921, source: "storage", readOnly: false });
-    expect(parsed?.legacyOptionsNotice).toContain("no longer read");
-    expect(parseSettingsSnapshot({})).toBeUndefined();
-
-    const parsedEvent = parseSettingsChangedEvent({
-      ...rawSnapshot,
-      requiresRefresh: true,
-      changedKeys: ["skills"],
-    });
-    expect(parsedEvent?.requiresRefresh).toBe(true);
-    expect(parsedEvent?.changedKeys).toEqual(["skills"]);
-
-    const received: any[] = [];
-    let onHandler: ((event: any) => void) | undefined;
-    let disposed = 0;
-    const stop = subscribeAgyRpcEvents(
-      {
-        on: (type: string, handler: (event: any) => void) => {
-          if (type === AGY_RPC_EVENT_TYPES.settingsChanged) onHandler = handler;
-          return () => {
-            disposed += 1;
-          };
-        },
-      },
-      { onSettingsChanged: (evt) => received.push(evt) },
-    );
-    onHandler?.({
-      type: AGY_RPC_EVENT_TYPES.settingsChanged,
-      data: { ...rawSnapshot, requiresRefresh: false, changedKeys: ["gui.commands"] },
-    });
-    expect(received).toHaveLength(1);
-    expect(received[0].changedKeys).toEqual(["gui.commands"]);
-    stop();
-    stop();
-    expect(disposed).toBe(1);
-  });
 
   test("buildModelQuotaBadges maps agy-client models through the quota-badge heuristic", () => {
     const models = [
@@ -737,151 +686,6 @@ describe("GUI pure helpers", () => {
     ]);
   });
 
-  test("buildModelQuotaBadges reuses classifyQuotaModel and selectLowestQuotaEntry with fallback to all entries", () => {
-    const entries: QuotaEntryLike[] = [
-      { name: "gemini-main", label: "Gemini Main", percentRemaining: 80 },
-      { name: "gemini-alt", label: "Gemini Alt", percentRemaining: 60 },
-    ];
-    expect(classifyQuotaModel("claude-sonnet-4-5")).toBe("claude-gpt");
-    expect(selectLowestQuotaEntry(entries, classifyQuotaModel("claude-sonnet-4-5"))?.pct).toBe(60);
-    expect(buildModelQuotaBadges([{ providerId: "agy-client", modelId: "claude-sonnet-4-5" }], entries, undefined, NOW_MS)).toEqual([
-      { providerId: "agy-client", modelId: "claude-sonnet-4-5", label: "60%", critical: false },
-    ]);
-  });
 
-  test("computeComposerPillCapsule computes capsule metadata", () => {
-    expect(
-      computeComposerPillCapsule({
-        providerID: "anthropic",
-        modelID: "claude-sonnet-4-5",
-        entries: SAMPLE_ENTRIES,
-        loading: false,
-        hasError: false,
-        nowMs: NOW_MS,
-      }),
-    ).toBeUndefined();
 
-    const capsule = computeComposerPillCapsule({
-      providerID: GUI_PROVIDER_ID,
-      modelID: "gemini-3-pro",
-      entries: SAMPLE_ENTRIES,
-      loading: false,
-      hasError: false,
-      idleIcon: BRAND_ICON,
-      nowMs: NOW_MS,
-    });
-    expect(capsule).toEqual({
-      label: "AGY 85% · 2h15m",
-      icon: BRAND_ICON,
-      title: "Antigravity",
-      quotaDetail: "85% · 2h15m",
-      quotaBadge: { prefix: "AGY ", filled: "████", empty: "░", pctText: " 85%", resetText: " · 2h15m", level: "ok" },
-    });
-    expect("rows" in capsule!).toBe(false);
-
-    const lowCapsule = computeComposerPillCapsule({
-      providerID: GUI_PROVIDER_ID,
-      modelID: "gemini-3-pro",
-      entries: [{ name: "gemini", label: "Gemini", percentRemaining: 10 }],
-      loading: false,
-      hasError: false,
-      nowMs: NOW_MS,
-    });
-    expect(lowCapsule).toEqual({
-      label: "AGY 10%",
-      icon: "status",
-      title: "Antigravity",
-      quotaDetail: "10%",
-      quotaBadge: { prefix: "AGY ", filled: "█", empty: "░░░░", pctText: " 10%", resetText: "", level: "low" },
-    });
-  });
-
-  test("computeComposerPillCapsule honors quotaPillMode auto, always, and off across providers", () => {
-    expect(normalizeGuiQuotaPillSetting("always")).toBe("always");
-    expect(normalizeGuiQuotaPillSetting("off")).toBe("off");
-    expect(normalizeGuiQuotaPillSetting(false)).toBe("off");
-    expect(normalizeGuiQuotaPillSetting(true)).toBe("auto");
-    expect(normalizeGuiQuotaPillSetting("auto")).toBe("auto");
-    expect(normalizeGuiQuotaPillSetting(undefined)).toBe("auto");
-
-    const mixedEntries: readonly QuotaEntryLike[] = [
-      { name: "gemini-3-pro", label: "Gemini 3 Pro", percentRemaining: 84 },
-      { name: "claude-sonnet-4-5", label: "Claude Sonnet 4.5", percentRemaining: 32 },
-    ];
-
-    expect(
-      computeComposerPillCapsule({
-        providerID: "google-ai-plan",
-        modelID: "gemini-3-pro",
-        quotaPillMode: "auto",
-        entries: mixedEntries,
-        loading: false,
-        hasError: false,
-        nowMs: NOW_MS,
-      }),
-    ).toBeUndefined();
-
-    expect(
-      computeComposerPillCapsule({
-        providerID: GUI_PROVIDER_ID,
-        modelID: "gemini-3-pro",
-        quotaPillMode: "off",
-        entries: mixedEntries,
-        loading: false,
-        hasError: false,
-        nowMs: NOW_MS,
-      }),
-    ).toBeUndefined();
-
-    expect(
-      computeComposerPillCapsule({
-        providerID: "google-ai-plan",
-        modelID: "gemini-3-pro",
-        quotaPillMode: "off",
-        entries: mixedEntries,
-        loading: false,
-        hasError: false,
-        nowMs: NOW_MS,
-      }),
-    ).toBeUndefined();
-
-    // In "always" mode on a non-AGY provider, modelID is ignored so the lowest AGY bucket wins.
-    const alwaysNonAgy = computeComposerPillCapsule({
-      providerID: "google-ai-plan",
-      modelID: "gemini-3-pro",
-      quotaPillMode: "always",
-      entries: mixedEntries,
-      loading: false,
-      hasError: false,
-      nowMs: NOW_MS,
-    });
-    expect(alwaysNonAgy?.label).toBe("AGY 32%");
-    expect(alwaysNonAgy?.title).toBe("Antigravity");
-
-    // In "always" mode on a non-AGY provider, active block state still takes precedence.
-    const alwaysBlocked = computeComposerPillCapsule({
-      providerID: "google-ai-plan",
-      modelID: "gemini-3-pro",
-      quotaPillMode: "always",
-      entries: mixedEntries,
-      loading: false,
-      hasError: false,
-      block: { kind: "cooldown", untilMs: NOW_MS + 60_000, message: "Cooldown active." },
-      nowMs: NOW_MS,
-    });
-    expect(alwaysBlocked?.label).toBe("AGY paused · 1m");
-    expect(alwaysBlocked?.tone).toBe("warning");
-
-    // In "always" mode on agy-client, model-specific matching still applies.
-    const alwaysAgy = computeComposerPillCapsule({
-      providerID: GUI_PROVIDER_ID,
-      modelID: "gemini-3-pro",
-      quotaPillMode: "always",
-      entries: mixedEntries,
-      loading: false,
-      hasError: false,
-      nowMs: NOW_MS,
-    });
-    expect(alwaysAgy?.label).toBe("AGY 84%");
-  });
 });

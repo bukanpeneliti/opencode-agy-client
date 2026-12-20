@@ -5,7 +5,7 @@
 import type { Plugin } from "@opencode/plugin";
 import {
   type AgyAuthMethodSetting, type AgyAvailableMcpServer, type AgyBlockKind, type AgyBlockState,
-  type AgyEffectiveSettings, type AgyQuotaBridgePortInfo, type AgyQuotaBridgePortSource,
+  type AgyEffectiveSettings, type AgyGuiQuotaPillSetting, type AgyQuotaBridgePortInfo, type AgyQuotaBridgePortSource,
   type AgyQuotaBridgeTokenInfo, type AgyQuotaBridgeTokenSource, type AgyQuotaIndicatorSetting,
   type AgySettingsChangedEvent, type AgySettingsErrorCode, type AgySettingsOverrides,
   type AgySettingsSnapshot, type AgyTuiSettings, type AgyUpdateSettingsInput,
@@ -623,6 +623,8 @@ const MCP_SERVER_TYPES: ReadonlySet<string> = new Set<AgyAvailableMcpServer["typ
 const MCP_SERVER_STATUSES: ReadonlySet<string> = new Set<AgyAvailableMcpServer["status"]>(["connected", "pending", "disabled", "failed", "needs_auth", "unknown"]);
 
 const isQuotaIndicatorSetting = (v: unknown): v is AgyQuotaIndicatorSetting => typeof v === "boolean" || v === "auto";
+export const normalizeGuiQuotaPillSetting = (v: unknown): AgyGuiQuotaPillSetting =>
+  v === "always" ? "always" : v === "off" || v === false ? "off" : "auto";
 const isAuthMethodSetting = (v: unknown): v is AgyAuthMethodSetting => typeof v === "string" && AUTH_METHODS.has(v);
 const isTokenSource = (v: unknown): v is AgyQuotaBridgeTokenSource => typeof v === "string" && QUOTA_BRIDGE_TOKEN_SOURCES.has(v);
 const isPortSource = (v: unknown): v is AgyQuotaBridgePortSource => typeof v === "string" && QUOTA_BRIDGE_PORT_SOURCES.has(v);
@@ -661,7 +663,7 @@ function parseEffectiveSettings(raw: unknown): AgyEffectiveSettings | undefined 
   const tui = g("tui"), gui = g("gui"), upd = g("updates"), cm = g("codeMode"), qb = g("quotaBridge"), mf = g("mcpForward");
   return {
     tui: { quotaIndicator: isQuotaIndicatorSetting(tui.quotaIndicator) ? tui.quotaIndicator : "auto", sidebar: tui.sidebar !== false, commands: tui.commands !== false },
-    gui: { quotaPill: gui.quotaPill !== false, commands: gui.commands !== false },
+    gui: { quotaPill: normalizeGuiQuotaPillSetting(gui.quotaPill), commands: gui.commands !== false },
     updates: { autoCheck: upd.autoCheck !== false },
     codeMode: { enabled: cm.enabled !== false, mcpAllow: strArr(cm.mcpAllow), mcpDeny: strArr(cm.mcpDeny) },
     skills: raw.skills !== false, worktrees: raw.worktrees !== false,
@@ -700,6 +702,10 @@ export const applySettingsToTuiOptions = (cur: AgyTuiOptions, tui: AgyTuiSetting
   cur.enabled ? { enabled: true, commands: tui.commands, quotaIndicator: tui.quotaIndicator, sidebar: tui.sidebar } : { enabled: false, commands: false, quotaIndicator: false, sidebar: false };
 
 export const formatQuotaIndicatorLabel = (v: AgyQuotaIndicatorSetting) => (v === "auto" ? "Auto" : v ? "On" : "Off");
+export const formatGuiQuotaPillLabel = (v: AgyGuiQuotaPillSetting | boolean) => {
+  const mode = normalizeGuiQuotaPillSetting(v);
+  return mode === "always" ? "Always" : mode === "off" ? "Off" : "Auto";
+};
 export const formatAuthMethodLabel = (v: AgyAuthMethodSetting) => AUTH_METHOD_SELECT_OPTIONS.find((o) => o.value === v)?.label ?? v;
 export const formatBooleanLabel = (v: boolean) => (v ? "On" : "Off");
 export const formatMcpListSummary = (names: readonly string[], emptyLabel = "None"): string =>
@@ -859,6 +865,11 @@ type TuiQuotaIndicatorSelectValue = "auto" | "true" | "false";
 export const quotaIndicatorToSelectValue = (v: AgyQuotaIndicatorSetting): TuiQuotaIndicatorSelectValue => (v === true ? "true" : v === false ? "false" : "auto");
 export const selectValueToQuotaIndicator = (v: string): AgyQuotaIndicatorSetting => (v === "true" ? true : v === "false" ? false : "auto");
 
+const GUI_QUOTA_PILL_SELECT_OPTIONS: ReadonlyArray<{ readonly value: AgyGuiQuotaPillSetting; readonly label: string }> = [
+  { value: "auto", label: "Auto" },
+  { value: "always", label: "Always" },
+  { value: "off", label: "Off" },
+];
 const TUI_QUOTA_INDICATOR_SELECT_OPTIONS: ReadonlyArray<{ readonly value: TuiQuotaIndicatorSelectValue; readonly label: string }> = [
   { value: "auto", label: "Auto (hide when opencode-quota is active)" },
   { value: "true", label: "Always show" },
@@ -896,7 +907,15 @@ const sw = (
 });
 
 export const AGY_SETTINGS_CONTROL_ROWS: readonly AgySettingsControlSpec[] = [
-  sw("desktop-tui", "gui.quotaPill", "agy-gui-quota-pill", "Desktop quota pill", "Desktop quota pill", "Show the Antigravity quota pill above the input box in OpenCode Desktop.", "antigravity agy gui desktop quota pill composer badge"),
+  {
+    section: "desktop-tui", rowId: "gui.quotaPill", id: "agy-gui-quota-pill", title: "Desktop quota pill", tuiLabel: "Desktop quota pill",
+    description: "Show the Antigravity quota pill above the input box in OpenCode Desktop. Auto shows it only for Antigravity models.",
+    searchDesc: "Show the Antigravity quota pill above the input box in OpenCode Desktop", keywords: "antigravity agy gui desktop quota pill composer badge auto always off",
+    kind: "select", options: GUI_QUOTA_PILL_SELECT_OPTIONS, read: (e) => e.gui.quotaPill,
+    readSelect: (e) => normalizeGuiQuotaPillSetting(e.gui.quotaPill), overridden: (o) => o.gui?.quotaPill !== undefined,
+    patch: (next) => ({ gui: { quotaPill: normalizeGuiQuotaPillSetting(next) } }), patchSelect: (v) => ({ gui: { quotaPill: normalizeGuiQuotaPillSetting(v) } }),
+    formatTuiValue: (e) => formatGuiQuotaPillLabel(e.gui.quotaPill),
+  },
   sw("desktop-tui", "gui.commands", "agy-gui-commands", "Desktop command palette", "Desktop command palette", "Show Antigravity commands in the OpenCode Desktop command palette.", "antigravity agy gui desktop commands palette"),
   {
     section: "desktop-tui", rowId: "tui.quotaIndicator", id: "agy-tui-quota-indicator", title: "TUI quota badge", tuiLabel: "TUI quota badge",

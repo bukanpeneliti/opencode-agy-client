@@ -982,7 +982,7 @@ function makeSettingsSnapshot(overrides?: Partial<AgySettingsSnapshot>): AgySett
   return {
     effective: {
       tui: { quotaIndicator: "auto", sidebar: true, commands: true },
-      gui: { quotaPill: true, commands: true },
+      gui: { quotaPill: "auto", commands: true },
       updates: { autoCheck: true },
       codeMode: { enabled: true, mcpAllow: ["docs"], mcpDeny: [] },
       skills: true,
@@ -1269,7 +1269,7 @@ describe("TUI settings helpers", () => {
     const raw = {
       effective: {
         tui: { quotaIndicator: "auto", sidebar: true, commands: true },
-        gui: { quotaPill: true, commands: true },
+        gui: { quotaPill: "auto", commands: true },
         updates: { autoCheck: true },
         codeMode: { enabled: true, mcpAllow: [], mcpDeny: [] },
         skills: true,
@@ -1295,7 +1295,7 @@ describe("TUI settings helpers", () => {
     const parsed = parseSettingsSnapshot({
       effective: {
         tui: { quotaIndicator: "invalid", sidebar: true, commands: true },
-        gui: { quotaPill: true, commands: true },
+        gui: { quotaPill: "auto", commands: true },
         updates: { autoCheck: true },
         codeMode: { enabled: true, mcpAllow: ["docs", 7, null, "api"], mcpDeny: [false, "blocked"] },
         skills: true,
@@ -1968,6 +1968,24 @@ describe("filterSelectOptions", () => {
 
   test("getAgyControlByRowId resolves known controls lazily and returns undefined for unknown rows", () => {
     expect(getAgyControlByRowId("gui.quotaPill")?.id).toBe("agy-gui-quota-pill");
+    expect(getAgyControlByRowId("gui.quotaPill")?.kind).toBe("select");
+    expect(getAgyControlByRowId("gui.quotaPill")?.options).toEqual([
+      { value: "auto", label: "Auto" },
+      { value: "always", label: "Always" },
+      { value: "off", label: "Off" },
+    ]);
+    expect(getAgyControlByRowId("gui.quotaPill")?.formatTuiValue?.({
+      ...makeSettingsSnapshot().effective,
+      gui: { quotaPill: "always", commands: true },
+    })).toBe("Always");
+    expect(getAgyControlByRowId("gui.quotaPill")?.formatTuiValue?.({
+      ...makeSettingsSnapshot().effective,
+      gui: { quotaPill: "off", commands: true },
+    })).toBe("Off");
+    expect(getAgyControlByRowId("gui.quotaPill")?.formatTuiValue?.({
+      ...makeSettingsSnapshot().effective,
+      gui: { quotaPill: "auto", commands: true },
+    })).toBe("Auto");
     expect(getAgyControlByRowId("tui.quotaIndicator")?.kind).toBe("select");
     expect(getAgyControlByRowId("reset.all")).toBeUndefined();
   });

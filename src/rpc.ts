@@ -5,6 +5,7 @@ export { AGY_RPC_EVENT_TYPES, AGY_RPC_ID, QUOTA_BRIDGE_TOKEN_MIN_LENGTH } from "
 
 const BLOCK_KINDS = ["cooldown", "tos_disabled", "none"] as const;
 export const AUTH_METHODS = ["", "oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"] as const;
+const GUI_QUOTA_PILL_MODES = ["auto", "always", "off"] as const;
 const TOKEN_SOURCES = ["env", "storage", "none"] as const;
 const PORT_SOURCES = ["env", "storage", "default"] as const;
 const SETTINGS_SECTIONS = ["tui", "gui", "updates", "codeMode", "skills", "worktrees", "quotaBridge", "authMethod", "mcpForward"] as const;
@@ -15,6 +16,7 @@ const SETTINGS_ERROR_CODES = ["token_env_locked", "invalid_token", "port_env_loc
 export type AgyBlockKind = (typeof BLOCK_KINDS)[number];
 export type AgyAuthMethodSetting = (typeof AUTH_METHODS)[number];
 export type AgyQuotaIndicatorSetting = "auto" | boolean;
+export type AgyGuiQuotaPillSetting = (typeof GUI_QUOTA_PILL_MODES)[number];
 export type AgyQuotaBridgeTokenSource = (typeof TOKEN_SOURCES)[number];
 export type AgyQuotaBridgePortSource = (typeof PORT_SOURCES)[number];
 export type AgySettingsSection = (typeof SETTINGS_SECTIONS)[number];
@@ -49,7 +51,7 @@ export interface AgyQuotaBridgePortInfo {
 
 export interface AgyEffectiveSettings {
   readonly tui: AgyTuiSettings;
-  readonly gui: { readonly quotaPill: boolean; readonly commands: boolean };
+  readonly gui: { readonly quotaPill: AgyGuiQuotaPillSetting; readonly commands: boolean };
   readonly updates: { readonly autoCheck: boolean };
   readonly codeMode: { readonly enabled: boolean; readonly mcpAllow: readonly string[]; readonly mcpDeny: readonly string[] };
   readonly skills: boolean;
@@ -94,7 +96,7 @@ export interface AgySettingsSnapshot {
 
 export interface AgyUpdateSettingsInput {
   readonly tui?: Partial<AgyTuiSettings>;
-  readonly gui?: Partial<AgyEffectiveSettings["gui"]>;
+  readonly gui?: { readonly quotaPill?: AgyGuiQuotaPillSetting | boolean; readonly commands?: boolean };
   readonly updates?: Partial<AgyEffectiveSettings["updates"]>;
   readonly codeMode?: Partial<AgyEffectiveSettings["codeMode"]>;
   readonly skills?: boolean;
@@ -133,11 +135,14 @@ const QUOTA_ENTRY_SCHEMA = obj({ name: str, percentRemaining: num, label: str, r
 const BLOCK_KIND_SCHEMA = enu(BLOCK_KINDS);
 const BLOCK_STATE_SCHEMA = obj({ kind: BLOCK_KIND_SCHEMA, untilMs: num, message: str }, ["kind"]);
 const QUOTA_INDICATOR_SCHEMA = { anyOf: [bool, enu(["auto"])] } as const;
+const GUI_QUOTA_PILL_SCHEMA = enu(GUI_QUOTA_PILL_MODES);
+const GUI_QUOTA_PILL_INPUT_SCHEMA = { anyOf: [GUI_QUOTA_PILL_SCHEMA, bool] } as const;
 const QUOTA_BRIDGE_PORT_SCHEMA = { type: "number", minimum: 0, maximum: 65535 } as const;
 const AUTH_METHOD_SCHEMA = enu(AUTH_METHODS);
 
 const TUI_PROPS = { quotaIndicator: QUOTA_INDICATOR_SCHEMA, sidebar: bool, commands: bool } as const;
-const GUI_PROPS = { quotaPill: bool, commands: bool } as const;
+const GUI_PROPS = { quotaPill: GUI_QUOTA_PILL_SCHEMA, commands: bool } as const;
+const GUI_INPUT_PROPS = { quotaPill: GUI_QUOTA_PILL_INPUT_SCHEMA, commands: bool } as const;
 const UPDATES_PROPS = { autoCheck: bool } as const;
 const CODE_MODE_PROPS = { enabled: bool, mcpAllow: strArr, mcpDeny: strArr } as const;
 const QUOTA_BRIDGE_BASE_PROPS = { enabled: bool, port: QUOTA_BRIDGE_PORT_SCHEMA } as const;
@@ -172,7 +177,7 @@ const SETTINGS_OVERRIDES_SCHEMA = obj({
 
 const UPDATE_SETTINGS_INPUT_SCHEMA = obj({
   tui: obj(TUI_PROPS),
-  gui: obj(GUI_PROPS),
+  gui: obj(GUI_INPUT_PROPS),
   updates: obj(UPDATES_PROPS),
   codeMode: obj(CODE_MODE_PROPS),
   skills: bool,

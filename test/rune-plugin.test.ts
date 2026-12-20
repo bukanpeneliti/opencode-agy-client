@@ -98,7 +98,7 @@ describe("Rune plugin manifest", () => {
 function effectiveSettings(patch: Record<string, any> = {}) {
   return {
     tui: { quotaIndicator: "auto", sidebar: true, commands: true, ...(patch.tui ?? {}) },
-    gui: { quotaPill: true, commands: true, ...(patch.gui ?? {}) },
+    gui: { quotaPill: "auto", commands: true, ...(patch.gui ?? {}) },
     updates: { autoCheck: true, ...(patch.updates ?? {}) },
     codeMode: { enabled: true, mcpAllow: [], mcpDeny: [], ...(patch.codeMode ?? {}) },
     skills: patch.skills ?? true,
@@ -171,7 +171,7 @@ describe("Rune helper units", () => {
     const snapshot = helpers.parseSettingsSnapshot(payload);
     expect(snapshot.effective).toEqual({
       tui: { quotaIndicator: true, sidebar: false, commands: true },
-      gui: { quotaPill: false, commands: true },
+      gui: { quotaPill: "off", commands: true },
       updates: { autoCheck: false },
       codeMode: { enabled: false, mcpAllow: [" a ", "a", "b"], mcpDeny: ["c"] },
       skills: false,
@@ -209,7 +209,7 @@ describe("Rune helper units", () => {
     const event = helpers.parseSettingsChangedEvent({ data: payload });
     expect(event.requiresRefresh).toBe(true);
     expect(event.changedKeys).toEqual(["gui", "gui", "", 5]);
-    expect(event.effective.gui).toEqual({ quotaPill: true, commands: true });
+    expect(event.effective.gui).toEqual({ quotaPill: "auto", commands: true });
 
     const plain = helpers.parseSettingsChangedEvent(settingsPayload());
     expect(plain.requiresRefresh).toBe(false);
@@ -1593,13 +1593,18 @@ describe("Rune host runtime", () => {
     await flushMicrotasks();
     const page = harness.settingsPages[0];
 
-    const toggle = findByKey(page.render(harness.view), "agy-gui-quota-pill-switch");
-    expect(toggle.props.checked).toBe(true);
-    toggle.props.onChange({ checked: false });
+    const select = findByKey(page.render(harness.view), "agy-gui-quota-pill-select");
+    expect(select.props.value).toBe("auto");
+    expect(select.props.options).toEqual([
+      { value: "auto", label: "Auto" },
+      { value: "always", label: "Always" },
+      { value: "off", label: "Off" },
+    ]);
+    select.props.onChange({ value: "off" });
     await flushMicrotasks();
 
-    expect(lastInput(harness, "updateSettings")).toEqual({ gui: { quotaPill: false } });
-    expect(findByKey(page.render(harness.view), "agy-gui-quota-pill-switch").props.checked).toBe(false);
+    expect(lastInput(harness, "updateSettings")).toEqual({ gui: { quotaPill: "off" } });
+    expect(findByKey(page.render(harness.view), "agy-gui-quota-pill-select").props.value).toBe("off");
     expect(findByKey(page.render(harness.view), "agy-tui-sidebar-switch").props.checked).toBe(true);
   });
 
@@ -2324,7 +2329,7 @@ describe("Rune host runtime", () => {
     expect(harness.toasts).toEqual([]);
 
     const page = harness.settingsPages[0];
-    findByKey(page.render(harness.view), "agy-gui-quota-pill-switch");
+    findByKey(page.render(harness.view), "agy-gui-quota-pill-select");
     expect(
       collectNodes(page.render(harness.view)).filter((node) => node.type === "settingsRow" && node.props.key === "agy-notice-error"),
     ).toEqual([]);
@@ -2651,11 +2656,11 @@ describe("Rune host runtime", () => {
   test("applies settings_changed events to the live settings page", async () => {
     const harness = await bootWithSettings();
     const page = harness.settingsPages[0];
-    expect(findByKey(page.render(harness.view), "agy-gui-quota-pill-switch").props.checked).toBe(true);
+    expect(findByKey(page.render(harness.view), "agy-gui-quota-pill-select").props.value).toBe("auto");
 
-    harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { quotaPill: false } } }));
+    harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { quotaPill: "off" } } }));
 
-    expect(findByKey(page.render(harness.view), "agy-gui-quota-pill-switch").props.checked).toBe(false);
+    expect(findByKey(page.render(harness.view), "agy-gui-quota-pill-select").props.value).toBe("off");
     expect(harness.signalFires()).toBeGreaterThan(1);
   });
 
@@ -3637,7 +3642,7 @@ describe("Rune host runtime", () => {
     harness.boot();
     await flushMicrotasks();
     const page = harness.settingsPages[0];
-    findByKey(page.render(harness.view), "agy-gui-quota-pill-switch").props.onChange({ checked: false });
+    findByKey(page.render(harness.view), "agy-gui-quota-pill-select").props.onChange({ value: "off" });
     await flushMicrotasks();
 
     const renderedRows = () =>
@@ -4528,5 +4533,73 @@ describe("Rune host runtime", () => {
     await harness.advancePoll();
     await flushMicrotasks();
     expect(quotaCalls).toBe(afterBoot + 2);
+  });
+
+  test("gui.quotaPill always shows pill and popover on non-AGY sessions, polls on non-AGY sessions, and preserves cooldown/ToS pause", async () => {
+    const harness = createRuneHarness({ hostServices: true, serverKey: "server-a" });
+    let quotaCalls = 0;
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload({ effective: { gui: { quotaPill: "always" } } })));
+    harness.rpcHandlers.set("quota", async () => {
+      quotaCalls += 1;
+      return rpcOutput({
+        entries: [
+          { name: "gemini-3-pro", label: "Gemini 3 Pro", percentRemaining: 84 },
+          { name: "claude-sonnet-4-5", label: "Claude Sonnet 4.5", percentRemaining: 29 },
+        ],
+        text: "raw quota",
+      });
+    });
+    harness.sessions.routed = { id: "s-other", providerId: "google-ai-plan", modelId: "gemini-3-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s-other", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+
+    expect(quotaCalls).toBe(1);
+    const pill = harness.composerPills[0];
+    const capsule = pill.show({ sessionId: "s-other" });
+    expect(capsule).not.toBeNull();
+    // Non-AGY session ignores modelID and displays the lowest remaining AGY bucket.
+    expect(capsule.label).toBe("AGY 29%");
+
+    const menuNodes = collectNodes(pill.renderMenu(harness.view, { sessionId: "s-other" }));
+    expect(menuNodes.some((n) => n.props?.key === "agy-pill-row-bucket-0")).toBe(true);
+    expect(menuNodes.some((n) => n.props?.key === "agy-pill-row-bucket-1")).toBe(true);
+    expect(menuNodes.some((n) => n.props?.key === "agy-pill-action-quota")).toBe(true);
+
+    // Account-wide quota stays visible on another non-AGY session on the same server.
+    harness.sessions.byId.set("s-other-2", { id: "s-other-2", providerId: "anthropic", modelId: "claude-sonnet-4-5", directory: "C:\\ws" });
+    expect(pill.show({ sessionId: "s-other-2" })?.label).toBe("AGY 29%");
+
+    // Background polling runs on non-AGY sessions when visible and unblocked.
+    harness.setNow(NOW + 65_000);
+    await harness.advancePoll();
+    await flushMicrotasks();
+    expect(quotaCalls).toBe(2);
+
+    // Window-visibility pause still suppresses polling.
+    harness.emitVisibility(false);
+    harness.setNow(NOW + 130_000);
+    await harness.advancePoll();
+    await flushMicrotasks();
+    expect(quotaCalls).toBe(2);
+    harness.emitVisibility(true);
+    await flushMicrotasks();
+    expect(quotaCalls).toBe(3);
+
+    // Cooldown block still suppresses polling and updates the non-AGY pill badge.
+    harness.emit(
+      "rpc.agy-client.state_changed",
+      { kind: "cooldown", untilMs: NOW + 190_000, message: "Antigravity cooldown active." },
+      "server-a",
+    );
+    expect(pill.show({ sessionId: "s-other" })?.label).toBe("AGY paused · 1m");
+    harness.setNow(NOW + 180_000);
+    await harness.advancePoll();
+    await flushMicrotasks();
+    expect(quotaCalls).toBe(3);
+
+    // Switching to "auto" hides the non-AGY pill again.
+    harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { quotaPill: "auto" } } }), "server-a");
+    expect(pill.show({ sessionId: "s-other" })).toBeNull();
   });
 });

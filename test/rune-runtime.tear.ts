@@ -44,7 +44,7 @@ async function flushMicrotasks(times = 120) {
 function effectiveSettings(patch: Record<string, any> = {}) {
   return {
     tui: { quotaIndicator: "auto", sidebar: true, commands: true, ...(patch.tui ?? {}) },
-    gui: { quotaPill: true, commands: true, ...(patch.gui ?? {}) },
+    gui: { quotaPill: "auto", commands: true, ...(patch.gui ?? {}) },
     updates: { autoCheck: true, ...(patch.updates ?? {}) },
     codeMode: { enabled: true, mcpAllow: [], mcpDeny: [], ...(patch.codeMode ?? {}) },
     skills: patch.skills ?? true,

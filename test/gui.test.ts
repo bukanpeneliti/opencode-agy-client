@@ -10,6 +10,7 @@ import {
   formatGuiQuotaRowDetail,
   formatQuotaBridgePortDescription,
   formatQuotaBridgeTokenDescription,
+  normalizeGuiQuotaPillSetting,
   type IconName,
 } from "../src/gui-helpers.js";
 import {
@@ -393,7 +394,7 @@ describe("GUI pure helpers", () => {
     expect(
       countSettingsOverrides({
         tui: { quotaIndicator: false, sidebar: true },
-        gui: { quotaPill: false },
+        gui: { quotaPill: "off" },
         updates: { autoCheck: false },
         codeMode: { enabled: true, mcpAllow: ["fs"] },
         skills: false,
@@ -559,7 +560,7 @@ describe("GUI pure helpers", () => {
     const rawSnapshot = {
       effective: {
         tui: { quotaIndicator: "auto", sidebar: true, commands: true },
-        gui: { quotaPill: true, commands: false },
+        gui: { quotaPill: "auto", commands: false },
         updates: { autoCheck: false },
         codeMode: { enabled: true, mcpAllow: ["docs"], mcpDeny: [] },
         skills: true,
@@ -779,5 +780,94 @@ describe("GUI pure helpers", () => {
       quotaDetail: "10%",
       quotaBadge: { prefix: "AGY ", filled: "█", empty: "░░░░", pctText: " 10%", resetText: "", level: "low" },
     });
+  });
+
+  test("computeComposerPillCapsule honors quotaPillMode auto, always, and off across providers", () => {
+    expect(normalizeGuiQuotaPillSetting("always")).toBe("always");
+    expect(normalizeGuiQuotaPillSetting("off")).toBe("off");
+    expect(normalizeGuiQuotaPillSetting(false)).toBe("off");
+    expect(normalizeGuiQuotaPillSetting(true)).toBe("auto");
+    expect(normalizeGuiQuotaPillSetting("auto")).toBe("auto");
+    expect(normalizeGuiQuotaPillSetting(undefined)).toBe("auto");
+
+    const mixedEntries: readonly QuotaEntryLike[] = [
+      { name: "gemini-3-pro", label: "Gemini 3 Pro", percentRemaining: 84 },
+      { name: "claude-sonnet-4-5", label: "Claude Sonnet 4.5", percentRemaining: 32 },
+    ];
+
+    expect(
+      computeComposerPillCapsule({
+        providerID: "google-ai-plan",
+        modelID: "gemini-3-pro",
+        quotaPillMode: "auto",
+        entries: mixedEntries,
+        loading: false,
+        hasError: false,
+        nowMs: NOW_MS,
+      }),
+    ).toBeUndefined();
+
+    expect(
+      computeComposerPillCapsule({
+        providerID: GUI_PROVIDER_ID,
+        modelID: "gemini-3-pro",
+        quotaPillMode: "off",
+        entries: mixedEntries,
+        loading: false,
+        hasError: false,
+        nowMs: NOW_MS,
+      }),
+    ).toBeUndefined();
+
+    expect(
+      computeComposerPillCapsule({
+        providerID: "google-ai-plan",
+        modelID: "gemini-3-pro",
+        quotaPillMode: "off",
+        entries: mixedEntries,
+        loading: false,
+        hasError: false,
+        nowMs: NOW_MS,
+      }),
+    ).toBeUndefined();
+
+    // In "always" mode on a non-AGY provider, modelID is ignored so the lowest AGY bucket wins.
+    const alwaysNonAgy = computeComposerPillCapsule({
+      providerID: "google-ai-plan",
+      modelID: "gemini-3-pro",
+      quotaPillMode: "always",
+      entries: mixedEntries,
+      loading: false,
+      hasError: false,
+      nowMs: NOW_MS,
+    });
+    expect(alwaysNonAgy?.label).toBe("AGY 32%");
+    expect(alwaysNonAgy?.title).toBe("Antigravity");
+
+    // In "always" mode on a non-AGY provider, active block state still takes precedence.
+    const alwaysBlocked = computeComposerPillCapsule({
+      providerID: "google-ai-plan",
+      modelID: "gemini-3-pro",
+      quotaPillMode: "always",
+      entries: mixedEntries,
+      loading: false,
+      hasError: false,
+      block: { kind: "cooldown", untilMs: NOW_MS + 60_000, message: "Cooldown active." },
+      nowMs: NOW_MS,
+    });
+    expect(alwaysBlocked?.label).toBe("AGY paused · 1m");
+    expect(alwaysBlocked?.tone).toBe("warning");
+
+    // In "always" mode on agy-client, model-specific matching still applies.
+    const alwaysAgy = computeComposerPillCapsule({
+      providerID: GUI_PROVIDER_ID,
+      modelID: "gemini-3-pro",
+      quotaPillMode: "always",
+      entries: mixedEntries,
+      loading: false,
+      hasError: false,
+      nowMs: NOW_MS,
+    });
+    expect(alwaysAgy?.label).toBe("AGY 84%");
   });
 });

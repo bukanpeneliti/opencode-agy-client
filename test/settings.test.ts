@@ -356,7 +356,7 @@ describe("server settings persistence and RPC handlers", () => {
     try {
       expect(harness.storageMap.get(SETTINGS_STORAGE_KEY)).toEqual({
         tui: { quotaIndicator: false, sidebar: false, commands: false },
-        gui: { quotaPill: false, commands: false },
+        gui: { quotaPill: "off", commands: false },
         updates: { autoCheck: false },
         codeMode: { enabled: false, mcpAllow: ["docs"], mcpDeny: ["blocked"] },
         skills: false,
@@ -370,7 +370,7 @@ describe("server settings persistence and RPC handlers", () => {
       const snap = await harness.callRpc("getSettings");
       expect(snap.effective).toEqual({
         tui: { quotaIndicator: false, sidebar: false, commands: false },
-        gui: { quotaPill: false, commands: false },
+        gui: { quotaPill: "off", commands: false },
         updates: { autoCheck: false },
         codeMode: { enabled: false, mcpAllow: ["docs"], mcpDeny: ["blocked"] },
         skills: false,
@@ -381,7 +381,7 @@ describe("server settings persistence and RPC handlers", () => {
       });
       expect(snap.overrides).toEqual({
         tui: { quotaIndicator: false, sidebar: false, commands: false },
-        gui: { quotaPill: false, commands: false },
+        gui: { quotaPill: "off", commands: false },
         updates: { autoCheck: false },
         codeMode: { enabled: false, mcpAllow: ["docs"], mcpDeny: ["blocked"] },
         skills: false,
@@ -518,6 +518,33 @@ describe("server settings persistence and RPC handlers", () => {
     expect(DEFAULT_EFFECTIVE_SETTINGS).toEqual(mergeEffectiveSettings({}));
   });
 
+  test("gui.quotaPill validates tri-state modes and normalizes legacy booleans", () => {
+    const emptyEnv = () => undefined;
+    expect(DEFAULT_EFFECTIVE_SETTINGS.gui.quotaPill).toBe("auto");
+    expect(applyPatchToOverrides({}, { gui: { quotaPill: "auto" } }, emptyEnv)).toEqual({ ok: true, next: { gui: { quotaPill: "auto" } } });
+    expect(applyPatchToOverrides({}, { gui: { quotaPill: "always" } }, emptyEnv)).toEqual({ ok: true, next: { gui: { quotaPill: "always" } } });
+    expect(applyPatchToOverrides({}, { gui: { quotaPill: "off" } }, emptyEnv)).toEqual({ ok: true, next: { gui: { quotaPill: "off" } } });
+    expect(applyPatchToOverrides({}, { gui: { quotaPill: true } }, emptyEnv)).toEqual({ ok: true, next: { gui: { quotaPill: "auto" } } });
+    expect(applyPatchToOverrides({}, { gui: { quotaPill: false } }, emptyEnv)).toEqual({ ok: true, next: { gui: { quotaPill: "off" } } });
+    expect(applyPatchToOverrides({}, { gui: { quotaPill: "invalid" as any } }, emptyEnv)).toEqual({
+      ok: false,
+      code: "invalid_input",
+      message: 'gui.quotaPill must be "auto", "always", or "off".',
+    });
+
+    expect(sanitizeStoredOverrides({ gui: { quotaPill: true } })).toEqual({ gui: { quotaPill: "auto" } });
+    expect(sanitizeStoredOverrides({ gui: { quotaPill: false } })).toEqual({ gui: { quotaPill: "off" } });
+    expect(sanitizeStoredOverrides({ gui: { quotaPill: "always" } })).toEqual({ gui: { quotaPill: "always" } });
+    expect(sanitizeStoredOverrides({ gui: { quotaPill: "bogus" } })).toEqual({});
+
+    expect(importLegacyPluginOptions({ gui: { quotaPill: false } }).imported).toEqual({ gui: { quotaPill: "off" } });
+    expect(importLegacyPluginOptions({ gui: { quotaPill: "off" } }).imported).toEqual({ gui: { quotaPill: "off" } });
+    expect(importLegacyPluginOptions({ gui: { quotaPill: "always" } }).imported).toEqual({ gui: { quotaPill: "always" } });
+    expect(importLegacyPluginOptions({ gui: { quotaPill: true } }).imported).toEqual({});
+    expect(importLegacyPluginOptions({ gui: { quotaPill: "auto" } }).imported).toEqual({});
+    expect(importLegacyPluginOptions({ gui: false }).imported).toEqual({ gui: { quotaPill: "off", commands: false } });
+  });
+
   test("UI-only updates set requiresRefresh: false and resetSettings clears keys, sections, or all overrides", async () => {
     delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
     delete process.env[QUOTA_BRIDGE_PORT_ENV];
@@ -525,7 +552,7 @@ describe("server settings persistence and RPC handlers", () => {
       initialStorage: {
         [SETTINGS_STORAGE_KEY]: {
           tui: { sidebar: true },
-          gui: { quotaPill: true },
+          gui: { quotaPill: "auto" },
           quotaBridge: { enabled: false },
         },
       },
@@ -534,7 +561,7 @@ describe("server settings persistence and RPC handlers", () => {
     try {
       const uiUpdate = await harness.callRpc("updateSettings", {
         tui: { sidebar: false, commands: false },
-        gui: { quotaPill: false },
+        gui: { quotaPill: "off" },
         updates: { autoCheck: false },
       });
       expect(uiUpdate.requiresRefresh).toBe(false);
@@ -550,7 +577,7 @@ describe("server settings persistence and RPC handlers", () => {
 
       // Reset a section
       const resetSection = await harness.callRpc("resetSettings", { sections: ["gui"] });
-      expect(resetSection.effective.gui.quotaPill).toBe(true);
+      expect(resetSection.effective.gui.quotaPill).toBe("auto");
       expect(resetSection.overrides.gui).toBeUndefined();
 
       // Reset all remaining overrides
@@ -2117,7 +2144,7 @@ const trackAListGen = gen.array(
 const trackAValidOverridesGen = gen
   .record({
     tui: trackAOpt(gen.record({ quotaIndicator: trackAOpt(gen.oneOf(gen.constant("auto" as const), gen.bool())), sidebar: trackAOpt(gen.bool()), commands: trackAOpt(gen.bool()) })),
-    gui: trackAOpt(gen.record({ quotaPill: trackAOpt(gen.bool()), commands: trackAOpt(gen.bool()) })),
+    gui: trackAOpt(gen.record({ quotaPill: trackAOpt(gen.oneOf(gen.constant("auto" as const), gen.constant("always" as const), gen.constant("off" as const), gen.bool())), commands: trackAOpt(gen.bool()) })),
     updates: trackAOpt(gen.record({ autoCheck: trackAOpt(gen.bool()) })),
     codeMode: trackAOpt(gen.record({ enabled: trackAOpt(gen.bool()), mcpAllow: trackAOpt(trackAListGen), mcpDeny: trackAOpt(trackAListGen) })),
     skills: trackAOpt(gen.bool()), worktrees: trackAOpt(gen.bool()),
@@ -2155,7 +2182,7 @@ const trackADirtyOverridesGen = gen.record({
     extraField: gen.constant("drop-me"),
   })),
   gui: gen.oneOf(trackAConst(undefined), trackAConst(null), trackAConst([]), gen.record({
-    quotaPill: gen.oneOf(gen.bool(), trackAConst("true"), trackAConst(0)),
+    quotaPill: gen.oneOf(gen.bool(), trackAConst("auto"), trackAConst("always"), trackAConst("off"), trackAConst("true"), trackAConst(0)),
     commands: gen.oneOf(gen.bool(), trackAConst(null)),
     extraField: gen.constant("drop-me"),
   })),

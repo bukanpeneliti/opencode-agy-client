@@ -62,9 +62,9 @@ const TEAR_REFRESH_KEYS = new Set([
   "mcpForward.allow",
   "mcpForward.deny",
 ]);
-const TRACKED_DEFAULTS: Record<string, boolean> = {
+const TRACKED_DEFAULTS: Record<string, boolean | string> = {
   "tui.commands": true,
-  "gui.quotaPill": true,
+  "gui.quotaPill": "auto",
   "updates.autoCheck": true,
   "codeMode.enabled": true,
   skills: true,
@@ -326,7 +326,7 @@ const snapshotSelfConsistent = (raw: any): boolean => {
     fieldCheck("tui", "quotaIndicator", "auto"),
     fieldCheck("tui", "sidebar", true),
     fieldCheck("tui", "commands", true),
-    fieldCheck("gui", "quotaPill", true),
+    fieldCheck("gui", "quotaPill", "auto"),
     fieldCheck("gui", "commands", true),
     fieldCheck("updates", "autoCheck", true),
     fieldCheck("codeMode", "enabled", true),
@@ -486,12 +486,13 @@ const restoreEnv = (app: App): void => {
   }
 };
 
-const applyExpectedTrackedSuccess = (expected: Record<string, boolean>, action: Action): void => {
+const applyExpectedTrackedSuccess = (expected: Record<string, boolean | string>, action: Action): void => {
   if (action.op === "updateSettings") {
     const input = action.input ?? {};
     if (action.variant === "uiOnly") {
       if (typeof input.tui?.commands === "boolean") expected["tui.commands"] = input.tui.commands;
-      if (typeof input.gui?.quotaPill === "boolean") expected["gui.quotaPill"] = input.gui.quotaPill;
+      if (input.gui?.quotaPill === "auto" || input.gui?.quotaPill === "always" || input.gui?.quotaPill === "off") expected["gui.quotaPill"] = input.gui.quotaPill;
+      else if (typeof input.gui?.quotaPill === "boolean") expected["gui.quotaPill"] = input.gui.quotaPill ? "auto" : "off";
       if (typeof input.updates?.autoCheck === "boolean") expected["updates.autoCheck"] = input.updates.autoCheck;
     } else if (action.variant === "refreshRequired") {
       if (typeof input.skills === "boolean") expected.skills = input.skills;
@@ -1368,7 +1369,7 @@ export default test<Action, Record<string, never>, { plugin: typeof pluginHost }
     const nextToken = snap.token?.masked === "••••••••1111" ? STORED_TOKEN : SECOND_TOKEN;
     add({ op: "updateSettings", variant: "uiOnly", input: {
       tui: { commands: !snap.effective.tui.commands },
-      gui: { quotaPill: !snap.effective.gui.quotaPill },
+      gui: { quotaPill: snap.effective.gui.quotaPill === "auto" ? "always" : snap.effective.gui.quotaPill === "always" ? "off" : "auto" },
       updates: { autoCheck: !snap.effective.updates.autoCheck },
     } }, 8);
     add({ op: "updateSettings", variant: "refreshRequired", input: {

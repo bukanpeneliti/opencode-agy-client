@@ -157,17 +157,13 @@ module.exports = plugin.defineWindow((ctx) => {
     };
     /** @param {any} s @returns {any} */
     const sessionDirectory = (s) => (s && typeof s.directory === "string" && s.directory !== "" ? s.directory : undefined);
-    /** @param {any} sessionId @returns {any} */
-    const providerModel = (sessionId) => {
-        const s = Sessions.Get(sessionId);
-        return s && s.providerId === PROVIDER_ID ? s : undefined;
-    };
     let lastRoutedKey = (() => {
         const s = routedSession();
         return s ? [s.id, s.providerId || "", s.modelId || ""].join("|") : "";
     })();
     const isCommandsEnabled = () => { settingsChanged.Version(); return !state.snapshot || state.snapshot.effective.gui.commands !== false; };
-    const isQuotaPillEnabled = () => { settingsChanged.Version(); return !state.snapshot || state.snapshot.effective.gui.quotaPill !== false; };
+    const getQuotaPillMode = () => helpers.normalizeGuiQuotaPillSetting(state.snapshot?.effective?.gui?.quotaPill);
+    const isQuotaPillEnabled = () => { settingsChanged.Version(); return getQuotaPillMode() !== "off"; };
     const isServerLive = () => {
         try {
             return typeof Server.IsLive === "function" ? Server.IsLive() : true;
@@ -175,7 +171,7 @@ module.exports = plugin.defineWindow((ctx) => {
             return true;
         }
     };
-    const quotaPillDisabled = () => !!(state.snapshot && state.snapshot.effective && state.snapshot.effective.gui && state.snapshot.effective.gui.quotaPill === false);
+    const quotaPillDisabled = () => getQuotaPillMode() === "off";
     function publishModelBadges() {
         if (disposed || !Models || typeof Models.SetBadges !== "function" || typeof Models.List !== "function") return;
         if (typeof helpers.buildModelQuotaBadges !== "function") return;
@@ -368,7 +364,9 @@ module.exports = plugin.defineWindow((ctx) => {
 
     /** @param {any} result */
     function commitSnapshot(result) {
+        const prevMode = getQuotaPillMode();
         state.snapshot = result;
+        const nextMode = getQuotaPillMode();
         if (result && result.effective && result.effective.updates) {
             const nextAuto = result.effective.updates.autoCheck !== false;
             const prefs = updatePrefs.Get();
@@ -381,6 +379,17 @@ module.exports = plugin.defineWindow((ctx) => {
             portEditor.SetText(portInfo.port > 0 ? String(portInfo.port) : "0");
         }
         publishModelBadges();
+        if (
+            prevMode !== "always" &&
+            nextMode === "always" &&
+            !disposed &&
+            windowVisible === true &&
+            state.connected === true &&
+            !helpers.isBlockActive(state.block, System.Now()) &&
+            (!state.quotaUpdatedAt || (System.Now() - state.quotaUpdatedAt) >= 60_000)
+        ) {
+            void refreshQuota(false);
+        }
     }
 
     /** @param {number} [attempt] @returns {Promise<void>} */
@@ -624,9 +633,10 @@ module.exports = plugin.defineWindow((ctx) => {
         const retryAttempt = typeof attempt === "number" ? attempt : 0;
         const isManual = manual === true;
         const isBackground = !showErrors && !isManual;
+        const mode = getQuotaPillMode();
         const session = routedSession();
-        if (!session || (!showErrors && session.providerId !== PROVIDER_ID)) return;
-        if (isBackground && (!isServerLive() || quotaPillDisabled())) return;
+        if (!session || (!showErrors && session.providerId !== PROVIDER_ID && mode !== "always")) return;
+        if (isBackground && (!isServerLive() || mode === "off")) return;
         if (helpers.isBlockActive(state.block, System.Now())) {
             if (isManual) {
                 getToast().Info("Antigravity Quota", state.block.message || (state.block.kind === "tos_disabled" ? "Google disabled Antigravity on this account for a Terms of Service violation." : "Quota refresh is paused during cooldown."));
@@ -967,12 +977,17 @@ module.exports = plugin.defineWindow((ctx) => {
 
     /** @param {string} sessionId @returns {any} */
     function buildPillCapsuleForSession(sessionId) {
-        const s = providerModel(sessionId);
+        const mode = getQuotaPillMode();
+        if (mode === "off") return undefined;
+        const s = Sessions.Get(sessionId);
         if (!s) return undefined;
+        const isAgy = s.providerId === PROVIDER_ID;
+        if (mode === "auto" && !isAgy) return undefined;
         const serverKey = currentServerKey();
-        const quotaMatches = state.quotaSessionId === s.id && (state.quotaServerKey === "" || serverKey === "" || state.quotaServerKey === serverKey);
+        const serverMatches = state.quotaServerKey === "" || serverKey === "" || state.quotaServerKey === serverKey;
+        const quotaMatches = serverMatches && (mode === "always" || state.quotaSessionId === s.id);
         return helpers.buildComposerPillCapsule({
-            providerID: s.providerId, modelID: s.modelId, entries: quotaMatches ? state.quotaEntries : [],
+            providerID: s.providerId, modelID: s.modelId, quotaPillMode: mode, entries: quotaMatches ? state.quotaEntries : [],
             loading: state.quotaLoading && quotaMatches, hasError: state.alert !== "", idleIcon: "antigravity",
             block: state.block, alert: state.alert, nowMs: System.Now(),
         });
@@ -980,13 +995,18 @@ module.exports = plugin.defineWindow((ctx) => {
 
     /** @param {string} sessionId @returns {any} */
     function buildPillViewForSession(sessionId) {
-        const s = providerModel(sessionId);
+        const mode = getQuotaPillMode();
+        if (mode === "off") return undefined;
+        const s = Sessions.Get(sessionId);
         if (!s) return undefined;
+        const isAgy = s.providerId === PROVIDER_ID;
+        if (mode === "auto" && !isAgy) return undefined;
         const I18n = getI18n();
         const serverKey = currentServerKey();
-        const quotaMatches = state.quotaSessionId === s.id && (state.quotaServerKey === "" || serverKey === "" || state.quotaServerKey === serverKey);
+        const serverMatches = state.quotaServerKey === "" || serverKey === "" || state.quotaServerKey === serverKey;
+        const quotaMatches = serverMatches && (mode === "always" || state.quotaSessionId === s.id);
         return helpers.buildComposerPillView({
-            providerID: s.providerId, modelID: s.modelId, entries: quotaMatches ? state.quotaEntries : [],
+            providerID: s.providerId, modelID: s.modelId, quotaPillMode: mode, entries: quotaMatches ? state.quotaEntries : [],
             loading: state.quotaLoading && quotaMatches, hasError: state.alert !== "", idleIcon: "antigravity",
             block: state.block, alert: state.alert, updateAvailable: state.updateAvailable, nowMs: System.Now(), utcOffset,
             quotaUpdatedAt: quotaMatches ? state.quotaUpdatedAt : 0,
@@ -1022,8 +1042,9 @@ module.exports = plugin.defineWindow((ctx) => {
             return buildPillCapsuleForSession(props.sessionId) ?? null;
         },
         renderMenu: (view, props) => {
-            const session = providerModel(props.sessionId);
-            const version = [quotaChanged.Version(), updateChanged.Version(), props.sessionId, session ? session.modelId || "" : "", currentServerKey(), localeThemeKey(view.dark)].join("|");
+            const mode = getQuotaPillMode();
+            const session = Sessions.Get(props.sessionId);
+            const version = [quotaChanged.Version(), updateChanged.Version(), props.sessionId, session ? session.providerId || "" : "", session ? session.modelId || "" : "", mode, currentServerKey(), localeThemeKey(view.dark)].join("|");
             return view.Memo("agy-quota-pill-menu-" + props.sessionId, version, () => {
                 const pillView = buildPillViewForSession(props.sessionId);
                 if (!pillView) return null;

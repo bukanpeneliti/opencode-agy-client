@@ -7,6 +7,7 @@ import type {
   AgyAvailableMcpServer,
   AgyAvailableMcpServerStatus,
   AgyEffectiveSettings,
+  AgyGuiQuotaPillSetting,
   AgyQuotaBridgePortInfo,
   AgyQuotaBridgeTokenInfo,
   AgyQuotaIndicatorSetting,
@@ -24,7 +25,7 @@ export const SETTINGS_MIGRATED_STORAGE_KEY = "opencode-agy-client:settings-migra
 const INTERNAL_MCP_SERVER_NAMES = new Set(["code", "opencode", "opencode-code-mode", "opencode-skill", "opencode-subagent", "opencode-delegate", "opencode-worktree"]);
 const MCP_STATUS_VALUES = new Set<AgyAvailableMcpServerStatus>(["connected", "pending", "disabled", "failed", "needs_auth"]);
 
-type SettingFieldKind = "boolean" | "quotaIndicator" | "stringList" | "authMethod" | "port";
+type SettingFieldKind = "boolean" | "quotaIndicator" | "guiQuotaPill" | "stringList" | "authMethod" | "port";
 interface SettingFieldSpec {
   readonly key: string;
   readonly section: AgySettingsSection;
@@ -37,7 +38,7 @@ const SETTING_FIELDS: readonly SettingFieldSpec[] = [
   { key: "tui.quotaIndicator", section: "tui", field: "quotaIndicator", kind: "quotaIndicator" },
   { key: "tui.sidebar", section: "tui", field: "sidebar", kind: "boolean" },
   { key: "tui.commands", section: "tui", field: "commands", kind: "boolean" },
-  { key: "gui.quotaPill", section: "gui", field: "quotaPill", kind: "boolean" },
+  { key: "gui.quotaPill", section: "gui", field: "quotaPill", kind: "guiQuotaPill" },
   { key: "gui.commands", section: "gui", field: "commands", kind: "boolean" },
   { key: "updates.autoCheck", section: "updates", field: "autoCheck", kind: "boolean" },
   { key: "codeMode.enabled", section: "codeMode", field: "enabled", kind: "boolean", requiresRefresh: true },
@@ -67,7 +68,7 @@ export const REFRESH_REQUIRED_SETTING_KEYS = new Set(SETTING_FIELDS.filter((s) =
 
 export interface StoredSettingsOverrides {
   tui?: { quotaIndicator?: AgyQuotaIndicatorSetting; sidebar?: boolean; commands?: boolean };
-  gui?: { quotaPill?: boolean; commands?: boolean };
+  gui?: { quotaPill?: AgyGuiQuotaPillSetting; commands?: boolean };
   updates?: { autoCheck?: boolean };
   codeMode?: { enabled?: boolean; mcpAllow?: string[]; mcpDeny?: string[] };
   skills?: boolean;
@@ -80,7 +81,7 @@ export interface StoredSettingsOverrides {
 /** Built-in defaults used whenever `ctx.storage` holds no override for a field. */
 export const DEFAULT_EFFECTIVE_SETTINGS: AgyEffectiveSettings = {
   tui: { quotaIndicator: "auto", sidebar: true, commands: true },
-  gui: { quotaPill: true, commands: true },
+  gui: { quotaPill: "auto", commands: true },
   updates: { autoCheck: true },
   codeMode: { enabled: true, mcpAllow: [], mcpDeny: [] },
   skills: true,
@@ -97,6 +98,8 @@ export type OverridesMutationResult = { readonly ok: true; readonly next: Stored
 const isPlainRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const err = (code: AgySettingsErrorCode, message: string): Err => ({ ok: false, code, message });
 const isQuotaIndicator = (raw: unknown): raw is AgyQuotaIndicatorSetting => raw === "auto" || typeof raw === "boolean";
+const normalizeGuiQuotaPillValue = (raw: unknown): AgyGuiQuotaPillSetting | undefined =>
+  raw === "auto" || raw === "always" || raw === "off" ? raw : raw === true ? "auto" : raw === false ? "off" : undefined;
 const normalizeStoredPort = (raw: unknown): number | undefined => (isValidQuotaBridgePort(raw) && raw >= 1 ? raw : undefined);
 const maskSecretToken = (token: string): string => (token.length >= 16 ? `••••••••${token.slice(-4)}` : "••••••••");
 
@@ -118,6 +121,7 @@ function normalizeAuthMethodValue(raw: unknown): AgyAuthMethodSetting | undefine
 const SPEC_HANDLERS: Record<SettingFieldKind, { sanitize: (v: unknown) => unknown; error: (k: string) => [AgySettingsErrorCode, string] }> = {
   boolean: { sanitize: (v) => (typeof v === "boolean" ? v : undefined), error: (k) => ["invalid_input", `${k} must be a boolean.`] },
   quotaIndicator: { sanitize: (v) => (isQuotaIndicator(v) ? v : undefined), error: (k) => ["invalid_input", `${k} must be "auto", true, or false.`] },
+  guiQuotaPill: { sanitize: normalizeGuiQuotaPillValue, error: (k) => ["invalid_input", `${k} must be "auto", "always", or "off".`] },
   stringList: { sanitize: (v) => (Array.isArray(v) ? normalizeStringList(v) : undefined), error: (k) => ["invalid_input", `${k} must be an array of server names.`] },
   authMethod: { sanitize: normalizeAuthMethodValue, error: () => ["invalid_auth_method", `authMethod must be ${AUTH_METHODS.slice(0, -1).map((method) => `"${method}"`).join(", ")}, or "${AUTH_METHODS[AUTH_METHODS.length - 1]}".`] },
   port: { sanitize: normalizeStoredPort, error: () => ["invalid_port", "Enter a whole number from 1 to 65535, or 0 for Auto."] },
@@ -227,7 +231,7 @@ export function importLegacyPluginOptions(rawOpts: unknown): { readonly imported
   };
 
   importGroup("tui", { quotaIndicator: false, sidebar: false, commands: false }, [["quotaIndicator", (v) => (typeof v === "boolean" ? v : undefined)], ["sidebar", falseOnly], ["commands", falseOnly]]);
-  importGroup("gui", { quotaPill: false, commands: false }, [["quotaPill", falseOnly], ["commands", falseOnly]]);
+  importGroup("gui", { quotaPill: "off", commands: false }, [["quotaPill", (v) => (v === false || v === "off" ? "off" : v === "always" ? "always" : undefined)], ["commands", falseOnly]]);
   importGroup("updates", { autoCheck: false }, [["autoCheck", falseOnly]]);
   importGroup("codeMode", { enabled: false }, [["enabled", falseOnly], ["mcpAllow", nonEmptyList], ["mcpDeny", nonEmptyList]]);
   importGroup("mcpForward", { enabled: false }, [["enabled", falseOnly], ["allow", nonEmptyList], ["deny", nonEmptyList]]);

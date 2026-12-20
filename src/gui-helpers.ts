@@ -2,7 +2,7 @@
  * Pure GUI helpers shared with the Rune Desktop plugin (`src/rune/`).
  */
 
-import { type AgyAvailableMcpServer, type AgyQuotaBridgePortInfo, type AgyQuotaBridgeTokenInfo } from "./rpc.js";
+import { type AgyAvailableMcpServer, type AgyGuiQuotaPillSetting, type AgyQuotaBridgePortInfo, type AgyQuotaBridgeTokenInfo } from "./rpc.js";
 import {
   buildMcpServerRowEntries,
   formatBadgeReset,
@@ -10,6 +10,7 @@ import {
   formatQuotaBadge,
   formatQuotaBridgeStatusDescription,
   formatSidebarAlert,
+  normalizeGuiQuotaPillSetting,
   normalizeQuotaEntries,
   quotaLevel,
   resolveActiveBlockForBadge,
@@ -19,6 +20,8 @@ import {
   type QuotaBadgeView,
   type QuotaEntryLike,
 } from "./tui-helpers.js";
+
+export { normalizeGuiQuotaPillSetting };
 
 type ComposerPillTone = "success" | "warning" | "danger" | "accent";
 export type IconName = string;
@@ -31,6 +34,7 @@ export const GUI_PROVIDER_ID = "agy-client";
 export interface GuiComposerPillInput {
   readonly providerID?: string;
   readonly modelID?: string;
+  readonly quotaPillMode?: AgyGuiQuotaPillSetting;
   readonly entries: readonly QuotaEntryLike[];
   readonly loading: boolean;
   readonly hasError: boolean;
@@ -65,11 +69,14 @@ interface ComposerPillCapsuleState {
 }
 
 export function computeComposerPillCapsule(input: GuiComposerPillCapsuleInput, nowMs = input.nowMs ?? Date.now()): ComposerPillCapsuleState | undefined {
-  if (input.providerID !== GUI_PROVIDER_ID) return undefined;
+  const mode = normalizeGuiQuotaPillSetting(input.quotaPillMode);
+  if (mode === "off") return undefined;
+  const isAgyProvider = input.providerID === GUI_PROVIDER_ID;
+  if (mode === "auto" && !isAgyProvider) return undefined;
   const alertInput = { block: input.block, alert: input.alert };
   const activeBlock = resolveActiveBlockForBadge(alertInput, nowMs);
   const sidebarAlert = formatSidebarAlert(input.alert, input.block, nowMs);
-  const quotaBadge = formatQuotaBadge(input.entries, input.modelID, nowMs, alertInput);
+  const quotaBadge = formatQuotaBadge(input.entries, isAgyProvider ? input.modelID : undefined, nowMs, alertInput);
   const idleIcon: IconName = input.idleIcon ?? "status";
 
   const capsule = quotaBadge

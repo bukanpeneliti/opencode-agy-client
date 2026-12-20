@@ -904,7 +904,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
       }
 
       if (action.op === "routedChanged") {
-        const quotaFresh = before.quotaUpdatedAt > 0 && NOW - before.quotaUpdatedAt < 30_000;
+        const quotaFresh = before.quotaUpdatedAt > 0 && NOW - before.quotaUpdatedAt < 60_000;
         const coalesced = !quotaFresh && before.pillBlocked === "none" && app.backgroundQuotaId !== null;
         if (!quotaFresh && !coalesced) app.quotaInvalidations += 1;
         const prevQuotaId = app.nextQuotaRequestId;
@@ -1248,7 +1248,7 @@ export default test<Act, Record<string, never>, { rune: typeof runeHost }>({
     if (action.op === "routedChanged") {
       if (before.pillBlocked !== "none") {
         assert(after.quotaRpcCalls === before.quotaRpcCalls && after.pendingQuotaCount === before.pendingQuotaCount, "block-state-pauses-polling", "routedChanged polled quota while blocked");
-      } else if (before.quotaUpdatedAt > 0 && NOW - before.quotaUpdatedAt < 30_000) {
+      } else if (before.quotaUpdatedAt > 0 && NOW - before.quotaUpdatedAt < 60_000) {
         assert(after.quotaRpcCalls === before.quotaRpcCalls && after.pendingQuotaCount === before.pendingQuotaCount, "routed-changed-skips-fresh-quota", "routedChanged polled fresh quota");
       } else if (before.backgroundQuotaInFlight) {
         assert(after.quotaRpcCalls === before.quotaRpcCalls && after.pendingQuotaCount === before.pendingQuotaCount, "routed-changed-coalesces-in-flight-quota", "routedChanged duplicated an in-flight quota RPC");

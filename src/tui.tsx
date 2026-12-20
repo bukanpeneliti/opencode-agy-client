@@ -439,7 +439,12 @@ export default Plugin.define({
       const clearCopyTimer = () => {
         if (copyTimer !== undefined) { clearTimeout(copyTimer); copyTimer = undefined; }
       };
-      const clearCopyFeedback = () => { clearCopyTimer(); setCopyFeedback(""); };
+      const onDialogClose = () => {
+        clearCopyTimer();
+        const idx = cleanups.indexOf(clearCopyTimer);
+        if (idx !== -1) cleanups.splice(idx, 1);
+      };
+      const clearCopyFeedback = () => { onDialogClose(); setCopyFeedback(""); };
       cleanups.push(clearCopyTimer);
       const copyDialogText = () => {
         const renderer = context.renderer as { readonly copyToClipboardOSC52?: unknown } | undefined;
@@ -498,7 +503,7 @@ export default Plugin.define({
             </box>
           </box>
         );
-      }, clearCopyTimer);
+      }, onDialogClose);
       context.ui.dialog.set({ size, centered: true });
     }
 

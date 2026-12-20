@@ -58,7 +58,7 @@ async function flushMicrotasks(count = 15) {
 }
 
 function createHarness(router: any = { type: "home" }) {
-  const slots: any[] = [], layers: any[] = [], toasts: any[] = [], attentions: any[] = [], dialogShows: Array<() => any> = [], dialogSets: any[] = [];
+  const slots: any[] = [], layers: any[] = [], toasts: any[] = [], attentions: any[] = [], dialogShows: Array<() => any> = [], dialogCloses: Array<(() => void) | undefined> = [], dialogSets: any[] = [];
   const handlers = new Map<string, Array<(event: any) => void>>();
   let idleCalls = 0;
   const rpc: Record<string, (...args: any[]) => Promise<any>> = {
@@ -82,7 +82,7 @@ function createHarness(router: any = { type: "home" }) {
     ui: {
       slot: (claim: any) => { slots.push(claim); return () => {}; },
       dialog: {
-        show: (render: () => any) => { dialogShows.push(render); }, set: (opts: any) => { dialogSets.push(opts); }, clear: () => {},
+        show: (render: () => any, onClose?: () => void) => { dialogShows.push(render); dialogCloses.push(onClose); }, set: (opts: any) => { dialogSets.push(opts); }, clear: () => {},
         select: async (_opts: any) => undefined, prompt: async (_opts: any) => undefined, confirm: async (_opts: any) => false,
       },
       toast: { show: (opts: any) => { toasts.push(opts); } }, model: { current: () => undefined }, router: { current: () => router },
@@ -93,7 +93,7 @@ function createHarness(router: any = { type: "home" }) {
       memory: (_key: string, { initial }: any) => [initial, (mutate: (d: any) => void) => { mutate(initial); }],
     },
   };
-  return { context, rpc, slots, layers, toasts, attentions, dialogShows, dialogSets, handlers, nativeScene, getIdleCalls: () => idleCalls };
+  return { context, rpc, slots, layers, toasts, attentions, dialogShows, dialogCloses, dialogSets, handlers, nativeScene, getIdleCalls: () => idleCalls };
 }
 
 describe("src/tui.tsx", () => {
@@ -1641,5 +1641,64 @@ describe("src/tui.tsx", () => {
       globalThis.clearTimeout = realClearTimeout;
       await flushMicrotasks(10);
     }
+  });
+
+  test("showTextDialog clears copy timers on close, onClose, and unmount without retaining closed dialog cleanups", async () => {
+    const h = createHarness();
+    h.context.renderer.height = 40;
+    h.context.renderer.copyToClipboardOSC52 = () => true;
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+    let nextTimerId = 1;
+    const clearedIds: number[] = [];
+    const activeIds = new Set<number>();
+    globalThis.setTimeout = (((_fn: any, delay?: number) => {
+      if (delay === 2000) {
+        const id = nextTimerId++;
+        activeIds.add(id);
+        return { id, unref() {} } as any;
+      }
+      return realSetTimeout(_fn, delay);
+    }) as any);
+    globalThis.clearTimeout = (((handle: any) => {
+      if (handle && typeof handle.id === "number") {
+        clearedIds.push(handle.id);
+        activeIds.delete(handle.id);
+        return;
+      }
+      realClearTimeout(handle);
+    }) as any);
+
+    const cleanup = await plugin.setup(h.context);
+    try {
+      await flushMicrotasks(25);
+      h.rpc.status = async () => ({ ...baseStatus, markdown: "body" });
+
+      for (let i = 0; i < 5; i += 1) {
+        await globalCommand(h, "agy-client.status").run();
+        h.dialogShows.at(-1)!();
+        const modal = h.layers.filter((layer) => layer.mode === "modal").at(-1);
+        modal.commands.find((c: any) => c.bind === "c").run();
+        if (i % 2 === 0) modal.commands.find((c: any) => c.bind === "return").run();
+        else h.dialogCloses.at(-1)!?.();
+      }
+      expect(clearedIds).toHaveLength(5);
+      expect(activeIds.size).toBe(0);
+
+      // Copy twice in one open dialog; unmount must still clear the latest timer.
+      await globalCommand(h, "agy-client.status").run();
+      h.dialogShows.at(-1)!();
+      const openModal = h.layers.filter((layer) => layer.mode === "modal").at(-1);
+      openModal.commands.find((c: any) => c.bind === "c").run();
+      openModal.commands.find((c: any) => c.bind === "c").run();
+      expect(activeIds.size).toBe(1);
+    } finally {
+      cleanup();
+      globalThis.setTimeout = realSetTimeout;
+      globalThis.clearTimeout = realClearTimeout;
+      await flushMicrotasks(10);
+    }
+    expect(activeIds.size).toBe(0);
+    expect(clearedIds).toHaveLength(7);
   });
 });

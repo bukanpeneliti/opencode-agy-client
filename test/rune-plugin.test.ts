@@ -3795,6 +3795,12 @@ describe("Rune host runtime", () => {
     harness.setNow(NOW + 30_000);
     harness.emitVisibility(true);
     await flushMicrotasks();
+    expect(quotaCalls()).toBe(baseline);
+
+    harness.setNow(NOW + 60_000);
+    harness.emitVisibility(false);
+    harness.emitVisibility(true);
+    await flushMicrotasks();
     expect(quotaCalls()).toBe(baseline + 1);
 
     await harness.advancePoll();
@@ -3804,7 +3810,7 @@ describe("Rune host runtime", () => {
     await harness.advancePoll();
     expect(quotaCalls()).toBe(baseline + 2);
 
-    harness.setNow(NOW + 60_000);
+    harness.setNow(NOW + 120_000);
     harness.emitVisibility(false);
     harness.emitVisibility(true);
     await flushMicrotasks();
@@ -3815,7 +3821,7 @@ describe("Rune host runtime", () => {
     expect(quotaCalls()).toBe(baseline + 3);
 
     harness.setServerLive(true);
-    harness.setNow(NOW + 90_000);
+    harness.setNow(NOW + 180_000);
     harness.emitVisibility(false);
     harness.emitVisibility(true);
     await flushMicrotasks();
@@ -4110,6 +4116,7 @@ describe("Rune host runtime", () => {
     expect(harness.titlebarItems).toHaveLength(1);
     const item = harness.titlebarItems[0];
     expect(item.id).toBe("update");
+    expect(item.alwaysInTitlebar).toBe(true);
     expect(item.show()).toBeUndefined();
     expect(harness.titlebarContributions).toHaveLength(1);
     const contribution = harness.titlebarContributions[0];
@@ -4160,7 +4167,7 @@ describe("Rune host runtime", () => {
     expect(contribution.refreshCount).toBeGreaterThan(refreshesBeforeRun);
   });
 
-  test("same-server RoutedChanged and VisibilityChanged skip redundant quota RPCs within 30 s and refresh when stale or on server switch", async () => {
+  test("same-server RoutedChanged and VisibilityChanged skip redundant quota RPCs within 60 s and refresh when stale or on server switch", async () => {
     const harness = createRuneHarness({ hostServices: true, serverKey: "server-1" });
     harness.sessions.routed = { id: "s1", providerId: PROVIDER_ID, modelId: "gemini-4-neon", directory: "C:\\ws" };
     harness.sessions.byId.set("s1", harness.sessions.routed);
@@ -4177,32 +4184,33 @@ describe("Rune host runtime", () => {
     await flushMicrotasks();
     expect(quotaCalls).toBe(1);
 
-    // Within 30 s on the same server, RoutedChanged and VisibilityChanged skip redundant quota RPCs.
-    harness.setNow(NOW + 10_000);
+    // Within 60 s on the same server, RoutedChanged and VisibilityChanged skip redundant quota RPCs.
+    harness.setNow(NOW + 30_000);
     harness.emitRoutedChanged();
     await flushMicrotasks();
     expect(quotaCalls).toBe(1);
 
+    harness.setNow(NOW + 59_999);
     harness.emitVisibility(false);
     harness.emitVisibility(true);
     await flushMicrotasks();
     expect(quotaCalls).toBe(1);
 
-    // At >= 30 s, VisibilityChanged triggers a refresh.
-    harness.setNow(NOW + 30_000);
+    // At >= 60 s, VisibilityChanged triggers a refresh.
+    harness.setNow(NOW + 60_000);
     harness.emitVisibility(false);
     harness.emitVisibility(true);
     await flushMicrotasks();
     expect(quotaCalls).toBe(2);
 
-    // At >= 30 s after the previous refresh, RoutedChanged triggers a refresh.
-    harness.setNow(NOW + 60_000);
+    // At >= 60 s after the previous refresh, RoutedChanged triggers a refresh.
+    harness.setNow(NOW + 120_000);
     harness.emitRoutedChanged();
     await flushMicrotasks();
     expect(quotaCalls).toBe(3);
 
-    // Server switch always refreshes even within 30 s.
-    harness.setNow(NOW + 65_000);
+    // Server switch always refreshes even within 60 s.
+    harness.setNow(NOW + 125_000);
     harness.setServerKeyWithoutChanged("server-2");
     harness.emitRoutedChanged();
     await flushMicrotasks();
@@ -4444,5 +4452,81 @@ describe("Rune host runtime", () => {
     harness.emitModelsChanged();
     expect(harness.modelListCallCount()).toBe(3);
     expect(harness.modelBadgesCalls.at(-1)).toEqual([{ providerId: PROVIDER_ID, modelId: "claude-sonnet-4", label: "70%", critical: false }]);
+  });
+
+  test("switching sessions on the same server coalesces onto the in-flight quota RPC and updates the active session", async () => {
+    const harness = createRuneHarness({ hostServices: true, serverKey: "server-a" });
+    const pending: Array<(value: any) => void> = [];
+    harness.setModels([
+      { providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", name: "Gemini 2.5 Pro", free: false, paid: false },
+    ]);
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", () => new Promise((resolve) => { pending.push(resolve); }));
+    harness.sessions.routed = { id: "s1", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s1", harness.sessions.routed);
+    const session2 = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s2", session2);
+    harness.boot();
+    await flushMicrotasks();
+    expect(pending).toHaveLength(1);
+
+    harness.sessions.routed = session2;
+    harness.emitRoutedChanged();
+    await flushMicrotasks();
+    expect(pending).toHaveLength(1);
+    expect(harness.rpcCalls.filter((call) => call.method === "quota")).toHaveLength(1);
+    expect(harness.composerPills[0].show({ sessionId: "s2" })?.label).toBe("AGY …");
+
+    pending[0]!(rpcOutput({
+      entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 64 }],
+      text: "",
+    }));
+    await flushMicrotasks();
+
+    expect(harness.composerPills[0].show({ sessionId: "s2" })?.label).toBe("AGY 64%");
+    expect(harness.storeMemory("agy-quota-state-v1").quotaSessionId).toBe("s2");
+    expect(harness.modelBadgesCalls.at(-1)).toEqual([
+      { providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", label: "64%", critical: false },
+    ]);
+  });
+
+  test("background refreshQuota skips rpc.quota when gui.quotaPill is false while manual Show quota still fetches", async () => {
+    const harness = createRuneHarness({ hostServices: true, serverKey: "server-a" });
+    let quotaCalls = 0;
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload({ effective: { gui: { quotaPill: false } } })));
+    harness.rpcHandlers.set("quota", async () => {
+      quotaCalls += 1;
+      return rpcOutput({
+        entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 77 }],
+        text: "raw quota",
+      });
+    });
+    harness.sessions.routed = { id: "s1", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s1", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+    const afterBoot = quotaCalls;
+
+    harness.setNow(NOW + 65_000);
+    harness.emitRoutedChanged();
+    harness.emitVisibility(false);
+    harness.emitVisibility(true);
+    harness.emitPickerChanged("model");
+    await harness.advancePoll();
+    await flushMicrotasks();
+    expect(quotaCalls).toBe(afterBoot);
+
+    // Manual quota command still fetches when gui.quotaPill is false.
+    await harness.commands.find((command) => command.id === "quota").run();
+    await flushMicrotasks();
+    expect(quotaCalls).toBe(afterBoot + 1);
+    expect(harness.dialogOpens.at(-1)?.id).toBe("quota");
+
+    // Re-enabling quotaPill resumes background polling.
+    harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { quotaPill: true } } }));
+    harness.setNow(NOW + 130_000);
+    await harness.advancePoll();
+    await flushMicrotasks();
+    expect(quotaCalls).toBe(afterBoot + 2);
   });
 });

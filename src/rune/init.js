@@ -502,7 +502,7 @@ module.exports = plugin.defineWindow((ctx) => {
         const isDialog = opts.dialog === true;
         const showErrors = opts.showErrors === true;
         const retryAttempt = typeof opts.attempt === "number" ? opts.attempt : 0;
-        const key = (session && typeof session.id === "string" ? session.id : "") + "|" + (requestServerKey || "");
+        const key = requestServerKey || "";
         const existing = quotaRefreshFlight;
         if (existing && existing.key === key) {
             if (isManual) {
@@ -510,16 +510,25 @@ module.exports = plugin.defineWindow((ctx) => {
                 existing.showErrors = true;
                 clearQuotaRefreshed();
                 state.quotaLoading = true;
-                state.quotaSessionId = session.id;
-                state.quotaServerKey = requestServerKey;
+                if (session) {
+                    state.quotaSessionId = session.id;
+                    state.quotaServerKey = requestServerKey;
+                }
                 fireQuota();
             } else if (showErrors || isDialog) {
                 existing.showErrors = true;
                 if (isDialog) existing.dialog = true;
+                if (session && session.providerId === PROVIDER_ID) {
+                    state.quotaSessionId = session.id;
+                    state.quotaServerKey = requestServerKey;
+                }
                 if (isDialog) {
                     state.quotaLoading = true;
                     fireQuota();
                 }
+            } else if (session && session.providerId === PROVIDER_ID && state.quotaSessionId !== session.id) {
+                state.quotaSessionId = session.id;
+                state.quotaServerKey = requestServerKey;
             }
             return existing.promise;
         }
@@ -617,7 +626,7 @@ module.exports = plugin.defineWindow((ctx) => {
         const isBackground = !showErrors && !isManual;
         const session = routedSession();
         if (!session || (!showErrors && session.providerId !== PROVIDER_ID)) return;
-        if (isBackground && !isServerLive()) return;
+        if (isBackground && (!isServerLive() || quotaPillDisabled())) return;
         if (helpers.isBlockActive(state.block, System.Now())) {
             if (isManual) {
                 getToast().Info("Antigravity Quota", state.block.message || (state.block.kind === "tos_disabled" ? "Google disabled Antigravity on this account for a Terms of Service violation." : "Quota refresh is paused during cooldown."));
@@ -1089,6 +1098,7 @@ module.exports = plugin.defineWindow((ctx) => {
     if (typeof ctx.AddTitlebarItem === "function") {
         titlebarContribution = ctx.AddTitlebarItem({
             id: "update",
+            alwaysInTitlebar: true,
             show: () => {
                 if (state.updateStatus === "updating") return { label: "Updating Antigravity...", title: "Updating opencode-agy-client", busy: true };
                 if (state.updateAvailable === true) return { label: "Update Antigravity", title: "Install available opencode-agy-client update", busy: false };
@@ -1240,7 +1250,7 @@ module.exports = plugin.defineWindow((ctx) => {
             handleServerSwitch(nextServerKey);
             return;
         }
-        const quotaFresh = state.quotaUpdatedAt > 0 && (System.Now() - state.quotaUpdatedAt) < 30_000;
+        const quotaFresh = state.quotaUpdatedAt > 0 && (System.Now() - state.quotaUpdatedAt) < 60_000;
         const enteredProviderWithoutFreshQuota = Boolean(
             s && s.providerId === PROVIDER_ID && prevProvider !== PROVIDER_ID && (!quotaFresh || state.quotaEntries.length === 0),
         );
@@ -1315,7 +1325,7 @@ module.exports = plugin.defineWindow((ctx) => {
         if (disposed) return;
         const wasVisible = windowVisible;
         windowVisible = visible !== false;
-        if (windowVisible && !wasVisible && (!state.quotaUpdatedAt || (System.Now() - state.quotaUpdatedAt) >= 30_000)) void refreshQuota(false);
+        if (windowVisible && !wasVisible && (!state.quotaUpdatedAt || (System.Now() - state.quotaUpdatedAt) >= 60_000)) void refreshQuota(false);
     }) : null;
     const stopPickerChanged = Composer && Composer.PickerChanged && typeof Composer.PickerChanged.Connect === "function" ? Composer.PickerChanged.Connect((kind) => {
         if (disposed || kind !== "model") return;

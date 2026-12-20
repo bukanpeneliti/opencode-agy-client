@@ -1526,6 +1526,189 @@ describe("AgySessionBridge reload auto-resume", () => {
     });
   });
 
+  test("handleShutdownInterrupt detaches the turn controller without finish=stop on shutdown or reload disposal", async () => {
+    await withTempDir("agy-shutdown-detach-", async (root) => {
+      for (const reason of ["shutdown", "reload"] as const) {
+        const directory = path.join(root, reason);
+        fs.mkdirSync(directory);
+        const storage = createReloadTestStorage();
+        const synthetic: any[] = [];
+        const session = {
+          get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
+          wait: async () => {},
+          synthetic: async (input: any) => {
+            synthetic.push(input);
+          },
+        };
+
+        const owner = createReloadTestBridge({ directory, storage, session, deferredShutdownCloseMs: 40 });
+        const sid = reason === "shutdown" ? "ses_shutdown_detach" : "ses_shutdown_race_reload";
+        markInterruptedTurn(owner, sid);
+        const turn = (owner as any).getOrCreateSession(sid).activeTurn;
+        const enqueued: any[] = [];
+        let closed = false;
+        let cleanupCalls = 0;
+        turn.controller = {
+          enqueue(chunk: any) {
+            enqueued.push(chunk);
+          },
+          close() {
+            closed = true;
+          },
+        };
+        turn.controllerCleanup = () => {
+          cleanupCalls += 1;
+        };
+        await owner.handleShutdownInterrupt(sid);
+        const key = (owner as any).interruptedTurnsStorageKey() as string;
+        expect((storage.data.get(key) as any).reason).toBe("shutdown");
+        expect((storage.data.get(key) as any).sessions).toEqual([sid]);
+        await owner.disposeAll({ allowHandover: false, reason });
+        expect(enqueued).toHaveLength(0);
+        expect(closed).toBe(false);
+        expect(cleanupCalls).toBe(1);
+        expect(turn.controller).toBeUndefined();
+        expect(turn.controllerCleanup).toBeUndefined();
+        await delay(80);
+        expect(enqueued).toHaveLength(0);
+        expect(closed).toBe(false);
+
+        const replacement = createReloadTestBridge({ directory, storage, session, deferredShutdownCloseMs: 40 });
+        expect(enqueued).toHaveLength(0);
+        expect(closed).toBe(false);
+        await replacement.disposeAll({ allowHandover: false });
+        expect(enqueued).toHaveLength(0);
+        expect(closed).toBe(false);
+        expect((storage.data.get(key) as any)?.sessions).toContain(sid);
+        clearDeferredShutdownTurns(directory);
+      }
+    });
+  });
+
+  test("handleInterrupt Aborted after a shutdown interrupt detaches without finish=stop and preserves the persisted entry", async () => {
+    await withTempDir("agy-shutdown-aborted-", async (root) => {
+      const directory = path.join(root, "loc");
+      fs.mkdirSync(directory);
+      const storage = createReloadTestStorage();
+      const bridge = createReloadTestBridge({ directory, storage, session: {} });
+      try {
+        markInterruptedTurn(bridge, "ses_shutdown_aborted");
+        const sess = (bridge as any).getOrCreateSession("ses_shutdown_aborted");
+        const turn = sess.activeTurn;
+        const enqueued: any[] = [];
+        let closed = false;
+        let cleanupCalls = 0;
+        turn.controller = {
+          enqueue(chunk: any) {
+            enqueued.push(chunk);
+          },
+          close() {
+            closed = true;
+          },
+        };
+        turn.controllerCleanup = () => {
+          cleanupCalls += 1;
+        };
+        await bridge.handleShutdownInterrupt("ses_shutdown_aborted");
+        const key = (bridge as any).interruptedTurnsStorageKey() as string;
+        expect((storage.data.get(key) as any).reason).toBe("shutdown");
+        await bridge.handleInterrupt("ses_shutdown_aborted", "Aborted");
+        expect(enqueued).toHaveLength(0);
+        expect(closed).toBe(false);
+        expect(cleanupCalls).toBe(1);
+        expect(turn.controller).toBeUndefined();
+        expect(turn.controllerCleanup).toBeUndefined();
+        expect(sess.activeTurn).toBeUndefined();
+        expect((storage.data.get(key) as any).reason).toBe("shutdown");
+        expect((storage.data.get(key) as any).sessions).toEqual(["ses_shutdown_aborted"]);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false, reason: "shutdown" });
+      }
+    });
+  });
+
+  test("resumeInterruptedTurns emits the native restart synthetic for shutdown entries, the reload synthetic for reload entries, and suppresses duplicates core already emitted", async () => {
+    await withTempDir("agy-shutdown-resume-text-", async (root) => {
+      const nativeText = "The server restarted while you were working. Continue from where you left off without repeating completed work.";
+
+      const shutdownDir = path.join(root, "shutdown");
+      fs.mkdirSync(shutdownDir);
+      const shutdownStorage = createReloadTestStorage();
+      const shutdownSynthetic: any[] = [];
+      const shutdownSession = {
+        get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
+        wait: async () => {},
+        synthetic: async (input: any) => {
+          shutdownSynthetic.push(input);
+        },
+      };
+      const shutdownBridge = createReloadTestBridge({ directory: shutdownDir, storage: shutdownStorage, session: shutdownSession });
+      const shutdownKey = (shutdownBridge as any).interruptedTurnsStorageKey() as string;
+      shutdownStorage.data.set(shutdownKey, { savedAt: Date.now(), reason: "shutdown", sessions: ["ses_native_restart"] });
+      await shutdownBridge.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
+      expect(shutdownSynthetic).toEqual([{
+        sessionID: "ses_native_restart",
+        text: nativeText,
+        description: "Continuing after restart",
+        delivery: "queue",
+        resume: true,
+      }]);
+      expect(shutdownStorage.data.size).toBe(0);
+      await shutdownBridge.disposeAll({ allowHandover: false });
+
+      const reloadDir = path.join(root, "reload");
+      fs.mkdirSync(reloadDir);
+      const reloadStorage = createReloadTestStorage();
+      const reloadSynthetic: any[] = [];
+      const reloadSession = {
+        get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
+        wait: async () => {},
+        synthetic: async (input: any) => {
+          reloadSynthetic.push(input);
+        },
+      };
+      const reloadBridge = createReloadTestBridge({ directory: reloadDir, storage: reloadStorage, session: reloadSession });
+      const reloadKey = (reloadBridge as any).interruptedTurnsStorageKey() as string;
+      reloadStorage.data.set(reloadKey, { savedAt: Date.now(), reason: "reload", sessions: ["ses_reload_restart"] });
+      await reloadBridge.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
+      expect(reloadSynthetic).toEqual([{
+        sessionID: "ses_reload_restart",
+        text: RELOAD_RESUME_PROMPT,
+        description: "opencode-agy-client reload resume",
+        delivery: "queue",
+        resume: true,
+      }]);
+      expect(reloadStorage.data.size).toBe(0);
+      await reloadBridge.disposeAll({ allowHandover: false });
+
+      const dedupDir = path.join(root, "dedup");
+      fs.mkdirSync(dedupDir);
+      const dedupStorage = createReloadTestStorage();
+      const dedupSynthetic: any[] = [];
+      const dedupSavedAt = Date.now();
+      const dedupSession = {
+        get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
+        wait: async () => {},
+        context: async () => [{
+          type: "synthetic",
+          text: nativeText,
+          description: "Continuing after restart",
+          time: { created: dedupSavedAt + 100 },
+        }],
+        synthetic: async (input: any) => {
+          dedupSynthetic.push(input);
+        },
+      };
+      const dedupBridge = createReloadTestBridge({ directory: dedupDir, storage: dedupStorage, session: dedupSession });
+      const dedupKey = (dedupBridge as any).interruptedTurnsStorageKey() as string;
+      dedupStorage.data.set(dedupKey, { savedAt: dedupSavedAt, reason: "shutdown", sessions: ["ses_core_resumed"] });
+      await dedupBridge.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
+      expect(dedupSynthetic).toHaveLength(0);
+      expect(dedupStorage.data.size).toBe(0);
+      await dedupBridge.disposeAll({ allowHandover: false });
+    });
+  });
+
   test("persists and resumes turns interrupted during pre-stream setup or arriving on an already-disposed bridge", async () => {
     await withTempDir("agy-reload-prestream-", async (root) => {
       const directory = path.join(root, "loc");

@@ -1342,6 +1342,8 @@ export class AgySessionBridge {
   private readonly pendingForks = new Map<string, Promise<void>>();
   private readonly deletedSessionIds = new Set<string>();
   private readonly explicitlyCancelledIds = new Set<string>();
+  private readonly shutdownInterruptedIds = new Set<string>();
+  private disposedForShutdown = false;
   private persistedInterruptedIds = new Set<string>();
   private persistedInterruptedReason: "reload" | "shutdown" = "reload";
   private resumeChain: Promise<void> = Promise.resolve();
@@ -3080,8 +3082,15 @@ export class AgySessionBridge {
     void Promise.resolve().then(() => this.handleInterrupt(sessionID, "Steered by user", { onlyTurn: turn })).catch(() => {});
   }
 
+  private detachTurnController(turn: ActiveTurn): void {
+    turn.controllerCleanup?.();
+    turn.controllerCleanup = undefined;
+    turn.controller = undefined;
+  }
+
   async handleShutdownInterrupt(sessionID: string): Promise<void> {
     if (!sessionID || !this.hasSession(sessionID)) return;
+    this.shutdownInterruptedIds.add(sessionID);
     await this.persistInterruptedTurns({ reason: "shutdown", extraSessionIds: [sessionID] });
   }
 
@@ -3093,6 +3102,17 @@ export class AgySessionBridge {
       if (options.onlyTurn.cancelled && s?.cancelWaitLock) await s.cancelWaitLock;
       return;
     }
+    if (this.shutdownInterruptedIds.has(sessionID) && reason === "Aborted" && !options?.onlyTurn) {
+      const turn = s?.activeTurn;
+      if (turn && s) {
+        if (turn.promptInFlight && s.proc && !s.proc.isClosed && s.acpSessionId) s.proc.notifyCancel(s.acpSessionId);
+        this.detachTurnController(turn);
+        if (s.activeTurn === turn) s.activeTurn = undefined;
+      }
+      await this.rejectPendingPermissions(sessionID, reason); this.cancelPendingPermissions(sessionID); await this.cancelPendingForms(sessionID);
+      return;
+    }
+    if (isDirectUserStop) this.shutdownInterruptedIds.delete(sessionID);
     const shouldClearPersisted = reason === "Interrupted by user" || reason === "Stream cancelled";
     if (shouldClearPersisted) this.markExplicitlyCancelled(sessionID);
     if (!s?.activeTurn) {
@@ -3542,6 +3562,7 @@ export class AgySessionBridge {
   }
 
   async deleteSession(sessionID: string): Promise<void> {
+    this.shutdownInterruptedIds.delete(sessionID);
     this.pendingCommandReplies.delete(sessionID);
     this.deletedSessionIds.delete(sessionID); this.deletedSessionIds.add(sessionID);
     while (this.deletedSessionIds.size > 512) this.deletedSessionIds.delete(this.deletedSessionIds.values().next().value!);
@@ -3630,6 +3651,7 @@ export class AgySessionBridge {
     const allowHandover = options?.allowHandover === true;
     const isShutdown = options?.reason === "shutdown";
     if (this.disposePromise) return allowHandover ? this.disposePromise : this.disposePromise.then(() => clearReloadHandoverForLocation(this.defaultCwd).catch(() => {}));
+    if (isShutdown) this.disposedForShutdown = true;
     this.disposed = true; this.pendingCatalogReprobe = false;
     if (this.lateResumeCallback) {
       const { activeBridges } = getReloadCoordinator();
@@ -3663,7 +3685,10 @@ export class AgySessionBridge {
           const notice = turn.abortedOnApiError || (turn.cancelled && !turn.steerPivotFired)
             ? "Plugin unloaded; Antigravity session stopped."
             : "Plugin reloading; Antigravity session will resume automatically.";
-          if (isShutdown) {
+          if (this.shutdownInterruptedIds.has(s.sessionID)) {
+            if (s.activeTurn === turn) s.activeTurn = undefined;
+            this.detachTurnController(turn);
+          } else if (isShutdown) {
             if (s.activeTurn === turn) s.activeTurn = undefined;
             const { deferredShutdownClosers } = getReloadCoordinator();
             let set = deferredShutdownClosers.get(this.locationKey);
@@ -3716,6 +3741,7 @@ export class AgySessionBridge {
       await Promise.allSettled(jobs); await this.cancelPendingForms();
       for (const host of [this.codeModeHost, this.skillBridgeHost, this.worktreeBridgeHost]) await host?.dispose().catch(() => {});
       this.activeProcs.clear(); this.sessions.clear();
+      this.shutdownInterruptedIds.clear();
     })();
     return this.disposePromise;
   }
@@ -3813,7 +3839,9 @@ export class AgySessionBridge {
       let lastError = "", resumed = false;
       for (let a = 0; a < attempts && !this.disposed && Date.now() - ttlAnchor <= ttlMs; a++) {
         try {
-          await this.ctx.session.synthetic({ sessionID, text: "[OpenCode plugin reloaded; continue from where you left off.]", description: "opencode-agy-client reload resume", delivery: "queue", resume: true }, { signal: this.disposeAbort.signal });
+          await this.ctx.session.synthetic(reason === "shutdown"
+            ? { sessionID, text: "The server restarted while you were working. Continue from where you left off without repeating completed work.", description: "Continuing after restart", delivery: "queue", resume: true }
+            : { sessionID, text: "[OpenCode plugin reloaded; continue from where you left off.]", description: "opencode-agy-client reload resume", delivery: "queue", resume: true }, { signal: this.disposeAbort.signal });
           resumed = true; break;
         } catch (err) {
           lastError = scrubSecrets(err instanceof Error ? err.message : String(err));
@@ -4463,7 +4491,7 @@ export class AgySessionBridge {
         const hdrs: Record<string, string | undefined> = options?.headers ?? {}, kind = String(hdrs["x-opencode-request-kind"] ?? "").trim();
         const sessionID = String(hdrs["x-opencode-session-id"] ?? "").trim();
         const abortSignal: AbortSignal | undefined = options?.abortSignal;
-        if (sessionID && !abortSignal?.aborted) bridge.explicitlyCancelledIds.delete(sessionID);
+        if (sessionID && !abortSignal?.aborted) { bridge.explicitlyCancelledIds.delete(sessionID); bridge.shutdownInterruptedIds.delete(sessionID); }
         if (bridge.disposed) {
           if (kind === "primary" && sessionID && !abortSignal?.aborted && !bridge.bridgeOptions.subagentBroker?.isChildSession?.(sessionID)) {
             await bridge.persistInterruptedTurns({ reason: bridge.persistedInterruptedReason, extraSessionIds: [sessionID], onlyExtra: true }).catch(() => {});
@@ -4703,6 +4731,7 @@ export class AgySessionBridge {
                 }
               };
               const finishInterruptedTurn = () => {
+                if (bridge.shutdownInterruptedIds.has(sessionID) || (bridge.disposed && bridge.disposedForShutdown)) { bridge.detachTurnController(turn); return; }
                 if (!turn.controller) return;
                 if (bridge.disposed) {
                   if (!turn.hasVisibleOutput && !abortSignal?.aborted) {

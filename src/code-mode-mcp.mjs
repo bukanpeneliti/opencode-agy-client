@@ -1406,11 +1406,10 @@ function startCodeModeWorker() {
     try {
       if (typeof Runtime.warmup === "function") {
         await Runtime.warmup();
-      } else {
-        const scratch = Runtime.make({ typescript: true });
-        const compiled = scratch.compile("return 0;");
-        if (compiled.ok) await scratch.execute(compiled.value);
       }
+      const scratch = Runtime.make({ typescript: true });
+      const compiled = scratch.compile("return 0;");
+      if (compiled.ok) await scratch.execute(compiled.value);
     } catch {}
     try {
       stripErasableTypeScript("const x: number = 1; return x;");

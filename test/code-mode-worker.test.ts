@@ -3322,6 +3322,90 @@ describe("tools.read index-window slicing parity with split", () => {
     },
     WORKER_TEST_TIMEOUT_MS,
   );
+
+  test(
+    "preserves line numbers and line-scoped redaction on multiline assignments, CRLF, and PEM blocks",
+    async () => {
+      await withWorkerFixture(
+        async (worker, root) => {
+          fs.writeFileSync(
+            path.join(root, "kv-eq.txt"),
+            "const token =\n  getToken()\nafter\n",
+            "utf8",
+          );
+          fs.writeFileSync(
+            path.join(root, "kv-colon.txt"),
+            "password:\n  mysecret\nafter\n",
+            "utf8",
+          );
+          fs.writeFileSync(
+            path.join(root, "crlf-secrets.txt"),
+            "head\r\nAuthorization: Bearer dummyvalue123456\r\nconst token =\r\n  getToken()\r\npassword:\r\n  mysecret\r\ntail\r\n",
+            "utf8",
+          );
+          fs.writeFileSync(
+            path.join(root, "pem-block.txt"),
+            "before\n-----BEGIN PRIVATE KEY-----\nline-one\nline-two\n-----END PRIVATE KEY-----\nafter\n",
+            "utf8",
+          );
+          const code = [
+            "const out = {};",
+            'out.kvEq = await tools.read({ path: "kv-eq.txt", lineNumbers: true });',
+            'out.kvColon = await tools.read({ path: "kv-colon.txt", lineNumbers: true });',
+            'out.crlf = await tools.read({ path: "crlf-secrets.txt", lineNumbers: true });',
+            'out.pem = await tools.read({ path: "pem-block.txt", lineNumbers: true });',
+            "return out;",
+          ].join("\n");
+          worker.send({ type: "run", code });
+          const done = await worker.next((message) => message.type === "done");
+          const exit = await worker.exited;
+          expect(exit.timedOut).toBe(false);
+          expect(exit.code).toBe(0);
+          expect(done.ok).toBe(true);
+          const result = done.output.result;
+
+          expect(result.kvEq.totalLines).toBe(4);
+          expect(result.kvEq.content).toBe("1: const token =\n2:   getToken()\n3: after\n4: ");
+
+          expect(result.kvColon.totalLines).toBe(4);
+          expect(result.kvColon.content).toBe("1: password:\n2:   mysecret\n3: after\n4: ");
+
+          expect(result.crlf.totalLines).toBe(8);
+          expect(result.crlf.content).not.toContain("\r");
+          expect(result.crlf.content).toBe(
+            [
+              "1: head",
+              "2: Authorization: [REDACTED]",
+              "3: const token =",
+              "4:   getToken()",
+              "5: password:",
+              "6:   mysecret",
+              "7: tail",
+              "8: ",
+            ].join("\n"),
+          );
+
+          expect(result.pem.totalLines).toBe(7);
+          expect(result.pem.content).toBe(
+            [
+              "1: before",
+              "2: [REDACTED]",
+              "3: [REDACTED]",
+              "4: [REDACTED]",
+              "5: [REDACTED]",
+              "6: after",
+              "7: ",
+            ].join("\n"),
+          );
+        },
+        {
+          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "262144",
+          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: "65536",
+        },
+      );
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
 });
 
 function withTempDir<T>(prefix: string, fn: (dir: string) => T | Promise<T>): Promise<T> {

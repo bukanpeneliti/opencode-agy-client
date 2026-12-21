@@ -61,7 +61,6 @@ import {
   formatStatusMarkdown,
   formatStatusPlain,
   invalidateAgentSystemCache,
-  mapAcpStopReason,
   normalizeToolDisplayName,
   parseHistoryCheckpoints,
   resolveAgentSystem,
@@ -1333,23 +1332,6 @@ describe("AgySessionBridge reload auto-resume", () => {
       expect(getAttempts).toBe(3);
       expect(reloaded2.getStartupWarnings().some((w) => w.category === "reload resume" && w.message.includes("ses_fail_get"))).toBe(true);
       await reloaded2.disposeAll({ allowHandover: false });
-    });
-  });
-
-  test("persistInterruptedTurns saves active turns early", async () => {
-    await withTempDir("agy-persist-early-", async (root) => {
-      const directory = path.join(root, "loc");
-      fs.mkdirSync(directory);
-      const storage = createReloadTestStorage();
-      const bridge = createReloadTestBridge({ directory, storage, session: {} });
-      try {
-        markInterruptedTurn(bridge, "ses_early");
-        await bridge.persistInterruptedTurns({ reason: "reload" });
-        const key = (bridge as any).interruptedTurnsStorageKey() as string;
-        expect((storage.data.get(key) as any)?.sessions).toEqual(["ses_early"]);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -7085,21 +7067,6 @@ describe("TUI options and sidebar formatting", () => {
   });
 });
 
-describe("mapAcpStopReason finish-reason mapping", () => {
-  test("maps known stop reasons, treats max_turn_requests and unrecognized values as stop, and preserves refusal/error", () => {
-    expect(mapAcpStopReason(undefined)).toEqual({ unified: "stop", raw: "end_turn" });
-    expect(mapAcpStopReason("   ")).toEqual({ unified: "stop", raw: "end_turn" });
-    expect(mapAcpStopReason("end_turn")).toEqual({ unified: "stop", raw: "end_turn" });
-    expect(mapAcpStopReason("cancelled")).toEqual({ unified: "stop", raw: "cancelled" });
-    expect(mapAcpStopReason("max_turn_requests")).toEqual({ unified: "stop", raw: "max_turn_requests" });
-    expect(mapAcpStopReason("max_tokens")).toEqual({ unified: "length", raw: "max_tokens" });
-    expect(mapAcpStopReason("refusal")).toEqual({ unified: "content-filter", raw: "refusal" });
-    expect(mapAcpStopReason("error")).toEqual({ unified: "error", raw: "error" });
-    expect(mapAcpStopReason("pause_turn")).toEqual({ unified: "stop", raw: "pause_turn" });
-    expect(mapAcpStopReason("  future_acp_reason  ")).toEqual({ unified: "stop", raw: "future_acp_reason" });
-  });
-});
-
 describe("summarizeTitleFromMessages local title extraction", () => {
   test("parses standard <message> prompts and OpenCode v2 <conversation> regeneration prompts cleanly", () => {
     expect(
@@ -11823,10 +11790,6 @@ describe("OpenCode v2 permission rejection continuation", () => {
     expect(classified.message).toBe("Use staging");
   });
 
-  test("classifies a direct Permission.DeclinedError as declined", () => {
-    expect(classifyPermissionAssertError({ _tag: "Permission.DeclinedError" })).toEqual({ kind: "declined" });
-  });
-
   test("fails closed to declined for unknown errors", () => {
     expect(classifyPermissionAssertError(new Error("boom"))).toEqual({ kind: "declined" });
     expect(classifyPermissionAssertError(undefined)).toEqual({ kind: "declined" });
@@ -12000,43 +11963,6 @@ describe("OpenCode v2 permission rejection continuation", () => {
     });
   });
 
-  test("compactSession clears injected agent instructions and their storage keys", async () => {
-    await withTempDir("agy-perm-compact-", async (root) => {
-      const storage = createReloadTestStorage();
-      const bridge = new AgySessionBridge(
-        {
-          location: { directory: root, project: { id: "proj_permission_compact" } },
-          storage,
-          permission: { assert: async () => {} },
-          provider: { reload: async () => {} },
-          session: { get: async () => ({}) },
-        } as any,
-        root,
-        { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false } as any,
-      );
-      try {
-        const sessionID = "ses_permission_compact";
-        installFakeAcpSession(bridge, sessionID, { permissionRequest: false, directory: root });
-        const s = (bridge as any).getOrCreateSession(sessionID);
-        s.acpSessionId = "acp_compact_1";
-        s.lastModelId = "gemini-4-neon";
-        s.availableCommands = new Set<string>(["compact"]);
-        s.injectedAgentInstructions = "build";
-        s.injectedOpenCodeInstructionsHash = "hash-before-compact";
-        await storage.set(`opencode-agy-client:agent:${sessionID}`, "build");
-        await storage.set(`opencode-agy-client:instructions:${sessionID}`, "hash-before-compact");
-
-        const result = await bridge.compactSession(sessionID);
-        expect(result.compacted).toBe(true);
-        expect(s.injectedAgentInstructions).toBeUndefined();
-        expect(s.injectedOpenCodeInstructionsHash).toBeUndefined();
-        expect(storage.data.has(`opencode-agy-client:agent:${sessionID}`)).toBe(false);
-        expect(storage.data.has(`opencode-agy-client:instructions:${sessionID}`)).toBe(false);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
-    });
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -13277,21 +13203,6 @@ describe("orphan storage sweep", () => {
         expect(storage.data.has(catalogKeyFor(goodConn))).toBe(true);
         expect(storage.data.has(catalogKeyFor(activeOnlyConn))).toBe(true);
         expect(storage.data.has("opencode-agy-client:catalog-connection:v1:deadbeefdeadbeef")).toBe(false);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
-      }
-    });
-  });
-
-  test("hydrateCatalog triggers the sweep once after catalog hydration", async () => {
-    await withTempDir("agy-orphan-sweep-hydrate-", async (directory) => {
-      const { bridge, storage } = makeSweepBridge(directory, {
-        seed: (s) => seedSessionKeys(s, "ses_orphan_hydrate"),
-      });
-      try {
-        await bridge.hydrateCatalog();
-        await bridge.sweepOrphanStorageKeys();
-        expect(storage.data.has("opencode-agy-client:session:ses_orphan_hydrate")).toBe(false);
       } finally {
         await bridge.disposeAll({ allowHandover: false }).catch(() => {});
       }

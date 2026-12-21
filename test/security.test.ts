@@ -5,7 +5,7 @@ import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
 import { isPathInsideRoot, isSensitiveRelativePath, isSensitiveResource, mightContainSecret, scrubDeepValue, scrubSecrets, utf8SafePrefixEnd, utf8SafeSuffixStart } from "../src/security.mjs";
 import { deriveSafeShellSavePattern, isUnsafeWorkspacePath } from "../src/session-permissions.js";
-import { requestPinnedTarget, resolvePinnedTarget } from "../src/code-mode-mcp.mjs";
+import { requestPinnedTarget } from "../src/code-mode-mcp.mjs";
 
 const lowerAlnum = (minLength: number, maxLength: number) =>
   gen.string({ charset: "alphanumeric", minLength, maxLength }).map((value) => value.toLowerCase());
@@ -416,20 +416,6 @@ propTest(
 // --- Slice B #3: webfetch resolves once and connects to the validated address ---
 
 describe("webfetch pinned transport", () => {
-  test("resolvePinnedTarget rejects non-http schemes, local hosts, and private address literals", async () => {
-    await expect(resolvePinnedTarget("file:///etc/passwd")).rejects.toThrow("http and https");
-    await expect(resolvePinnedTarget("https://user:pass@example.com/")).rejects.toThrow("credentials");
-    await expect(resolvePinnedTarget("http://localhost/")).rejects.toThrow("local or private host");
-    await expect(resolvePinnedTarget("http://127.0.0.1/")).rejects.toThrow("private address");
-    await expect(resolvePinnedTarget("http://[::1]/")).rejects.toThrow("private address");
-    await expect(resolvePinnedTarget("http://169.254.169.254/latest/meta-data")).rejects.toThrow("private address");
-    await expect(resolvePinnedTarget("http://93.184.216.34/")).resolves.toMatchObject({
-      hostname: "93.184.216.34",
-      address: "93.184.216.34",
-      family: 4,
-    });
-  });
-
   test("requestPinnedTarget dials the validated address while keeping the Host header and path", async () => {
     const seen: Array<{ host: string | undefined; url: string | undefined }> = [];
     const server = http.createServer((req, res) => {

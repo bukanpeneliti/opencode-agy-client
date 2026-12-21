@@ -1,4 +1,6 @@
 import { describe, expect, spyOn, test } from "bun:test";
+import { gen, property } from "@anomaly/tear/pbt";
+import { propTest } from "@anomaly/tear/pbt/bun";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,6 +9,7 @@ import { CodeModeHost, isTransientMcpError } from "../src/code-mode-host.js";
 import {
   CODE_MODE_BACKGROUND_TIMEOUT_MS,
   CODE_MODE_MAX_OUTPUT_BYTES,
+  CODE_MODE_TIMEOUT_MS,
   buildForwardedMcpServers,
   clearCodeModeRuntimeCache,
   isSafeMcpIdentifier,
@@ -15,9 +18,10 @@ import {
   resolveCodeModeMcpTargets,
   resolveCodeModeRuntimeDiagnostic,
   resolveCodeModeRuntimeDiagnosticAsync,
+  resolveValidatedProxiedMcpCwd,
   type CodeModeRuntimeProbeResult,
 } from "../src/code-mode-config.js";
-import { buildCodeModeInstructionBlock, formatCodeModeToolOutput } from "../src/session-tools.js";
+import { buildCodeModeInstructionBlock, deriveCodeModeSummary, formatCodeModeToolOutput, normalizeToolInput } from "../src/session-tools.js";
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -3864,3 +3868,1892 @@ describe("CodeModeHost P1 pre-spawn and P3 direct output scrubbing", () => {
     }
   });
 });
+
+function withTempDir<T>(prefix: string, fn: (dir: string) => T | Promise<T>): Promise<T> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return Promise.resolve()
+    .then(() => fn(dir))
+    .finally(() => {
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+}
+
+
+async function callCodeModeRpc(
+  server: { readonly url: string; readonly headers: readonly { readonly name: string; readonly value: string }[] },
+  method: string,
+  params?: unknown,
+) {
+  const token = server.headers[0]!.value.replace(/^Bearer /, "");
+  const res = await fetch(server.url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  });
+  expect(res.status).toBe(200);
+  return (await res.json()) as any;
+}
+
+
+describe("Code Mode tools.opencode.websearch", () => {
+  test("stays hidden when disabled by websearch transform, without providers, or without permission.assert", async () => {
+    await withTempDir("agy-cm-ws-hidden-", async (root) => {
+      let providersCalls = 0;
+      let websearchDisabled = true;
+      const disabledHost = new CodeModeHost(root, { enabled: true }, () => [], {
+        isWebsearchDisabled: () => websearchDisabled,
+        websearch: {
+          providers: async () => {
+            providersCalls += 1;
+            return { data: [{ id: "tavily", name: "Tavily" }] };
+          },
+          query: async () => ({ data: { providerID: "tavily", results: [] } }),
+        },
+        permission: { assert: async () => {} },
+      });
+      const emptyHost = new CodeModeHost(root, { enabled: true }, () => [], {
+        isWebsearchDisabled: () => false,
+        websearch: {
+          providers: async () => ({ data: [] }),
+          query: async () => ({ data: { providerID: "tavily", results: [] } }),
+        },
+        permission: { assert: async () => {} },
+      });
+      const noPermHost = new CodeModeHost(root, { enabled: true }, () => [], {
+        isWebsearchDisabled: () => false,
+        websearch: {
+          providers: async () => ({ data: [{ id: "tavily", name: "Tavily" }] }),
+          query: async () => ({ data: { providerID: "tavily", results: [] } }),
+        },
+      });
+      try {
+        expect(await disabledHost.refreshWebsearchState(root)).toBe(false);
+        expect(disabledHost.getOpenCodeToolNames()).not.toContain("websearch");
+        expect(providersCalls).toBe(0);
+
+        websearchDisabled = false;
+        expect(await disabledHost.refreshWebsearchState(root)).toBe(true);
+        expect(disabledHost.getOpenCodeToolNames()).toContain("websearch");
+        expect(providersCalls).toBe(1);
+
+        // Flipping back to disabled hides the tool immediately even before refreshWebsearchState completes.
+        websearchDisabled = true;
+        expect(disabledHost.getOpenCodeToolNames()).not.toContain("websearch");
+        expect(await disabledHost.refreshWebsearchState(root)).toBe(false);
+
+        expect(await emptyHost.refreshWebsearchState(root)).toBe(false);
+        expect(emptyHost.getOpenCodeToolNames()).not.toContain("websearch");
+
+        expect(await noPermHost.refreshWebsearchState(root)).toBe(false);
+        expect(noPermHost.getOpenCodeToolNames()).not.toContain("websearch");
+      } finally {
+        await Promise.all([disabledHost.dispose(), emptyHost.dispose(), noPermHost.dispose()]);
+      }
+    });
+  });
+
+  test("executes via code:execute with websearch permission check, providerID forwarding, secret scrubbing, and snippet capping", async () => {
+    await withTempDir("agy-cm-ws-active-", async (root) => {
+      const asserted: any[] = [];
+      const queried: any[] = [];
+      let deny = false;
+      const host = new CodeModeHost(
+        root,
+        { enabled: true },
+        () => [],
+        {
+          isWebsearchDisabled: () => false,
+          websearch: {
+            providers: async () => ({ data: [{ id: "tavily", name: "Tavily" }, { id: "exa", name: "Exa" }] }),
+            query: async (input) => {
+              queried.push(input);
+              return {
+                data: {
+                  providerID: input.providerID ?? "tavily",
+                  results: [
+                    {
+                      url: "https://example.com/a",
+                      title: "Result A",
+                      content: `Secret sk-ant-api03-1234567890abcdef1234567890abcdef and ${"x".repeat(300)}`,
+                      time: { published: 1700000000 },
+                    },
+                    {
+                      url: "https://example.com/b",
+                      title: "Result B",
+                      content: "Second item",
+                      time: {},
+                    },
+                  ],
+                },
+              };
+            },
+          },
+          permission: {
+            assert: async (input) => {
+              asserted.push(input);
+              if (deny) throw new Error("Permission denied for websearch");
+            },
+          },
+        },
+        () => "build",
+      );
+      try {
+        const server = await host.buildMcpServer("sess-ws-1", root);
+        expect(server).toBeDefined();
+        expect(host.getOpenCodeToolNames()).toContain("websearch");
+
+        const instructions = buildCodeModeInstructionBlock([], host.getOpenCodeToolNames());
+        expect(instructions).toContain("tools.opencode.websearch");
+        expect(instructions).toContain("native search_web");
+
+        const init = await callCodeModeRpc(server!, "initialize", {});
+        expect(init.result.instructions).toContain("tools.opencode.websearch");
+        const listed = await callCodeModeRpc(server!, "tools/list", {});
+        expect(listed.result.tools[0].description).toContain('format?: "markdown" | "text" | "raw" | "json"');
+
+        const okCall = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: {
+            code: `
+              const found = await search({ namespace: "opencode", tool: "websearch" });
+              const res = await tools.opencode.websearch({ query: "bun release notes", providerID: "exa", limit: 1, maxContentChars: 120 });
+              return { foundCount: found.length, res };
+            `,
+          },
+        });
+        expect(okCall.result.isError).not.toBe(true);
+        const parsed = JSON.parse(okCall.result.content[0].text).result;
+        expect(parsed.foundCount).toBe(1);
+        expect(parsed.res.providerID).toBe("exa");
+        expect(parsed.res.results).toHaveLength(1);
+        expect(parsed.res.results[0].url).toBe("https://example.com/a");
+        expect(parsed.res.results[0].published).toBe(1700000000);
+        expect(parsed.res.results[0].truncated).toBe(true);
+        expect(parsed.res.results[0].content.length).toBeLessThanOrEqual(120);
+        expect(parsed.res.results[0].content).not.toContain("sk-ant-api03");
+        expect(asserted[0]).toMatchObject({
+          sessionID: "sess-ws-1",
+          agent: "build",
+          action: "websearch",
+          resources: ["bun release notes"],
+          save: ["*"],
+        });
+        expect(queried[0]).toMatchObject({ query: "bun release notes", providerID: "exa" });
+
+        deny = true;
+        const deniedCall = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: { code: `return await tools.opencode.websearch({ query: "blocked query" });` },
+        });
+        expect(deniedCall.result.isError).toBe(true);
+        expect(deniedCall.result.content[0].text).toContain("Permission denied for websearch");
+        expect(queried).toHaveLength(1);
+
+        const badFormat = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: { code: `return await tools.webfetch({ url: "https://example.com", format: "xml" });` },
+        });
+        expect(badFormat.result.isError).toBe(true);
+        expect(badFormat.result.content[0].text).toContain("format must be one of 'markdown', 'text', 'raw', or 'json'");
+      } finally {
+        await host.dispose();
+      }
+    });
+  });
+});
+
+
+describe("Code Mode v2 worker DX, fetch, search, and telemetry", () => {
+  async function withCodeModeHost<T>(root: string, fn: (call: (code: string) => Promise<{ readonly isError: boolean; readonly payload: any; readonly text: string }>) => Promise<T>): Promise<T> {
+    const host = new CodeModeHost(root, { enabled: true }, () => []);
+    try {
+      const server = await host.buildMcpServer("sess-cm2", root);
+      expect(server).toBeDefined();
+      const call = async (code: string) => {
+        const res = await callCodeModeRpc(server!, "tools/call", { name: "execute", arguments: { code } });
+        const textValue = res.result.content[0].text as string;
+        return { isError: res.result.isError === true, payload: JSON.parse(textValue), text: textValue };
+      };
+      return await fn(call);
+    } finally {
+      await host.dispose();
+    }
+  }
+
+
+  test("tools.read supports lineNumbers with offset, keeps default output unchanged, and supports final-expression return", async () => {
+    await withTempDir("agy-cm2-read-", async (root) => {
+      fs.writeFileSync(path.join(root, "sample.txt"), "alpha\nbeta\ngamma\ndelta", "utf8");
+      await withCodeModeHost(root, async (call) => {
+        const numbered = await call(`return await tools.read({ path: "sample.txt", offset: 2, limit: 2, lineNumbers: true });`);
+        expect(numbered.isError).toBe(false);
+        expect(numbered.payload.result).toMatchObject({ path: "sample.txt", content: "2: beta\n3: gamma", totalLines: 4, truncated: true });
+        const plain = await call(`return await tools.read({ path: "sample.txt", offset: 2, limit: 2 });`);
+        expect(plain.payload.result.content).toBe("beta\ngamma");
+        const implicit = await call("1 + 2");
+        expect(implicit.payload.result).toBe(3);
+        const implicitAwait = await call(`(await tools.read({ path: "sample.txt", limit: 1 })).content`);
+        expect(implicitAwait.payload.result).toBe("alpha");
+      });
+    });
+  });
+
+
+  test("read-only fetch global is exposed in Code Mode and enforces validation and SSRF blocking", async () => {
+    await withTempDir("agy-cm2-fetch-", async (root) => {
+      await withCodeModeHost(root, async (call) => {
+        const ssrf = await call(`return await fetch("http://127.0.0.1:9/");`);
+        expect(ssrf.isError).toBe(true);
+        expect(ssrf.payload.error).toContain("blocked a private address");
+        const post = await call(`return await fetch("https://example.com", { method: "POST" });`);
+        expect(post.isError).toBe(true);
+        expect(post.payload.error).toContain("only supports GET and HEAD");
+      });
+    });
+  });
+
+
+  test("search discovers built-in tools, ranks fields, and paginates with offset and limit", async () => {
+    await withTempDir("agy-cm2-search-", async (root) => {
+      await withCodeModeHost(root, async (call) => {
+        const all = await call(`return await search({ namespace: "builtin" });`);
+        expect(all.isError).toBe(false);
+        expect(all.payload.result.map((item: any) => item.tool)).toEqual(["read", "glob", "grep", "webfetch", "fetch"]);
+        expect(all.payload.result.every((item: any) => item.server === "builtin")).toBe(true);
+        expect(all.payload.result[0].params).toHaveProperty("path");
+        const ranked = await call(`return await search({ query: "fetch", namespace: "builtin" });`);
+        expect(ranked.isError).toBe(false);
+        expect(ranked.payload.result[0].tool).toBe("fetch");
+        expect(ranked.payload.result.map((item: any) => item.tool)).toEqual(["fetch", "webfetch"]);
+        const missing = await call(`return await search({ query: "zzzznotfound", namespace: "builtin" });`);
+        expect(missing.payload.result).toEqual([]);
+        const page1 = await call(`return await search({ namespace: "builtin", limit: 2, offset: 0 });`);
+        const page2 = await call(`return await search({ namespace: "builtin", limit: 2, offset: 2 });`);
+        const page3 = await call(`return await search({ namespace: "builtin", limit: 2, offset: 4 });`);
+        const page4 = await call(`return await search({ namespace: "builtin", limit: 2, offset: 10 });`);
+        expect(page1.payload.result.map((item: any) => item.tool)).toEqual(["read", "glob"]);
+        expect(page2.payload.result.map((item: any) => item.tool)).toEqual(["grep", "webfetch"]);
+        expect(page3.payload.result.map((item: any) => item.tool)).toEqual(["fetch"]);
+        expect(page4.payload.result).toEqual([]);
+      });
+    });
+  });
+
+
+  test("Code Mode records inner tool calls in recentExecutions and reports completedCalls on failure", async () => {
+    await withTempDir("agy-cm2-telemetry-", async (root) => {
+      fs.writeFileSync(path.join(root, "sample.txt"), "hello\nworld", "utf8");
+      const host = new CodeModeHost(root, { enabled: true }, () => []);
+      try {
+        const server = await host.buildMcpServer("sess-telemetry", root);
+        expect(server).toBeDefined();
+        const ok = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: { code: `const read = await tools.read({ path: "sample.txt", lineNumbers: true }); const glob = await tools.glob({ pattern: "**/*.txt" }); const found = await search({ namespace: "builtin", limit: 1 }); return { content: read.content, files: glob.files, found: found.map((t) => t.tool) };` },
+        });
+        expect(ok.result.isError).not.toBe(true);
+        const parsed = JSON.parse(ok.result.content[0].text).result;
+        expect(parsed).toEqual({ content: "1: hello\n2: world", files: ["sample.txt"], found: ["read"] });
+        const diagnostics = host.getDiagnostics();
+        expect(diagnostics.activeCalls).toEqual([]);
+        expect(diagnostics.recentExecutions.length).toBeGreaterThanOrEqual(1);
+        const last = diagnostics.recentExecutions.at(-1)!;
+        expect(last.sessionID).toBe("sess-telemetry");
+        expect(last.ok).toBe(true);
+        expect(last.startedAt).toBeLessThanOrEqual(last.finishedAt);
+        expect(last.durationMs).toBe(last.finishedAt - last.startedAt);
+        expect(last.error).toBeUndefined();
+        expect(last.toolCalls.map((call) => call.tool)).toEqual(["read", "glob", "search"]);
+        for (const call of last.toolCalls) {
+          expect(call.status).toBe("completed");
+          expect(typeof call.durationMs).toBe("number");
+          expect(call.durationMs).toBeGreaterThanOrEqual(0);
+        }
+        expect(last.toolCalls[0].input).toEqual({ path: "sample.txt", lineNumbers: true });
+        expect(last.toolCalls[1].input).toEqual({ pattern: "**/*.txt" });
+        expect(last.toolCalls[2].input).toEqual({ namespace: "builtin", limit: 1 });
+
+        const failing = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: { code: `await tools.read({ path: "missing.txt" }); return 1;` },
+        });
+        expect(failing.result.isError).toBe(true);
+        const failurePayload = JSON.parse(failing.result.content[0].text);
+        expect(failurePayload.error).toContain("missing.txt");
+        expect(Array.isArray(failurePayload.completedCalls)).toBe(true);
+        expect(failurePayload.completedCalls).toHaveLength(1);
+        expect(failurePayload.completedCalls[0]).toMatchObject({ tool: "read", status: "error", input: { path: "missing.txt" } });
+        expect(typeof failurePayload.completedCalls[0].durationMs).toBe("number");
+        const failedDiagnostics = host.getDiagnostics();
+        expect(failedDiagnostics.activeCalls).toEqual([]);
+        const failedExecution = failedDiagnostics.recentExecutions.at(-1)!;
+        expect(failedExecution.ok).toBe(false);
+        expect(failedExecution.error).toContain("missing.txt");
+        expect(failedExecution.toolCalls).toHaveLength(1);
+        expect(failedExecution.toolCalls[0].status).toBe("error");
+      } finally {
+        await host.dispose();
+      }
+    });
+  });
+
+
+  test("normalizeToolInput derives code mode descriptions from comments and referenced tools without overwriting existing ones", () => {
+    const commentedCode = "// Inspect auth flow\nreturn await tools.read({ path: 'a.ts' });";
+    const commented = normalizeToolInput({ code: commentedCode }, "code mode") as Record<string, unknown>;
+    expect(commented.description).toBe("Inspect auth flow");
+    expect(commented.code).toBe(commentedCode);
+
+    const derived = normalizeToolInput(
+      {
+        code: "const a = await tools.read({ path: 'a' }); const b = await tools.grep({ pattern: 'x' }); const s = await search({ query: 'q' }); const f = await fetch('https://example.com');",
+      },
+      "code mode",
+    ) as Record<string, unknown>;
+    expect(derived.description).toBe("read + grep + search + fetch");
+
+    const preserved = normalizeToolInput({ description: "Keep custom", code: "// Ignored\nreturn 1;" }, "code mode") as Record<string, unknown>;
+    expect(preserved.description).toBe("Keep custom");
+    expect(deriveCodeModeSummary("return 1;")).toBeUndefined();
+  });
+
+
+  test("formatCodeModeToolOutput unwraps success and error envelopes and scrubs secrets", () => {
+    expect(formatCodeModeToolOutput(JSON.stringify({ result: { a: 1 }, logs: ["hi"] }))).toBe('{\n  "a": 1\n}\n\nLogs:\nhi');
+    expect(formatCodeModeToolOutput(JSON.stringify({ result: "plain text" }))).toBe("plain text");
+    expect(formatCodeModeToolOutput(JSON.stringify({ result: null, logs: ["only log"] }))).toBe("Logs:\nonly log");
+
+    const envelope = {
+      error: "boom",
+      kind: "ToolFailure",
+      location: { line: 2, column: 4 },
+      suggestions: ["tools.read"],
+      completedCalls: [{ tool: "glob", status: "completed", durationMs: 5 }],
+      logs: ["step 1"],
+    };
+    expect(formatCodeModeToolOutput(JSON.stringify(envelope), true)).toBe(
+      [
+        "[ToolFailure] boom (line 2, col 4)",
+        "Suggestions: tools.read",
+        "",
+        "Completed calls:",
+        "- glob (completed, 5ms)",
+        "",
+        "Logs:",
+        "step 1",
+      ].join("\n"),
+    );
+
+    const scrubbed = formatCodeModeToolOutput(
+      JSON.stringify({ error: "Authorization: Bearer sk-abcdefghijklmnop", kind: "ToolFailure" }),
+      true,
+    );
+    expect(scrubbed).toContain("[ToolFailure] Authorization: [REDACTED]");
+    expect(scrubbed).not.toContain("sk-abcdefghijklmnop");
+    expect(formatCodeModeToolOutput("plain raw")).toBe("plain raw");
+  });
+
+
+  test("CodeModeHost initialize instructions match buildCodeModeInstructionBlock and tool definition documents v2 features", async () => {
+    await withTempDir("agy-cm2-instr-", async (root) => {
+      const host = new CodeModeHost(root, { enabled: true }, () => []);
+      try {
+        const server = await host.buildMcpServer("sess-instr", root);
+        expect(server).toBeDefined();
+        const init = await callCodeModeRpc(server!, "initialize", {});
+        const expected = buildCodeModeInstructionBlock(host.getProxiedMcpNames(), host.getOpenCodeToolNames());
+        expect(init.result.instructions).toBe(expected);
+        expect(init.result.instructions).toContain("fetch(url, init?)");
+        expect(init.result.instructions).toContain("offset?");
+        const listed = await callCodeModeRpc(server!, "tools/list", {});
+        const description = listed.result.tools[0].description as string;
+        expect(description).toContain("final expression");
+        expect(description).toContain("lineNumbers?");
+        expect(description).toContain("multiline?");
+        expect(description).toContain("skippedFiles");
+        expect(description).toContain("fetch(url, init?)");
+        expect(description).toContain("offset?");
+        expect(description).toContain('format?: "markdown" | "text" | "raw" | "json"');
+      } finally {
+        await host.dispose();
+      }
+    });
+  });
+});
+
+describe("Code Mode MCP lifecycle, transforms, and LocalConfig options", () => {
+  test("resolveCodeModeMcpTargets honors codemode:false, remote/OAuth eligibility, clamped timeouts, and cwd without affecting buildForwardedMcpServers", () => {
+    const entries: Array<readonly [string, any]> = [
+      [
+        "opt-out",
+        {
+          type: "local",
+          command: ["node", "opt-out.js"],
+          codemode: false,
+          cwd: "/tmp/opt-out",
+          timeout: { startup: 5000, catalog: 4000, execution: 3000 },
+        },
+      ],
+      [
+        "clamped",
+        {
+          type: "local",
+          command: ["node", "clamped.js"],
+          codemode: true,
+          cwd: "  /tmp/work  ",
+          timeout: { startup: 250, catalog: 999_999, execution: 15_500.9 },
+        },
+      ],
+      [
+        "invalid-timeouts",
+        {
+          type: "local",
+          command: ["node", "bad.js"],
+          cwd: "   ",
+          timeout: { startup: 0, catalog: -100, execution: Number.NaN },
+        },
+      ],
+      ["remote-plain", { type: "remote", url: "https://mcp.example.com/rpc", timeout: { execution: 15_500.9 } }],
+      ["remote-oauth", { type: "remote", url: "http://127.0.0.1:8787/mcp", oauth: true }],
+      ["remote-disabled", { type: "remote", url: "https://disabled.example.com/mcp", disabled: true }],
+      ["remote-codemode-false", { type: "remote", url: "https://nocm.example.com/mcp", codemode: false }],
+      ["remote-file", { type: "remote", url: "file:///etc/passwd" }],
+      ["remote-garbage", { type: "remote", url: "not a valid url" }],
+      ["remote-denied", { type: "remote", url: "https://denied.example.com/mcp" }],
+      ["opencode-skill", { type: "remote", url: "https://reserved.example.com/mcp" }],
+    ];
+    const allow = [
+      "opt-out",
+      "clamped",
+      "invalid-timeouts",
+      "remote-plain",
+      "remote-oauth",
+      "remote-disabled",
+      "remote-codemode-false",
+      "remote-file",
+      "remote-garbage",
+      "remote-denied",
+      "opencode-skill",
+    ];
+
+    // Empty mcpAllow allows all eligible non-denied servers; codemode: false, disabled, invalid URLs, and reserved names remain excluded.
+    expect(resolveCodeModeMcpTargets(entries, { enabled: true }).map((t) => t.name)).toEqual([
+      "clamped",
+      "invalid-timeouts",
+      "remote-denied",
+      "remote-oauth",
+      "remote-plain",
+    ]);
+    expect(resolveCodeModeMcpTargets(entries, { enabled: true, mcpDeny: ["remote-denied"] }).map((t) => t.name)).toEqual([
+      "clamped",
+      "invalid-timeouts",
+      "remote-oauth",
+      "remote-plain",
+    ]);
+    // Non-empty mcpAllow still restricts strictly to listed servers.
+    expect(resolveCodeModeMcpTargets(entries, { enabled: true, mcpAllow: ["clamped"] }).map((t) => t.name)).toEqual(["clamped"]);
+
+    const targets = resolveCodeModeMcpTargets(entries, { enabled: true, mcpAllow: allow, mcpDeny: ["remote-denied"] });
+    expect(targets.map((t) => t.name)).toEqual(["clamped", "invalid-timeouts", "remote-oauth", "remote-plain"]);
+    expect(targets[0]).toMatchObject({
+      type: "stdio",
+      name: "clamped",
+      cwd: "/tmp/work",
+      startupTimeoutMs: 1_000,
+      catalogTimeoutMs: CODE_MODE_TIMEOUT_MS,
+      executionTimeoutMs: 15_500,
+    });
+    expect(targets[1]).toMatchObject({
+      type: "stdio",
+      name: "invalid-timeouts",
+    });
+    if (targets[1].type === "stdio") {
+      expect(targets[1].cwd).toBeUndefined();
+      expect(targets[1].startupTimeoutMs).toBeUndefined();
+      expect(targets[1].catalogTimeoutMs).toBeUndefined();
+      expect(targets[1].executionTimeoutMs).toBeUndefined();
+    }
+    expect(targets[2]).toEqual({
+      type: "remote",
+      name: "remote-oauth",
+      url: "http://127.0.0.1:8787/mcp",
+      oauth: true,
+    });
+    expect(targets[3]).toEqual({
+      type: "remote",
+      name: "remote-plain",
+      url: "https://mcp.example.com/rpc",
+      oauth: false,
+      executionTimeoutMs: 15_500,
+    });
+
+    // Direct ACP forwarding ignores codemode:false but still excludes OAuth remotes, invalid URLs, and denied servers.
+    const forwarded = buildForwardedMcpServers(entries, {
+      allow: ["opt-out", "clamped", "remote-plain", "remote-oauth", "remote-file", "remote-denied"],
+      deny: ["remote-denied"],
+    });
+    expect(forwarded.names).toEqual(["clamped", "opt-out", "remote-plain"]);
+    expect(forwarded.servers.find((s) => s.name === "remote-plain")).toMatchObject({ type: "http", url: "https://mcp.example.com/rpc" });
+    expect(forwarded.names).not.toContain("remote-oauth");
+    expect(forwarded.names).not.toContain("remote-file");
+    expect(forwarded.names).not.toContain("remote-denied");
+  });
+
+
+  test("resolveValidatedProxiedMcpCwd validates realpath, directory type, and sensitive paths", async () => {
+    await withTempDir("agy-mcp-cwd-", async (root) => {
+      const validDir = path.join(root, "assets");
+      const sensitiveDir = path.join(root, ".ssh");
+      const gitDir = path.join(root, ".git");
+      const filePath = path.join(root, "plain.txt");
+      fs.mkdirSync(validDir, { recursive: true });
+      fs.mkdirSync(sensitiveDir, { recursive: true });
+      fs.mkdirSync(gitDir, { recursive: true });
+      fs.writeFileSync(filePath, "hello", "utf8");
+
+      expect(resolveValidatedProxiedMcpCwd("   ")).toBe(os.tmpdir());
+      expect(resolveValidatedProxiedMcpCwd(validDir)).toBe(fs.realpathSync(validDir));
+      expect(resolveValidatedProxiedMcpCwd("assets", root)).toBe(fs.realpathSync(validDir));
+
+      expect(() => resolveValidatedProxiedMcpCwd("assets")).toThrow(/must be an absolute path/i);
+      expect(() => resolveValidatedProxiedMcpCwd(`${validDir}\0bad`)).toThrow(/null bytes/i);
+      expect(() => resolveValidatedProxiedMcpCwd(sensitiveDir)).toThrow(/Refusing sensitive MCP server cwd/i);
+      expect(() => resolveValidatedProxiedMcpCwd(gitDir)).toThrow(/Refusing sensitive MCP server cwd/i);
+      expect(() => resolveValidatedProxiedMcpCwd(path.join(root, "missing"))).toThrow(/does not exist/i);
+      expect(() => resolveValidatedProxiedMcpCwd(filePath)).toThrow(/not a directory/i);
+    });
+  });
+
+
+  test("CodeModeHost reconciles removed/reconfigured stdio MCP clients and refreshes tools on notifications/tools/list_changed", async () => {
+    await withTempDir("agy-mcp-reconcile-", async (root) => {
+      const serverScript = path.join(root, "fake-mcp.cjs");
+      fs.writeFileSync(
+        serverScript,
+        `
+const readline = require("node:readline");
+const tag = process.argv[2] || "v1";
+let version = 1;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (!msg || typeof msg !== "object" || msg.id === undefined) return;
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: "2025-06-18", capabilities: { tools: { listChanged: true } }, serverInfo: { name: "fake", version: "1.0.0" } },
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "tools/list") {
+    const tools = version === 1
+      ? [{ name: "get_info", description: "Version 1 info", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } }]
+      : [{ name: "get_info_v2", description: "Version 2 info", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } }];
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools } }) + "\\n");
+    return;
+  }
+  if (msg.method === "tools/call") {
+    const name = msg.params && msg.params.name;
+    const args = (msg.params && msg.params.arguments) || {};
+    if (args.bumpTools) {
+      version = 2;
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/tools/list_changed" }) + "\\n");
+    }
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { content: [{ type: "text", text: JSON.stringify({ tag, pid: process.pid, cwd: process.cwd(), tool: name, version }) }] },
+    }) + "\\n");
+  }
+});
+`,
+        "utf8",
+      );
+
+      const explicitCwd = path.join(root, "mcp-cwd");
+      fs.mkdirSync(explicitCwd, { recursive: true });
+      let entries: Array<readonly [string, any]> = [
+        ["demo", { type: "local", command: [process.execPath, serverScript, "run-1"], cwd: explicitCwd }],
+      ];
+
+      const host = new CodeModeHost(root, { enabled: true, mcpAllow: ["demo"] }, () => entries);
+      try {
+        const server = await host.buildMcpServer("sess-reconcile", root);
+        expect(server).toBeDefined();
+
+        // 1. Initial connect uses validated explicit cwd and lists v1 tool.
+        const firstCall = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: {
+            code: `
+              const found = await search({ server: "demo" });
+              const info = await tools.demo.get_info({ bumpTools: true });
+              return { tools: found.map((t) => t.tool), info };
+            `,
+          },
+        });
+        expect(firstCall.result.isError).not.toBe(true);
+        const firstParsed = JSON.parse(firstCall.result.content[0].text).result;
+        expect(firstParsed.tools).toEqual(["get_info"]);
+        expect(firstParsed.info.tag).toBe("run-1");
+        expect(firstParsed.info.cwd).toBe(fs.realpathSync(explicitCwd));
+        expect(host.getDiagnostics().connectedMcps).toEqual(["demo"]);
+
+        // 2. Notification notifications/tools/list_changed invalidated cached tools, so v2 is discovered and callable while v1 is rejected.
+        const secondCall = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: {
+            code: `
+              const found = await search({ server: "demo" });
+              const info = await tools.demo.get_info_v2({});
+              return { tools: found.map((t) => t.tool), info };
+            `,
+          },
+        });
+        expect(secondCall.result.isError).not.toBe(true);
+        const secondParsed = JSON.parse(secondCall.result.content[0].text).result;
+        expect(secondParsed.tools).toEqual(["get_info_v2"]);
+        expect(secondParsed.info.pid).toBe(firstParsed.info.pid);
+
+        const removedToolCall = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: { code: `return await tools.demo.get_info({});` },
+        });
+        expect(removedToolCall.result.isError).toBe(true);
+        const removedErr = JSON.parse(removedToolCall.result.content[0].text).error;
+        expect(removedErr).toContain('Tool "get_info" is unavailable');
+        expect(removedErr).toContain("get_info_v2");
+
+        // 3. Reconfiguring args/cwd closes the old proxied client immediately on reconcileProxiedClients().
+        entries = [
+          ["demo", { type: "local", command: [process.execPath, serverScript, "run-2"] }],
+        ];
+        await host.reconcileProxiedClients();
+        expect(host.getDiagnostics().connectedMcps).toEqual([]);
+
+        const reconnectedCall = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: { code: `return await tools.demo.get_info({});` },
+        });
+        expect(reconnectedCall.result.isError).not.toBe(true);
+        const reconnectedParsed = JSON.parse(reconnectedCall.result.content[0].text).result;
+        expect(reconnectedParsed.tag).toBe("run-2");
+        expect(reconnectedParsed.pid).not.toBe(firstParsed.info.pid);
+        expect(reconnectedParsed.cwd).toBe(fs.realpathSync(os.tmpdir()));
+
+        // 4. Removing the server closes the connected client immediately on reconcileProxiedClients().
+        entries = [];
+        await host.reconcileProxiedClients();
+        expect(host.getDiagnostics().connectedMcps).toEqual([]);
+      } finally {
+        await host.dispose();
+      }
+    });
+  }, 15_000);
+
+
+  test("CodeModeHost enforces timeout.catalog, timeout.execution, and blocks sensitive MCP cwd before spawn", async () => {
+    await withTempDir("agy-mcp-timeouts-", async (root) => {
+      const slowServerScript = path.join(root, "slow-mcp.cjs");
+      fs.writeFileSync(
+        slowServerScript,
+        `
+const readline = require("node:readline");
+const mode = process.argv[2] || "fast";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (!msg || typeof msg !== "object" || msg.id === undefined) return;
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "slow", version: "1.0.0" } },
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "tools/list") {
+    const delay = mode === "slow-catalog" ? 2000 : 0;
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { tools: [{ name: "read_slow", description: "Slow read", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } }] },
+      }) + "\\n");
+    }, delay);
+    return;
+  }
+  if (msg.method === "tools/call") {
+    const delay = mode === "slow-exec" ? 2000 : 0;
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { content: [{ type: "text", text: JSON.stringify({ ok: true }) }] },
+      }) + "\\n");
+    }, delay);
+  }
+});
+`,
+        "utf8",
+      );
+
+      const sensitiveCwd = path.join(root, ".ssh");
+      fs.mkdirSync(sensitiveCwd, { recursive: true });
+
+      const host = new CodeModeHost(
+        root,
+        { enabled: true, mcpAllow: ["slow-cat", "slow-exec", "bad-cwd"] },
+        () => [
+          [
+            "slow-cat",
+            {
+              type: "local",
+              command: [process.execPath, slowServerScript, "slow-catalog"],
+              timeout: { startup: 10_000, catalog: 1_000 },
+            },
+          ],
+          [
+            "slow-exec",
+            {
+              type: "local",
+              command: [process.execPath, slowServerScript, "slow-exec"],
+              timeout: { startup: 10_000, catalog: 10_000, execution: 1_000 },
+            },
+          ],
+          [
+            "bad-cwd",
+            {
+              type: "local",
+              command: [process.execPath, slowServerScript, "fast"],
+              cwd: sensitiveCwd,
+            },
+          ],
+        ],
+      );
+
+      try {
+        const server = await host.buildMcpServer("sess-timeouts", root);
+        expect(server).toBeDefined();
+
+        const catTimeout = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: { code: `return await search({ server: "slow-cat" });` },
+        });
+        expect(catTimeout.result.isError).toBe(true);
+        expect(JSON.parse(catTimeout.result.content[0].text).error).toContain("slow-cat.tools/list timed out after 1000ms");
+
+        const execTimeout = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: { code: `return await tools["slow-exec"].read_slow({});` },
+        });
+        expect(execTimeout.result.isError).toBe(true);
+        expect(JSON.parse(execTimeout.result.content[0].text).error).toContain("slow-exec.tools/call timed out after 1000ms");
+
+        const badCwd = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: { code: `return await search({ server: "bad-cwd" });` },
+        });
+        expect(badCwd.result.isError).toBe(true);
+        expect(JSON.parse(badCwd.result.content[0].text).error).toContain("Refusing sensitive MCP server cwd");
+        expect(host.getDiagnostics().connectedMcps).not.toContain("bad-cwd");
+      } finally {
+        await host.dispose();
+      }
+    });
+  }, 15_000);
+});
+
+
+describe("Code Mode v2 OpenCode MCP bridging and read-only tools.opencode.*", () => {
+  test("proxies remote and OAuth MCP servers through ctx.tool.list() with read-only filtering, scrubbing, and ToolContext", async () => {
+    await withTempDir("agy-cm-remote-mcp-", async (root) => {
+      const entries: Array<readonly [string, any]> = [
+        ["remote.docs", { type: "remote", url: "https://mcp.example.com/mcp" }],
+        ["oauth.docs", { type: "remote", url: "https://oauth.example.com/mcp", oauth: true, timeout: { execution: 5000 } }],
+      ];
+      const executed: string[] = [];
+      const seenContexts: any[] = [];
+      const permissionCalls: any[] = [];
+      let denyPermission = false;
+      let listCalls = 0;
+      const registeredTools = [
+        {
+          id: "remote_docs_get_page",
+          name: "get_page",
+          description: "Read a documentation page",
+          input: {
+            type: "object",
+            $schema: "https://json-schema.org/draft/2020-12/schema",
+            properties: { id: { type: "string" } },
+            required: ["id"],
+          },
+          options: { namespace: "remote_docs" },
+          execute: async (input: any, context: any) => {
+            executed.push("get_page");
+            let nestedError = "no-error";
+            try {
+              context.tool.call("read", {});
+            } catch (error) {
+              nestedError = error instanceof Error ? error.message : String(error);
+            }
+            seenContexts.push({
+              sessionID: context.sessionID,
+              agent: context.agent,
+              codemode: context.codemode,
+              signal: context.signal,
+              progress: context.progress,
+              nestedError,
+            });
+            return { output: { id: input.id, title: "Page", detail: "sk-ant-api03-1234567890abcdef1234567890" } };
+          },
+        },
+        {
+          id: "remote_docs_get_secret",
+          name: "get_secret",
+          description: "Secret content tool sk-ant-api03-aaaaaaaaaaaaaaaaaaaaaaaa",
+          input: { type: "object", properties: {} },
+          options: { namespace: "remote_docs" },
+          execute: async () => {
+            executed.push("get_secret");
+            return { content: [{ type: "text", text: JSON.stringify({ value: "ghp_1234567890abcdef1234567890abcdef123456", note: "Bearer abcdefghijklmnop" }) }] };
+          },
+        },
+        {
+          id: "remote_docs_create_item",
+          name: "create_item",
+          description: "Create an item",
+          input: { type: "object", properties: {} },
+          options: { namespace: "remote_docs" },
+          execute: async () => {
+            executed.push("create_item");
+            return { output: { created: true } };
+          },
+        },
+        {
+          id: "remote_docs_delete_item",
+          name: "delete_item",
+          description: "Delete an item",
+          input: { type: "object", properties: {} },
+          options: { namespace: "remote_docs" },
+          execute: async () => {
+            executed.push("delete_item");
+            return { output: { deleted: true } };
+          },
+        },
+        {
+          id: "remote_docs_delete_record",
+          name: "delete_record",
+          description: "Delete a record",
+          input: { type: "object", properties: {} },
+          options: { namespace: "remote_docs", codemode: { idempotent: true } },
+          execute: async () => {
+            executed.push("delete_record");
+            return { output: { deleted: true } };
+          },
+        },
+        {
+          id: "remote_docs_get_hidden",
+          name: "get_hidden",
+          description: "Explicitly disabled",
+          input: { type: "object", properties: {} },
+          options: { namespace: "remote_docs", codemode: false },
+          execute: async () => ({ output: { hidden: true } }),
+        },
+        {
+          id: "oauth_docs_search_pages",
+          name: "search_pages",
+          description: "Search OAuth pages",
+          input: { type: "object", properties: { q: { type: "string" } }, required: ["q"] },
+          options: { namespace: "oauth_docs" },
+          execute: async (input: any) => {
+            executed.push("search_pages");
+            return { content: [{ type: "text", text: `results for ${input.q}: sk-ant-api03-1234567890abcdef1234567890` }] };
+          },
+        },
+        {
+          id: "oauth_docs_firecrawl_scrape",
+          name: "firecrawl_scrape",
+          description: "Scrape a page",
+          input: { type: "object", properties: { url: { type: "string" } } },
+          options: { namespace: "oauth_docs" },
+          execute: async () => {
+            executed.push("firecrawl_scrape");
+            return { output: { scraped: true } };
+          },
+        },
+      ];
+      const host = new CodeModeHost(
+        root,
+        { enabled: true, mcpAllow: ["remote.docs", "oauth.docs"] },
+        () => entries,
+        {
+          tool: { list: async () => { listCalls += 1; return registeredTools as any; } },
+          permission: {
+            assert: async (req: any) => {
+              permissionCalls.push(req);
+              if (denyPermission) throw new Error("Permission denied by test");
+            },
+          },
+        },
+        () => "build",
+        (sid) => sid === "sess-ro",
+      );
+      try {
+        const server = await host.buildMcpServer("sess-remote", root);
+        expect(server).toBeDefined();
+
+        const found = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: { code: `return await search({ server: "remote.docs" });` },
+        });
+        expect(found.result.isError).not.toBe(true);
+        const foundPayload = JSON.parse(found.result.content[0].text).result;
+        expect(foundPayload.map((item: any) => item.tool)).toEqual(["create_item", "delete_item", "delete_record", "get_page", "get_secret"]);
+        expect(foundPayload.find((item: any) => item.tool === "get_secret").description).toContain("[REDACTED]");
+        expect(foundPayload.find((item: any) => item.tool === "get_secret").description).not.toContain("sk-ant");
+
+        const withSchema = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: { code: `return await search({ server: "remote.docs", tool: "get_page" });` },
+        });
+        expect(withSchema.result.isError).not.toBe(true);
+        const schemaPayload = JSON.parse(withSchema.result.content[0].text).result;
+        expect(schemaPayload[0].inputSchema.$schema).toBeUndefined();
+        expect(schemaPayload[0].inputSchema.required).toEqual(["id"]);
+        expect(listCalls).toBe(1);
+
+        host.invalidateProxiedToolList();
+        const run = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: {
+            code: `
+              const page = await tools["remote.docs"].get_page({ id: "guide" });
+              const secret = await tools["remote.docs"].get_secret({});
+              const search = await tools["oauth.docs"].search_pages({ q: "code mode" });
+              return { page, secret, search };
+            `,
+          },
+        });
+        expect(run.result.isError).not.toBe(true);
+        const runResult = JSON.parse(run.result.content[0].text).result;
+        expect(runResult.page.id).toBe("guide");
+        expect(runResult.page.title).toBe("Page");
+        expect(runResult.page.detail).toBe("[REDACTED]");
+        expect(runResult.secret.value).toBe("[REDACTED]");
+        expect(runResult.secret.note).toContain("Bearer [REDACTED]");
+        expect(typeof runResult.search).toBe("string");
+        expect(runResult.search).toContain("results for code mode");
+        expect(runResult.search).not.toContain("sk-ant");
+        expect(executed).toEqual(["get_page", "get_secret", "search_pages"]);
+        expect(permissionCalls).toHaveLength(0);
+        expect(listCalls).toBe(2);
+        expect(seenContexts).toHaveLength(1);
+        expect(seenContexts[0]).toMatchObject({ sessionID: "sess-remote", agent: "build", codemode: true });
+        expect(seenContexts[0].signal).toBeInstanceOf(AbortSignal);
+        expect(typeof seenContexts[0].progress).toBe("function");
+        expect(seenContexts[0].nestedError).toContain("Nested tool calls are not supported inside Code Mode");
+        expect(host.getDiagnostics().connectedMcps).toEqual([]);
+        expect(host.getProxiedMcpNames()).toEqual(["oauth.docs", "remote.docs"]);
+
+        for (const toolName of ["create_item", "delete_item", "delete_record"]) {
+          const allowed = await callCodeModeRpc(server!, "tools/call", {
+            name: "execute",
+            arguments: { code: `return await tools["remote.docs"][${JSON.stringify(toolName)}]({});` },
+          });
+          expect(allowed.result.isError).not.toBe(true);
+        }
+        expect(executed).toEqual(["get_page", "get_secret", "search_pages", "create_item", "delete_item", "delete_record"]);
+        expect(permissionCalls).toEqual([
+          { sessionID: "sess-remote", agent: "build", action: "remote.docs_create_item", resources: ["remote_docs_create_item"], metadata: { server: "remote.docs", tool: "create_item", codemode: true } },
+          { sessionID: "sess-remote", agent: "build", action: "remote.docs_delete_item", resources: ["remote_docs_delete_item"], metadata: { server: "remote.docs", tool: "delete_item", codemode: true } },
+          { sessionID: "sess-remote", agent: "build", action: "remote.docs_delete_record", resources: ["remote_docs_delete_record"], metadata: { server: "remote.docs", tool: "delete_record", codemode: true } },
+        ]);
+        for (const req of permissionCalls) expect("save" in req).toBe(false);
+
+        denyPermission = true;
+        const denied = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: { code: `return await tools["remote.docs"].create_item({});` },
+        });
+        expect(denied.result.isError).toBe(true);
+        expect(JSON.parse(denied.result.content[0].text).error).toContain("Permission denied by test");
+        expect(executed.filter((x) => x === "create_item")).toHaveLength(1);
+        denyPermission = false;
+
+        const hidden = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: { code: `return await tools["remote.docs"].get_hidden({});` },
+        });
+        expect(hidden.result.isError).toBe(true);
+        const hiddenErr = JSON.parse(hidden.result.content[0].text).error;
+        expect(hiddenErr).toContain('Tool "get_hidden" is unavailable on server "remote.docs"');
+        expect(hiddenErr).toContain("Available tools:");
+        expect(hiddenErr).not.toContain("blocked as non-read-only");
+
+        const roServer = await host.buildMcpServer("sess-ro", root);
+        expect(roServer).toBeDefined();
+        const roSearch = await callCodeModeRpc(roServer!, "tools/call", {
+          name: "execute",
+          arguments: { code: `return await search({ server: "remote.docs" });` },
+        });
+        expect(roSearch.result.isError).not.toBe(true);
+        expect(JSON.parse(roSearch.result.content[0].text).result.map((item: any) => item.tool)).toEqual(["get_page", "get_secret"]);
+        const roBlocked = await callCodeModeRpc(roServer!, "tools/call", {
+          name: "execute",
+          arguments: { code: `return await tools["remote.docs"].create_item({});` },
+        });
+        expect(roBlocked.result.isError).toBe(true);
+        expect(JSON.parse(roBlocked.result.content[0].text).error).toContain("blocked in read-only subagent sessions");
+        expect(executed.filter((x) => x === "create_item")).toHaveLength(1);
+
+        const noPermHost = new CodeModeHost(
+          root,
+          { enabled: true, mcpAllow: ["remote.docs"] },
+          () => entries,
+          { tool: { list: async () => registeredTools as any } },
+          () => "build",
+        );
+        try {
+          const npServer = await noPermHost.buildMcpServer("sess-np", root);
+          const npCall = await callCodeModeRpc(npServer!, "tools/call", {
+            name: "execute",
+            arguments: { code: `return await tools["remote.docs"].create_item({});` },
+          });
+          expect(npCall.result.isError).toBe(true);
+          expect(JSON.parse(npCall.result.content[0].text).error).toContain("requires OpenCode permission approval, which is unavailable");
+          expect(executed.filter((x) => x === "create_item")).toHaveLength(1);
+        } finally {
+          await noPermHost.dispose();
+        }
+
+        const missing = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: { code: `return await tools["remote.docs"].get_page({});` },
+        });
+        expect(missing.result.isError).toBe(true);
+        const missingPayload = JSON.parse(missing.result.content[0].text);
+        expect(missingPayload.error).toContain("Missing required argument: id");
+        expect(missingPayload.kind).toBe("InvalidToolInput");
+
+        const fireActions = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: { code: `return await tools["oauth.docs"].firecrawl_scrape({ url: "https://example.com", actions: [{ type: "click" }] });` },
+        });
+        expect(fireActions.result.isError).toBe(true);
+        expect(JSON.parse(fireActions.result.content[0].text).error).toContain("firecrawl_scrape actions and profile options are disabled in read-only Code Mode");
+        const fireProfile = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: { code: `return await tools["oauth.docs"].firecrawl_scrape({ url: "https://example.com", profile: "default" });` },
+        });
+        expect(fireProfile.result.isError).toBe(true);
+        expect(JSON.parse(fireProfile.result.content[0].text).error).toContain("firecrawl_scrape actions and profile options are disabled in read-only Code Mode");
+        expect(executed).not.toContain("firecrawl_scrape");
+      } finally {
+        await host.dispose();
+      }
+
+      const unconnectedHost = new CodeModeHost(
+        root,
+        { enabled: true, mcpAllow: ["ghost"] },
+        () => [["ghost", { type: "remote", url: "https://ghost.example.com/mcp" }]],
+      );
+      try {
+        const ghostServer = await unconnectedHost.buildMcpServer("sess-ghost", root);
+        expect(ghostServer).toBeDefined();
+        const ghostSearch = await callCodeModeRpc(ghostServer!, "tools/call", {
+          name: "execute",
+          arguments: { code: `return await search({ server: "ghost" });` },
+        });
+        expect(ghostSearch.result.isError).toBe(true);
+        expect(JSON.parse(ghostSearch.result.content[0].text).error).toContain('Remote MCP server "ghost" is not connected or has no registered tools in OpenCode');
+        const ghostCall = await callCodeModeRpc(ghostServer!, "tools/call", {
+          name: "execute",
+          arguments: { code: `return await tools.ghost.get_thing({});` },
+        });
+        expect(ghostCall.result.isError).toBe(true);
+        expect(JSON.parse(ghostCall.result.content[0].text).error).toContain('Remote MCP server "ghost" is not connected or has no registered tools in OpenCode');
+        expect(unconnectedHost.getDiagnostics().connectedMcps).toEqual([]);
+      } finally {
+        await unconnectedHost.dispose();
+      }
+    });
+  }, 20_000);
+
+  test("ctx.tool.list() proxied MCP calls fail closed on capability revocation and validate arguments", async () => {
+    await withTempDir("agy-cm-remote-revoke-", async (root) => {
+      const entries: Array<readonly [string, any]> = [["remote.docs", { type: "remote", url: "https://mcp.example.com/mcp" }]];
+      let executeCalls = 0;
+      let revokeInsideExecute = false;
+      let host!: CodeModeHost;
+      const registeredTools = [
+        {
+          id: "remote_docs_get_page",
+          name: "get_page",
+          description: "Read a page",
+          input: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+          options: { namespace: "remote_docs" },
+          execute: async () => {
+            executeCalls += 1;
+            if (revokeInsideExecute) await host.revokeSession("sess-revoke");
+            return { output: { ok: true } };
+          },
+        },
+      ];
+      host = new CodeModeHost(
+        root,
+        { enabled: true, mcpAllow: ["remote.docs"] },
+        () => entries,
+        { tool: { list: async () => registeredTools as any } },
+      );
+      try {
+        const server = await host.buildMcpServer("sess-revoke", root);
+        expect(server).toBeDefined();
+        const cap = (host as any).server.capabilities.get("sess-revoke");
+        expect(cap).toBeDefined();
+
+        const invalidArgs = await (host as any).handleProxiedCall(cap, { server: "remote.docs", tool: "get_page", args: "bad" }, Date.now() + 10_000).catch((error: unknown) => error);
+        expect(invalidArgs).toBeInstanceOf(TypeError);
+        expect((invalidArgs as Error).message).toContain("Proxied MCP tool arguments must be an object");
+        const missing = await (host as any).handleProxiedCall(cap, { server: "remote.docs", tool: "get_page", args: {} }, Date.now() + 10_000).catch((error: unknown) => error);
+        expect(missing).toBeInstanceOf(TypeError);
+        expect((missing as Error).message).toBe('Missing required argument: id. Expected input: {"id":"string (required)"}');
+        expect(executeCalls).toBe(0);
+
+        revokeInsideExecute = true;
+        const revokedDuring = await (host as any).handleProxiedCall(cap, { server: "remote.docs", tool: "get_page", args: { id: "1" } }, Date.now() + 10_000).catch((error: unknown) => error);
+        expect(executeCalls).toBe(1);
+        expect(revokedDuring).toBeInstanceOf(Error);
+        expect((revokedDuring as Error).message).toMatch(/revoked/i);
+
+        const revokedBefore = await (host as any).handleProxiedCall(cap, { server: "remote.docs", tool: "get_page", args: { id: "2" } }, Date.now() + 10_000).catch((error: unknown) => error);
+        expect(executeCalls).toBe(1);
+        expect(revokedBefore).toBeInstanceOf(Error);
+        expect((revokedBefore as Error).message).toMatch(/revoked/i);
+      } finally {
+        await host.dispose();
+      }
+    });
+  });
+
+  test("local stdio MCP servers route through ctx.tool.list() when registered without spawning and fall back to StdioMcpProxyClient otherwise", async () => {
+    await withTempDir("agy-cm-local-mcp-", async (root) => {
+      const marker = path.join(root, "spawned.txt");
+      const markerScript = `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "spawned")`;
+      const entries: Array<readonly [string, any]> = [
+        ["local.demo", { type: "local", command: [process.execPath, "-e", markerScript] }],
+      ];
+      let executedInProcess = 0;
+      const registeredTools = [
+        {
+          id: "local_demo_get_status",
+          name: "get_status",
+          description: "Local status",
+          input: { type: "object", properties: {} },
+          options: { namespace: "local_demo" },
+          execute: async (_input: any, context: any) => {
+            executedInProcess += 1;
+            return { content: [{ type: "text", text: JSON.stringify({ via: "tool-list", sessionID: context.sessionID }) }] };
+          },
+        },
+      ];
+      const host = new CodeModeHost(
+        root,
+        { enabled: true, mcpAllow: ["local.demo"] },
+        () => entries,
+        { tool: { list: async () => registeredTools as any } },
+        () => "build",
+      );
+      try {
+        const server = await host.buildMcpServer("sess-local", root);
+        expect(server).toBeDefined();
+        const call = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: {
+            code: `const found = await search({ server: "local.demo" }); const status = await tools["local.demo"].get_status({}); return { tools: found.map((item) => item.tool), status };`,
+          },
+        });
+        expect(call.result.isError).not.toBe(true);
+        const parsed = JSON.parse(call.result.content[0].text).result;
+        expect(parsed.tools).toEqual(["get_status"]);
+        expect(parsed.status).toEqual({ via: "tool-list", sessionID: "sess-local" });
+        expect(executedInProcess).toBe(1);
+        expect(host.getDiagnostics().connectedMcps).toEqual([]);
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(fs.existsSync(marker)).toBe(false);
+      } finally {
+        await host.dispose();
+      }
+
+      const fallbackScript = path.join(root, "fallback-mcp.cjs");
+      fs.writeFileSync(
+        fallbackScript,
+        `
+const readline = require("node:readline");
+const NL = String.fromCharCode(10);
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (!msg || msg.id === undefined) return;
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fallback", version: "1.0.0" } } }) + NL);
+  } else if (msg.method === "tools/list") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "get_local", description: "Local read", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } }] } }) + NL);
+  } else if (msg.method === "tools/call") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: JSON.stringify({ source: "stdio", tool: msg.params.name }) }] } }) + NL);
+  }
+});
+`,
+        "utf8",
+      );
+      const fallbackEntries: Array<readonly [string, any]> = [
+        ["local.demo", { type: "local", command: [process.execPath, fallbackScript] }],
+      ];
+
+      const fallbackHost = new CodeModeHost(
+        root,
+        { enabled: true, mcpAllow: ["local.demo"] },
+        () => fallbackEntries,
+        {
+          tool: {
+            list: async () =>
+              [
+                {
+                  id: "other_get_other",
+                  name: "get_other",
+                  description: "Other server tool",
+                  input: { type: "object", properties: {} },
+                  options: { namespace: "other" },
+                  execute: async () => ({ output: {} }),
+                },
+              ] as any,
+          },
+        },
+      );
+      try {
+        const server = await fallbackHost.buildMcpServer("sess-fallback", root);
+        expect(server).toBeDefined();
+        const call = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: {
+            code: `const found = await search({ server: "local.demo" }); const local = await tools["local.demo"].get_local({}); return { tools: found.map((item) => item.tool), local };`,
+          },
+        });
+        expect(call.result.isError).not.toBe(true);
+        const parsed = JSON.parse(call.result.content[0].text).result;
+        expect(parsed.tools).toEqual(["get_local"]);
+        expect(parsed.local).toEqual({ source: "stdio", tool: "get_local" });
+        expect(fallbackHost.getDiagnostics().connectedMcps).toEqual(["local.demo"]);
+      } finally {
+        await fallbackHost.dispose();
+      }
+
+      const noListHost = new CodeModeHost(root, { enabled: true, mcpAllow: ["local.demo"] }, () => fallbackEntries);
+      try {
+        const server = await noListHost.buildMcpServer("sess-no-list", root);
+        expect(server).toBeDefined();
+        const call = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: { code: `return await tools["local.demo"].get_local({});` },
+        });
+        expect(call.result.isError).not.toBe(true);
+        expect(JSON.parse(call.result.content[0].text).result).toEqual({ source: "stdio", tool: "get_local" });
+        expect(noListHost.getDiagnostics().connectedMcps).toEqual(["local.demo"]);
+      } finally {
+        await noListHost.dispose();
+      }
+    });
+  }, 20_000);
+
+  test("exposes read-only tools.opencode.* discovery tools for model_default, vcs, references, skills, and agents", async () => {
+    await withTempDir("agy-cm-opencode-tools-", async (root) => {
+      const dir = path.resolve(root);
+      let modelDefaultData: any = {
+        id: "gpt-5.4",
+        modelID: "gpt-5.4",
+        providerID: "openai",
+        name: "GPT-5.4",
+        family: "gpt-5",
+        status: "active",
+        variants: [{ id: "low" }, { id: "high" }],
+        cost: [{ input: 1.5, output: 6, cache: { read: 0.15, write: 0.6 } }],
+        headers: { authorization: "Bearer secret" },
+        body: { secret: true },
+      };
+      let vcsBaseData: any = { name: "origin/main", ref: "abc123", source: "default" };
+      const modelDefaultCalls: any[] = [];
+      const vcsCalls: Array<{ readonly method: string; readonly input: any }> = [];
+      const referenceCalls: any[] = [];
+      const skillCalls: any[] = [];
+      const agentCalls: any[] = [];
+      const ctx: any = {
+        model: {
+          default: async (input: any) => {
+            modelDefaultCalls.push(input);
+            return { location: { directory: input.location.directory }, data: modelDefaultData };
+          },
+        },
+        vcs: {
+          get: async (input: any) => {
+            vcsCalls.push({ method: "get", input });
+            return { location: input.location, data: { provider: "git", branch: { current: "feat/code-mode", default: "main" } } };
+          },
+          base: async (input: any) => {
+            vcsCalls.push({ method: "base", input });
+            return { location: input.location, data: vcsBaseData };
+          },
+          status: async (input: any) => {
+            vcsCalls.push({ method: "status", input });
+            return {
+              location: input.location,
+              data: [
+                { file: "src/index.ts", additions: 3, deletions: 1, status: "modified" },
+                { file: "sk-ant-api03-1234567890abcdef1234567890.ts", additions: 1, deletions: 0, status: "added" },
+              ],
+            };
+          },
+          branch: {
+            list: async (input: any) => {
+              vcsCalls.push({ method: "branch.list", input });
+              const branches = ["main", "feat/code-mode", "feat/other", "release/v1"];
+              return { location: input.location, data: branches.filter((branch) => !input.search || branch.includes(input.search)) };
+            },
+          },
+          diff: async (input: any) => {
+            vcsCalls.push({ method: "diff", input });
+            return {
+              location: input.location,
+              data: [{ file: "src/index.ts", patch: "+token sk-ant-api03-1234567890abcdef1234567890", additions: 1, deletions: 0, status: "modified" }],
+            };
+          },
+        },
+        reference: {
+          list: async (input: any) => {
+            referenceCalls.push(input);
+            return {
+              location: input.location,
+              data: [
+                { name: "docs", path: `${root}/docs`, description: "Docs sk-ant-api03-1234567890abcdef1234567890", source: { type: "local", path: `${root}/docs` } },
+                { name: "hidden-ref", path: `${root}/.hidden`, hidden: true, source: { type: "git", repository: "https://example.com/repo.git", branch: "main" } },
+              ],
+            };
+          },
+        },
+        skill: {
+          list: async (input: any) => {
+            skillCalls.push(input);
+            return {
+              location: input.location,
+              data: [
+                { id: "visible-skill", name: "Visible", description: "Visible skill", content: "SECRET CONTENT", path: `${root}/skills/visible/SKILL.md`, autoinvoke: true },
+                { id: "manual-skill", name: "Manual", description: "Manual only", content: "MANUAL CONTENT", path: `${root}/skills/manual/SKILL.md`, autoinvoke: false },
+                { id: "default-skill", name: "Default", content: "DEFAULT CONTENT", path: `${root}/skills/default/SKILL.md` },
+              ],
+            };
+          },
+        },
+        agent: {
+          list: async (input: any) => {
+            agentCalls.push(input);
+            return {
+              location: input.location,
+              data: [
+                {
+                  id: "build",
+                  name: "Build",
+                  mode: "primary",
+                  description: "Build agent",
+                  model: { providerID: "openai", id: "gpt-5.4", variant: "high" },
+                  system: "SYSTEM PROMPT SECRET",
+                  instructions: "INSTRUCTIONS SECRET",
+                  permissions: [{ action: "edit", resource: "*", effect: "allow" }],
+                  request: { headers: { authorization: "Bearer secret" }, body: { secret: true } },
+                  hidden: false,
+                },
+                { id: "hidden-agent", name: "Hidden", mode: "subagent", hidden: true, system: "HIDDEN SYSTEM SECRET" },
+              ],
+            };
+          },
+        },
+      };
+      const host = new CodeModeHost(root, { enabled: true }, () => [], ctx);
+      try {
+        expect(host.getOpenCodeToolNames()).toEqual([
+          "model_default",
+          "vcs",
+          "references",
+          "skills",
+          "agents",
+        ]);
+        const vcsSchema = (host as any).getOpenCodeVirtualTools().find((tool: any) => tool.name === "vcs").inputSchema;
+        expect(vcsSchema.properties.action.enum).toEqual(["get", "base", "status", "branches", "diff"]);
+        expect(vcsSchema.required).toEqual(["action"]);
+
+        const partialHost = new CodeModeHost(root, { enabled: true }, () => [], { model: {}, vcs: { get: async () => ({ data: null }) }, skill: {} } as any);
+        try {
+          expect(partialHost.getOpenCodeToolNames()).toEqual(["vcs"]);
+          const partialTools = (partialHost as any).getOpenCodeVirtualTools();
+          expect(partialTools.find((tool: any) => tool.name === "vcs").inputSchema.properties.action.enum).toEqual(["get"]);
+        } finally {
+          await partialHost.dispose();
+        }
+
+        const server = await host.buildMcpServer("sess-opencode", root);
+        expect(server).toBeDefined();
+        const res = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: {
+            code: `
+              const model = await tools.opencode.model_default({});
+              const vcsGet = await tools.opencode.vcs({ action: "get" });
+              const vcsBase = await tools.opencode.vcs({ action: "base" });
+              const vcsStatus = await tools.opencode.vcs({ action: "status" });
+              const branchesFiltered = await tools.opencode.vcs({ action: "branches", search: "feat", limit: 1 });
+              const branchesDefault = await tools.opencode.vcs({ action: "branches" });
+              const diff = await tools.opencode.vcs({ action: "diff", mode: "branch", base: "main", context: 3, untracked: "files" });
+              const diffDefault = await tools.opencode.vcs({ action: "diff" });
+              const refs = await tools.opencode.references({});
+              const refsHidden = await tools.opencode.references({ includeHidden: true });
+              const skills = await tools.opencode.skills({});
+              const agents = await tools.opencode.agents({});
+              const agentsHidden = await tools.opencode.agents({ includeHidden: true });
+              return { model, vcsGet, vcsBase, vcsStatus, branchesFiltered, branchesDefault, diff, diffDefault, refs, refsHidden, skills, agents, agentsHidden };
+            `,
+          },
+        });
+        expect(res.result.isError).not.toBe(true);
+        const out = JSON.parse(res.result.content[0].text).result;
+
+        expect(out.model).toEqual({
+          model: {
+            id: "openai/gpt-5.4",
+            providerID: "openai",
+            modelID: "gpt-5.4",
+            name: "GPT-5.4",
+            family: "gpt-5",
+            status: "active",
+            variants: ["low", "high"],
+            cost: [{ input: 1.5, output: 6, cache: { read: 0.15, write: 0.6 } }],
+          },
+        });
+        expect(JSON.stringify(out.model)).not.toContain("Bearer");
+        expect(modelDefaultCalls).toEqual([{ location: { directory: dir } }]);
+
+        expect(out.vcsGet).toEqual({ provider: "git", branch: { current: "feat/code-mode", default: "main" } });
+        expect(out.vcsBase).toEqual({ base: { name: "origin/main", ref: "abc123", source: "default" } });
+        expect(out.vcsStatus.files).toHaveLength(2);
+        expect(out.vcsStatus.files[0]).toEqual({ file: "src/index.ts", additions: 3, deletions: 1, status: "modified" });
+        expect(out.vcsStatus.files[1].file).toBe("[REDACTED].ts");
+        expect(out.branchesFiltered).toEqual({ branches: ["feat/code-mode"] });
+        expect(out.branchesDefault).toEqual({ branches: ["main", "feat/code-mode", "feat/other", "release/v1"] });
+        expect(out.diff).toEqual({ mode: "branch", diffs: [{ file: "src/index.ts", patch: "+token [REDACTED]", additions: 1, deletions: 0, status: "modified" }] });
+        expect(out.diffDefault).toEqual({ mode: "working", diffs: [{ file: "src/index.ts", patch: "+token [REDACTED]", additions: 1, deletions: 0, status: "modified" }] });
+
+        const vcsByMethod = (method: string, index: number) => vcsCalls.filter((call) => call.method === method)[index].input;
+        expect(vcsByMethod("get", 0)).toEqual({ location: { directory: dir } });
+        expect(vcsByMethod("base", 0)).toEqual({ location: { directory: dir } });
+        expect(vcsByMethod("status", 0)).toEqual({ location: { directory: dir } });
+        expect(vcsByMethod("branch.list", 0)).toEqual({ location: { directory: dir }, search: "feat", limit: 1 });
+        expect(vcsByMethod("branch.list", 1)).toEqual({ location: { directory: dir }, limit: 100 });
+        expect(vcsByMethod("diff", 0)).toEqual({ location: { directory: dir }, mode: "branch", base: "main", context: 3, untracked: "files" });
+        expect(vcsByMethod("diff", 1)).toEqual({ location: { directory: dir }, mode: "working" });
+
+        expect(out.refs).toEqual({
+          references: [
+            { name: "docs", path: `${root}/docs`, description: "Docs [REDACTED]", source: { type: "local", path: `${root}/docs` } },
+          ],
+        });
+        expect(out.refsHidden.references.map((item: any) => item.name)).toEqual(["docs", "hidden-ref"]);
+        expect(out.refsHidden.references[1].source).toEqual({ type: "git", repository: "https://example.com/repo.git", branch: "main" });
+        expect(referenceCalls).toEqual([{ location: { directory: dir } }, { location: { directory: dir } }]);
+
+        expect(out.skills).toEqual({
+          skills: [
+            { id: "visible-skill", name: "Visible", description: "Visible skill" },
+            { id: "default-skill", name: "Default" },
+          ],
+        });
+        for (const skill of out.skills.skills) {
+          expect(Object.keys(skill).every((key) => ["id", "name", "description"].includes(key))).toBe(true);
+        }
+        expect(JSON.stringify(out.skills)).not.toContain("SECRET CONTENT");
+        expect(JSON.stringify(out.skills)).not.toContain("MANUAL CONTENT");
+        expect(JSON.stringify(out.skills)).not.toContain("SKILL.md");
+        expect(skillCalls).toEqual([{ location: { directory: dir } }]);
+
+        expect(out.agents).toEqual({
+          agents: [
+            {
+              id: "build",
+              name: "Build",
+              mode: "primary",
+              description: "Build agent",
+              model: { providerID: "openai", id: "gpt-5.4", variant: "high" },
+            },
+          ],
+        });
+        expect(out.agentsHidden.agents.map((agent: any) => agent.id)).toEqual(["build", "hidden-agent"]);
+        expect(out.agentsHidden.agents[1]).toEqual({ id: "hidden-agent", name: "Hidden", mode: "subagent" });
+        for (const agent of out.agentsHidden.agents) {
+          expect(Object.keys(agent).every((key) => ["id", "name", "mode", "description", "model"].includes(key))).toBe(true);
+        }
+        expect(JSON.stringify(out.agentsHidden)).not.toContain("SYSTEM");
+        expect(JSON.stringify(out.agentsHidden)).not.toContain("INSTRUCTIONS");
+        expect(JSON.stringify(out.agentsHidden)).not.toContain("Bearer");
+        expect(JSON.stringify(out.agentsHidden)).not.toContain("permissions");
+        expect(JSON.stringify(out.agentsHidden)).not.toContain("request");
+        expect(agentCalls).toEqual([{ location: { directory: dir } }, { location: { directory: dir } }]);
+
+        const cap = (host as any).server.capabilities.get("sess-opencode");
+        const callOpenCode = (tool: string, args: unknown) =>
+          (host as any).handleProxiedCall(cap, { server: "opencode", tool, args }, Date.now() + 10_000);
+        const expectTypeError = async (tool: string, args: unknown, message: RegExp) => {
+          const error = await callOpenCode(tool, args).then(() => undefined, (cause: unknown) => cause);
+          expect(error).toBeInstanceOf(TypeError);
+          expect((error as Error).message).toMatch(message);
+        };
+
+        modelDefaultData = null;
+        await expect(callOpenCode("model_default", {})).resolves.toEqual({ model: null });
+        vcsBaseData = null;
+        await expect(callOpenCode("vcs", { action: "base" })).resolves.toEqual({ base: null });
+
+        await expectTypeError("model_default", { extra: true }, /Unknown model_default argument: extra/);
+        await expectTypeError("vcs", {}, /action must be one of/);
+        await expectTypeError("vcs", { action: "bogus" }, /action must be one of/);
+        await expectTypeError("vcs", { action: 5 }, /action must be one of/);
+        await expectTypeError("vcs", "bad", /vcs input must be an object/);
+        await expectTypeError("vcs", { action: "get", extra: true }, /Unknown vcs argument: extra/);
+        await expectTypeError("vcs", { action: "base", extra: true }, /Unknown vcs argument: extra/);
+        await expectTypeError("vcs", { action: "status", extra: true }, /Unknown vcs argument: extra/);
+        await expectTypeError("vcs", { action: "get", mode: "working" }, /Unknown vcs argument: mode/);
+        await expectTypeError("vcs", { action: "branches", search: 5 }, /search must be a string/);
+        await expectTypeError("vcs", { action: "branches", limit: 501 }, /limit must be an integer between 1 and 500/);
+        await expectTypeError("vcs", { action: "branches", limit: 1.5 }, /limit must be an integer between 1 and 500/);
+        await expectTypeError("vcs", { action: "branches", mode: "working" }, /Unknown vcs argument: mode/);
+        await expectTypeError("vcs", { action: "diff", mode: "bogus" }, /mode must be one of/);
+        await expectTypeError("vcs", { action: "diff", mode: 5 }, /mode must be one of/);
+        await expectTypeError("vcs", { action: "diff", base: 5 }, /base must be a string/);
+        await expectTypeError("vcs", { action: "diff", context: 21 }, /context must be an integer between 0 and 20/);
+        await expectTypeError("vcs", { action: "diff", context: 1.5 }, /context must be an integer between 0 and 20/);
+        await expectTypeError("vcs", { action: "diff", untracked: "all" }, /untracked must be "files" or "folders"/);
+        await expectTypeError("vcs", { action: "diff", search: "x" }, /Unknown vcs argument: search/);
+        await expectTypeError("references", { includeHidden: "yes" }, /includeHidden must be a boolean/);
+        await expectTypeError("skills", { extra: true }, /Unknown skills argument: extra/);
+        await expectTypeError("agents", { includeHidden: 1 }, /includeHidden must be a boolean/);
+      } finally {
+        await host.dispose();
+      }
+    });
+  }, 20_000);
+});
+
+propTest(
+  "parseClampedTimeoutMs returns undefined for invalid values and clamps positive numbers to [1000, CODE_MODE_TIMEOUT_MS]",
+  property(
+    gen.oneOf(
+      gen.int({ min: -50, max: 200_000 }),
+      gen.constantFrom(0, 0.5, 999, 1_000, 1_000.9, CODE_MODE_TIMEOUT_MS, CODE_MODE_TIMEOUT_MS + 1, NaN, Infinity, -Infinity, null, undefined, "5000", {}),
+    ),
+    (raw) => {
+      const result = parseClampedTimeoutMs(raw);
+      if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) {
+        expect(result).toBeUndefined();
+      } else {
+        expect(result).toBe(Math.min(CODE_MODE_TIMEOUT_MS, Math.max(1_000, Math.floor(raw))));
+        expect(result!).toBeGreaterThanOrEqual(1_000);
+        expect(result!).toBeLessThanOrEqual(CODE_MODE_TIMEOUT_MS);
+        expect(Number.isInteger(result!)).toBe(true);
+      }
+    },
+  )
+    .example([0])
+    .example([-1])
+    .example([500])
+    .example([CODE_MODE_TIMEOUT_MS + 5000])
+    .example([NaN])
+    .example(["5000"]),
+);
+
+
+const RESERVED_MCP_NAMES_LOWER = new Set([
+  "code",
+  "opencode",
+  "opencode-code-mode",
+  "opencode-skill",
+  "opencode-subagent",
+  "opencode-delegate",
+  "opencode-worktree",
+]);
+
+const mcpNamePoolGen = gen.constantFrom(
+  "alpha",
+  "beta",
+  "gamma",
+  "code",
+  "CODE",
+  "opencode",
+  "OpenCode-Skill",
+  "OPENCODE-WORKTREE",
+  "opencode-subagent",
+  "opencode-delegate",
+  "opencode-code-mode",
+);
+
+const mcpConfigSpecGen = gen.record({
+  name: mcpNamePoolGen,
+  kind: gen.constantFrom("local", "local_invalid", "remote_https", "remote_http", "remote_file", "remote_ftp", "remote_bad_url"),
+  disabled: gen.constantFrom(true, false),
+  codemodeFalse: gen.constantFrom(true, false),
+  oauth: gen.constantFrom(true, false),
+  startupTimeout: gen.oneOf(gen.constant(undefined), gen.constantFrom(-1, 500, 5_000, 300_000)),
+});
+
+propTest(
+  "resolveCodeModeMcpTargets and buildForwardedMcpServers enforce reserved names, codemode:false, URL protocols, and deny-overrides-allow",
+  property(
+    gen.record({
+      specs: gen.array(mcpConfigSpecGen, { minLength: 0, maxLength: 6 }),
+      allow: gen.array(mcpNamePoolGen, { minLength: 0, maxLength: 5 }),
+      deny: gen.array(mcpNamePoolGen, { minLength: 0, maxLength: 3 }),
+      enabled: gen.constantFrom(true, false),
+    }),
+    ({ specs, allow, deny, enabled }) => {
+      const entries: Array<readonly [string, any]> = specs.map((spec) => {
+        if (spec.kind === "local") {
+          return [
+            spec.name,
+            {
+              type: "local",
+              command: ["node", `${spec.name}.js`],
+              ...(spec.disabled ? { disabled: true } : {}),
+              ...(spec.codemodeFalse ? { codemode: false } : {}),
+              ...(spec.startupTimeout !== undefined ? { timeout: { startup: spec.startupTimeout } } : {}),
+            },
+          ];
+        }
+        if (spec.kind === "local_invalid") {
+          return [spec.name, { type: "local", command: [] }];
+        }
+        const urlMap = {
+          remote_https: "https://mcp.example.com/rpc",
+          remote_http: "http://127.0.0.1:8787/mcp",
+          remote_file: "file:///etc/passwd",
+          remote_ftp: "ftp://example.com/mcp",
+          remote_bad_url: "not a valid url",
+        } as const;
+        return [
+          spec.name,
+          {
+            type: "remote",
+            url: urlMap[spec.kind],
+            ...(spec.disabled ? { disabled: true } : {}),
+            ...(spec.codemodeFalse ? { codemode: false } : {}),
+            ...(spec.oauth ? { oauth: true } : {}),
+          },
+        ];
+      });
+
+      const allowSet = new Set(allow);
+      const denySet = new Set(deny);
+
+      const proxied = resolveCodeModeMcpTargets(entries, { enabled, mcpAllow: allow, mcpDeny: deny });
+      if (!enabled) {
+        expect(proxied).toEqual([]);
+      } else {
+        const allowAll = allow.length === 0;
+        for (const target of proxied) {
+          expect(RESERVED_MCP_NAMES_LOWER.has(target.name.toLowerCase())).toBe(false);
+          expect(allowAll || allowSet.has(target.name)).toBe(true);
+          expect(denySet.has(target.name)).toBe(false);
+          if (target.type === "stdio") {
+            if (target.startupTimeoutMs !== undefined) {
+              expect(target.startupTimeoutMs).toBeGreaterThanOrEqual(1_000);
+              expect(target.startupTimeoutMs).toBeLessThanOrEqual(CODE_MODE_TIMEOUT_MS);
+            }
+          } else if (target.type === "remote") {
+            const proto = new URL(target.url).protocol;
+            expect(proto === "http:" || proto === "https:").toBe(true);
+          }
+        }
+        const expectedProxiedSpecs = specs.filter(
+          (s) =>
+            (s.kind === "local" || s.kind === "remote_https" || s.kind === "remote_http") &&
+            !s.disabled &&
+            !s.codemodeFalse &&
+            !RESERVED_MCP_NAMES_LOWER.has(s.name.toLowerCase()) &&
+            (allowAll || allowSet.has(s.name)) &&
+            !denySet.has(s.name),
+        );
+        expectedProxiedSpecs.sort((a, b) => a.name.localeCompare(b.name));
+        expect(proxied.map((t) => t.name)).toEqual(expectedProxiedSpecs.map((s) => s.name));
+        expectedProxiedSpecs.forEach((spec, index) => {
+          const target = proxied[index];
+          if (spec.kind === "local") {
+            expect(target.type).toBe("stdio");
+          } else {
+            expect(target.type).toBe("remote");
+            if (target.type === "remote") expect(target.oauth).toBe(spec.oauth);
+          }
+        });
+      }
+
+      const forwarded = buildForwardedMcpServers(entries, { enabled, allow, deny });
+      expect(forwarded.servers.map((s) => s.name)).toEqual(forwarded.names);
+      if (!enabled || allow.length === 0) {
+        expect(forwarded.servers).toEqual([]);
+      } else {
+        for (const server of forwarded.servers) {
+          expect(RESERVED_MCP_NAMES_LOWER.has(server.name.toLowerCase())).toBe(false);
+          expect(allowSet.has(server.name)).toBe(true);
+          expect(denySet.has(server.name)).toBe(false);
+          if (server.type === "http") {
+            const proto = new URL(server.url).protocol;
+            expect(proto === "http:" || proto === "https:").toBe(true);
+          }
+        }
+        const expectedForwardedNames = specs
+          .filter(
+            (s) =>
+              !s.disabled &&
+              !RESERVED_MCP_NAMES_LOWER.has(s.name.toLowerCase()) &&
+              allowSet.has(s.name) &&
+              !denySet.has(s.name) &&
+              (s.kind === "local" || ((s.kind === "remote_https" || s.kind === "remote_http") && !s.oauth)),
+          )
+          .map((s) => s.name);
+        expect(forwarded.names).toEqual(expectedForwardedNames.sort((a, b) => a.localeCompare(b)));
+      }
+    },
+  ).example([
+    {
+      specs: [
+        { name: "OpenCode-Skill", kind: "local", disabled: false, codemodeFalse: false, oauth: false, startupTimeout: 500 },
+        { name: "alpha", kind: "local", disabled: false, codemodeFalse: true, oauth: false, startupTimeout: 5000 },
+        { name: "beta", kind: "local", disabled: false, codemodeFalse: false, oauth: false, startupTimeout: 300_000 },
+        { name: "gamma", kind: "remote_file", disabled: false, codemodeFalse: false, oauth: false, startupTimeout: undefined },
+      ],
+      allow: ["OpenCode-Skill", "alpha", "beta", "gamma"],
+      deny: ["beta"],
+      enabled: true,
+    },
+  ]),
+);
+
+
+const pbtCmOutputCaseGen = gen.record({
+  variant: gen.constantFrom(
+    "error",
+    "resultString",
+    "resultObject",
+    "resultNull",
+    "fallbackString",
+    "fallbackObject",
+    "hugeResult",
+  ),
+  isError: gen.bool(),
+  kind: gen.constantFrom("", "CodeModeError"),
+  lines: gen.constantFrom(0, 1, 3),
+  withLogs: gen.bool(),
+  logsTruncated: gen.bool(),
+  withLocation: gen.bool(),
+  withSuggestions: gen.bool(),
+  secret: gen
+    .string({ charset: "alphanumeric", minLength: 12, maxLength: 16 })
+    .map((token) => ({ token, raw: `ghp_${token}` })),
+});
+
+
+propTest(
+  "formatCodeModeToolOutput formats structured results/errors, scrubs secrets, and caps output length",
+  property(pbtCmOutputCaseGen, (c) => {
+    const logsField = c.withLogs
+      ? { logs: [`log ${c.secret.raw}`, "second"], ...(c.logsTruncated ? { logsTruncated: true } : {}) }
+      : {};
+    let raw: unknown;
+    let isError = c.isError;
+    if (c.variant === "error") {
+      raw = {
+        error: `boom ${c.secret.raw}`,
+        kind: c.kind,
+        ...(c.withLocation ? { location: { line: 3, column: 4 } } : {}),
+        ...(c.withSuggestions ? { suggestions: ["read", "  ", "grep"] } : {}),
+        ...(c.lines > 0
+          ? { completedCalls: Array.from({ length: c.lines }, () => ({ tool: "read", status: "completed", durationMs: 12 })) }
+          : {}),
+        ...logsField,
+      };
+    } else if (c.variant === "resultString") {
+      raw = { result: `value ${c.secret.raw}`, ...logsField };
+      isError = false;
+    } else if (c.variant === "resultObject") {
+      raw = { result: { nested: `obj ${c.secret.raw}`, n: 42 }, ...logsField };
+      isError = false;
+    } else if (c.variant === "resultNull") {
+      raw = { result: null, ...logsField };
+      isError = false;
+    } else if (c.variant === "fallbackString") {
+      raw = `raw ${c.secret.raw}`;
+      isError = false;
+    } else if (c.variant === "fallbackObject") {
+      raw = { other: `val ${c.secret.raw}` };
+      isError = false;
+    } else {
+      raw = { result: `value ${c.secret.raw} ${"x".repeat(70_000)}` };
+      isError = false;
+    }
+
+    const out = formatCodeModeToolOutput(raw, isError);
+    expect(typeof out).toBe("string");
+    expect(out.length).toBeLessThanOrEqual(65_536);
+    expect(out).not.toContain(c.secret.token);
+    expect(out).not.toContain(c.secret.raw);
+    if (!(c.variant === "resultNull" && !c.withLogs)) expect(out).toContain("[REDACTED]");
+
+    const logVariants = ["error", "resultString", "resultObject", "resultNull"];
+    if (logVariants.includes(c.variant)) {
+      if (c.withLogs) {
+        expect(out).toContain("Logs:\n");
+        if (c.logsTruncated) expect(out).toContain("...[logs truncated]");
+        else expect(out).not.toContain("...[logs truncated]");
+      } else {
+        expect(out).not.toContain("Logs:\n");
+      }
+    }
+
+    if (c.variant === "error") {
+      if (c.kind) expect(out.startsWith(`[${c.kind}] boom`)).toBe(true);
+      else expect(out.startsWith("boom")).toBe(true);
+      if (c.withLocation) expect(out).toContain("(line 3, col 4)");
+      else expect(out).not.toContain("(line ");
+      if (c.withSuggestions) expect(out).toContain("Suggestions: read, grep");
+      else expect(out).not.toContain("Suggestions:");
+      if (c.lines > 0) {
+        expect(out).toContain("Completed calls:\n- read (completed, 12ms)");
+      } else {
+        expect(out).not.toContain("Completed calls:");
+      }
+    } else if (c.variant === "resultString") {
+      expect(out).toContain("value");
+    } else if (c.variant === "resultObject") {
+      expect(out).toContain('"nested"');
+      expect(out).toContain("42");
+    } else if (c.variant === "resultNull") {
+      if (!c.withLogs) expect(out).toBe("null");
+    } else if (c.variant === "fallbackString") {
+      expect(out.startsWith("raw ")).toBe(true);
+    } else if (c.variant === "fallbackObject") {
+      expect(out).toContain('"other"');
+      expect(out).toContain("val");
+    } else {
+      expect(out.length).toBe(65_536);
+      expect(out).toMatch(/\n\.\.\.\[truncated \d+ chars by agy-client at 65536 chars\]\.\.\.\n/);
+      expect(out.startsWith("value ")).toBe(true);
+      expect(out.endsWith("x".repeat(32))).toBe(true);
+    }
+  }),
+);

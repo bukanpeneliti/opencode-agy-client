@@ -27,6 +27,7 @@ import {
 } from "../src/code-mode-mcp.mjs";
 import { scrubSecrets } from "../src/security.mjs";
 import { resolveCodeModeRuntimeDiagnostic } from "../src/code-mode-config.js";
+import { CodeModeHost } from "../src/code-mode-host.js";
 
 const safeSegment = gen.constantFrom("src", "lib", "*.ts", "*.md", "a b", "file.txt", "sub", "**");
 
@@ -3321,4 +3322,193 @@ describe("tools.read index-window slicing parity with split", () => {
     },
     WORKER_TEST_TIMEOUT_MS,
   );
+});
+
+function withTempDir<T>(prefix: string, fn: (dir: string) => T | Promise<T>): Promise<T> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return Promise.resolve()
+    .then(() => fn(dir))
+    .finally(() => {
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+}
+
+
+async function callCodeModeRpc(
+  server: { readonly url: string; readonly headers: readonly { readonly name: string; readonly value: string }[] },
+  method: string,
+  params?: unknown,
+) {
+  const token = server.headers[0]!.value.replace(/^Bearer /, "");
+  const res = await fetch(server.url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  });
+  expect(res.status).toBe(200);
+  return (await res.json()) as any;
+}
+
+
+describe("Code Mode webfetch htmlToMarkdown", () => {
+  test("converts headings, links, code blocks, lists, blockquotes, tables, and strips scripts/unsafe links", () => {
+    const html = `
+      <!doctype html>
+      <html>
+        <head><title>Ignored Head</title><style>body{color:red}</style></head>
+        <body>
+          <!-- secret comment -->
+          <script>alert("xss")</script>
+          <h1>Guide &amp; API</h1>
+          <p>Read <a href="/docs/tools">the docs</a>, <a href="javascript:alert(1)">bad link</a>, and <strong>bold</strong> <em>text</em> with <code>npm test</code>.</p>
+          <pre><code class="language-ts">const x = 1 &lt; 2;\n</code></pre>
+          <ul><li>First item</li><li>Second<br/>line</li></ul>
+          <ol><li>Step A</li><li>Step B</li></ol>
+          <blockquote><p>Quoted note</p></blockquote>
+          <table><tr><th>Key</th><th>Value</th></tr><tr><td>a</td><td>b</td></tr></table>
+        </body>
+      </html>
+    `;
+    const md = htmlToMarkdown(html, "https://example.com/start/index.html");
+    expect(md).not.toContain("Ignored Head");
+    expect(md).not.toContain("alert(");
+    expect(md).not.toContain("secret comment");
+    expect(md).toContain("# Guide & API");
+    expect(md).toContain("[the docs](https://example.com/docs/tools)");
+    expect(md).toContain("bad link");
+    expect(md).not.toContain("javascript:");
+    expect(md).toContain("**bold** *text*");
+    expect(md).toContain("`npm test`");
+    expect(md).toContain("```ts\nconst x = 1 < 2;\n```");
+    expect(md).toContain("- First item\n- Second\n  line");
+    expect(md).toContain("1. Step A\n2. Step B");
+    expect(md).toContain("> Quoted note");
+    expect(md).toContain("| Key | Value |\n| --- | --- |\n| a | b |");
+
+    const plain = htmlToText("<h1>Title</h1><p>Hello &amp; world</p>");
+    expect(plain).toBe("Title\nHello & world");
+  });
+});
+
+
+describe("Code Mode v2 worker DX, fetch, search, and telemetry", () => {
+  async function withCodeModeHost<T>(root: string, fn: (call: (code: string) => Promise<{ readonly isError: boolean; readonly payload: any; readonly text: string }>) => Promise<T>): Promise<T> {
+    const host = new CodeModeHost(root, { enabled: true }, () => []);
+    try {
+      const server = await host.buildMcpServer("sess-cm2", root);
+      expect(server).toBeDefined();
+      const call = async (code: string) => {
+        const res = await callCodeModeRpc(server!, "tools/call", { name: "execute", arguments: { code } });
+        const textValue = res.result.content[0].text as string;
+        return { isError: res.result.isError === true, payload: JSON.parse(textValue), text: textValue };
+      };
+      return await fn(call);
+    } finally {
+      await host.dispose();
+    }
+  }
+
+
+  test("tools.glob sortBy mtime sorts across more than 1,000 matching files", async () => {
+    await withTempDir("agy-cm2-glob-", async (root) => {
+      const oldTime = new Date("2020-01-01T00:00:00Z"), newTime = new Date("2030-01-01T00:00:00Z");
+      for (let i = 0; i < 1005; i += 1) {
+        const file = path.join(root, "f" + String(i).padStart(4, "0") + ".txt");
+        fs.writeFileSync(file, "x", "utf8");
+        fs.utimesSync(file, oldTime, oldTime);
+      }
+      const newest = path.join(root, "zzz-newest.txt");
+      fs.writeFileSync(newest, "newest", "utf8");
+      fs.utimesSync(newest, newTime, newTime);
+      await withCodeModeHost(root, async (call) => {
+        const res = await call(`return await tools.glob({ pattern: "*.txt", sortBy: "mtime" });`);
+        expect(res.isError).toBe(false);
+        expect(res.payload.result.truncated).toBe(true);
+        expect(res.payload.result.files).toHaveLength(1000);
+        expect(res.payload.result.files[0]).toBe("zzz-newest.txt");
+      });
+    });
+  });
+
+
+  test("tools.grep streams matches with context and maxMatchesPerFile and reports skippedFiles", async () => {
+    await withTempDir("agy-cm2-grep-", async (root) => {
+      fs.writeFileSync(path.join(root, "lines.txt"), "zero\nneedle one\nafter one\nmid\nneedle two\nafter two\nneedle three\n", "utf8");
+      fs.writeFileSync(path.join(root, "binary.txt"), Buffer.from([0x6e, 0x65, 0x65, 0x64, 0x6c, 0x65, 0, 1, 2]));
+      fs.writeFileSync(path.join(root, "image.png"), "needle");
+      fs.writeFileSync(path.join(root, "big.txt"), Buffer.alloc(2 * 1024 * 1024 + 16, 0x61));
+      await withCodeModeHost(root, async (call) => {
+        const res = await call(`return await tools.grep({ pattern: "needle", contextLines: 1, maxMatchesPerFile: 2 });`);
+        expect(res.isError).toBe(false);
+        const result = res.payload.result;
+        expect(result.skippedFiles).toBe(3);
+        expect(result.truncated).toBe(false);
+        expect(result.matches).toEqual([
+          { path: "lines.txt", line: 2, text: "needle one", before: ["zero"], after: ["after one"] },
+          { path: "lines.txt", line: 5, text: "needle two", before: ["mid"], after: ["after two"] },
+        ]);
+      });
+    });
+  });
+
+
+  test("tools.grep supports multiline matching, filesOnly, and context", async () => {
+    await withTempDir("agy-cm2-multi-", async (root) => {
+      fs.writeFileSync(path.join(root, "multi.txt"), "begin\nfoo\nbar\nend\nfoo bar\n", "utf8");
+      await withCodeModeHost(root, async (call) => {
+        const res = await call(`return await tools.grep({ pattern: "foo\\\\s+bar", multiline: true, contextLines: 1, maxMatchesPerFile: 1 });`);
+        expect(res.isError).toBe(false);
+        expect(res.payload.result.matches).toEqual([
+          { path: "multi.txt", line: 2, text: "foo\nbar", before: ["begin"], after: ["end"] },
+        ]);
+        expect(res.payload.result.skippedFiles).toBe(0);
+        const filesOnly = await call(`return await tools.grep({ pattern: "foo\\\\s+bar", multiline: true, filesOnly: true });`);
+        expect(filesOnly.isError).toBe(false);
+        expect(filesOnly.payload.result.files).toEqual([{ path: "multi.txt", count: 2 }]);
+        expect(filesOnly.payload.result.skippedFiles).toBe(0);
+      });
+    });
+  });
+
+
+  test("fetch validates methods, body, headers, redirect mode, and blocks private addresses", async () => {
+    const limits = { maxFileBytes: 1024, maxOutputBytes: 1024, maxToolCalls: 4, timeoutMs: 5_000 };
+    const fetchError = async (url: unknown, init: unknown): Promise<Error | undefined> => {
+      try {
+        await fetchTool(url as any, init as any, limits as any);
+        return undefined;
+      } catch (error) {
+        return error as Error;
+      }
+    };
+    const methodError = await fetchError("https://example.com", { method: "POST" });
+    expect(methodError).toBeInstanceOf(TypeError);
+    expect(methodError?.message).toContain("only supports GET and HEAD");
+    const putError = await fetchError("https://example.com", { method: "PUT" });
+    expect(putError).toBeInstanceOf(TypeError);
+    expect(putError?.message).toContain("only supports GET and HEAD");
+    const bodyError = await fetchError("https://example.com", { body: "payload" });
+    expect(bodyError).toBeInstanceOf(TypeError);
+    expect(bodyError?.message).toContain("does not support a request body");
+    for (const header of ["Host", "Authorization", "Proxy-Authorization", "Cookie", "Connection", "Content-Length", "Transfer-Encoding", "Upgrade", "TE"]) {
+      const headerError = await fetchError("https://example.com", { headers: { [header]: "blocked" } });
+      expect(headerError).toBeInstanceOf(TypeError);
+      expect(headerError?.message).toBe(`fetch does not allow the "${header.toLowerCase()}" request header`);
+    }
+    const headerValueError = await fetchError("https://example.com", { headers: { "X-Number": 5 } });
+    expect(headerValueError).toBeInstanceOf(TypeError);
+    const redirectError = await fetchError("https://example.com", { redirect: "sometimes" });
+    expect(redirectError).toBeInstanceOf(TypeError);
+    expect(redirectError?.message).toBe("fetch redirect must be 'follow', 'manual', or 'error'");
+    const initError = await fetchError("https://example.com", "bad-init");
+    expect(initError).toBeInstanceOf(TypeError);
+    expect(initError?.message).toContain("plain object");
+    const urlError = await fetchError(123, undefined);
+    expect(urlError).toBeInstanceOf(TypeError);
+    expect(urlError?.message).toContain("non-empty string");
+    const privateError = await fetchError("http://127.0.0.1:9/", undefined);
+    expect(privateError?.message).toContain("blocked a private address");
+    const localError = await fetchError("http://localhost:9/", undefined);
+    expect(localError?.message).toContain("blocked a local or private host");
+  });
 });

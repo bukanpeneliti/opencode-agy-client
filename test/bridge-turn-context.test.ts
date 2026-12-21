@@ -4089,6 +4089,172 @@ describe("summarized history checkpoint reuse in doStream", () => {
     });
   });
 
+  test("populates scrubbed plain-object metadata.input alongside metadata.rawInput for non-Code-Mode permissions", async () => {
+    await withTempDir("agy-perm-input-obj-", async (directory) => {
+      const secret = `ghp_${"Z".repeat(20)}`;
+      const asserted: any[] = [];
+      const harness = createBridgeHarness(directory, {
+        onPrompt: async ({ sessionId, handlers }) => {
+          await handlers.onPermissionRequest?.({
+            sessionId,
+            toolCall: {
+              toolCallId: "tc_perm_shell_obj",
+              kind: "execute",
+              name: "run_command",
+              title: "Run check",
+              rawInput: { CommandLine: `echo ${secret}`, Cwd: directory },
+            },
+            options: [
+              { optionId: "allow_once", kind: "allow_once", name: "Allow" },
+              { optionId: "reject_once", kind: "reject_once", name: "Deny" },
+            ],
+          });
+          return { stopReason: "end_turn" };
+        },
+      });
+      const { bridge } = harness;
+      const origAssert = (bridge as any).ctx.permission.assert;
+      (bridge as any).ctx.permission.assert = async (input: any) => {
+        asserted.push(input);
+        return origAssert(input);
+      };
+      try {
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const { stream } = await model.doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "run check" }] }],
+          headers: primaryHeaders("ses_perm_input_obj", "build"),
+        } as any);
+        await drainStream(stream);
+
+        expect(asserted).toHaveLength(1);
+        const metadata = asserted[0].metadata;
+        expect(metadata.rawInput).toEqual({ command: "echo [REDACTED]", workdir: directory });
+        expect(metadata.input).toEqual(metadata.rawInput);
+        expect(JSON.stringify(metadata)).not.toContain(secret);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("omits metadata.input while keeping metadata.rawInput for non-object and array rawInput", async () => {
+    await withTempDir("agy-perm-input-nonobj-", async (directory) => {
+      const secret = `ghp_${"Y".repeat(20)}`;
+      const asserted: any[] = [];
+      const harness = createBridgeHarness(directory, {
+        onPrompt: async ({ sessionId, handlers }) => {
+          await handlers.onPermissionRequest?.({
+            sessionId,
+            toolCall: {
+              toolCallId: "tc_perm_str",
+              kind: "read",
+              name: "read_file",
+              title: "Read string input",
+              rawInput: `token=${secret}`,
+            },
+            options: [
+              { optionId: "allow_once", kind: "allow_once", name: "Allow" },
+              { optionId: "reject_once", kind: "reject_once", name: "Deny" },
+            ],
+          });
+          await handlers.onPermissionRequest?.({
+            sessionId,
+            toolCall: {
+              toolCallId: "tc_perm_arr",
+              kind: "read",
+              name: "read_file",
+              title: "Read array input",
+              rawInput: ["README.md", `secret=${secret}`],
+            },
+            options: [
+              { optionId: "allow_once", kind: "allow_once", name: "Allow" },
+              { optionId: "reject_once", kind: "reject_once", name: "Deny" },
+            ],
+          });
+          return { stopReason: "end_turn" };
+        },
+      });
+      const { bridge } = harness;
+      const origAssert = (bridge as any).ctx.permission.assert;
+      (bridge as any).ctx.permission.assert = async (input: any) => {
+        asserted.push(input);
+        return origAssert(input);
+      };
+      try {
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const { stream } = await model.doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "read inputs" }] }],
+          headers: primaryHeaders("ses_perm_input_nonobj", "build"),
+        } as any);
+        await drainStream(stream);
+
+        expect(asserted).toHaveLength(2);
+        const strMeta = asserted[0].metadata;
+        expect("input" in strMeta).toBe(false);
+        expect(strMeta.rawInput).toBe("token=[REDACTED]");
+        expect(JSON.stringify(strMeta)).not.toContain(secret);
+
+        const arrMeta = asserted[1].metadata;
+        expect("input" in arrMeta).toBe(false);
+        expect(arrMeta.rawInput).toEqual(["README.md", "secret=[REDACTED]"]);
+        expect(JSON.stringify(arrMeta)).not.toContain(secret);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("Code Mode permission passes readOnly and network and omits metadata.input and metadata.rawInput", async () => {
+    await withTempDir("agy-perm-input-codemode-", async (directory) => {
+      const scriptText = "return await tools.glob({ pattern: '**/*.ts' });";
+      const asserted: any[] = [];
+      const harness = createBridgeHarness(directory, {
+        onPrompt: async ({ sessionId, handlers }) => {
+          await handlers.onPermissionRequest?.({
+            sessionId,
+            toolCall: {
+              toolCallId: "tc_perm_codemode",
+              kind: "other",
+              name: "mcp_code_execute",
+              title: "Execute Code Mode",
+              rawInput: { code: scriptText },
+            },
+            options: [
+              { optionId: "allow_once", kind: "allow_once", name: "Allow" },
+              { optionId: "reject_once", kind: "reject_once", name: "Deny" },
+            ],
+          });
+          return { stopReason: "end_turn" };
+        },
+      });
+      const { bridge } = harness;
+      const origAssert = (bridge as any).ctx.permission.assert;
+      (bridge as any).ctx.permission.assert = async (input: any) => {
+        asserted.push(input);
+        return origAssert(input);
+      };
+      try {
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const { stream } = await model.doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "run code mode" }] }],
+          headers: primaryHeaders("ses_perm_input_codemode", "build"),
+        } as any);
+        await drainStream(stream);
+
+        expect(asserted).toHaveLength(1);
+        expect(asserted[0].action).toBe("antigravity.opencode_execute");
+        const metadata = asserted[0].metadata;
+        expect(metadata.readOnly).toBe(true);
+        expect(metadata.network).toBe(true);
+        expect("input" in metadata).toBe(false);
+        expect("rawInput" in metadata).toBe(false);
+        expect(JSON.stringify(metadata)).not.toContain(scriptText);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
   test("tailChunks cursor trimming matches exact head+tail truncation across many small chunks", async () => {
     await withTempDir("agy-tail-cursor-", async (directory) => {
       const headLimit = Math.floor(TOOL_OUTPUT_MAX_CHARS / 2);

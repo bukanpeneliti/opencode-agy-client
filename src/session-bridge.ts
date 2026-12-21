@@ -48,9 +48,8 @@ import {
 import { formatStatusMarkdown, formatStatusPlain, type AgyStatusFormatOptions, type AgyStatusSnapshot } from "./session-status.js";
 
 export {
-  buildCodeModeInstructionBlock, createAcpApiCallError, deriveSafeShellSavePattern, deriveToolTitle, formatStatusMarkdown,
-  formatStatusPlain, mapAcpStopReason, normalizeToolDisplayName, toUpstreamApiCallError, unwrapLazyMcpToolCall,
-  type AgyStatusSnapshot,
+  createAcpApiCallError, deriveToolTitle, formatStatusMarkdown, formatStatusPlain, normalizeToolDisplayName,
+  unwrapLazyMcpToolCall, type AgyStatusSnapshot,
 };
 
 export type BridgeContext = Pick<Plugin.Context, "location" | "session" | "permission" | "provider" | "model" | "worktree" | "integration" | "agent" | "websearch" | "skill" | "tool" | "vcs" | "reference"> & {
@@ -2893,9 +2892,11 @@ export class AgySessionBridge {
     if (this.disposed) return { outcome: "cancelled" };
     const token = Symbol("acp-permission"), assertedAt = Date.now();
     const editMeta = mappedAction === "edit" && !wtTool ? extractEditPermissionMetadata(params.toolCall) : undefined;
+    const scrubbedInput = codeMode ? undefined : scrubUnknownValueBounded(normalizeToolInput(effectiveInput, displayName));
+    const inputMap = scrubbedInput && typeof scrubbedInput === "object" && !Array.isArray(scrubbedInput) ? scrubbedInput : undefined;
     const assertP = this.ctx.permission.assert({
       sessionID: s.sessionID, agent: s.agent, action: mappedAction, resources: resources.map((r) => scrubSecrets(r)), ...(save?.length ? { save } : {}),
-      metadata: { tool: effectiveName, title: scrubSecrets(title), ...(warningText ? { securityWarning: warningText } : {}), ...(codeMode ? { readOnly: true, network: true } : { rawInput: scrubUnknownValueBounded(normalizeToolInput(effectiveInput, displayName)) }), ...(editMeta ?? {}) },
+      metadata: { tool: effectiveName, title: scrubSecrets(title), ...(warningText ? { securityWarning: warningText } : {}), ...(codeMode ? { readOnly: true, network: true } : { rawInput: scrubbedInput, ...(inputMap ? { input: inputMap } : {}) }), ...(editMeta ?? {}) },
     });
     return new Promise<AcpPermissionOutcome>((resolve) => {
       let settled = false, timer: ReturnType<typeof setTimeout> | undefined;

@@ -25,7 +25,7 @@ id = "agy-gui-quota-pill"
 page = "antigravity"
 title = "Desktop quota pill"
 description = "Show the Antigravity quota pill above the input box in OpenCode Desktop"
-keywords = "antigravity agy gui desktop quota pill composer badge"
+keywords = "antigravity agy gui desktop quota pill composer badge auto always off"
 
 [[settings_search]]
 id = "agy-gui-commands"

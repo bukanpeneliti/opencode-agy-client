@@ -486,10 +486,33 @@ async function populateModelState(ctx) {
     entry.providerID && entry.providerID !== "agy-client" && entry.id
     && !/embed|embedding|transcrib|tts|speech|whisper|image|audio|video|rerank|moderation/i.test(`${entry.id} ${entry.providerID}`),
   );
-  const cross = crossCandidates.find((entry) => entry.providerID === "opencode-go")
+  const requestedCrossRaw = typeof ctx.options?.crossModel === "string" ? ctx.options.crossModel.trim() : "";
+  let requestedCrossProvider;
+  let requestedCrossId;
+  if (requestedCrossRaw) {
+    const slash = requestedCrossRaw.indexOf("/");
+    if (slash > 0) {
+      requestedCrossProvider = requestedCrossRaw.slice(0, slash);
+      requestedCrossId = requestedCrossRaw.slice(slash + 1);
+    } else {
+      requestedCrossId = requestedCrossRaw;
+    }
+  }
+  const requestedCrossVariant = typeof ctx.options?.crossVariant === "string" && ctx.options.crossVariant.trim()
+    ? ctx.options.crossVariant.trim()
+    : undefined;
+  const cross = (requestedCrossProvider && requestedCrossId
+      ? crossCandidates.find((entry) => entry.providerID === requestedCrossProvider && entry.id === requestedCrossId)
+      : undefined)
+    ?? crossCandidates.find((entry) => entry.providerID === "deepseek" && entry.id === "deepseek-flash")
+    ?? crossCandidates.find((entry) => entry.providerID === "opencode-go")
     ?? crossCandidates.find((entry) => /opencode-go/i.test(entry.providerID))
     ?? crossCandidates[0];
-  const crossVariant = cross ? pickPreferredVariant(cross.variants, ["low", "medium", "minimal", "high"]) : undefined;
+  const crossVariant = cross
+    ? (requestedCrossVariant && cross.variants.includes(requestedCrossVariant)
+        ? requestedCrossVariant
+        : pickPreferredVariant(cross.variants, ["low", "medium", "minimal", "high"]))
+    : undefined;
 
   state.chosenModel = chosen.id;
   state.chosenVariant = chosenVariant ?? null;
@@ -1718,13 +1741,13 @@ async function scenarioCrossProvider(ctx) {
   await withSession(ctx, { title: "[TEST] cross-provider switch", model: agyModel }, async (sessionID) => {
     await runTurnAsserted(ctx, sessionID, `Remember this verification code: ${switchNonce}. Reply with the single word: STORED`, {}, "cross-provider switch setup");
     await pace();
-    await switchModel(ctx, sessionID, crossRef);
+    await switchModel(ctx, sessionID, crossModel);
     const crossTurn = await runTurnAsserted(ctx, sessionID, "What verification code did I ask you to remember? Reply with just that code.", {}, "cross-provider switch recall on cross model");
     if (!crossTurn.reply.includes(switchNonce)) {
       throw new Error("cross-provider: cross-provider model did not recall the code from the agy-client turn");
     }
     await pace();
-    await switchModel(ctx, sessionID, agyRef);
+    await switchModel(ctx, sessionID, agyModel);
     const agyTurn = await runTurnAsserted(ctx, sessionID, "Confirm the verification code from my first message and summarize your previous answer. Include the verification code.", {}, "cross-provider switch recall back on agy-client");
     if (!agyTurn.reply.includes(switchNonce)) {
       throw new Error("cross-provider: agy-client model did not recall the code after switching back");
@@ -1734,7 +1757,11 @@ async function scenarioCrossProvider(ctx) {
   const nonceB = freshNonce("CROSSB");
   writeFileSync(path.join(harness.wsDir, "cross-child-nonce.txt"), `${nonceB}\n`, "utf8");
   const agentB = await resolveAgentName(ctx, "probe-cross-reader", "general");
-  await withSession(ctx, { title: "[TEST] cross-provider agy parent", model: agyModel }, async (sessionID) => {
+  await withSession(ctx, {
+    title: "[TEST] cross-provider agy parent",
+    model: agyModel,
+    permissions: [{ action: "opencode_agy_client.subagent", resource: "*", effect: "ask" }],
+  }, async (sessionID) => {
     let childSessions = [];
     try {
       const modelHint = agentB !== "probe-cross-reader" && crossRef ? ` Pass the model override "${crossRef}" so the subagent runs on the cross-provider model.` : "";

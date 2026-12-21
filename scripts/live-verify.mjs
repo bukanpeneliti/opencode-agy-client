@@ -34,8 +34,8 @@ Options:
   --scenarios <csv>       Comma-separated scenario ids to run (switches to scenario mode)
   --list-scenarios        List resolved scenarios and exit
   --with-ui               Include UI scenarios in scenario mode
-  --cross-model <ref>     Cross-provider model reference for scenario mode (default: opencode-go/muse-ember-1.1)
-  --cross-variant <name>  Cross-provider model variant for scenario mode (default: max)
+  --cross-model <ref>     Cross-provider model reference for scenario mode (default: deepseek/deepseek-flash)
+  --cross-variant <name>  Cross-provider model variant for scenario mode (default: low)
   --cross-auth <path>     Cross-provider auth JSON copied into the isolated data dir (rejects Google/Antigravity keys)
   --pace-ms <ms>          Delay in milliseconds between scenario LLM turns; 0 disables (default: 2000)
   --help, -h              Print this usage and exit`;
@@ -74,8 +74,8 @@ function parseArgs(argv) {
     scenarios: [],
     listScenarios: false,
     withUi: false,
-    crossModel: "opencode-go/muse-ember-1.1",
-    crossVariant: "max",
+    crossModel: "deepseek/deepseek-flash",
+    crossVariant: "low",
     crossAuth: undefined,
     paceMs: 2000,
   };
@@ -386,11 +386,32 @@ async function main() {
         entry && typeof entry === "object" && entry.providerID && entry.providerID !== "agy-client" && entry.id
         && !/embed|embedding|transcrib|tts|speech|whisper|image|audio|video|rerank|moderation/i.test(`${entry.id} ${entry.providerID}`),
       );
-      const cross = crossCandidates.find((entry) => entry.providerID === "opencode-go")
+      const requestedCrossRaw = typeof options.crossModel === "string" ? options.crossModel.trim() : "";
+      let requestedCrossProvider;
+      let requestedCrossId;
+      if (requestedCrossRaw) {
+        const slash = requestedCrossRaw.indexOf("/");
+        if (slash > 0) {
+          requestedCrossProvider = requestedCrossRaw.slice(0, slash);
+          requestedCrossId = requestedCrossRaw.slice(slash + 1);
+        } else {
+          requestedCrossId = requestedCrossRaw;
+        }
+      }
+      const requestedCrossVariant = typeof options.crossVariant === "string" && options.crossVariant.trim()
+        ? options.crossVariant.trim()
+        : undefined;
+      const cross = (requestedCrossProvider && requestedCrossId
+          ? crossCandidates.find((entry) => entry.providerID === requestedCrossProvider && entry.id === requestedCrossId)
+          : undefined)
+        ?? crossCandidates.find((entry) => entry.providerID === "deepseek" && entry.id === "deepseek-flash")
+        ?? crossCandidates.find((entry) => entry.providerID === "opencode-go")
         ?? crossCandidates.find((entry) => /opencode-go/i.test(entry.providerID))
         ?? crossCandidates[0];
       const crossVariants = Array.isArray(cross?.variants) ? cross.variants : [];
-      const crossVariant = ["low", "medium", "minimal", "high"].find((candidate) => crossVariants.includes(candidate)) ?? crossVariants[0];
+      const crossVariant = requestedCrossVariant && crossVariants.includes(requestedCrossVariant)
+        ? requestedCrossVariant
+        : (["low", "medium", "minimal", "high"].find((candidate) => crossVariants.includes(candidate)) ?? crossVariants[0]);
       const state = {
         chosenModel,
         chosenVariant: variant ?? null,

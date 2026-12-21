@@ -27,7 +27,9 @@
     "typecheck": "tsc --noEmit",
     "test": "bun test",
     "test:tear": "tear test --runs 200",
-    "verify:live": "node scripts/live-verify.mjs"
+    "verify:live": "node scripts/live-verify.mjs",
+    "verify:live:full": "node scripts/live-verify.mjs --suite full",
+    "verify:live:all": "node scripts/live-verify.mjs --suite all"
   },
   "dependencies": {
     "@ai-sdk/provider": "^3.0.19",

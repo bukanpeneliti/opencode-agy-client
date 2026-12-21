@@ -36,6 +36,7 @@ const FULL_SCENARIOS = [
 
 const SUITES = {
   smoke: ["smoke"],
+  "no-llm": ["bootstrap", "quota-bridge"],
   full: [...FULL_SCENARIOS],
   all: [...FULL_SCENARIOS, ...UI_SCENARIO_NAMES],
 };
@@ -101,7 +102,7 @@ export function requiresLlm(scenarioNames) {
   return list.some((name) => !NO_LLM_SCENARIOS.has(name));
 }
 
-export function resolveScenarioNames({ suite, scenarios, withUi = false, noLlm = false } = {}) {
+export function resolveScenarioNames({ suite, scenarios } = {}) {
   const names = [];
   const suiteNames = parseNameList(suite);
   for (const entry of suiteNames) {
@@ -118,12 +119,9 @@ export function resolveScenarioNames({ suite, scenarios, withUi = false, noLlm =
     names.push(name);
   }
   if (suiteNames.length === 0 && explicitNames.length === 0) {
-    names.push(...(noLlm ? FULL_SCENARIOS.filter((name) => !requiresLlm([name])) : ["smoke"]));
+    names.push("smoke");
   }
-  if (withUi) names.push(...UI_SCENARIO_NAMES);
-  let resolved = dedupeNames(names);
-  if (noLlm) resolved = resolved.filter((name) => !requiresLlm([name]));
-  return resolved;
+  return dedupeNames(names);
 }
 
 function normalizeAgyModelRef(ref) {

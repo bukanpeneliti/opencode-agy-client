@@ -26,12 +26,6 @@ function readTomlString(text: string, key: string): string | null {
   return match === null ? null : match[1];
 }
 
-function readTomlArray(text: string, key: string): string[] | null {
-  const match = new RegExp(`^${key}[ \t]*=[ \t]*\\[([^\\]]*)\\]`, "m").exec(text);
-  if (match === null) return null;
-  return [...match[1].matchAll(/"([^"]*)"/g)].map((entry) => entry[1]);
-}
-
 function settingsSearchEntries(manifest: string) {
   return manifest
     .split("[[settings_search]]")
@@ -122,15 +116,6 @@ function settingsPayload(options: Record<string, any> = {}) {
   if (options.requiresRefresh !== undefined) payload.requiresRefresh = options.requiresRefresh;
   if (options.changedKeys !== undefined) payload.changedKeys = options.changedKeys;
   return payload;
-}
-
-function captureError(fn: () => unknown) {
-  try {
-    fn();
-  } catch (err) {
-    return err as Record<string, any>;
-  }
-  throw new Error("expected the call to throw");
 }
 
 describe("Rune helper units", () => {

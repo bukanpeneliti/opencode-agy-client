@@ -1369,7 +1369,6 @@ async function scenarioSessionCore(ctx) {
 async function scenarioBridgesCore(ctx) {
   await ensureModelState(ctx);
   const harness = ctx.harness;
-  const state = ctx.state;
   const model = chosenModelObject(ctx);
   const skillNonces = seedSkillFixtures(harness);
   const cmNonce = freshNonce("CM");

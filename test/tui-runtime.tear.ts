@@ -9,9 +9,6 @@ mock.module("@opentui/core", () => ({
     fromStyles: () => ({ destroy() {} }),
   },
 }));
-mock.module("@opentui/solid", () => ({
-  useTerminalDimensions: () => () => ({ width: 80, height: 40 }),
-}));
 mock.module("solid-js", () => ({
   Show: () => null,
   For: () => null,

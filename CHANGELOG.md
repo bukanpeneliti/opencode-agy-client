@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Provider
+
+#### Bug fixes
+
+- Canonicalized parent directories when tracking missing rule files across symlinked paths. ([`b721570`](https://github.com/bukanpeneliti/opencode-agy-client/commit/b721570))
+- Clarified suppressed and waiting background subagent status notices to explain plugin reloads, active runs, and duplicate updates directly. ([`3644342`](https://github.com/bukanpeneliti/opencode-agy-client/commit/3644342))
+
 ## 0.11.0 - 2026-12-21
 
 ### Highlights

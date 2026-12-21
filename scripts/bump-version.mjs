@@ -74,7 +74,7 @@ if (newVersion === oldVersion) {
 console.log(`Current version: ${oldVersion}`);
 console.log(`New version:     ${newVersion}${dryRun ? "  (dry run, nothing will be written)" : ""}`);
 
-// Collect target files: src/**/*.{ts,mjs} (literal version) and README.md (package specifiers only).
+// Collect target files: src/**/*.{ts,mjs} (literal version), README.md (package specifiers only), and .github/ISSUE_TEMPLATE/bug_report.yml (opencode-agy-client version literal).
 const srcDir = join(repoRoot, "src");
 const targets = [];
 if (existsSync(srcDir)) {
@@ -105,6 +105,20 @@ if (existsSync(readmePath)) {
   const count = [...text.matchAll(readmeSpecRe)].length;
   const nextText = text.replace(readmeSpecRe, `$1${newVersion}`);
   planned.push({ path: readmePath, rel: "README.md", count, nextText });
+}
+
+const bugReportPath = join(repoRoot, ".github", "ISSUE_TEMPLATE", "bug_report.yml");
+if (existsSync(bugReportPath)) {
+  let text;
+  try {
+    text = readFileSync(bugReportPath, "utf8");
+  } catch (err) {
+    fail(`cannot read .github/ISSUE_TEMPLATE/bug_report.yml: ${err.message}`);
+  }
+  const bugReportRe = new RegExp(`(opencode-agy-client:[ \\t]+)${escapeRegExp(oldVersion)}(?![0-9A-Za-z.+-])`, "g");
+  const count = [...text.matchAll(bugReportRe)].length;
+  const nextText = text.replace(bugReportRe, `$1${newVersion}`);
+  planned.push({ path: bugReportPath, rel: ".github/ISSUE_TEMPLATE/bug_report.yml", count, nextText });
 }
 
 // Rune manifest: only the top-level version assignment is a version literal.

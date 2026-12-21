@@ -13,10 +13,7 @@ mock.module("@opentui/core", () => ({
     },
   },
 }));
-const solidState = { dimsCalls: 0, height: 40, effects: [] as Array<() => void> };
-mock.module("@opentui/solid", () => ({
-  useTerminalDimensions: () => { solidState.dimsCalls += 1; return () => ({ width: 80, height: solidState.height }); },
-}));
+const solidState = { effects: [] as Array<() => void> };
 mock.module("solid-js", () => ({
   Show: () => null, For: () => null, createComponent: () => null, createContext: () => ({}), useContext: () => undefined,
   createSignal: <T,>(initial: T) => {

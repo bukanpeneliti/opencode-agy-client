@@ -21,7 +21,7 @@ The optional `./tui` entrypoint (`opencode-agy-client.tui`) connects to `AgyRpc`
 
 Commands, settings dialog, and updates:
 
-- Registers `Antigravity: Settings` in the command palette unconditionally, opening an interactive settings dialog with live `AgyRpc` sync, MCP allow/deny pickers, masked/read-only `quotaBridge.token` status, an editable/read-only `quotaBridge.port` row, a legacy `opencode.json(c)` options notice, `ctrl+r` Reset all confirmation, and `/agy-refresh` notices. Status and quota dialogs render declarative `<markdown>` views sized with `useTerminalDimensions()`.
+- Registers `Antigravity: Settings` in the command palette unconditionally, opening an interactive settings dialog with live `AgyRpc` sync, MCP allow/deny pickers, masked/read-only `quotaBridge.token` status, an editable/read-only `quotaBridge.port` row, a legacy `opencode.json(c)` options notice, `ctrl+r` Reset all confirmation, and `/agy-refresh` notices. The status dialog renders a declarative `<markdown>` view and the quota dialog renders plain `<text>`; both size themselves from a `terminalDims` signal updated by the renderer `resize` event.
 - Registers utility commands reactive to `tui.commands`: `Antigravity: Show status`, `Antigravity: Show verbose status`, `Antigravity: Show quota`, `Antigravity: Refresh session`, `Antigravity: Check for updates`, and `Antigravity: Automatic update checks (On/Off)`.
 - Schedules automatic 24-hour background update checks for npm package installs (controlled by `updates.autoCheck` and persisted via `storage.store`) using `client.plugin.*`.
 
@@ -161,13 +161,13 @@ Scoped "Always Allow" (`save`) pattern rules are documented under [Instructions,
 
 ## Quota bridge security and runtime notes
 
-- Loopback server binds `127.0.0.1` and serves `GET /quota` in `quota-v1` JSON format with `Authorization: Bearer <token>` (powered by `agy usage --json`; `agy` `1.5.22+` recommended).
+- Loopback server binds `127.0.0.1` and serves `GET /quota` in `quota-v1` JSON format with `Authorization: Bearer <token>` (powered by `agy usage --json`, available in `agy` `1.5.22+`; `agy` `1.6.1+` recommended).
 - Port precedence: `OPENCODE_AGY_QUOTA_BRIDGE_PORT` (`1` to `65535`, locks the Settings port field read-only), then the saved `quotaBridge.port` override (`1` to `65535`), then ephemeral `0` (`source: "default"`). Invalid patch values return `invalid_port`; a port patch while the environment variable is set returns `port_env_locked`.
 - If a configured nonzero port fails with `EADDRINUSE`, startup retries once on an ephemeral port and `/agy-status verbose` marks the bridge `(auto port fallback)`.
 - While a global cooldown or per-identity ToS account-disabled block (held until credentials change or reload) is active, `GET /quota` returns HTTP `503` without spawning `agy usage`, and `/agy-quota` and `AgyRpc.quota` pause with the same block message.
 - Token precedence: `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN` from the environment (locks the UI token input read-only), then the saved `quotaBridge.token` override (minimum 32 characters), then an auto-generated ephemeral token. The reported source is `env`, `storage`, or `none`. Invalid environment or stored token/port values are ignored or sanitized; invalid `quotaBridge.token` or `quotaBridge.port` values imported from legacy `opencode.json(c)` plugin `options` emit a startup warning in `/agy-status`.
 - Settings persistence: saved overrides in `ctx.storage` take precedence over built-in defaults. On first startup after upgrading, an existing `opencode.json(c)` plugin `options` block is imported once into storage, and the import is marked so later startups ignore the block.
-- When the plugin auto-generates `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN`, it writes the token to `process.env` so in-process `@slkiser/opencode-quota` can read it, and clears the variable on shutdown. Because OpenCode shell tools inherit `process.env`, save a `quotaBridge.token` in Antigravity Settings if you want to avoid placing the token in `process.env`.
+- When the plugin auto-generates `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN`, it writes the token to `process.env` so in-process `@slkiser/opencode-quota` can read it, strips that auto-generated variable from OpenCode shell tool invocations via `shell.hook("create.before")`, and clears it on shutdown. Save a `quotaBridge.token` in Antigravity Settings if you want to avoid placing the token in `process.env` for other in-process plugins.
 - Standalone `opencode-quota` CLI commands running outside the OpenCode server process require `OPENCODE_AGY_QUOTA_BRIDGE_TOKEN` to be exported in that shell.
 - Unpatched `@slkiser/opencode-quota` displays custom providers under `Custom providers (<label>)` by default.
 

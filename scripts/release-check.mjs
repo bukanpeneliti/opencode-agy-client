@@ -250,6 +250,23 @@ if (!existsSync(readmePath)) {
   }
 }
 
+const bugReportPath = join(repoRoot, ".github", "ISSUE_TEMPLATE", "bug_report.yml");
+if (!existsSync(bugReportPath)) {
+  fail("version sync: .github/ISSUE_TEMPLATE/bug_report.yml exists for opencode-agy-client literals scan");
+} else {
+  const bugReportText = readFileSync(bugReportPath, "utf8");
+  const bugReportMatches = [...bugReportText.matchAll(/opencode-agy-client:[ \t]+(\d+\.\d+\.\d+)/g)];
+  const bugReportVersions = [...new Set(bugReportMatches.map((m) => m[1]))].sort();
+  const mismatched = bugReportVersions.filter((v) => v !== pkgVersion);
+  if (bugReportMatches.length > 0 && mismatched.length === 0) {
+    pass(`version sync: .github/ISSUE_TEMPLATE/bug_report.yml opencode-agy-client literals are exactly {${pkgVersion}} (${bugReportMatches.length} occurrence(s))`);
+  } else if (bugReportMatches.length === 0) {
+    fail(`version sync: .github/ISSUE_TEMPLATE/bug_report.yml opencode-agy-client literals are exactly {${pkgVersion}} (found none)`);
+  } else {
+    fail(`version sync: .github/ISSUE_TEMPLATE/bug_report.yml opencode-agy-client literals are exactly {${pkgVersion}} (found {${bugReportVersions.join(", ")}})`);
+  }
+}
+
 // --- 2b. Rune plugin manifest and Psychoscript sources ------------------------------
 const runeDir = join(repoRoot, "src", "rune");
 const runeManifestPath = join(runeDir, "plugin.toml");

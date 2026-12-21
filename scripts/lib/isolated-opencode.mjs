@@ -7,7 +7,6 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
 const LOG_TAIL_LIMIT = 16384;
-const DISALLOWED_CROSS_AUTH_KEY = /agy|antigravity|google|gemini/i;
 
 export function truncate(text, maxLength = 500) {
   const value = typeof text === "string" ? text : String(text ?? "");
@@ -204,7 +203,7 @@ export function extractSubagentsState(statusRoot, statusOutput) {
   return null;
 }
 
-export function messageTime(message) {
+function messageTime(message) {
   const value = message?.time?.created ?? message?.created;
   if (typeof value === "number" && Number.isFinite(value)) return value;
   if (typeof value === "string") {
@@ -343,20 +342,6 @@ function readLockFile(lockPath) {
   }
 }
 
-function assertNoDisallowedCrossAuthKeys(value) {
-  if (Array.isArray(value)) {
-    for (const item of value) assertNoDisallowedCrossAuthKeys(item);
-    return;
-  }
-  if (!value || typeof value !== "object") return;
-  for (const [key, child] of Object.entries(value)) {
-    if (DISALLOWED_CROSS_AUTH_KEY.test(key)) {
-      throw new Error("cross-auth file rejected: Google/Antigravity/Gemini provider entries are not allowed in isolated verification");
-    }
-    assertNoDisallowedCrossAuthKeys(child);
-  }
-}
-
 function buildQueryString(query) {
   const params = new URLSearchParams();
   if (!query || typeof query !== "object") return "";
@@ -438,7 +423,6 @@ export function createIsolatedHarness(options = {}) {
   const wsDir = path.join(probeRoot, "ws");
   const wsDirPosix = wsDir.replaceAll("\\", "/");
   const password = randomBytes(24).toString("hex");
-  const registeredSecrets = new Set();
 
   const ensureProbeDirs = () => {
     for (const dir of [configDir, dataDir, cacheDir, stateDir, wsDir]) {
@@ -449,16 +433,12 @@ export function createIsolatedHarness(options = {}) {
 
   const redact = (text) => {
     let out = String(text ?? "");
-    const secrets = [password, ...registeredSecrets].filter((value) => typeof value === "string" && value.length > 0).sort((a, b) => b.length - a.length);
+    const secrets = [password].filter((value) => typeof value === "string" && value.length > 0).sort((a, b) => b.length - a.length);
     for (const secret of secrets) out = out.split(secret).join("[REDACTED]");
     out = out.replace(/Basic [A-Za-z0-9+/=]{8,}/g, "Basic [REDACTED]");
     out = out.replace(/Bearer [A-Za-z0-9._~+/=-]{8,}/g, "Bearer [REDACTED]");
     out = out.replace(/(OPENCODE_PASSWORD\s*[=:]\s*)\S+/gi, "$1[REDACTED]");
     return out;
-  };
-
-  const registerSecret = (value) => {
-    if (typeof value === "string" && value.length > 0) registeredSecrets.add(value);
   };
 
   const isolatedEnv = { ...process.env };
@@ -530,30 +510,6 @@ export function createIsolatedHarness(options = {}) {
     const pluginPackage = worktreePath.replaceAll("\\", "/");
     const config = { plugins: [{ package: pluginPackage }], ...(extraConfig && typeof extraConfig === "object" ? extraConfig : {}) };
     writeFileSync(path.join(configDir, "opencode.jsonc"), JSON.stringify(config, null, 2) + "\n");
-  };
-
-  const installCrossAuth = (crossAuthPath) => {
-    const resolvedPath = path.resolve(crossAuthPath);
-    let raw;
-    try {
-      raw = readFileSync(resolvedPath, "utf8");
-    } catch (error) {
-      throw new Error(`failed to read cross-auth file ${resolvedPath}: ${errorMessage(error)}`);
-    }
-    let parsed;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      throw new Error(`cross-auth file is not valid JSON: ${resolvedPath}`);
-    }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error("cross-auth file must contain a JSON object of provider auth entries");
-    }
-    assertNoDisallowedCrossAuthKeys(parsed);
-    ensureProbeDirs();
-    const authPath = path.join(dataDir, "auth.json");
-    writeFileSync(authPath, JSON.stringify(parsed, null, 2) + "\n", { mode: 0o600 });
-    return authPath;
   };
 
   const acquireLock = async (waitMs = 120000) => {
@@ -1296,7 +1252,6 @@ export function createIsolatedHarness(options = {}) {
     probeRoot,
     wsDir,
     wsDirPosix,
-    locationQuery: defaultLocationQuery,
     opencodeExe,
     isolatedEnv,
     get port() {
@@ -1312,9 +1267,7 @@ export function createIsolatedHarness(options = {}) {
       return anyServerStarted;
     },
     redact,
-    registerSecret,
     writeConfig,
-    installCrossAuth,
     acquireLock,
     releaseLock,
     verifyIsolation,

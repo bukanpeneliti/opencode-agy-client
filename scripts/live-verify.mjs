@@ -200,7 +200,6 @@ async function main() {
     plugin: null,
     settings: null,
     models: null,
-    generation: null,
     rpcStatus: null,
     cleanup: {
       sessionDeleted: null,
@@ -225,8 +224,6 @@ async function main() {
     const extraConfig = buildInitialConfig({
       scenarioNames,
       probeRoot: harness.probeRoot,
-      wsDir: harness.wsDir,
-      worktreePath,
       fixtureMcpPath: path.join(worktreePath, "scripts", "lib", "fixture-mcp.mjs"),
       chosenModelRef,
       crossModelRef,
@@ -310,13 +307,9 @@ async function main() {
       chosenVariant: variant ?? null,
       chosenModelRef: `agy-client/${chosenModel}${variant ? `#${variant}` : ""}`,
       orchestratorModel: orchestratorInfo ? orchestratorInfo.id : null,
-      orchestratorModelRef: orchestratorInfo ? `agy-client/${orchestratorInfo.id}` : null,
       hasCrossModel: Boolean(cross),
       crossModel: cross ? { providerID: cross.providerID, id: cross.id, variant: crossVariant ?? null } : null,
       crossModelRef: cross ? `${cross.providerID}/${cross.id}${crossVariant ? `#${crossVariant}` : ""}` : null,
-      availableModels: modelFetch.ids,
-      modelInfos,
-      allModels,
     };
     const ctx = {
       harness,

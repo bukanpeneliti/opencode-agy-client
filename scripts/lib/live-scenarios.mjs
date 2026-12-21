@@ -456,7 +456,6 @@ async function populateModelState(ctx) {
   state.chosenVariant = chosenVariant ?? null;
   state.chosenModelRef = modelRef("agy-client", chosen.id, chosenVariant);
   state.orchestratorModel = orchestrator ? orchestrator.id : null;
-  state.orchestratorModelRef = orchestrator ? modelRef("agy-client", orchestrator.id) : null;
   state.crossModel = cross ? { providerID: cross.providerID, id: cross.id, variant: crossVariant ?? null } : null;
   state.crossModelRef = cross ? modelRef(cross.providerID, cross.id, crossVariant) : null;
   state.hasCrossModel = Boolean(cross);

@@ -40,6 +40,8 @@ import {
   nextBlockAlertState,
   parseBlockState,
   parseQuotaUpdatedEventData,
+  parseQuotaResponse,
+  parseStatusResponse,
   quotaLevel,
   parseSessionResetEvent,
   parseSettingsChangedEvent,
@@ -2053,3 +2055,279 @@ describe("TUI options and sidebar formatting", () => {
     expect(formatRpcError(null)).toBe("Antigravity request failed.");
   });
 });
+
+// --- PBT: status/quota/settings parsers and quota-bridge validators ---
+
+const pbtScalarGen = gen.oneOf(
+  gen.constant(undefined),
+  gen.constant(null),
+  gen.bool(),
+  gen.int({ min: -5, max: 5 }),
+  gen.constantFrom("", "   ", "text", "ready", "cooldown", "tos_disabled", "none", "oauth-personal"),
+);
+
+const pbtJsonLikeGen = gen.oneOf(
+  pbtScalarGen,
+  gen.array(pbtScalarGen, { minLength: 0, maxLength: 4 }),
+  gen.record({
+    summary: pbtScalarGen,
+    markdown: pbtScalarGen,
+    block: pbtScalarGen,
+    text: pbtScalarGen,
+    entries: gen.oneOf(
+      gen.constant(undefined),
+      gen.array(
+        gen.oneOf(pbtScalarGen, gen.record({ name: pbtScalarGen, label: pbtScalarGen, percentRemaining: pbtScalarGen })),
+        { minLength: 0, maxLength: 4 },
+      ),
+    ),
+  }),
+  gen.record({
+    effective: gen.oneOf(
+      gen.constant(undefined),
+      gen.constant(null),
+      gen.constant({}),
+      gen.record({
+        tui: pbtScalarGen,
+        gui: pbtScalarGen,
+        updates: pbtScalarGen,
+        codeMode: pbtScalarGen,
+        quotaBridge: pbtScalarGen,
+        mcpForward: pbtScalarGen,
+        skills: pbtScalarGen,
+        worktrees: pbtScalarGen,
+        authMethod: pbtScalarGen,
+      }),
+    ),
+    quotaBridgeToken: pbtScalarGen,
+    quotaBridgePort: pbtScalarGen,
+    availableMcpServers: pbtScalarGen,
+    updatedAt: pbtScalarGen,
+    requiresRefresh: pbtScalarGen,
+    changedKeys: pbtScalarGen,
+    data: pbtScalarGen,
+  }),
+);
+
+propTest(
+  "parseStatusResponse and parseQuotaResponse never throw on arbitrary JSON-like payloads and always return valid shapes",
+  property(pbtJsonLikeGen, (raw) => {
+    const status = parseStatusResponse(raw);
+    expect(typeof status.summary).toBe("string");
+    expect(status.summary.length).toBeGreaterThan(0);
+    if (status.markdown !== undefined) {
+      expect(typeof status.markdown).toBe("string");
+      expect(status.markdown.trim().length).toBeGreaterThan(0);
+    }
+    if (status.block !== undefined) {
+      expect(["none", "cooldown", "tos_disabled"]).toContain(status.block.kind);
+      if (status.block.message !== undefined) expect(status.block.message).not.toContain("\n");
+    }
+    const quota = parseQuotaResponse(raw);
+    expect(typeof quota.text).toBe("string");
+    expect(Array.isArray(quota.entries)).toBe(true);
+    for (const entry of quota.entries) {
+      expect(typeof entry.name).toBe("string");
+      expect(typeof entry.label).toBe("string");
+      expect(typeof entry.percentRemaining).toBe("number");
+    }
+  }).example([null]).example([{ summary: 42, entries: "nope" }]).example([[{ name: "x" }]]),
+);
+
+const pbtValidQuotaEntryGen = gen
+  .record({
+    name: gen.constantFrom("gemini-main", "claude-main", ""),
+    label: gen.constantFrom("Gemini Main", "Claude Main", ""),
+    percentRemaining: gen.int({ min: -20, max: 120 }),
+    resetTimeIso: gen.oneOf(
+      gen.constant(undefined),
+      gen.int({ min: -120, max: 600 }).map((mins) => new Date(BASE_NOW_MS + mins * 60_000).toISOString()),
+    ),
+  })
+  .map(({ name, label, percentRemaining, resetTimeIso }): QuotaEntryLike => ({
+    name,
+    label,
+    percentRemaining,
+    ...(resetTimeIso !== undefined ? { resetTimeIso } : {}),
+  }));
+
+propTest(
+  "parseStatusResponse and parseQuotaResponse round-trip valid payloads cleanly",
+  property(
+    gen.record({
+      summary: gen.constantFrom("Ready", "Quota low", "", "   ", "  padded summary  "),
+      markdown: gen.oneOf(gen.constant(undefined), gen.constant("## Status\n- Ready"), gen.constant("   ")),
+      block: gen.oneOf(
+        gen.constant(undefined),
+        gen.constant({ kind: "cooldown", untilMs: BASE_NOW_MS + 60_000, message: "Cooldown active" } as AgyBlockState),
+        gen.constant({ kind: "tos_disabled", message: "Account disabled" } as AgyBlockState),
+        gen.constant({ kind: "none" } as AgyBlockState),
+      ),
+      text: gen.constantFrom("Fallback quota text", ""),
+      entries: gen.array(pbtValidQuotaEntryGen, { minLength: 0, maxLength: 4 }),
+    }),
+    ({ summary, markdown, block, text, entries }) => {
+      const expectedSummary = typeof summary === "string" && summary.trim() ? summary.trim() : "No Antigravity status summary returned.";
+      const statusInput: Record<string, unknown> = { summary, ...(markdown !== undefined ? { markdown } : {}), ...(block !== undefined ? { block } : {}) };
+      const expectedStatus: Record<string, unknown> = { summary: expectedSummary };
+      if (typeof markdown === "string" && markdown.trim()) expectedStatus.markdown = markdown;
+      if (block !== undefined) expectedStatus.block = block;
+      expect(parseStatusResponse(statusInput)).toEqual(expectedStatus);
+      expect(parseQuotaResponse({ text, entries })).toEqual({ text, entries });
+    },
+  ).example([
+    {
+      summary: "Ready",
+      markdown: "## Status\n- Ready",
+      block: { kind: "cooldown", untilMs: BASE_NOW_MS + 60_000, message: "Cooldown active" },
+      text: "Fallback",
+      entries: [{ name: "gemini-main", label: "Gemini Main", percentRemaining: 84 }],
+    },
+  ]),
+);
+
+function expectValidSettingsSnapshotShape(snap: AgySettingsSnapshot) {
+  expect(typeof snap.updatedAt).toBe("number");
+  expect(Number.isFinite(snap.updatedAt)).toBe(true);
+  expect(["auto", true, false]).toContain(snap.effective.tui.quotaIndicator);
+  expect(typeof snap.effective.tui.sidebar).toBe("boolean");
+  expect(typeof snap.effective.tui.commands).toBe("boolean");
+  expect(["auto", "always", "off"]).toContain(snap.effective.gui.quotaPill);
+  expect(typeof snap.effective.gui.commands).toBe("boolean");
+  expect(typeof snap.effective.updates.autoCheck).toBe("boolean");
+  expect(typeof snap.effective.codeMode.enabled).toBe("boolean");
+  for (const list of [snap.effective.codeMode.mcpAllow, snap.effective.codeMode.mcpDeny, snap.effective.mcpForward.allow, snap.effective.mcpForward.deny]) {
+    expect(Array.isArray(list)).toBe(true);
+    for (const item of list) expect(typeof item).toBe("string");
+  }
+  expect(typeof snap.effective.skills).toBe("boolean");
+  expect(typeof snap.effective.worktrees).toBe("boolean");
+  expect(typeof snap.effective.quotaBridge.enabled).toBe("boolean");
+  expect(typeof snap.effective.quotaBridge.port).toBe("number");
+  expect(["", "oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"]).toContain(snap.effective.authMethod);
+  expect(typeof snap.effective.mcpForward.enabled).toBe("boolean");
+  expect(typeof snap.quotaBridgeToken.configured).toBe("boolean");
+  expect(["env", "storage", "none"]).toContain(snap.quotaBridgeToken.source);
+  expect(typeof snap.quotaBridgeToken.readOnly).toBe("boolean");
+  expect(["env", "storage", "default"]).toContain(snap.quotaBridgePort.source);
+  expect(typeof snap.quotaBridgePort.port).toBe("number");
+  expect(typeof snap.quotaBridgePort.readOnly).toBe("boolean");
+  expect(Array.isArray(snap.availableMcpServers)).toBe(true);
+  for (const server of snap.availableMcpServers) {
+    expect(typeof server.name).toBe("string");
+    expect(server.name.trim().length).toBeGreaterThan(0);
+    expect(["local", "remote", "unknown"]).toContain(server.type);
+    expect(["connected", "pending", "disabled", "failed", "needs_auth", "unknown"]).toContain(server.status);
+  }
+}
+
+propTest(
+  "parseSettingsSnapshot and parseSettingsChangedEvent never throw on arbitrary JSON-like payloads and return undefined or a valid shape",
+  property(pbtJsonLikeGen, (raw) => {
+    const snap = parseSettingsSnapshot(raw);
+    if (snap !== undefined) expectValidSettingsSnapshotShape(snap);
+    const changed = parseSettingsChangedEvent(raw);
+    if (changed !== undefined) {
+      expectValidSettingsSnapshotShape(changed);
+      expect(typeof changed.requiresRefresh).toBe("boolean");
+      expect(Array.isArray(changed.changedKeys)).toBe(true);
+    }
+  }).example([null]).example([{}]).example([{ effective: {} }]).example([{ effective: 42 }]),
+);
+
+propTest(
+  "parseSettingsSnapshot and parseSettingsChangedEvent round-trip valid snapshots (bare and data-wrapped)",
+  property(
+    gen.record({
+      quotaIndicator: gen.constantFrom("auto", true, false),
+      quotaPill: gen.constantFrom("auto", "always", "off"),
+      authMethod: gen.constantFrom("", "oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"),
+      tokenSource: gen.constantFrom("none", "storage", "env"),
+      portSource: gen.constantFrom("default", "storage", "env"),
+      port: gen.int({ min: 0, max: 65_535 }),
+      updatedAt: gen.int({ min: 0, max: 2_000_000_000_000 }),
+      includeServers: gen.bool(),
+      wrapData: gen.bool(),
+    }),
+    (c) => {
+      const base = makeSettingsSnapshot();
+      const payload: AgySettingsSnapshot = {
+        ...base,
+        effective: {
+          ...base.effective,
+          tui: { quotaIndicator: c.quotaIndicator, sidebar: true, commands: true },
+          gui: { quotaPill: c.quotaPill, commands: true },
+          quotaBridge: { enabled: true, port: c.port },
+          authMethod: c.authMethod,
+        },
+        quotaBridgeToken: { configured: c.tokenSource !== "none", source: c.tokenSource, readOnly: false },
+        quotaBridgePort: { port: c.port, source: c.portSource, readOnly: false },
+        availableMcpServers: c.includeServers ? base.availableMcpServers : [],
+        updatedAt: c.updatedAt,
+      };
+      const input = c.wrapData ? { data: payload } : payload;
+      expect(parseSettingsSnapshot(input)).toEqual(payload);
+      const changedPayload = { ...payload, requiresRefresh: true, changedKeys: ["tui.sidebar"] };
+      const changedInput = c.wrapData ? { data: changedPayload } : changedPayload;
+      expect(parseSettingsChangedEvent(changedInput)).toEqual(changedPayload);
+    },
+  ).example([
+    {
+      quotaIndicator: "auto",
+      quotaPill: "auto",
+      authMethod: "",
+      tokenSource: "none",
+      portSource: "default",
+      port: 0,
+      updatedAt: BASE_NOW_MS,
+      includeServers: true,
+      wrapData: false,
+    },
+  ]),
+);
+
+const pbtPortInputGen = gen.oneOf(
+  gen.int({ min: -5, max: 70_000 }).map((value) => String(value)),
+  gen.constantFrom("", "   ", "0", "00", "007", " 42 ", "42x", "4.2", "+42", "-1", "65535", "65536", "999999999999999999999"),
+  gen.string({ charset: "alphanumeric", minLength: 0, maxLength: 8 }),
+);
+
+propTest(
+  "validateQuotaBridgePortInput accepts only blank/0 (auto) or whole ports in 1..65535",
+  property(pbtPortInputGen, (raw) => {
+    const trimmed = raw.trim();
+    const result = validateQuotaBridgePortInput(raw);
+    if (trimmed === "" || trimmed === "0") {
+      expect(result).toEqual({ ok: true, port: null });
+    } else if (/^\d+$/.test(trimmed) && Number.isInteger(Number(trimmed)) && Number(trimmed) >= 1 && Number(trimmed) <= 65_535) {
+      expect(result).toEqual({ ok: true, port: Number(trimmed) });
+    } else {
+      expect(result).toEqual({ ok: false, message: "Enter a whole number from 1 to 65535, or 0 for Auto." });
+    }
+  }).example(["0"]).example(["007"]).example(["65536"]).example([" 42 "]),
+);
+
+const pbtTokenInputGen = gen.oneOf(
+  gen.string({ charset: "alphanumeric", minLength: 0, maxLength: 24 }),
+  gen
+    .tuple(
+      gen.string({ charset: "alphanumeric", minLength: 0, maxLength: 20 }),
+      gen.constantFrom("left", "right"),
+      gen.constantFrom(" ", "  ", "\t"),
+    )
+    .map(([text, side, pad]) => (side === "left" ? `${pad}${text}` : `${text}${pad}`)),
+);
+
+propTest(
+  "validateQuotaBridgeTokenInput rejects surrounding whitespace and tokens shorter than the minimum length",
+  property(pbtTokenInputGen, (raw) => {
+    const result = validateQuotaBridgeTokenInput(raw);
+    if (raw !== raw.trim()) {
+      expect(result).toEqual({ ok: false, message: "Remove spaces at the start or end of the token." });
+    } else if (raw.length >= QUOTA_BRIDGE_TOKEN_MIN_LENGTH) {
+      expect(result).toEqual({ ok: true, token: raw });
+    } else {
+      expect(result).toEqual({ ok: false, message: `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.` });
+    }
+  }).example(["short"]).example(["a".repeat(QUOTA_BRIDGE_TOKEN_MIN_LENGTH)]).example([" padded-token-value "]),
+);

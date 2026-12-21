@@ -4293,3 +4293,156 @@ describe("server polish shell and push hooks", () => {
     expect(message).toContain("set AGY_BIN");
   });
 });
+
+// --- PBT: binary quota parsers via fetchAgyQuotaStructured with a stub usageRunner ---
+
+let pbtBinaryRunSeq = 0;
+
+const pbtUsageGroupGen = gen.constantFrom("Gemini", "Claude / GPT", "Other Group");
+const pbtUsageWindowGen = gen.constantFrom("5 Hour Remaining", "Weekly Remaining", "Custom Remaining", "Plain Window");
+const pbtStripRemainingSuffix = (value: string) => value.replace(/\s+Remaining$/i, "");
+
+const pbtJsonUsageCaseGen = gen
+  .record({
+    group: pbtUsageGroupGen,
+    window: pbtUsageWindowGen,
+    fractionPercent: gen.int({ min: -20, max: 120 }),
+    reset: gen.oneOf(gen.constant(undefined), gen.constant("2026-12-12T05:00:00Z")),
+  })
+  .map((c) => ({
+    kind: "json" as const,
+    group: c.group,
+    window: c.window,
+    fractionPercent: c.fractionPercent,
+    reset: c.reset,
+    payload: JSON.stringify({
+      command: {
+        data: {
+          groups: [
+            {
+              name: c.group,
+              buckets: [
+                {
+                  name: c.window,
+                  remaining_fraction: c.fractionPercent / 100,
+                  ...(c.reset !== undefined ? { reset_time: c.reset } : {}),
+                },
+              ],
+            },
+          ],
+        },
+      },
+    }),
+  }));
+
+const pbtTsvRowGen = gen.record({
+  group: pbtUsageGroupGen,
+  window: pbtUsageWindowGen,
+  pct: gen.int({ min: -20, max: 120 }),
+  reset: gen.oneOf(gen.constant(undefined), gen.constant("2026-12-12T05:00:00Z"), gen.constant("not-a-date")),
+});
+
+const pbtTsvUsageCaseGen = gen
+  .record({ rows: gen.array(pbtTsvRowGen, { minLength: 1, maxLength: 3 }) })
+  .map((c) => ({
+    kind: "tsv" as const,
+    rows: c.rows,
+    payload: `${c.rows.map((row) => `${row.group}\t${row.window}\t${row.pct}\t${row.reset ?? ""}`).join("\n")}\n`,
+  }));
+
+const pbtRawUsageCaseGen = gen.oneOf(
+  gen.string({ maxLength: 48 }).map((text) => ({ kind: "raw" as const, text })),
+  gen
+    .constantFrom(
+      "{",
+      '{"command":',
+      '{"response":"plain text response"}',
+      '{"command":{"data":{"groups":[]}}}',
+      '{"command":{"data":{"groups":[{"name":"G","buckets":[{"name":"W","remaining_fraction":"x"}]}]}}}',
+      "Gemini\t5 Hour\tnope\t\n",
+      "\t\t\n",
+      "123",
+      "",
+      "not json at all",
+    )
+    .map((text) => ({ kind: "raw" as const, text })),
+);
+
+const pbtBinaryUsageCaseGen = gen.oneOf(pbtJsonUsageCaseGen, pbtTsvUsageCaseGen, pbtRawUsageCaseGen);
+
+propTest(
+  "fetchAgyQuotaStructured never throws unhandled parser errors on arbitrary usage output and parses valid JSON/TSV rows to finite percents in [0, 100]",
+  property(pbtBinaryUsageCaseGen, async (c) => {
+    const previousAgyBin = process.env.AGY_BIN;
+    process.env.AGY_BIN = process.execPath;
+    clearAgyBinaryCache();
+    clearAgyQuotaCache();
+    try {
+      const payload = c.kind === "raw" ? c.text : c.payload;
+      const calls: string[][] = [];
+      const snapshot = await fetchAgyQuotaStructured({
+        authMethod: "oauth-personal",
+        apiKey: `pbt-binary-${++pbtBinaryRunSeq}`,
+        agyVersion: c.kind === "tsv" ? "1.5.21" : "1.6.0",
+        cacheTtlMs: 0,
+        failureCacheTtlMs: 0,
+        nowMs: () => FIXED_QUOTA_NOW_MS,
+        usageRunner: async (args: readonly string[]) => {
+          calls.push([...args]);
+          return payload;
+        },
+      });
+      expect(Array.isArray(snapshot.buckets)).toBe(true);
+      for (const bucket of snapshot.buckets) {
+        expect(typeof bucket.group).toBe("string");
+        expect(typeof bucket.window).toBe("string");
+        expect(Number.isFinite(bucket.percentRemaining)).toBe(true);
+        expect(Number.isInteger(bucket.percentRemaining)).toBe(true);
+        expect(bucket.percentRemaining).toBeGreaterThanOrEqual(0);
+        expect(bucket.percentRemaining).toBeLessThanOrEqual(100);
+      }
+      if (snapshot.text !== undefined) expect(typeof snapshot.text).toBe("string");
+
+      if (c.kind === "json") {
+        const expectedPct = Math.round(Math.max(0, Math.min(1, c.fractionPercent / 100)) * 100);
+        expect(calls).toEqual([["usage", "--json"]]);
+        expect(snapshot.buckets).toHaveLength(1);
+        expect(snapshot.buckets[0].group).toBe(c.group);
+        expect(snapshot.buckets[0].group.length).toBeGreaterThan(0);
+        expect(snapshot.buckets[0].window).toBe(pbtStripRemainingSuffix(c.window));
+        expect(snapshot.buckets[0].percentRemaining).toBe(expectedPct);
+        if (c.reset !== undefined) expect(snapshot.buckets[0].resetTimeIso).toBe(new Date(c.reset).toISOString());
+        else expect(snapshot.buckets[0].resetTimeIso).toBeUndefined();
+        expect(snapshot.text).toContain("## Antigravity Quota");
+        expect(snapshot.text).toContain(`${expectedPct}%`);
+      } else if (c.kind === "tsv") {
+        expect(calls).toEqual([["usage"]]);
+        expect(snapshot.buckets).toHaveLength(c.rows.length);
+        c.rows.forEach((row, index) => {
+          const bucket = snapshot.buckets[index];
+          expect(bucket.group).toBe(row.group);
+          expect(bucket.group.length).toBeGreaterThan(0);
+          expect(bucket.window).toBe(pbtStripRemainingSuffix(row.window));
+          expect(bucket.percentRemaining).toBe(Math.round(Math.max(0, Math.min(100, row.pct))));
+          if (row.reset === "2026-12-12T05:00:00Z") expect(bucket.resetTimeIso).toBe(new Date(row.reset).toISOString());
+          else expect(bucket.resetTimeIso).toBeUndefined();
+        });
+      }
+    } finally {
+      clearAgyQuotaCache();
+      clearAgyBinaryCache();
+      if (previousAgyBin === undefined) delete process.env.AGY_BIN;
+      else process.env.AGY_BIN = previousAgyBin;
+    }
+  }).example([
+    {
+      kind: "json",
+      group: "Gemini",
+      window: "5 Hour Remaining",
+      fractionPercent: 75,
+      reset: "2026-12-12T05:00:00Z",
+      payload:
+        '{"command":{"data":{"groups":[{"name":"Gemini","buckets":[{"name":"5 Hour Remaining","remaining_fraction":0.75,"reset_time":"2026-12-12T05:00:00Z"}]}]}}}',
+    },
+  ]),
+);

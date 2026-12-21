@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { gen, property } from "@anomaly/tear/pbt";
+import { propTest } from "@anomaly/tear/pbt/bun";
 import {
   GUI_PROVIDER_ID,
   buildMcpServerRows,
@@ -13,6 +15,7 @@ import {
   countSettingsOverrides,
   parseQuotaResponse,
   parseStatusResponse,
+  type AgyBlockState,
   type QuotaEntryLike,
 } from "../src/tui-helpers.js";
 const SAMPLE_ENTRIES: readonly QuotaEntryLike[] = [
@@ -685,7 +688,249 @@ describe("GUI pure helpers", () => {
       { providerId: "agy-client", modelId: "claude-sonnet-4-5", label: "paused", critical: true },
     ]);
   });
-
-
-
 });
+
+// --- PBT: computeComposerPillCapsule and buildModelQuotaBadges ---
+
+const pbtGuiPercentGen = gen.oneOf(
+  gen.int({ min: -20, max: 120 }),
+  gen.constantFrom(0, 15, 16, 35, 36, 100, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY),
+);
+
+const pbtGuiEntryGen = gen
+  .tuple(
+    gen.constantFrom("gemini-main", "claude-main", "gpt-main", "other-main", ""),
+    gen.constantFrom("Gemini Main", "Claude Main", "GPT Main", "Other Main", "   "),
+    pbtGuiPercentGen,
+    gen.oneOf(
+      gen.constant(undefined),
+      gen.constant("not-a-date"),
+      gen.int({ min: -120, max: 600 }).map((mins) => new Date(NOW_MS + mins * 60_000).toISOString()),
+    ),
+  )
+  .map(
+    ([name, label, percentRemaining, resetTimeIso]): QuotaEntryLike => ({
+      name,
+      label,
+      percentRemaining,
+      ...(resetTimeIso !== undefined ? { resetTimeIso } : {}),
+    }),
+  );
+
+const pbtGuiBlockKindGen = gen.constantFrom("none", "cooldownFuture", "cooldownPast", "tos");
+
+const pbtGuiBlockFromKind = (kind: "none" | "cooldownFuture" | "cooldownPast" | "tos"): AgyBlockState => {
+  switch (kind) {
+    case "cooldownFuture":
+      return { kind: "cooldown", untilMs: NOW_MS + 5 * 60_000, message: "Antigravity cooldown active." };
+    case "cooldownPast":
+      return { kind: "cooldown", untilMs: NOW_MS - 1_000, message: "Antigravity cooldown active." };
+    case "tos":
+      return { kind: "tos_disabled", message: "Account disabled for a Terms of Service violation." };
+    default:
+      return { kind: "none" };
+  }
+};
+
+propTest(
+  "computeComposerPillCapsule never throws on arbitrary entries/blocks and honors off/auto gating",
+  property(
+    gen.record({
+      providerID: gen.constantFrom(undefined, GUI_PROVIDER_ID, "anthropic", ""),
+      modelID: gen.constantFrom(undefined, "gemini-3-pro", "claude-sonnet-4-5", "other-model"),
+      quotaPillMode: gen.constantFrom(undefined, "auto", "always", "off", false),
+      entries: gen.array(pbtGuiEntryGen, { minLength: 0, maxLength: 5 }),
+      loading: gen.bool(),
+      hasError: gen.bool(),
+      block: gen.oneOf(gen.constant(undefined), pbtGuiBlockKindGen.map(pbtGuiBlockFromKind)),
+      alert: gen.constantFrom(undefined, "", "Antigravity cooldown active.", "Account disabled for a Terms of Service violation."),
+    }),
+    (input) => {
+      const capsule = computeComposerPillCapsule({ ...input, nowMs: NOW_MS }, NOW_MS);
+      const mode = input.quotaPillMode === "always" ? "always" : input.quotaPillMode === "off" || input.quotaPillMode === false ? "off" : "auto";
+      if (mode === "off" || (mode === "auto" && input.providerID !== GUI_PROVIDER_ID)) {
+        expect(capsule).toBeUndefined();
+        return;
+      }
+      expect(capsule).toBeDefined();
+      expect(typeof capsule!.label).toBe("string");
+      expect(capsule!.label.length).toBeGreaterThan(0);
+      expect(capsule!.label).not.toContain("NaN");
+      expect(capsule!.label).not.toContain("Infinity");
+      expect(capsule!.title).toBe("Antigravity");
+      expect(typeof capsule!.icon).toBe("string");
+      expect(capsule!.icon.length).toBeGreaterThan(0);
+      if (capsule!.tone !== undefined) {
+        expect(["success", "warning", "danger", "accent"]).toContain(capsule!.tone);
+      }
+    },
+  ).example([
+    {
+      providerID: GUI_PROVIDER_ID,
+      modelID: "gemini-3-pro",
+      quotaPillMode: "auto",
+      entries: [{ name: "gemini-main", label: "Gemini Main", percentRemaining: Number.NaN }],
+      loading: false,
+      hasError: false,
+      block: undefined,
+      alert: undefined,
+    },
+  ]),
+);
+
+propTest(
+  "computeComposerPillCapsule prioritizes ToS over cooldown over quota level (low > warn > ok)",
+  property(
+    gen.record({
+      blockKind: pbtGuiBlockKindGen,
+      percent: gen.int({ min: -10, max: 110 }),
+    }),
+    ({ blockKind, percent }) => {
+      const capsule = computeComposerPillCapsule(
+        {
+          providerID: GUI_PROVIDER_ID,
+          modelID: "gemini-3-pro",
+          entries: [{ name: "gemini-main", label: "Gemini Main", percentRemaining: percent }],
+          loading: false,
+          hasError: false,
+          block: pbtGuiBlockFromKind(blockKind),
+          nowMs: NOW_MS,
+        },
+        NOW_MS,
+      );
+      expect(capsule).toBeDefined();
+      const rounded = Math.round(Math.min(100, Math.max(0, percent)));
+      if (blockKind === "tos") {
+        expect(capsule!.label).toBe("AGY disabled");
+        expect(capsule!.tone).toBe("danger");
+        expect(capsule!.icon).toBe("circle-exclamation");
+        expect(capsule!.quotaBadge).toMatchObject({ level: "low", isAlert: true });
+        expect(capsule!.activeBlock?.kind).toBe("tos_disabled");
+      } else if (blockKind === "cooldownFuture") {
+        expect(capsule!.label.startsWith("AGY paused")).toBe(true);
+        expect(capsule!.tone).toBe("warning");
+        expect(capsule!.icon).toBe("warning");
+        expect(capsule!.quotaBadge).toMatchObject({ level: "warn", isAlert: true });
+        expect(capsule!.activeBlock?.kind).toBe("cooldown");
+      } else {
+        expect(capsule!.activeBlock).toBeUndefined();
+        expect(capsule!.quotaBadge).toBeDefined();
+        expect(capsule!.quotaBadge!.pctText).toBe(` ${rounded}%`);
+        expect(capsule!.label).toContain(`${rounded}%`);
+        const expectedLevel = rounded <= 15 ? "low" : rounded <= 35 ? "warn" : "ok";
+        expect(capsule!.quotaBadge!.level).toBe(expectedLevel);
+        expect(capsule!.tone).toBeUndefined();
+      }
+    },
+  ).example([{ blockKind: "tos", percent: 90 }]).example([{ blockKind: "cooldownFuture", percent: 90 }]).example([{ blockKind: "none", percent: 10 }]),
+);
+
+const pbtGuiFiniteEntryGen = gen
+  .tuple(
+    gen.constantFrom("gemini-main", "claude-main", "gpt-main", "other-main", ""),
+    gen.constantFrom("Gemini Main", "Claude Main", "GPT Main", "Other Main", "   "),
+    gen.int({ min: -20, max: 120 }),
+    gen.oneOf(
+      gen.constant(undefined),
+      gen.constant("not-a-date"),
+      gen.int({ min: -120, max: 600 }).map((mins) => new Date(NOW_MS + mins * 60_000).toISOString()),
+    ),
+  )
+  .map(
+    ([name, label, percentRemaining, resetTimeIso]): QuotaEntryLike => ({
+      name,
+      label,
+      percentRemaining,
+      ...(resetTimeIso !== undefined ? { resetTimeIso } : {}),
+    }),
+  );
+
+const pbtGuiModelGen = gen
+  .tuple(
+    gen.constantFrom(GUI_PROVIDER_ID, GUI_PROVIDER_ID, "anthropic", ""),
+    gen.constantFrom("gemini-3-pro", "claude-sonnet-4-5", "gpt-5", "agy-orchestrator", "unknown-model", ""),
+  )
+  .map(([providerId, modelId]) => ({ providerId, modelId }));
+
+propTest(
+  "buildModelQuotaBadges never throws, preserves eligible model order, and prioritizes ToS > cooldown > low > warn > ok",
+  property(
+    gen.record({
+      models: gen.array(pbtGuiModelGen, { minLength: 0, maxLength: 5 }),
+      entries: gen.array(pbtGuiFiniteEntryGen, { minLength: 0, maxLength: 5 }),
+      blockKind: gen.oneOf(gen.constant(undefined), pbtGuiBlockKindGen),
+    }),
+    ({ models, entries, blockKind }) => {
+      const block = blockKind === undefined ? undefined : pbtGuiBlockFromKind(blockKind);
+      const badges = buildModelQuotaBadges(models, entries, block, NOW_MS);
+      const eligible = models.filter((m) => m.providerId === GUI_PROVIDER_ID && m.modelId !== "");
+      const finiteEntries = entries;
+      expect(Array.isArray(badges)).toBe(true);
+      if (blockKind === "tos" || blockKind === "cooldownFuture") {
+        expect(badges.map((b) => b.modelId)).toEqual(eligible.map((m) => m.modelId));
+        for (const badge of badges) {
+          expect(badge.providerId).toBe(GUI_PROVIDER_ID);
+          expect(badge.critical).toBe(true);
+          if (blockKind === "tos") expect(badge.label).toBe("disabled");
+          else expect(badge.label.startsWith("paused")).toBe(true);
+        }
+      } else if (finiteEntries.length === 0) {
+        expect(badges).toEqual([]);
+      } else {
+        expect(badges.map((b) => b.modelId)).toEqual(eligible.map((m) => m.modelId));
+        for (const badge of badges) {
+          expect(badge.providerId).toBe(GUI_PROVIDER_ID);
+          const match = /^(\d{1,3})%/.exec(badge.label);
+          expect(match).not.toBeNull();
+          const pct = Number(match![1]);
+          expect(pct).toBeGreaterThanOrEqual(0);
+          expect(pct).toBeLessThanOrEqual(100);
+          expect(badge.critical).toBe(pct <= 15);
+          expect(badge.label).not.toContain("NaN");
+          expect(badge.label).not.toContain("Infinity");
+        }
+      }
+    },
+  ).example([
+    {
+      models: [{ providerId: GUI_PROVIDER_ID, modelId: "gemini-3-pro" }],
+      entries: [{ name: "gemini-main", label: "Gemini Main", percentRemaining: 90 }],
+      blockKind: "tos",
+    },
+  ]),
+);
+
+propTest(
+  "buildModelQuotaBadges never throws on arbitrary (including non-finite) entries and returns an ordered eligible subsequence",
+  property(
+    gen.record({
+      models: gen.array(pbtGuiModelGen, { minLength: 0, maxLength: 5 }),
+      entries: gen.array(pbtGuiEntryGen, { minLength: 0, maxLength: 5 }),
+      blockKind: gen.oneOf(gen.constant(undefined), pbtGuiBlockKindGen),
+    }),
+    ({ models, entries, blockKind }) => {
+      const block = blockKind === undefined ? undefined : pbtGuiBlockFromKind(blockKind);
+      const badges = buildModelQuotaBadges(models, entries, block, NOW_MS);
+      expect(Array.isArray(badges)).toBe(true);
+      const eligibleIds = models.filter((m) => m.providerId === GUI_PROVIDER_ID && m.modelId !== "").map((m) => m.modelId);
+      let start = 0;
+      for (const badge of badges) {
+        expect(badge.providerId).toBe(GUI_PROVIDER_ID);
+        expect(typeof badge.label).toBe("string");
+        expect(badge.label.length).toBeGreaterThan(0);
+        expect(badge.label).not.toContain("NaN");
+        expect(badge.label).not.toContain("Infinity");
+        expect(typeof badge.critical).toBe("boolean");
+        const idx = eligibleIds.indexOf(badge.modelId, start);
+        expect(idx).toBeGreaterThanOrEqual(start);
+        start = idx + 1;
+      }
+    },
+  ).example([
+    {
+      models: [{ providerId: GUI_PROVIDER_ID, modelId: "gemini-3-pro" }],
+      entries: [{ name: "gemini-main", label: "Gemini Main", percentRemaining: Number.NaN }],
+      blockKind: undefined,
+    },
+  ]),
+);

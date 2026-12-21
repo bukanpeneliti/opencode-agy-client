@@ -22,6 +22,7 @@ import {
   type CodeModeRuntimeProbeResult,
 } from "../src/code-mode-config.js";
 import { buildCodeModeInstructionBlock, deriveCodeModeSummary, formatCodeModeToolOutput, normalizeToolInput } from "../src/session-tools.js";
+import { isAllowedLoopbackOrigin, isLoopbackHostHeader, sha256, verifyBearerAuthorization } from "../src/mcp-http.js";
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -3646,6 +3647,24 @@ describe("Code Mode runtime validation", () => {
     }
   });
 
+  test("clearCodeModeRuntimeCache during an in-flight prewarm does not corrupt a subsequent prewarm", async () => {
+    clearCodeModeRuntimeCache();
+    try {
+      const first = prewarmCodeModeRuntime();
+      expect(prewarmCodeModeRuntime()).toBe(first);
+      clearCodeModeRuntimeCache();
+      const second = prewarmCodeModeRuntime();
+      expect(second).not.toBe(first);
+      const [firstDiag, secondDiag] = await Promise.all([first, second]);
+      expect(firstDiag.path).not.toBeNull();
+      expect(secondDiag).toEqual(firstDiag);
+      const again = await prewarmCodeModeRuntime();
+      expect(again).toEqual(secondDiag);
+    } finally {
+      clearCodeModeRuntimeCache();
+    }
+  });
+
   test("async resolution lazily stats candidates and stops at the first passing runtime", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-runtime-lazy-"));
     try {
@@ -5756,4 +5775,169 @@ propTest(
       expect(out.endsWith("x".repeat(32))).toBe(true);
     }
   }),
+);
+
+// --- PBT: mcp-http loopback / bearer security validators ---
+
+const pbtLoopbackPortGen = gen.oneOf(
+  gen.constant(""),
+  gen.int({ min: 0, max: 65_535 }).map((port) => String(port)),
+  gen.constantFrom("0", "80", "443", "65535", "99999"),
+);
+
+const pbtValidLoopbackHostGen = gen
+  .tuple(
+    gen.constantFrom("127.0.0.1", "localhost", "LOCALHOST", "LocalHost", "::1", "[::1]"),
+    pbtLoopbackPortGen,
+    gen.bool(),
+  )
+  .map(([base, port, padded]) => {
+    const suffix = base === "::1" || port === "" ? "" : `:${port}`;
+    const host = `${base}${suffix}`;
+    return padded ? `  ${host} ` : host;
+  });
+
+propTest(
+  "isLoopbackHostHeader accepts valid loopback hosts with case, padding, and numeric ports",
+  property(pbtValidLoopbackHostGen, (host) => {
+    expect(isLoopbackHostHeader(host)).toBe(true);
+  }).example(["127.0.0.1:8080"]).example(["[::1]:443"]).example([" LOCALHOST "]).example(["::1"]),
+);
+
+const pbtInvalidLoopbackHostGen = gen.oneOf(
+  gen.constantFrom(
+    undefined,
+    "",
+    "   ",
+    "evil.com",
+    "127.0.0.2",
+    "192.168.1.1",
+    "10.0.0.1",
+    "localhost.evil.com",
+    "127.0.0.1.evil.com",
+    "evil127.0.0.1",
+    "127.0.0.1@evil.com",
+    "localhost@evil.com",
+    "127.0.0.1:80:90",
+    "::2",
+    "[::2]",
+    "[::1]:80x",
+    "[::1]x",
+  ),
+  gen
+    .tuple(gen.constantFrom("evil.com", "example.com", "127.0.0.2", "localhost.evil.com"), pbtLoopbackPortGen)
+    .map(([host, port]) => (port === "" ? host : `${host}:${port}`)),
+  gen
+    .tuple(gen.constantFrom("127.0.0.1", "localhost", "[::1]"), gen.constantFrom("abc", "80x", "", "-1", "8 0", "80.5"))
+    .map(([host, port]) => `${host}:${port}`),
+);
+
+propTest(
+  "isLoopbackHostHeader rejects non-loopback, spoofed, and malformed ports",
+  property(pbtInvalidLoopbackHostGen, (host) => {
+    expect(isLoopbackHostHeader(host)).toBe(false);
+  }).example(["evil.com"]).example(["127.0.0.1:abc"]).example(["[::1]:"]).example([undefined]),
+);
+
+const pbtValidLoopbackOriginGen = gen
+  .record({
+    scheme: gen.constantFrom("http", "https"),
+    host: gen.constantFrom("127.0.0.1", "localhost", "LOCALHOST", "[::1]"),
+    port: gen.oneOf(gen.constant(""), gen.int({ min: 0, max: 65_535 }).map((value) => `:${value}`)),
+    suffix: gen.constantFrom("", "/", "/mcp", "/mcp?session=1"),
+  })
+  .map(({ scheme, host, port, suffix }) => `${scheme}://${host}${port}${suffix}`);
+
+propTest(
+  "isAllowedLoopbackOrigin accepts http/https loopback origins and empty origins",
+  property(gen.oneOf(pbtValidLoopbackOriginGen, gen.constantFrom(undefined, "", "   ")), (origin) => {
+    expect(isAllowedLoopbackOrigin(origin)).toBe(true);
+  }).example(["http://127.0.0.1:8080/mcp"]).example(["https://[::1]"]).example([undefined]),
+);
+
+const pbtInvalidLoopbackOriginGen = gen.oneOf(
+  gen.constantFrom(
+    "http://evil.com",
+    "https://evil.com:8443/mcp",
+    "http://127.0.0.1.evil.com",
+    "http://localhost.evil.com",
+    "http://127.0.0.1@evil.com",
+    "http://evil.com@evil.com",
+    "ftp://127.0.0.1",
+    "file://127.0.0.1/etc/passwd",
+    "ws://localhost",
+    "http://[::2]",
+    "http://192.168.0.1",
+    "not a url",
+    "://127.0.0.1",
+    "http://",
+    "//127.0.0.1/mcp",
+    "127.0.0.1:8080",
+  ),
+  gen
+    .tuple(gen.constantFrom("http", "https", "ftp"), gen.constantFrom("evil.com", "192.168.1.1", "example.com"))
+    .map(([scheme, host]) => `${scheme}://${host}:8080/mcp`),
+);
+
+propTest(
+  "isAllowedLoopbackOrigin rejects non-loopback hosts, non-http schemes, spoofed userinfo, and malformed origins",
+  property(pbtInvalidLoopbackOriginGen, (origin) => {
+    expect(isAllowedLoopbackOrigin(origin)).toBe(false);
+  }).example(["http://evil.com"]).example(["http://127.0.0.1@evil.com"]).example(["ftp://localhost"]),
+);
+
+const pbtBearerCaseGen = gen.record({
+  token: gen.string({ charset: "alphanumeric", minLength: 1, maxLength: 12 }),
+  variant: gen.constantFrom(
+    "correct",
+    "wrong-token",
+    "wrong-case-scheme",
+    "double-space",
+    "trailing-space",
+    "no-space",
+    "missing-scheme",
+    "empty-token",
+    "non-string",
+  ),
+});
+
+propTest(
+  "verifyBearerAuthorization accepts only an exact Bearer token matching the SHA-256 hash",
+  property(pbtBearerCaseGen, ({ token, variant }) => {
+    const expectedHash = sha256(token);
+    let header: unknown;
+    switch (variant) {
+      case "correct":
+        header = `Bearer ${token}`;
+        break;
+      case "wrong-token":
+        header = `Bearer ${token}x`;
+        break;
+      case "wrong-case-scheme":
+        header = `bearer ${token}`;
+        break;
+      case "double-space":
+        header = `Bearer  ${token}`;
+        break;
+      case "trailing-space":
+        header = `Bearer ${token} `;
+        break;
+      case "no-space":
+        header = `Bearer${token}`;
+        break;
+      case "missing-scheme":
+        header = token;
+        break;
+      case "empty-token":
+        header = "Bearer ";
+        break;
+      default:
+        header = [undefined, null, 123, true, {}][token.length % 5];
+        break;
+    }
+    expect(verifyBearerAuthorization(header, expectedHash)).toBe(variant === "correct");
+    if (variant === "correct") {
+      expect(verifyBearerAuthorization(header, sha256(`${token}y`))).toBe(false);
+    }
+  }).example([{ token: "abc123", variant: "correct" }]).example([{ token: "abc123", variant: "wrong-case-scheme" }]).example([{ token: "abc123", variant: "empty-token" }]),
 );

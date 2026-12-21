@@ -432,9 +432,63 @@ function unwrapStructuredToolOutput(value: unknown): unknown {
   return value;
 }
 
+const EDIT_DIFF_MAX_CHARS = 64 * 1024;
+const EDIT_DIFF_TRUNC_SUFFIX = "\n... [truncated]";
+const EDIT_DIFF_PRECAP_CHARS = EDIT_DIFF_MAX_CHARS + SCRUB_BOUNDARY_MARGIN_CHARS;
+
 function formatDiffBlock(b: any): string {
   const file = b.path ? String(b.path) : "(file)", dl = (s: unknown, p: string) => (typeof s === "string" ? s.split(/\r?\n/).map((l) => `${p} ${l}`).join("\n") : "");
   return [`--- ${file}`, `+++ ${file}`, dl(b.oldText, "-"), dl(b.newText, "+")].filter(Boolean).join("\n");
+}
+
+function formatCappedDiffLines(raw: string, prefix: string, maxChars: number): { text: string; truncated: boolean } {
+  if (maxChars <= 0) return { text: "", truncated: true };
+  const lines: string[] = [];
+  const prefixAndSpace = `${prefix} `;
+  let outLen = 0;
+  let pos = 0;
+  let truncated = false;
+  while (pos <= raw.length) {
+    const needSep = lines.length > 0;
+    const avail = maxChars - outLen - (needSep ? 1 : 0);
+    if (avail <= 0) {
+      truncated = true;
+      break;
+    }
+    if (avail < prefixAndSpace.length) {
+      const part = prefixAndSpace.slice(0, avail);
+      lines.push(part);
+      outLen += (needSep ? 1 : 0) + part.length;
+      truncated = true;
+      break;
+    }
+    const lineBudget = avail - prefixAndSpace.length;
+    const scanLimit = Math.min(raw.length, pos + lineBudget + 2);
+    let nl = -1;
+    for (let i = pos; i < scanLimit; i++) {
+      if (raw.charCodeAt(i) === 10) {
+        nl = i;
+        break;
+      }
+    }
+    const rawLineEnd = nl === -1 ? raw.length : nl;
+    const hasCr = nl !== -1 && rawLineEnd > pos && raw.charCodeAt(rawLineEnd - 1) === 13;
+    const lineEnd = hasCr ? rawLineEnd - 1 : rawLineEnd;
+    if (lineEnd - pos > lineBudget) {
+      const sliceEnd = Math.max(pos, safeHeadEnd(raw, pos + lineBudget));
+      const part = prefixAndSpace + raw.slice(pos, sliceEnd);
+      lines.push(part);
+      outLen += (needSep ? 1 : 0) + part.length;
+      truncated = true;
+      break;
+    }
+    const part = prefixAndSpace + raw.slice(pos, lineEnd);
+    lines.push(part);
+    outLen += (needSep ? 1 : 0) + part.length;
+    if (nl === -1) break;
+    pos = nl + 1;
+  }
+  return { text: lines.join("\n"), truncated };
 }
 
 /** Extracts ACP-only edit permission metadata from a permission tool call without reading files from disk. */
@@ -445,20 +499,63 @@ export function extractEditPermissionMetadata(toolCall: AcpPermissionRequestPara
     .map((l) => typeof l?.path === "string" ? l.path.trim() : "")
     .find((p) => p) ?? "";
   const fallbackPath = content
-    .filter((b: any) => b && typeof b === "object" && b.type === "diff" && typeof b.path === "string" && b.path.trim())
-    .map((b: any) => b.path.trim())[0] ?? "";
+    .filter((b: any) => b && typeof b === "object" && b.type === "diff")
+    .map((b: any) => diffPath(b))
+    .find((p) => p) ?? "";
   const filepath = scrubSecrets(locationPath || fallbackPath).trim();
   const blocks: string[] = [];
+  let assembledLen = 0;
+  let wasTruncated = false;
   for (const b of content as any[]) {
     if (!b || typeof b !== "object" || b.type !== "diff") continue;
     const candidate = diffPath(b) || filepath;
     if (candidate && isSensitiveResource(candidate)) continue;
-    blocks.push(formatDiffBlock(b));
+    const sepLen = blocks.length > 0 ? 2 : 0;
+    if (assembledLen + sepLen >= EDIT_DIFF_PRECAP_CHARS) {
+      wasTruncated = true;
+      break;
+    }
+    let remaining = EDIT_DIFF_PRECAP_CHARS - assembledLen - sepLen;
+    const file = b.path ? String(b.path) : "(file)";
+    const header = `--- ${file}\n+++ ${file}`;
+    if (header.length > remaining) {
+      const part = header.slice(0, safeHeadEnd(header, remaining));
+      blocks.push(part);
+      assembledLen += sepLen + part.length;
+      wasTruncated = true;
+      break;
+    }
+    const parts = [header];
+    remaining -= header.length;
+    for (const [raw, prefix] of [[b.oldText, "-"], [b.newText, "+"]] as const) {
+      if (typeof raw !== "string") continue;
+      if (remaining <= 1) {
+        wasTruncated = true;
+        remaining = 0;
+        break;
+      }
+      remaining -= 1;
+      const res = formatCappedDiffLines(raw, prefix, remaining);
+      if (res.text) {
+        parts.push(res.text);
+        remaining -= res.text.length;
+      }
+      if (res.truncated) {
+        wasTruncated = true;
+        remaining = 0;
+        break;
+      }
+    }
+    const block = parts.join("\n");
+    blocks.push(block);
+    assembledLen += sepLen + block.length;
+    if (wasTruncated) break;
   }
   let diff = blocks.length > 0 ? scrubSecrets(blocks.join("\n\n")) : "";
-  if (diff.length > 64 * 1024) {
-    const suffix = "\n... [truncated]";
-    diff = `${diff.slice(0, 64 * 1024 - suffix.length)}${suffix}`;
+  if (diff.length > EDIT_DIFF_MAX_CHARS || wasTruncated) {
+    const maxBody = EDIT_DIFF_MAX_CHARS - EDIT_DIFF_TRUNC_SUFFIX.length;
+    const body = diff.length > maxBody ? diff.slice(0, safeHeadEnd(diff, maxBody)) : diff;
+    diff = `${body}${EDIT_DIFF_TRUNC_SUFFIX}`;
   }
   return { ...(filepath ? { filepath } : {}), ...(diff ? { diff } : {}) };
 }

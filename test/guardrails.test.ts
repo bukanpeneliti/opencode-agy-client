@@ -21,6 +21,7 @@ import {
 import { AcpProcess } from "../src/acp-client.js";
 import { canonicalizePluginMcpToolName, isCodeModeToolName, resolveWorktreeToolKind } from "../src/session-permissions.js";
 import {
+  extractEditPermissionMetadata,
   formatCodeModeToolOutput,
   normalizeToolInput,
   serializeCappedToolInput,
@@ -6331,6 +6332,85 @@ describe("scoped permission save patterns", () => {
     } finally {
       await bridge.disposeAll({ allowHandover: false });
     }
+  });
+
+  test("extractEditPermissionMetadata pre-caps multi-megabyte diffs while preserving scrubbing and filepath fallback", () => {
+    const filePath = path.join(process.cwd(), "src", "big.ts");
+    const secret = "sk-proj-supersecretvalue1234567890";
+    const bigOld = `const token=${secret}\n${"const pad = 'token=abc';\n".repeat(90_000)}`;
+    const bigNew = `${"x".repeat(2 * 1024 * 1024)}`;
+    expect(bigOld.length).toBeGreaterThan(2 * 1024 * 1024);
+    expect(bigNew.length).toBeGreaterThan(2 * 1024 * 1024 - 1);
+
+    const start = performance.now();
+    const meta = extractEditPermissionMetadata({
+      toolCallId: "edit-big",
+      kind: "edit",
+      name: "edit_file",
+      title: "Edit src/big.ts",
+      locations: [{ path: filePath }],
+      content: [{ type: "diff", path: filePath, oldText: bigOld, newText: bigNew }],
+    } as any);
+    const elapsedMs = performance.now() - start;
+
+    expect(meta.filepath).toBe(filePath);
+    expect(meta.diff).toBeDefined();
+    expect(meta.diff!.length).toBeLessThanOrEqual(64 * 1024);
+    expect(meta.diff!.endsWith("\n... [truncated]")).toBe(true);
+    expect(meta.diff!).toContain("- const token=[REDACTED]");
+    expect(meta.diff!).not.toContain(secret);
+    expect(elapsedMs).toBeLessThan(2_000);
+
+    // Single-line 2 MB input with a secret crossing the 64 KiB boundary still scrubs cleanly.
+    const boundarySecret = "ghp_boundarysecretvalue9876543210abcdef";
+    const header = `--- ${filePath}\n+++ ${filePath}\n- `;
+    const padLen = 64 * 1024 - header.length - 36;
+    const singleLine = `${"a".repeat(padLen)}token=${boundarySecret}${"b".repeat(2 * 1024 * 1024)}`;
+    const boundaryMeta = extractEditPermissionMetadata({
+      toolCallId: "edit-boundary",
+      kind: "edit",
+      name: "edit_file",
+      title: "Edit src/big.ts",
+      locations: [{ path: filePath }],
+      content: [{ type: "diff", path: filePath, oldText: singleLine }],
+    } as any);
+    expect(boundaryMeta.diff!.length).toBeLessThanOrEqual(64 * 1024);
+    expect(boundaryMeta.diff!.endsWith("\n... [truncated]")).toBe(true);
+    expect(boundaryMeta.diff!).toContain("token=[REDACTED]");
+    expect(boundaryMeta.diff!).not.toContain("ghp_");
+    expect(boundaryMeta.diff!).not.toContain(boundarySecret);
+
+    // Small diff formatting remains identical for CRLF, empty oldText, and trailing newlines.
+    const smallMeta = extractEditPermissionMetadata({
+      toolCallId: "edit-small",
+      kind: "edit",
+      name: "edit_file",
+      locations: [{ path: filePath }],
+      content: [{ type: "diff", path: filePath, oldText: "", newText: "one\r\ntwo\n" }],
+    } as any);
+    expect(smallMeta.diff).toBe(`--- ${filePath}\n+++ ${filePath}\n- \n+ one\n+ two\n+ `);
+
+    // fallbackPath picks up b.filepath when locations and b.path are omitted.
+    const fallbackFile = path.join(process.cwd(), "src", "fallback.ts");
+    const fallbackMeta = extractEditPermissionMetadata({
+      toolCallId: "edit-fallback",
+      kind: "edit",
+      name: "edit_file",
+      content: [{ type: "diff", filepath: fallbackFile, oldText: "a", newText: "b" }],
+    } as any);
+    expect(fallbackMeta.filepath).toBe(fallbackFile);
+    expect(fallbackMeta.diff).toBe("--- (file)\n+++ (file)\n- a\n+ b");
+
+    // Sensitive path supplied via b.filepath still suppresses the diff.
+    const envFallback = path.join(process.cwd(), ".env");
+    const envMeta = extractEditPermissionMetadata({
+      toolCallId: "edit-env-fallback",
+      kind: "edit",
+      name: "edit_file",
+      content: [{ type: "diff", filepath: envFallback, oldText: "A=1", newText: "A=2" }],
+    } as any);
+    expect(envMeta.filepath).toBe(envFallback);
+    expect("diff" in envMeta).toBe(false);
   });
 
   test("AcpProcess normalizes an unlisted permission optionId and never falls back to reject_always", async () => {

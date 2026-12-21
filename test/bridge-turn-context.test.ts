@@ -1,10 +1,11 @@
 import { describe, expect, spyOn, test } from "bun:test";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ACP_PROVIDER_ID, buildHistoryCheckpointWindow, fingerprintPromptGroups } from "../src/prompt-guard.js";
 import { buildModelCatalog, resolveAcpModelTarget } from "../src/acp-client.js";
-import { joinHeadTailWithCap, scrubUnknownValueBounded, TOOL_OUTPUT_MAX_CHARS } from "../src/session-tools.js";
+import { joinHeadTailWithCap, scrubUnknownValueBounded, TOOL_OUTPUT_MAX_CHARS, toOpenCodeTodos, type NormalizedStep } from "../src/session-tools.js";
 import {
   ACP_TURN_CONTEXT_KEYS,
   AgySessionBridge,
@@ -14,7 +15,9 @@ import {
   extractOpenCodeInstructionsAsync,
   formatStatusMarkdown,
   formatStatusPlain,
+  invalidateAgentSystemCache,
   isPromptTextAlreadyContained,
+  parseHistoryCheckpoints,
   readAcpTurnContext,
   resolveAgentSystem,
   writeAcpTurnContext,
@@ -41,6 +44,36 @@ function createStorage(): TestStorage {
       data.delete(key);
     },
   };
+}
+
+type ReloadTestStorage = TestStorage;
+
+function createReloadTestStorage(): ReloadTestStorage {
+  return createStorage();
+}
+
+function createReloadTestBridge(options: {
+  readonly directory: string;
+  readonly storage: ReloadTestStorage;
+  readonly session: Record<string, unknown>;
+  readonly resolveSessionProviderID?: (sessionID: string) => Promise<string | undefined>;
+  readonly deferredShutdownCloseMs?: number;
+}): AgySessionBridge {
+  const ctx = {
+    location: { directory: options.directory, project: { id: "proj_reload" } },
+    storage: options.storage,
+    permission: { assert: async () => {} },
+    provider: { reload: async () => {} },
+    session: options.session,
+  } as any;
+  return new AgySessionBridge(ctx, options.directory, {
+    disableHandover: true,
+    codeMode: { enabled: false },
+    skills: false,
+    worktrees: false,
+    ...(options.resolveSessionProviderID ? { resolveSessionProviderID: options.resolveSessionProviderID } : {}),
+    ...(options.deferredShutdownCloseMs !== undefined ? { deferredShutdownCloseMs: options.deferredShutdownCloseMs } : {}),
+  } as any);
 }
 
 function withTempDir<T>(prefix: string, fn: (directory: string) => Promise<T>): Promise<T> {
@@ -4494,6 +4527,1102 @@ describe("summarized history checkpoint reuse in doStream", () => {
       expect(userAborted.find((p) => p.type === "finish")?.finishReason).toEqual({ unified: "stop", raw: "cancelled" });
       expect(userAborted.filter((p) => p.type === "text-delta")).toEqual([]);
       expect(userAborted.find((p) => p.type === "finish")?.providerMetadata?.["agy-client"]?.localStatus).toBeUndefined();
+    });
+  });
+});
+describe("SubagentBroker regression: legacy interrupted-turns", () => {
+  test("legacy unscoped interrupted-turn record claims sessions with top-level directory", async () => {
+    await withTempDir("agy-reload-legacy-directory-", async (root) => {
+      const directory = path.join(root, "loc");
+      fs.mkdirSync(directory);
+      const storage = createReloadTestStorage();
+      const legacyKey = "opencode-agy-client:interrupted-turns";
+      storage.data.set(legacyKey, { savedAt: Date.now(), sessions: ["ses_legacy_directory"] });
+      const synthetic: any[] = [];
+      const session = {
+        get: async ({ sessionID }: any) => ({ id: sessionID, directory, model: { providerID: "agy-client" } }),
+        wait: async () => {},
+        synthetic: async (input: any) => {
+          synthetic.push(input);
+        },
+      };
+      const bridge = createReloadTestBridge({ directory, storage, session });
+      try {
+        await bridge.resumeInterruptedTurns({ jitterMaxMs: 0 });
+        expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_legacy_directory"]);
+        expect(storage.data.has(legacyKey)).toBe(false);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+});
+
+describe("OpenCode todowrite mapping", () => {
+  const STEPS: readonly NormalizedStep[] = [
+    { title: "Write tests", status: "done" },
+    { title: "Implement mapping", status: "in_progress" },
+    { title: "Review docs", status: "pending" },
+    { title: "Broken step", status: "failed" },
+  ];
+  const EXPECTED_CHECKLIST = "[x] Write tests\n[~] Implement mapping\n[ ] Review docs\n[!] Broken step";
+  const EXPECTED_STEPS_INPUT_STEPS = [
+    { title: "Write tests", status: "done" },
+    { title: "Implement mapping", status: "in_progress" },
+    { title: "Review docs", status: "pending" },
+    { title: "Broken step", status: "failed" },
+  ];
+  const EXPECTED_TODOS = [
+    { content: "Write tests", status: "completed" },
+    { content: "Implement mapping", status: "in_progress" },
+    { content: "Review docs", status: "pending" },
+    { content: "[failed] Broken step", status: "cancelled" },
+  ];
+  const STEP_UPDATE_KINDS = ["plan", "update_steps"] as const;
+
+  function buildStepsUpdate(kind: (typeof STEP_UPDATE_KINDS)[number]): any {
+    return kind === "plan"
+      ? { sessionUpdate: "plan", entries: STEPS.map((step) => ({ ...step })) }
+      : {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc_steps_1",
+          name: "update_steps",
+          rawInput: { steps: STEPS.map((step) => ({ ...step })) },
+        };
+  }
+
+  function createStepsTestBridge(directory: string, todoToolEnabled: boolean): AgySessionBridge {
+    const ctx = {
+      location: { directory, project: { id: "proj_steps" } },
+      storage: createReloadTestStorage(),
+      permission: { assert: async () => {} },
+      provider: { reload: async () => {} },
+      session: { get: async () => ({}) },
+    } as any;
+    return new AgySessionBridge(ctx, directory, {
+      disableHandover: true,
+      codeMode: { enabled: false },
+      skills: false,
+      worktrees: false,
+      isTodoToolEnabled: () => todoToolEnabled,
+      refreshTodoToolEnabled: async () => todoToolEnabled,
+      needsTodoToolRefresh: () => false,
+    });
+  }
+
+  function collectStepsParts(
+    bridge: AgySessionBridge,
+    sessionID: string,
+    kind: (typeof STEP_UPDATE_KINDS)[number],
+  ): any[] {
+    const session = (bridge as any).getOrCreateSession(sessionID);
+    const parts: any[] = [];
+    session.activeTurn = {
+      modelID: "gemini-4-neon",
+      controller: { enqueue: (part: any) => parts.push(part) },
+      partSeq: 0,
+      activeNativeTools: new Map(),
+      emittedStepCallIds: new Set(),
+      pendingStepCallIds: new Set(),
+      resolvedQuestionsByCallId: new Map(),
+      resolvedQuestionQueue: [],
+      hasStreamedContent: false,
+    };
+    (bridge as any).handleAcpUpdate(session, buildStepsUpdate(kind));
+    return parts;
+  }
+
+  test("toOpenCodeTodos maps every ACP step status and tags failed steps once", () => {
+    expect(toOpenCodeTodos(STEPS)).toEqual(EXPECTED_TODOS);
+    expect(
+      toOpenCodeTodos([
+        { title: "Optional cleanup", status: "skipped" },
+        { title: "[failed] Already tagged", status: "failed" },
+      ]),
+    ).toEqual([
+      { content: "Optional cleanup", status: "cancelled" },
+      { content: "[failed] Already tagged", status: "cancelled" },
+    ]);
+  });
+
+  test("emitStepsUpdate keeps the steps tool with a description subtitle when todowrite is unavailable", async () => {
+    await withTempDir("agy-steps-tool-", async (root) => {
+      const bridge = createStepsTestBridge(root, false);
+      try {
+        for (const [index, kind] of STEP_UPDATE_KINDS.entries()) {
+          const parts = collectStepsParts(bridge, `ses_steps_${index}`, kind);
+          expect(parts.map((part) => part.type)).toEqual([
+            "tool-input-start",
+            "tool-input-delta",
+            "tool-input-end",
+            "tool-call",
+            "tool-result",
+          ]);
+          const [start, delta, end, call, result] = parts;
+          const expectedCallId = kind === "plan" ? "steps_1" : "tc_steps_1";
+          expect(start.toolName).toBe("steps");
+          expect(start.id).toBe(expectedCallId);
+          expect(start.title).toBe("2/4 · Implement mapping");
+          expect(delta.id).toBe(expectedCallId);
+          expect(end.id).toBe(expectedCallId);
+          expect(call.toolName).toBe("steps");
+          expect(call.providerExecuted).toBe(true);
+          expect(call.dynamic).toBe(true);
+          expect(call.providerMetadata).toEqual({ "agy-client": { acp: true } });
+          expect(delta.delta).toBe(call.input);
+          const input = JSON.parse(call.input);
+          expect(input.description).toBe("2/4 · Implement mapping");
+          expect("summary" in input).toBe(false);
+          expect(input.steps).toEqual(EXPECTED_STEPS_INPUT_STEPS);
+          expect(result.toolName).toBe("steps");
+          expect(result.isError).toBe(false);
+          expect(result.result).toEqual({ type: "text", value: EXPECTED_CHECKLIST });
+        }
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("emitStepsUpdate emits todowrite todos when the todowrite tool is available", async () => {
+    await withTempDir("agy-todowrite-tool-", async (root) => {
+      const bridge = createStepsTestBridge(root, true);
+      try {
+        for (const [index, kind] of STEP_UPDATE_KINDS.entries()) {
+          const parts = collectStepsParts(bridge, `ses_todos_${index}`, kind);
+          expect(parts.map((part) => part.type)).toEqual([
+            "tool-input-start",
+            "tool-input-delta",
+            "tool-input-end",
+            "tool-call",
+            "tool-result",
+          ]);
+          const [start, delta, , call, result] = parts;
+          const expectedCallId = kind === "plan" ? "todowrite_1" : "tc_steps_1";
+          expect(start.toolName).toBe("todowrite");
+          expect(start.id).toBe(expectedCallId);
+          expect(start.title).toBe("2/4 · Implement mapping");
+          expect(call.toolName).toBe("todowrite");
+          expect(call.providerExecuted).toBe(true);
+          expect(call.dynamic).toBe(true);
+          expect(call.providerMetadata).toEqual({ "agy-client": { acp: true } });
+          expect(delta.delta).toBe(call.input);
+          const input = JSON.parse(call.input);
+          expect(input).toEqual({ todos: EXPECTED_TODOS });
+          expect("description" in input).toBe(false);
+          expect(result.toolName).toBe("todowrite");
+          expect(result.isError).toBe(false);
+          expect(result.result).toEqual({ todos: EXPECTED_TODOS });
+        }
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+});
+
+describe("history checkpoint interrupted state", () => {
+  test("parseHistoryCheckpoints accepts legacy arrays and object records", () => {
+    const legacy = [
+      { hash: "h1", role: "user" },
+      { hash: "", role: "user" },
+      { hash: "h2", role: "invalid" },
+      { hash: "h3", role: "assistant" },
+    ];
+    expect(parseHistoryCheckpoints(legacy)).toEqual({
+      checkpoints: [
+        { hash: "h1", role: "user" },
+        { hash: "h3", role: "assistant" },
+      ],
+      interrupted: false,
+    });
+    expect(
+      parseHistoryCheckpoints({
+        checkpoints: [{ hash: "h1", role: "user" }],
+        interrupted: true,
+      }),
+    ).toEqual({
+      checkpoints: [{ hash: "h1", role: "user" }],
+      interrupted: true,
+    });
+    expect(
+      parseHistoryCheckpoints({
+        checkpoints: [{ hash: "h1", role: "user" }],
+      }),
+    ).toEqual({
+      checkpoints: [{ hash: "h1", role: "user" }],
+      interrupted: false,
+    });
+    expect(parseHistoryCheckpoints({ checkpoints: [], interrupted: true })).toEqual({
+      checkpoints: [],
+      interrupted: false,
+    });
+    expect(parseHistoryCheckpoints(undefined)).toEqual({
+      checkpoints: [],
+      interrupted: false,
+    });
+  });
+
+  const makeHistoryBridgeHarness = (
+    directory: string,
+    options: {
+      readonly storage?: ReturnType<typeof createReloadTestStorage>;
+      readonly onPrompt: (args: {
+        readonly callIndex: number;
+        readonly sessionId: string;
+        readonly blocks: readonly any[];
+        readonly handlers: { onUpdate?: (...args: any[]) => void };
+        readonly registerCancel: (fn: () => void) => void;
+      }) => Promise<any>;
+    },
+  ) => {
+    const storage = options.storage ?? createReloadTestStorage();
+    const newSessionIds: string[] = [];
+    const promptCalls: Array<{ readonly sessionId: string; readonly blocks: readonly any[] }> = [];
+    let nextProcId = 0;
+    let nextSessionNum = 0;
+    let promptCallCount = 0;
+
+    const makeProc = (procOptions: any): any => {
+      const id = ++nextProcId;
+      const handlers = { onUpdate: procOptions?.onUpdate, onExit: procOptions?.onExit };
+      let cancelCallback: (() => void) | undefined;
+      const proc: any = {
+        id,
+        isClosed: false,
+        agentVersion: "1.6.0",
+        supportsEmbeddedContext: () => true,
+        supportsImage: () => true,
+        supportsAudio: () => false,
+        supportsSystemPromptAppend: () => false,
+        supportsResumeSession: () => true,
+        supportsForkSession: () => true,
+        supportsCloseSession: () => true,
+        initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
+        authenticateIfConfigured: async () => false,
+        withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
+        newSession: async () => {
+          const sid = `acp-${++nextSessionNum}`;
+          newSessionIds.push(sid);
+          return { sessionId: sid, models: { currentModelId: "gemini-4-neon" } };
+        },
+        resumeSession: async (sid: string) => ({ sessionId: sid, models: { currentModelId: "gemini-4-neon" } }),
+        forkSession: async () => ({ sessionId: `acp-fork-${++nextSessionNum}`, models: { currentModelId: "gemini-4-neon" } }),
+        setConfigOption: async () => ({ configOptions: [] }),
+        setModel: async () => ({}),
+        prompt: async (sessionId: string, blocks: readonly any[]) => {
+          const callIndex = ++promptCallCount;
+          promptCalls.push({ sessionId, blocks });
+          cancelCallback = undefined;
+          return await options.onPrompt({
+            callIndex,
+            sessionId,
+            blocks,
+            handlers,
+            registerCancel: (fn) => {
+              cancelCallback = fn;
+            },
+          });
+        },
+        notifyCancel: () => {
+          cancelCallback?.();
+        },
+        closeSession: async () => {},
+        rebindHandlers: (next: any) => Object.assign(handlers, next),
+        setMcpServers: () => {},
+        dispose: async () => {
+          if (proc.isClosed) return;
+          proc.isClosed = true;
+          handlers.onExit?.(0, null, "");
+        },
+      };
+      return proc;
+    };
+
+    const bridge = new AgySessionBridge(
+      {
+        location: { directory, project: { id: "proj_history" } },
+        storage,
+        permission: { assert: async () => {} },
+        provider: { reload: async () => {} },
+        session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }) },
+      } as any,
+      directory,
+      {
+        codeMode: { enabled: false },
+        skills: false,
+        worktrees: false,
+        disableHandover: true,
+        createProc: makeProc,
+      },
+    );
+
+    const drainStream = async (stream: ReadableStream<any>) => {
+      const chunks: any[] = [];
+      const reader = stream.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+      }
+      return chunks;
+    };
+
+    return { bridge, storage, newSessionIds, promptCalls, drainStream };
+  };
+
+  test("persists interrupted checkpoints on cancel resolution and catch, continues without reset/handoff, and clears interrupted on next completion", async () => {
+    await withTempDir("agy-interrupt-sync-", async (directory) => {
+      for (const cancelMode of ["resolve", "reject"] as const) {
+        const sid = `ses_int_${cancelMode}`;
+        const historyKey = `opencode-agy-client:history:${sid}`;
+        let promptStarted: () => void = () => {};
+        const waitPromptStarted = new Promise<void>((resolve) => {
+          promptStarted = resolve;
+        });
+
+        const harness = makeHistoryBridgeHarness(directory, {
+          onPrompt: async ({ callIndex, sessionId, handlers, registerCancel }) => {
+            if (callIndex === 1) {
+              handlers.onUpdate?.(sessionId, {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "Partial streamed text" },
+              });
+              promptStarted();
+              return await new Promise((resolve, reject) => {
+                registerCancel(() => {
+                  if (cancelMode === "resolve") resolve({ stopReason: "cancelled" });
+                  else reject(new Error("Request cancelled"));
+                });
+              });
+            }
+            handlers.onUpdate?.(sessionId, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Completed reply" },
+            });
+            return { stopReason: "end_turn" };
+          },
+        });
+
+        try {
+          const model = harness.bridge.createLanguageModel("gemini-4-neon");
+          const user1 = { role: "user", content: [{ type: "text", text: "Start long task" }] };
+          const turn1 = await model.doStream({
+            prompt: [user1],
+            headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary", "x-opencode-agent": "build" },
+          } as any);
+          const drain1 = harness.drainStream(turn1.stream);
+          await waitPromptStarted;
+          await harness.bridge.handleInterrupt(sid, "Interrupted by user");
+          await drain1;
+
+          const savedAfterCancel = harness.storage.data.get(historyKey) as { checkpoints: unknown[]; interrupted: boolean };
+          expect(savedAfterCancel).toEqual({
+            checkpoints: fingerprintPromptGroups([user1]).map(({ hash, role }) => ({ hash, role })),
+            interrupted: true,
+          });
+          expect(harness.newSessionIds).toHaveLength(1);
+
+          // Next turn includes OpenCode's unmarked partial assistant reply; should continue without reset or handoff.
+          const partialAssistant = { role: "assistant", content: [{ type: "text", text: "Partial streamed text" }] };
+          const user2 = { role: "user", content: [{ type: "text", text: "Continue cleanly" }] };
+          const turn2 = await model.doStream({
+            prompt: [user1, partialAssistant, user2],
+            headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary", "x-opencode-agent": "build" },
+          } as any);
+          await harness.drainStream(turn2.stream);
+
+          expect(harness.newSessionIds).toHaveLength(1);
+          const secondBlocksText = harness.promptCalls[1].blocks.map((b: any) => String(b.text ?? "")).join("\n");
+          expect(secondBlocksText).toContain("Continue cleanly");
+          expect(secondBlocksText).not.toContain("Partial streamed text");
+          expect(secondBlocksText).not.toContain("Context from external-provider turns");
+          expect(secondBlocksText).not.toContain("Conversation handoff");
+
+          const savedAfterComplete = harness.storage.data.get(historyKey) as { checkpoints: unknown[]; interrupted: boolean };
+          expect(savedAfterComplete.interrupted).toBe(false);
+          expect(savedAfterComplete.checkpoints).toHaveLength(3);
+        } finally {
+          await harness.bridge.disposeAll({ allowHandover: false });
+        }
+      }
+    });
+  });
+
+  test("interrupted turn followed by an external model turn catches up only after the skipped partial reply", async () => {
+    await withTempDir("agy-interrupt-ext-", async (directory) => {
+      const sid = "ses_int_ext";
+      let promptStarted: () => void = () => {};
+      const waitPromptStarted = new Promise<void>((resolve) => {
+        promptStarted = resolve;
+      });
+
+      const harness = makeHistoryBridgeHarness(directory, {
+        onPrompt: async ({ callIndex, sessionId, handlers, registerCancel }) => {
+          if (callIndex === 1) {
+            promptStarted();
+            return await new Promise((resolve) => {
+              registerCancel(() => resolve({ stopReason: "cancelled" }));
+            });
+          }
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Back on Antigravity" },
+          });
+          return { stopReason: "end_turn" };
+        },
+      });
+
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const user1 = { role: "user", content: [{ type: "text", text: "Initial request" }] };
+        const turn1 = await model.doStream({
+          prompt: [user1],
+          headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary", "x-opencode-agent": "build" },
+        } as any);
+        const drain1 = harness.drainStream(turn1.stream);
+        await waitPromptStarted;
+        await harness.bridge.handleInterrupt(sid, "Interrupted by user");
+        await drain1;
+
+        const turn2 = await model.doStream({
+          prompt: [
+            user1,
+            { role: "assistant", content: [{ type: "text", text: "Interrupted partial fragment" }] },
+            { role: "user", content: [{ type: "text", text: "External follow-up" }] },
+            { role: "assistant", content: [{ type: "text", text: "External model answer" }] },
+            { role: "user", content: [{ type: "text", text: "Resume with Antigravity" }] },
+          ],
+          headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary", "x-opencode-agent": "build" },
+        } as any);
+        await harness.drainStream(turn2.stream);
+
+        expect(harness.newSessionIds).toHaveLength(1);
+        const secondBlocksText = harness.promptCalls[1].blocks.map((b: any) => String(b.text ?? "")).join("\n");
+        expect(secondBlocksText).toContain("Context from external-provider turns");
+        expect(secondBlocksText).toContain("External follow-up");
+        expect(secondBlocksText).toContain("External model answer");
+        expect(secondBlocksText).not.toContain("Interrupted partial fragment");
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("interrupted ACP turn after a completed tool call continues on the existing ACP session", async () => {
+    await withTempDir("agy-interrupt-completed-tool-", async (directory) => {
+      const sid = "ses_int_completed_tool";
+      const historyKey = `opencode-agy-client:history:${sid}`;
+      let promptStarted: () => void = () => {};
+      const waitPromptStarted = new Promise<void>((resolve) => {
+        promptStarted = resolve;
+      });
+
+      const harness = makeHistoryBridgeHarness(directory, {
+        onPrompt: async ({ callIndex, sessionId, handlers, registerCancel }) => {
+          if (callIndex === 1) {
+            handlers.onUpdate?.(sessionId, {
+              sessionUpdate: "tool_call",
+              toolCallId: "tc_done",
+              name: "read",
+              title: "Read README.md",
+              rawInput: { path: "README.md" },
+            });
+            handlers.onUpdate?.(sessionId, {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "tc_done",
+              status: "completed",
+              rawOutput: "readme contents",
+            });
+            handlers.onUpdate?.(sessionId, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Partial streamed text after tool" },
+            });
+            promptStarted();
+            return await new Promise((resolve) => {
+              registerCancel(() => resolve({ stopReason: "cancelled" }));
+            });
+          }
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Continued on same session" },
+          });
+          return { stopReason: "end_turn" };
+        },
+      });
+
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const user1 = { role: "user", content: [{ type: "text", text: "Read the readme" }] };
+        const turn1 = await model.doStream({
+          prompt: [user1],
+          headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary", "x-opencode-agent": "build" },
+        } as any);
+        const drain1 = harness.drainStream(turn1.stream);
+        await waitPromptStarted;
+        await harness.bridge.handleInterrupt(sid, "Interrupted by user");
+        await drain1;
+
+        const savedAfterCancel = harness.storage.data.get(historyKey) as { checkpoints: unknown[]; interrupted: boolean };
+        expect(savedAfterCancel).toEqual({
+          checkpoints: fingerprintPromptGroups([user1]).map(({ hash, role }) => ({ hash, role })),
+          interrupted: true,
+        });
+        expect(harness.newSessionIds).toHaveLength(1);
+
+        const assistantWithCompletedTool = {
+          role: "assistant",
+          providerMetadata: { "agy-client": { acp: true } },
+          content: [
+            { type: "tool-call", toolCallId: "tc_done", toolName: "read", input: { path: "README.md" }, providerExecuted: true },
+            { type: "tool-result", toolCallId: "tc_done", toolName: "read", output: { type: "json", value: "readme contents" } },
+            { type: "text", text: "Partial streamed text after tool" },
+          ],
+        };
+        const user2 = { role: "user", content: [{ type: "text", text: "Continue after interrupt" }] };
+        const turn2 = await model.doStream({
+          prompt: [user1, assistantWithCompletedTool, user2],
+          headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary", "x-opencode-agent": "build" },
+        } as any);
+        await harness.drainStream(turn2.stream);
+
+        expect(harness.newSessionIds).toHaveLength(1);
+        const secondBlocksText = harness.promptCalls[1].blocks.map((b: any) => String(b.text ?? "")).join("\n");
+        expect(secondBlocksText).toContain("Continue after interrupt");
+        expect(secondBlocksText).not.toContain("Partial streamed text after tool");
+        expect(secondBlocksText).not.toContain("Context from external-provider turns");
+        expect(secondBlocksText).not.toContain("Conversation handoff");
+        const savedAfterComplete = harness.storage.data.get(historyKey) as { checkpoints: unknown[]; interrupted: boolean };
+        expect(savedAfterComplete.interrupted).toBe(false);
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("interrupted turn with tool-call resets ACP, API errors do not persist interrupted, reset clears state, and fork preserves checkpoints", async () => {
+    await withTempDir("agy-interrupt-guards-", async (directory) => {
+      // 1) Interrupted turn with tool-call triggers reset instead of skipping.
+      const sidTool = "ses_int_tool";
+      let startedTool: () => void = () => {};
+      const waitTool = new Promise<void>((resolve) => {
+        startedTool = resolve;
+      });
+      const harness = makeHistoryBridgeHarness(directory, {
+        onPrompt: async ({ callIndex, sessionId, handlers, registerCancel }) => {
+          if (callIndex === 1) {
+            startedTool();
+            return await new Promise((resolve) => {
+              registerCancel(() => resolve({ stopReason: "cancelled" }));
+            });
+          }
+          if (callIndex === 3) {
+            throw new Error("RESOURCE_EXHAUSTED (code 429)");
+          }
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "ok" },
+          });
+          return { stopReason: "end_turn" };
+        },
+      });
+
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const user1 = { role: "user", content: [{ type: "text", text: "Run tool" }] };
+        const turn1 = await model.doStream({
+          prompt: [user1],
+          headers: { "x-opencode-session-id": sidTool, "x-opencode-request-kind": "primary", "x-opencode-agent": "build" },
+        } as any);
+        const drain1 = harness.drainStream(turn1.stream);
+        await waitTool;
+        await harness.bridge.handleInterrupt(sidTool, "Interrupted by user");
+        await drain1;
+
+        const turn2 = await model.doStream({
+          prompt: [
+            user1,
+            {
+              role: "assistant",
+              content: [{ type: "tool-call", toolCallId: "tc_1", toolName: "read", input: { path: "a.ts" } }],
+            },
+            { role: "user", content: [{ type: "text", text: "After tool interrupt" }] },
+          ],
+          headers: { "x-opencode-session-id": sidTool, "x-opencode-request-kind": "primary", "x-opencode-agent": "build" },
+        } as any);
+        await harness.drainStream(turn2.stream);
+        expect(harness.newSessionIds).toHaveLength(2);
+
+        // 2) handleSessionForked preserves checkpoints in object format.
+        await harness.bridge.handleSessionForked("ses_int_fork_child", {
+          parentID: sidTool,
+          boundary: { type: "through" },
+        });
+        const forkedHistory = harness.storage.data.get("opencode-agy-client:history:ses_int_fork_child") as {
+          checkpoints: unknown[];
+          interrupted: boolean;
+        };
+        expect(forkedHistory.interrupted).toBe(false);
+        expect(forkedHistory.checkpoints.length).toBeGreaterThan(0);
+
+        // 3) API error abort must not persist interrupted checkpoints.
+        const sidApi = "ses_int_api";
+        const turnApi = await model.doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "Trigger quota" }] }],
+          headers: { "x-opencode-session-id": sidApi, "x-opencode-request-kind": "primary", "x-opencode-agent": "build" },
+        } as any);
+        await harness.drainStream(turnApi.stream);
+        expect(harness.storage.data.has(`opencode-agy-client:history:${sidApi}`)).toBe(false);
+
+        // 4) resetSession clears persisted history and interrupted state.
+        await harness.bridge.resetSession(sidTool, { reason: "test reset" });
+        expect(harness.storage.data.has(`opencode-agy-client:history:${sidTool}`)).toBe(false);
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("revert rebuild persists checkpoints only up to the last closed tool pair", async () => {
+    await withTempDir("agy-revert-boundary-", async (directory) => {
+      const sid = "ses_revert_boundary";
+      const historyKey = `opencode-agy-client:history:${sid}`;
+      const harness = makeHistoryBridgeHarness(directory, {
+        onPrompt: async ({ sessionId, handlers }) => {
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "completed" },
+          });
+          return { stopReason: "end_turn" };
+        },
+      });
+
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const headers = {
+          "x-opencode-session-id": sid,
+          "x-opencode-request-kind": "primary",
+          "x-opencode-agent": "build",
+        };
+        const user1 = { role: "user", content: [{ type: "text", text: "Start the task" }] };
+        const turn1 = await model.doStream({ prompt: [user1], headers } as any);
+        await harness.drainStream(turn1.stream);
+        expect(harness.storage.data.get(historyKey)).toEqual({
+          checkpoints: fingerprintPromptGroups([user1]).map(({ hash, role }) => ({ hash, role })),
+          interrupted: false,
+        });
+
+        harness.bridge.markRevertStaged(sid, true);
+        const danglingCall = {
+          role: "assistant",
+          content: [{ type: "tool-call", toolCallId: "tc_revert", toolName: "read", input: { path: "a.ts" } }],
+        };
+        const user2 = { role: "user", content: [{ type: "text", text: "After the revert" }] };
+        const turn2 = await model.doStream({ prompt: [user1, danglingCall, user2], headers } as any);
+        await harness.drainStream(turn2.stream);
+
+        expect(harness.newSessionIds).toHaveLength(2);
+        expect(harness.storage.data.get(historyKey)).toEqual({
+          checkpoints: fingerprintPromptGroups([user1]).map(({ hash, role }) => ({ hash, role })),
+          interrupted: false,
+        });
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("upgrades legacy array history checkpoints seamlessly on read and completion", async () => {
+    await withTempDir("agy-legacy-history-", async (directory) => {
+      const sid = "ses_legacy_hist";
+      const storage = createReloadTestStorage();
+      const user1 = { role: "user", content: [{ type: "text", text: "Legacy turn 1" }] };
+      const assistant1 = {
+        role: "assistant",
+        providerMetadata: { "agy-client": { acp: true } },
+        content: [{ type: "text", text: "Legacy reply 1" }],
+      };
+      storage.data.set(`opencode-agy-client:session:${sid}`, "acp-legacy-1");
+      storage.data.set(
+        `opencode-agy-client:history:${sid}`,
+        fingerprintPromptGroups([user1]).map(({ hash, role }) => ({ hash, role })),
+      );
+
+      const harness = makeHistoryBridgeHarness(directory, {
+        storage,
+        onPrompt: async ({ sessionId, handlers }) => {
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Upgraded reply 2" },
+          });
+          return { stopReason: "end_turn" };
+        },
+      });
+
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const turn2 = await model.doStream({
+          prompt: [user1, assistant1, { role: "user", content: [{ type: "text", text: "Turn 2" }] }],
+          headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary", "x-opencode-agent": "build" },
+        } as any);
+        await harness.drainStream(turn2.stream);
+
+        expect(harness.newSessionIds).toHaveLength(0);
+        const blocksText = harness.promptCalls[0].blocks.map((b: any) => String(b.text ?? "")).join("\n");
+        expect(blocksText).toContain("Turn 2");
+        expect(blocksText).not.toContain("Conversation handoff");
+        expect(blocksText).not.toContain("Context from external-provider turns");
+
+        const upgraded = storage.data.get(`opencode-agy-client:history:${sid}`) as {
+          checkpoints: unknown[];
+          interrupted: boolean;
+        };
+        expect(upgraded.interrupted).toBe(false);
+        expect(upgraded.checkpoints).toHaveLength(3);
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+});
+
+describe("orphan storage sweep", () => {
+  const catalogKeyFor = (conn: Record<string, unknown>) => {
+    const parts = ["type", "id", "name", "label", "method"].map((k) => (typeof conn[k] === "string" ? (conn[k] as string) : "")).join("|");
+    return `opencode-agy-client:catalog-connection:v1:${createHash("sha256").update(parts).digest("hex").slice(0, 16)}`;
+  };
+  const goodConn = { type: "credential", id: "conn_good", label: "Good", method: "external" };
+  const activeOnlyConn = { type: "credential", id: "conn_active_only", label: "Active Only", method: "external" };
+
+  const makeSweepBridge = (directory: string, options?: {
+    readonly withScan?: boolean;
+    readonly liveSessionIDs?: ReadonlySet<string>;
+    readonly ambiguousSessionIDs?: ReadonlySet<string>;
+    readonly notFoundSessionIDs?: ReadonlySet<string>;
+    readonly integrationGet?: "ok" | "fail" | "absent";
+    readonly seed?: (storage: ReturnType<typeof createReloadTestStorage>) => void;
+  }) => {
+    const base = createReloadTestStorage();
+    const storage: any = { ...base, data: base.data };
+    if (options?.withScan !== false) {
+      storage.scan = async ({ prefix, after, limit }: { readonly prefix: string; readonly after?: string; readonly limit?: number }) => {
+        const keys = [...base.data.keys()].filter((k) => k.startsWith(prefix)).sort();
+        const start = after ? keys.findIndex((k) => k > after) : 0;
+        const from = start === -1 ? keys.length : start;
+        const pageSize = Math.min(limit ?? 100, 2);
+        const page = keys.slice(from, from + pageSize);
+        const next = from + pageSize < keys.length ? page.at(-1) : undefined;
+        return { entries: page.map((key) => ({ key, value: base.data.get(key) })), ...(next ? { next } : {}) };
+      };
+    }
+    options?.seed?.(base);
+    const ctx: any = {
+      location: { directory, project: { id: "proj_sweep" } },
+      storage,
+      provider: { reload: async () => {} },
+      session: {
+        get: async ({ sessionID }: { readonly sessionID: string }) => {
+          if (options?.ambiguousSessionIDs?.has(sessionID)) throw new Error("session store temporarily unavailable");
+          if (options?.notFoundSessionIDs?.has(sessionID)) throw new Error("session not found");
+          return options?.liveSessionIDs?.has(sessionID) ? { id: sessionID } : undefined;
+        },
+      },
+      ...(options?.integrationGet === "absent"
+        ? {}
+        : {
+            integration: {
+              get: async () => {
+                if (options?.integrationGet === "fail") throw new Error("integration store unavailable");
+                return { data: { connections: [goodConn] } };
+              },
+              connection: {
+                active: async () => goodConn,
+                resolve: async () => ({ credential: { type: "external", methodID: "oauth-personal" } }),
+                status: async () => {},
+              },
+            },
+          }),
+    };
+    const bridge = new AgySessionBridge(ctx, directory, {
+      disableHandover: true,
+      codeMode: { enabled: false },
+      skills: false,
+      worktrees: false,
+    } as any);
+    return { bridge, storage: base };
+  };
+
+  const seedSessionKeys = (storage: ReturnType<typeof createReloadTestStorage>, sessionID: string) => {
+    storage.data.set(`opencode-agy-client:session:${sessionID}`, `acp_${sessionID}`);
+    storage.data.set(`opencode-agy-client:history:${sessionID}`, { checkpoints: [] });
+    storage.data.set(`opencode-agy-client:title:${sessionID}`, { title: "old" });
+  };
+
+  test("deletes verified-missing session keys and stale catalog keys while preserving live, in-memory, ambiguous, and valid catalog keys", async () => {
+    await withTempDir("agy-orphan-sweep-", async (directory) => {
+      const { bridge, storage } = makeSweepBridge(directory, {
+        liveSessionIDs: new Set(["ses_live"]),
+        ambiguousSessionIDs: new Set(["ses_ambiguous"]),
+        notFoundSessionIDs: new Set(["ses_gone"]),
+        seed: (s) => {
+          seedSessionKeys(s, "ses_orphan");
+          seedSessionKeys(s, "ses_live");
+          seedSessionKeys(s, "ses_memory_only");
+          seedSessionKeys(s, "ses_ambiguous");
+          seedSessionKeys(s, "ses_gone");
+          s.data.set(catalogKeyFor(goodConn), { version: 1, models: [] });
+          s.data.set(catalogKeyFor(activeOnlyConn), { version: 1, models: [] });
+          s.data.set("opencode-agy-client:catalog-connection:v1:deadbeefdeadbeef", { version: 1, models: [] });
+        },
+      });
+      try {
+        (bridge as any).getOrCreateSession("ses_memory_only");
+        (bridge as any).activeSourceConnection = activeOnlyConn;
+        await bridge.sweepOrphanStorageKeys();
+        expect(storage.data.has("opencode-agy-client:session:ses_orphan")).toBe(false);
+        expect(storage.data.has("opencode-agy-client:history:ses_orphan")).toBe(false);
+        expect(storage.data.has("opencode-agy-client:title:ses_orphan")).toBe(false);
+        expect(storage.data.has("opencode-agy-client:session:ses_gone")).toBe(false);
+        expect(storage.data.has("opencode-agy-client:session:ses_live")).toBe(true);
+        expect(storage.data.has("opencode-agy-client:history:ses_live")).toBe(true);
+        expect(storage.data.has("opencode-agy-client:session:ses_memory_only")).toBe(true);
+        expect(storage.data.has("opencode-agy-client:session:ses_ambiguous")).toBe(true);
+        expect(storage.data.has(catalogKeyFor(goodConn))).toBe(true);
+        expect(storage.data.has(catalogKeyFor(activeOnlyConn))).toBe(true);
+        expect(storage.data.has("opencode-agy-client:catalog-connection:v1:deadbeefdeadbeef")).toBe(false);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    });
+  });
+
+  test("keeps catalog keys when integration.get fails or is unavailable", async () => {
+    for (const mode of ["fail", "absent"] as const) {
+      await withTempDir("agy-orphan-sweep-catalog-failopen-", async (directory) => {
+        const { bridge, storage } = makeSweepBridge(directory, {
+          integrationGet: mode,
+          seed: (s) => {
+            seedSessionKeys(s, "ses_orphan_catalog");
+            s.data.set("opencode-agy-client:catalog-connection:v1:deadbeefdeadbeef", { version: 1, models: [] });
+          },
+        });
+        try {
+          await bridge.sweepOrphanStorageKeys();
+          expect(storage.data.has("opencode-agy-client:session:ses_orphan_catalog")).toBe(false);
+          expect(storage.data.has("opencode-agy-client:catalog-connection:v1:deadbeefdeadbeef")).toBe(true);
+        } finally {
+          await bridge.disposeAll({ allowHandover: false }).catch(() => {});
+        }
+      });
+    }
+  });
+
+  test("no-ops cleanly when storage.scan is absent", async () => {
+    await withTempDir("agy-orphan-sweep-noscan-", async (directory) => {
+      const { bridge, storage } = makeSweepBridge(directory, {
+        withScan: false,
+        seed: (s) => seedSessionKeys(s, "ses_orphan_noscan"),
+      });
+      try {
+        await bridge.hydrateCatalog();
+        await bridge.sweepOrphanStorageKeys();
+        expect(storage.data.has("opencode-agy-client:session:ses_orphan_noscan")).toBe(true);
+        expect(storage.data.has("opencode-agy-client:history:ses_orphan_noscan")).toBe(true);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    });
+  });
+});
+
+describe("server polish shell and push hooks", () => {
+  test("hasManualOpenCodeSkills is cached per directory and invalidated by invalidateManualSkillsCache", async () => {
+    await withTempDir("agy-manual-skills-cache-", async (root) => {
+      let skillListCalls = 0;
+      const ctx: any = {
+        location: { directory: root, project: { id: "proj_manual_skills" } },
+        storage: createReloadTestStorage(),
+        skill: {
+          list: async () => {
+            skillListCalls += 1;
+            return { data: [{ id: "manual-only", description: "Manual skill", autoinvoke: false, path: path.join(root, "SKILL.md") }] };
+          },
+        },
+      };
+      const bridge = new AgySessionBridge(ctx, root, {
+        disableHandover: true,
+        codeMode: { enabled: false },
+        skills: true,
+        worktrees: false,
+      });
+      try {
+        expect(await (bridge as any).hasManualOpenCodeSkillsCached(root)).toBe(true);
+        expect(await (bridge as any).hasManualOpenCodeSkillsCached(root)).toBe(true);
+        expect(skillListCalls).toBe(1);
+
+        bridge.invalidateManualSkillsCache();
+        expect(await (bridge as any).hasManualOpenCodeSkillsCached(root)).toBe(true);
+        expect(skillListCalls).toBe(2);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("buildMcpServers preserves deterministic server order when bridges attach concurrently", async () => {
+    await withTempDir("agy-mcp-order-", async (root) => {
+      const ctx: any = {
+        location: { directory: root, project: { id: "proj_mcp_order" } },
+        storage: createReloadTestStorage(),
+      };
+      const delaySrv = (name: string, ms: number) => async () => {
+        await new Promise((r) => setTimeout(r, ms));
+        return { name, type: "http", url: `http://127.0.0.1:1/${name}`, headers: [] };
+      };
+      const bridge = new AgySessionBridge(ctx, root, {
+        disableHandover: true,
+        codeMode: { enabled: true },
+        skills: true,
+        worktrees: true,
+        subagentBroker: {
+          buildMcpServer: delaySrv("opencode-subagent", 0),
+          revokeSession: async () => {},
+        } as any,
+      });
+      (bridge as any).codeModeHost = { buildMcpServer: delaySrv("code", 30), revokeSession: async () => {}, dispose: async () => {} };
+      (bridge as any).skillBridgeHost = { buildMcpServer: delaySrv("opencode-skill", 20), revokeSession: async () => {}, dispose: async () => {} };
+      (bridge as any).worktreeBridgeHost = { buildMcpServer: delaySrv("opencode-worktree", 10), revokeSession: async () => {}, dispose: async () => {} };
+      try {
+        const res = await (bridge as any).buildMcpServers("ses_order", root, true, "build", true, true, false);
+        expect(res.servers.map((s: any) => s.name)).toEqual([
+          "code",
+          "opencode-skill",
+          "opencode-worktree",
+          "opencode-subagent",
+        ]);
+        expect(res.eagerServerNames).toEqual([
+          "code",
+          "opencode-skill",
+          "opencode-worktree",
+          "opencode-subagent",
+        ]);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("extractOpenCodeInstructions caches native rule discovery and invalidates via clearInstructionRuleCache", async () => {
+    clearInstructionRuleCache();
+    await withTempDir("agy-rule-cache-", async (root) => {
+      const repoRoot = path.join(root, "repo");
+      const homeDir = path.join(root, "home");
+      fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
+      fs.mkdirSync(homeDir, { recursive: true });
+      const ruleFile = path.join(repoRoot, "AGENTS.md");
+      const ruleContent = "# Project Rules\nAlways run typecheck.";
+      fs.writeFileSync(ruleFile, ruleContent);
+      const system = [
+        { role: "system", text: "base" },
+        {
+          role: "system",
+          metadata: {
+            experimental: {
+              instructions: [{ key: "core/instructions", text: `Instructions from: ${ruleFile}\n${ruleContent}` }],
+            },
+          },
+        },
+      ];
+      try {
+        const first = await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir });
+        expect(first).toBeUndefined();
+
+        const readDirSpy = spyOn(fs.promises, "readdir");
+        const second = await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir });
+        expect(second).toBeUndefined();
+        expect(readDirSpy).not.toHaveBeenCalled();
+        readDirSpy.mockRestore();
+
+        fs.unlinkSync(ruleFile);
+        expect(await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir })).toBeUndefined();
+
+        clearInstructionRuleCache();
+        expect(await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir })).toContain("Always run typecheck.");
+      } finally {
+        clearInstructionRuleCache();
+      }
+    });
+  });
+
+  test("resolveAgentSystem caches per (agentApi, agentID, cwd) and invalidates via invalidateAgentSystemCache", async () => {
+    invalidateAgentSystemCache();
+    let calls = 0;
+    let systemText = "Version 1";
+    const api = {
+      get: async () => {
+        calls += 1;
+        return { data: { mode: "primary", system: systemText } };
+      },
+    };
+    try {
+      expect(await resolveAgentSystem(api, "builder", "/repo")).toBe("Version 1");
+      expect(await resolveAgentSystem(api, "builder", "/repo")).toBe("Version 1");
+      expect(calls).toBe(1);
+
+      systemText = "Version 2";
+      invalidateAgentSystemCache();
+      expect(await resolveAgentSystem(api, "builder", "/repo")).toBe("Version 2");
+      expect(calls).toBe(2);
+    } finally {
+      invalidateAgentSystemCache();
+    }
+  });
+});
+
+describe("Track A startup and session performance", () => {
+  test("A5: expired native rule cache serves stale entry while refreshing asynchronously via fs.promises", async () => {
+    clearInstructionRuleCache();
+    await withTempDir("agy-rule-swr-", async (root) => {
+      const repoRoot = path.join(root, "repo");
+      const homeDir = path.join(root, "home");
+      fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
+      fs.mkdirSync(homeDir, { recursive: true });
+      const ruleFile = path.join(repoRoot, "AGENTS.md");
+      fs.writeFileSync(ruleFile, "# Rules\nRule content.");
+      const system = [
+        { role: "system", text: "base" },
+        {
+          role: "system",
+          metadata: {
+            experimental: {
+              instructions: [{ key: "core/instructions", text: `Instructions from: ${ruleFile}\n# Rules\nRule content.` }],
+            },
+          },
+        },
+      ];
+      const realNow = Date.now;
+      let fakeNow = realNow();
+      const nowSpy = spyOn(Date, "now").mockImplementation(() => fakeNow);
+      try {
+        expect(await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir })).toBeUndefined();
+        fs.unlinkSync(ruleFile);
+
+        // Advance past 30s TTL; stale entry should be returned without sync readdirSync while async refresh runs.
+        fakeNow += 31_000;
+        const syncReaddirSpy = spyOn(fs, "readdirSync");
+        const staleResult = await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir });
+        expect(staleResult).toBeUndefined();
+        expect(syncReaddirSpy).not.toHaveBeenCalled();
+        syncReaddirSpy.mockRestore();
+
+        // Allow async fs.promises refresh to settle, then advance TTL past extractedInstructionsCache.
+        await new Promise((r) => setTimeout(r, 50));
+        fakeNow += 31_000;
+        expect(await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir })).toContain("Rule content.");
+      } finally {
+        nowSpy.mockRestore();
+        clearInstructionRuleCache();
+      }
     });
   });
 });

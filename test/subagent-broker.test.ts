@@ -4,6 +4,51 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { SubagentBroker, clearResolveResourcePathCache, hasSensitiveShellToken, isAgyCommand, isChildStepOutputPath, resolveResourcePath, resolveResourcePathCacheSize, type SubagentCapability } from "../src/subagent-broker.js";
+import plugin from "../src/index.js";
+
+function withPluginServices(ctx: any) {
+  return {
+    mcp: { transform: async () => ({ dispose: async () => {} }) },
+    websearch: { transform: async () => ({ dispose: async () => {} }) },
+    tool: { transform: async () => ({ dispose: async () => {} }) },
+    integration: {
+      transform: async () => ({ dispose: async () => {} }),
+      connection: { active: async () => undefined, resolve: async () => undefined, status: async () => {} },
+    },
+    command: { transform: async () => ({ dispose: async () => {} }) },
+    ...ctx,
+  };
+}
+
+function withTempDir<T>(prefix: string, fn: (dir: string) => T | Promise<T>): Promise<T> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return Promise.resolve()
+    .then(() => fn(dir))
+    .finally(() => {
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+}
+
+interface ReloadTestStorage {
+  readonly data: Map<string, unknown>;
+  get(key: string): Promise<unknown>;
+  set(key: string, value: unknown): Promise<void>;
+  remove(key: string): Promise<void>;
+}
+
+function createReloadTestStorage(): ReloadTestStorage {
+  const data = new Map<string, unknown>();
+  return {
+    data,
+    get: async (key) => data.get(key),
+    set: async (key, value) => {
+      data.set(key, value);
+    },
+    remove: async (key) => {
+      data.delete(key);
+    },
+  };
+}
 
 type BrokerContext = ConstructorParameters<typeof SubagentBroker>[0];
 
@@ -2654,3 +2699,795 @@ describe("SubagentBroker node tests", () => {
   });
 });
 
+
+describe('SubagentBroker mode: "all" and session.agent.selected drift', () => {
+  async function callSubagentMcp(
+    server: { readonly url: string; readonly headers: readonly { readonly name: string; readonly value: string }[] },
+    method: string,
+    params?: unknown,
+  ) {
+    const res = await fetch(server.url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: server.headers[0]!.value,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+    const text = await res.text();
+    return { status: res.status, body: text ? JSON.parse(text) : undefined };
+  }
+
+  test('supports mode: "all" agents for child discovery and parent subagent permission policies', async () => {
+    await withTempDir("agy-subagent-mode-all-", async (root) => {
+      const sessions = new Map<string, any>([
+        ["p-build", { id: "p-build", agent: "build", model: { providerID: "agy-client", id: "gemini-3-pro" }, location: { directory: root } }],
+        ["p-restricted", { id: "p-restricted", agent: "restricted-all", model: { providerID: "agy-client", id: "gemini-3-pro" }, location: { directory: root } }],
+        ["p-denied", { id: "p-denied", agent: "denied-all", model: { providerID: "agy-client", id: "gemini-3-pro" }, location: { directory: root } }],
+      ]);
+      const permissionEffects: Array<{ agent: string; target: string; effect?: string }> = [];
+      let evaluateHook: ((event: any) => void | Promise<void>) | undefined;
+      let nextChild = 0;
+
+      const ctx: any = {
+        session: {
+          get: async ({ sessionID }: { sessionID: string }) => sessions.get(sessionID),
+          create: async (input: any) => {
+            const id = `child-${++nextChild}`;
+            const child = {
+              id,
+              parentID: input.parentID,
+              agent: input.agent,
+              model: input.model,
+              location: { directory: root },
+              metadata: input.metadata ?? {},
+              permissions: input.permissions ?? [],
+            };
+            sessions.set(id, child);
+            return child;
+          },
+          prompt: async () => {},
+          wait: async () => {},
+          context: async () => [],
+          interrupt: async () => {},
+          remove: async () => {},
+          hook: async () => ({ dispose: () => {} }),
+        },
+        permission: {
+          assert: async (req: any) => {
+            const event: any = {
+              sessionID: req.sessionID,
+              action: req.action,
+              resources: req.resources,
+              metadata: req.metadata,
+              effect: undefined,
+            };
+            await evaluateHook?.(event);
+            permissionEffects.push({ agent: req.agent, target: req.resources?.[0], effect: event.effect });
+          },
+          list: async () => [],
+          reply: async () => {},
+          hook: async (name: string, cb: (event: any) => void | Promise<void>) => {
+            if (name === "evaluate") evaluateHook = cb;
+            return { dispose: () => {} };
+          },
+        },
+        tool: {
+          hook: async () => ({ dispose: () => {} }),
+        },
+        agent: {
+          list: async () => ({
+            data: [
+              { id: "build", mode: "primary", model: { providerID: "openai", id: "gpt-5.4" }, permissions: [] },
+              { id: "explore", mode: "subagent", model: { providerID: "openai", id: "gpt-5.4" }, permissions: [{ action: "edit", resource: "*", effect: "deny" }] },
+              { id: "reviewer", mode: "all", description: "Code reviewer", model: { providerID: "openai", id: "gpt-5.4" }, permissions: [] },
+              { id: "agy-only", mode: "all", model: { providerID: "agy-client", id: "gemini-3-pro" }, permissions: [] },
+              { id: "agy-orchestrator-only", mode: "all", model: { providerID: "agy-client", id: "gemini-pro-orchestrator-neon" }, permissions: [] },
+              { id: "hidden-all", mode: "all", hidden: true, model: { providerID: "openai", id: "gpt-5.4" }, permissions: [] },
+              {
+                id: "restricted-all",
+                mode: "all",
+                model: { providerID: "openai", id: "gpt-5.4" },
+                permissions: [
+                  { action: "subagent", resource: "explore", effect: "deny" },
+                  { action: "subagent", resource: "reviewer", effect: "allow" },
+                ],
+              },
+              {
+                id: "denied-all",
+                mode: "all",
+                model: { providerID: "openai", id: "gpt-5.4" },
+                permissions: [{ action: "subagent", resource: "*", effect: "deny" }],
+              },
+            ],
+          }),
+        },
+        model: {
+          list: async () => ({ data: [{ providerID: "openai", id: "gpt-5.4", type: "chat" }] }),
+          default: async () => ({ data: { providerID: "openai", id: "gpt-5.4" } }),
+        },
+      };
+
+      const broker = new SubagentBroker(ctx, root);
+      try {
+        const buildServer = await broker.buildMcpServer("p-build", root, "build");
+        expect(buildServer).toBeDefined();
+        const buildTools = await callSubagentMcp(buildServer!, "tools/list");
+        const buildAgentEnum: string[] = buildTools.body.result.tools[0].inputSchema.properties.agent.enum;
+        expect(buildAgentEnum).toContain("explore");
+        expect(buildAgentEnum).toContain("reviewer");
+        expect(buildAgentEnum).toContain("restricted-all");
+        expect(buildAgentEnum).not.toContain("build");
+        expect(buildAgentEnum).toContain("agy-only");
+        expect(buildAgentEnum).not.toContain("agy-orchestrator-only");
+        expect(buildAgentEnum).not.toContain("hidden-all");
+
+        const restrictedServer = await broker.buildMcpServer("p-restricted", root, "restricted-all");
+        expect(restrictedServer).toBeDefined();
+        const restrictedTools = await callSubagentMcp(restrictedServer!, "tools/list");
+        const restrictedAgentEnum: string[] = restrictedTools.body.result.tools[0].inputSchema.properties.agent.enum;
+        expect(restrictedAgentEnum).not.toContain("explore");
+        expect(restrictedAgentEnum).toContain("reviewer");
+
+        const runRes = await callSubagentMcp(restrictedServer!, "tools/call", {
+          name: "run",
+          arguments: { description: "Review patch", prompt: "Check diff", agent: "reviewer" },
+        });
+        expect(runRes.status).toBe(200);
+        expect(runRes.body.result.isError).toBe(false);
+        expect(permissionEffects).toEqual([{ agent: "restricted-all", target: "reviewer", effect: "allow" }]);
+
+        const buildRunRes = await callSubagentMcp(buildServer!, "tools/call", {
+          name: "run",
+          arguments: { description: "Review from build", prompt: "Check diff", agent: "reviewer" },
+        });
+        expect(buildRunRes.status).toBe(200);
+        expect(buildRunRes.body.result.isError).toBe(false);
+        expect(permissionEffects.at(-1)).toEqual({ agent: "build", target: "reviewer", effect: "ask" });
+
+        const deniedServer = await broker.buildMcpServer("p-denied", root, "denied-all");
+        expect(deniedServer).toBeUndefined();
+      } finally {
+        await broker.dispose();
+      }
+    });
+  });
+
+  test('plugin subscribes to "session.agent.selected" and SubagentBroker aborts child runs on real-time AGENT_DRIFT', async () => {
+    await withTempDir("agy-subagent-agent-drift-", async (root) => {
+      const subscribedTypes: string[][] = [];
+      const storage = createReloadTestStorage();
+      const pluginCtx: any = {
+        location: { directory: root, project: { id: "proj_agent_drift" } },
+        options: {
+          quotaBridge: { enabled: false },
+          codeMode: { enabled: false },
+          skills: false,
+          worktrees: false,
+        },
+        storage,
+        provider: {
+          transform: async (fn: (editor: any) => void) => {
+            fn({ get: () => undefined, remove: () => {}, add: () => {} });
+          },
+          reload: async () => {},
+        },
+        aisdk: { hook: async () => {} },
+        session: { hook: async () => {}, get: async () => ({}) },
+        event: {
+          subscribe: ({ types, signal }: { types: string[]; signal?: AbortSignal }) => {
+            subscribedTypes.push(types);
+            return {
+              async *[Symbol.asyncIterator]() {
+                if (signal?.aborted) return;
+                await new Promise<void>((resolve) => signal?.addEventListener("abort", () => resolve(), { once: true }));
+              },
+            };
+          },
+        },
+      };
+
+      const cleanup = await plugin.setup(withPluginServices(pluginCtx));
+      try {
+        expect(subscribedTypes.length).toBeGreaterThan(0);
+        expect(subscribedTypes[0]).toContain("session.agent.selected");
+      } finally {
+        await cleanup?.();
+      }
+
+      const sessions = new Map<string, any>([
+        ["p1", { id: "p1", agent: "build", model: { providerID: "agy-client", id: "gemini-3-pro" }, location: { directory: root } }],
+      ]);
+      const interrupted: string[] = [];
+      let releaseChildWait!: () => void;
+      const childWaitPromise = new Promise<void>((resolve) => {
+        releaseChildWait = resolve;
+      });
+      const brokerCtx: any = {
+        session: {
+          get: async ({ sessionID }: { sessionID: string }) => sessions.get(sessionID),
+          create: async (input: any) => {
+            const child = {
+              id: "child-drift-1",
+              parentID: input.parentID,
+              agent: input.agent,
+              model: input.model,
+              location: { directory: root },
+              metadata: input.metadata ?? {},
+              permissions: input.permissions ?? [],
+            };
+            sessions.set(child.id, child);
+            return child;
+          },
+          prompt: async () => {},
+          wait: async () => childWaitPromise,
+          context: async () => [],
+          interrupt: async ({ sessionID }: { sessionID: string }) => {
+            interrupted.push(sessionID);
+            releaseChildWait();
+          },
+          remove: async () => {},
+          hook: async () => ({ dispose: () => {} }),
+        },
+        permission: {
+          assert: async () => {},
+          list: async () => [],
+          reply: async () => {},
+          hook: async () => ({ dispose: () => {} }),
+        },
+        tool: { hook: async () => ({ dispose: () => {} }) },
+        agent: {
+          list: async () => ({
+            data: [
+              { id: "build", mode: "primary", permissions: [] },
+              { id: "reviewer", mode: "all", model: { providerID: "openai", id: "gpt-5.4" }, permissions: [] },
+            ],
+          }),
+        },
+        model: {
+          list: async () => ({ data: [{ providerID: "openai", id: "gpt-5.4", type: "chat" }] }),
+          default: async () => ({ data: { providerID: "openai", id: "gpt-5.4" } }),
+        },
+      };
+
+      const broker = new SubagentBroker(brokerCtx, root);
+      try {
+        const server = await broker.buildMcpServer("p1", root, "build");
+        expect(server).toBeDefined();
+        const runRes = await callSubagentMcp(server!, "tools/call", {
+          name: "run",
+          arguments: { description: "Review code", prompt: "Inspect module", agent: "reviewer" },
+        });
+        expect(runRes.body.result.isError).toBe(false);
+        expect(broker.hasActiveRuns("p1")).toBe(true);
+
+        // Same agent does not trigger drift
+        await broker.handleEvent({
+          type: "session.agent.selected",
+          data: { sessionID: "child-drift-1", agent: "reviewer" },
+        });
+        expect(interrupted).toEqual([]);
+        expect(broker.hasActiveRuns("p1")).toBe(true);
+
+        // Switching child away from configured agent aborts immediately with AGENT_DRIFT
+        await broker.handleEvent({
+          type: "session.agent.selected",
+          data: { sessionID: "child-drift-1", agent: "build", previous: "reviewer" },
+        });
+        expect(interrupted).toEqual(["child-drift-1"]);
+      } finally {
+        releaseChildWait();
+        await broker.dispose();
+      }
+    });
+  });
+
+  test('AGENT_DRIFT and AGENT_NOT_ALLOWED errors name the expected and observed agents with a recovery hint', async () => {
+    await withTempDir("agy-subagent-drift-messages-", async (root) => {
+      const sessions = new Map<string, any>([
+        ["p1", { id: "p1", agent: "build", model: { providerID: "agy-client", id: "gemini-3-pro" }, location: { directory: root } }],
+        [
+          "child-drifted",
+          {
+            id: "child-drifted",
+            parentID: "p1",
+            agent: "explore",
+            model: { providerID: "openai", id: "gpt-5.4" },
+            location: { directory: root },
+            metadata: { opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "reviewer", model: "openai/gpt-5.4" } },
+          },
+        ],
+        [
+          "child-renamed",
+          {
+            id: "child-renamed",
+            parentID: "p1",
+            agent: "reviewer",
+            model: { providerID: "openai", id: "gpt-5.4" },
+            location: { directory: root },
+            metadata: { opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "reviewer", model: "openai/gpt-5.4" } },
+          },
+        ],
+      ]);
+      let createAgentOverride: string | undefined;
+      let nextChild = 0;
+
+      const ctx: any = {
+        session: {
+          get: async ({ sessionID }: { sessionID: string }) => sessions.get(sessionID),
+          create: async (input: any) => {
+            const child = {
+              id: `child-created-${++nextChild}`,
+              parentID: input.parentID,
+              agent: createAgentOverride ?? input.agent,
+              model: input.model,
+              location: { directory: root },
+              metadata: input.metadata ?? {},
+              permissions: input.permissions ?? [],
+            };
+            sessions.set(child.id, child);
+            return child;
+          },
+          prompt: async () => {},
+          wait: async () => {},
+          context: async () => [],
+          interrupt: async () => {},
+          remove: async () => {},
+          hook: async () => ({ dispose: () => {} }),
+        },
+        permission: {
+          assert: async () => {},
+          list: async () => [],
+          reply: async () => {},
+          hook: async () => ({ dispose: () => {} }),
+        },
+        tool: { hook: async () => ({ dispose: () => {} }) },
+        agent: {
+          list: async () => ({
+            data: [
+              { id: "build", mode: "primary", model: { providerID: "openai", id: "gpt-5.4" }, permissions: [] },
+              { id: "explore", mode: "subagent", model: { providerID: "openai", id: "gpt-5.4" }, permissions: [] },
+              { id: "reviewer", mode: "subagent", model: { providerID: "openai", id: "gpt-5.4" }, permissions: [] },
+            ],
+          }),
+        },
+        model: {
+          list: async () => ({ data: [{ providerID: "openai", id: "gpt-5.4", type: "chat" }] }),
+          default: async () => ({ data: { providerID: "openai", id: "gpt-5.4" } }),
+        },
+      };
+
+      const broker = new SubagentBroker(ctx, root);
+      try {
+        const server = await broker.buildMcpServer("p1", root, "build");
+        expect(server).toBeDefined();
+
+        const unknownRes = await callSubagentMcp(server!, "tools/call", {
+          name: "run",
+          arguments: { description: "Unknown agent", prompt: "Inspect module", agent: "ghost" },
+        });
+        expect(unknownRes.body.result.isError).toBe(true);
+        const unknownError = JSON.parse(unknownRes.body.result.content[0].text).error;
+        expect(unknownError.code).toBe("AGENT_NOT_ALLOWED");
+        expect(unknownError.message).toContain('Subagent agent "ghost" is not an allowed subagent');
+        expect(unknownError.message).toContain("(available: explore, reviewer)");
+        expect(unknownError.message).toContain('Retry with one of the available agents, or start a fresh subagent session if "ghost" was renamed.');
+
+        const mismatchRes = await callSubagentMcp(server!, "tools/call", {
+          name: "run",
+          arguments: { description: "Mismatched agent", prompt: "Inspect module", sessionID: "child-renamed", agent: "explore" },
+        });
+        expect(mismatchRes.body.result.isError).toBe(true);
+        const mismatchError = JSON.parse(mismatchRes.body.result.content[0].text).error;
+        expect(mismatchError.code).toBe("AGENT_NOT_ALLOWED");
+        expect(mismatchError.message).toContain('Requested agent "explore" does not match existing subagent session agent "reviewer"');
+        expect(mismatchError.message).toContain('Retry with agent "reviewer", or start a fresh subagent session after an agent rename.');
+
+        const recordedDriftRes = await callSubagentMcp(server!, "tools/call", {
+          name: "run",
+          arguments: { description: "Recorded drift", prompt: "Inspect module", sessionID: "child-drifted" },
+        });
+        expect(recordedDriftRes.body.result.isError).toBe(true);
+        const recordedDriftError = JSON.parse(recordedDriftRes.body.result.content[0].text).error;
+        expect(recordedDriftError.code).toBe("AGENT_DRIFT");
+        expect(recordedDriftError.message).toBe('OpenCode subagent child switched from "reviewer" to "explore"');
+
+        createAgentOverride = "build";
+        const createdDriftRes = await callSubagentMcp(server!, "tools/call", {
+          name: "run",
+          arguments: { description: "Created drift", prompt: "Inspect module", agent: "reviewer" },
+        });
+        expect(createdDriftRes.body.result.isError).toBe(true);
+        const createdDriftError = JSON.parse(createdDriftRes.body.result.content[0].text).error;
+        expect(createdDriftError.code).toBe("AGENT_DRIFT");
+        expect(createdDriftError.message).toBe('OpenCode subagent child switched from "reviewer" to "build"');
+
+        createAgentOverride = "";
+        const clearedAgentRes = await callSubagentMcp(server!, "tools/call", {
+          name: "run",
+          arguments: { description: "Cleared agent", prompt: "Inspect module", agent: "reviewer" },
+        });
+        expect(clearedAgentRes.body.result.isError).toBe(true);
+        const clearedAgentError = JSON.parse(clearedAgentRes.body.result.content[0].text).error;
+        expect(clearedAgentError.code).toBe("AGENT_DRIFT");
+        expect(clearedAgentError.message).toBe('OpenCode subagent child switched from "reviewer" to "none"');
+      } finally {
+        await broker.dispose();
+      }
+    });
+  });
+});
+
+describe("SubagentBroker regression: dispose race, settled cancel, and reload restore", () => {
+  async function callBrokerMcp(
+    server: { readonly url: string; readonly headers: readonly { readonly name: string; readonly value: string }[] },
+    method: string,
+    params?: unknown,
+  ) {
+    const res = await fetch(server.url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: server.headers[0]!.value,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+    const text = await res.text();
+    return { status: res.status, body: text ? JSON.parse(text) : undefined };
+  }
+
+  async function waitUntil(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate() && Date.now() < deadline) await delay(5);
+  }
+
+  function createBrokerContext(options: {
+    readonly root: string;
+    readonly storage: ReloadTestStorage;
+    readonly sessions: Map<string, any>;
+    readonly nextChildID: () => string;
+    readonly wait: (input: { sessionID: string }) => Promise<void>;
+    readonly context: (input: { sessionID: string }) => Promise<any[]>;
+    readonly remove?: (sessionID: string) => Promise<void> | void;
+    readonly interrupt?: (input: { sessionID: string }) => Promise<void> | void;
+    readonly synthetic?: (input: any) => Promise<void> | void;
+    readonly permissionList?: () => Promise<any[]>;
+  }): any {
+    return {
+      storage: options.storage,
+      session: {
+        get: async ({ sessionID }: { sessionID: string }) => options.sessions.get(sessionID),
+        create: async (input: any) => {
+          const child = {
+            id: options.nextChildID(),
+            parentID: input.parentID,
+            agent: input.agent,
+            model: input.model,
+            location: { directory: options.root },
+            metadata: input.metadata ?? {},
+            permissions: input.permissions ?? [],
+          };
+          options.sessions.set(child.id, child);
+          return child;
+        },
+        prompt: async () => {},
+        wait: async (input: { sessionID: string }) => {
+          await options.wait(input);
+        },
+        context: async (input: { sessionID: string }) => options.context(input),
+        interrupt: async (input: { sessionID: string }) => {
+          await options.interrupt?.(input);
+        },
+        remove: async ({ sessionID }: { sessionID: string }) => {
+          await options.remove?.(sessionID);
+          options.sessions.delete(sessionID);
+        },
+        synthetic: async (input: any) => {
+          await options.synthetic?.(input);
+        },
+        hook: async () => ({ dispose: () => {} }),
+      },
+      permission: {
+        assert: async () => {},
+        list: async () => (options.permissionList ? await options.permissionList() : []),
+        reply: async () => {},
+        hook: async () => ({ dispose: () => {} }),
+      },
+      tool: { hook: async () => ({ dispose: () => {} }) },
+      agent: {
+        list: async () => ({
+          data: [
+            { id: "build", mode: "primary", model: { providerID: "openai", id: "gpt-5.4" }, permissions: [] },
+            { id: "reviewer", mode: "all", model: { providerID: "openai", id: "gpt-5.4" }, permissions: [] },
+          ],
+        }),
+      },
+      model: {
+        list: async () => ({ data: [{ providerID: "openai", id: "gpt-5.4", type: "chat" }] }),
+        default: async () => ({ data: { providerID: "openai", id: "gpt-5.4" } }),
+      },
+    };
+  }
+
+  test("dispose race preserves the child session and lets a reloaded broker restore the interrupted run", async () => {
+    await withTempDir("agy-subagent-dispose-race-", async (root) => {
+      const storage = createReloadTestStorage();
+      const sessions = new Map<string, any>([
+        ["p1", { id: "p1", agent: "build", model: { providerID: "agy-client", id: "gemini-3-pro" }, location: { directory: root }, permissions: [] }],
+      ]);
+      const removeCalls: string[] = [];
+      const synthetic: any[] = [];
+      let interrupted = false;
+      let releaseWait: (() => void) | undefined;
+      const waitGate = new Promise<void>((resolve) => {
+        releaseWait = resolve;
+      });
+      const childID = "child-dispose-race";
+      let reloadedSyntheticDelivered = false;
+
+      const ctx = createBrokerContext({
+        root,
+        storage,
+        sessions,
+        nextChildID: () => childID,
+        wait: async ({ sessionID }) => {
+          if (sessionID === childID && !interrupted) await waitGate;
+        },
+        interrupt: async ({ sessionID }) => {
+          if (sessionID === childID) {
+            interrupted = true;
+            releaseWait?.();
+          }
+        },
+        remove: (sessionID) => {
+          removeCalls.push(sessionID);
+        },
+        context: async () => [],
+        permissionList: async () => {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          return [];
+        },
+      });
+
+      const broker = new SubagentBroker(ctx, root);
+      try {
+        const server = await broker.buildMcpServer("p1", root, "build");
+        expect(server).toBeDefined();
+        const runRes = await callBrokerMcp(server!, "tools/call", {
+          name: "run",
+          arguments: { description: "Background task", prompt: "Inspect module", agent: "reviewer" },
+        });
+        expect(runRes.status).toBe(200);
+        expect(runRes.body.result.isError).toBe(false);
+        expect(broker.hasActiveRuns("p1")).toBe(true);
+
+        await broker.dispose();
+      } finally {
+        releaseWait?.();
+      }
+
+      expect(removeCalls).toEqual([]);
+      const persistedEntry = [...storage.data.entries()].find(([key]) => key.startsWith("opencode-agy-client:interrupted-subagents:"));
+      expect(persistedEntry).toBeDefined();
+      const persisted = persistedEntry![1] as { savedAt?: number; runs?: Array<{ childSessionID?: string }> };
+      expect(typeof persisted.savedAt).toBe("number");
+      expect(persisted.runs?.map((item) => item.childSessionID)).toEqual([childID]);
+      expect(sessions.has(childID)).toBe(true);
+
+      const reloadCtx = createBrokerContext({
+        root,
+        storage,
+        sessions,
+        nextChildID: () => "unused-child",
+        wait: async ({ sessionID }) => {
+          if (sessionID === childID && !interrupted) await waitGate;
+        },
+        context: async () =>
+          reloadedSyntheticDelivered
+            ? [{ type: "assistant", finish: "stop", content: [{ type: "text", text: "resumed done" }] }]
+            : [],
+        synthetic: async (input) => {
+          reloadedSyntheticDelivered = true;
+          synthetic.push(input);
+        },
+      });
+      const reloaded = new SubagentBroker(reloadCtx, root);
+      try {
+        await reloaded.hydrateReloadCancelledChildren();
+        await reloaded.restoreInterruptedRuns();
+        expect(synthetic).toEqual([
+          {
+            sessionID: childID,
+            text: "[OpenCode plugin reloaded; continue your subagent task from where you left off.]",
+            description: "opencode-agy-client subagent reload resume",
+            delivery: "queue",
+            resume: true,
+          },
+        ]);
+        await waitUntil(() => !reloaded.hasActiveRuns("p1"));
+      } finally {
+        await reloaded.dispose();
+      }
+    });
+  });
+
+  test("settled non-dispose cancel preserves the child session and removals happen only when the child stays unsettled", async () => {
+    await withTempDir("agy-subagent-settled-cancel-", async (root) => {
+      const storage = createReloadTestStorage();
+      const sessions = new Map<string, any>([
+        ["p1", { id: "p1", agent: "build", model: { providerID: "agy-client", id: "gemini-3-pro" }, location: { directory: root }, permissions: [] }],
+      ]);
+      const removeCalls: string[] = [];
+      let interrupted = false;
+      let releaseWait: (() => void) | undefined;
+      const waitGate = new Promise<void>((resolve) => {
+        releaseWait = resolve;
+      });
+      const childID = "child-settled-cancel";
+      const ctx = createBrokerContext({
+        root,
+        storage,
+        sessions,
+        nextChildID: () => childID,
+        wait: async ({ sessionID }) => {
+          if (sessionID === childID && !interrupted) await waitGate;
+        },
+        interrupt: async ({ sessionID }) => {
+          if (sessionID === childID) {
+            interrupted = true;
+            releaseWait?.();
+          }
+        },
+        remove: (sessionID) => {
+          removeCalls.push(sessionID);
+        },
+        context: async () => [],
+        permissionList: async () => {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          return [];
+        },
+      });
+      const broker = new SubagentBroker(ctx, root);
+      try {
+        const server = await broker.buildMcpServer("p1", root, "build");
+        expect(server).toBeDefined();
+        const runRes = await callBrokerMcp(server!, "tools/call", {
+          name: "run",
+          arguments: { description: "Background task", prompt: "Inspect module", agent: "reviewer" },
+        });
+        expect(runRes.body.result.isError).toBe(false);
+        const cancelRes = await callBrokerMcp(server!, "tools/call", {
+          name: "cancel",
+          arguments: { sessionID: childID },
+        });
+        expect(cancelRes.status).toBe(200);
+        expect(cancelRes.body.result.isError).toBe(false);
+      } finally {
+        releaseWait?.();
+        await broker.dispose();
+      }
+      expect(removeCalls).toEqual([]);
+      expect(sessions.has(childID)).toBe(true);
+    });
+
+    await withTempDir("agy-subagent-unsettled-cancel-", async (root) => {
+      const storage = createReloadTestStorage();
+      const sessions = new Map<string, any>([
+        ["p1", { id: "p1", agent: "build", model: { providerID: "agy-client", id: "gemini-3-pro" }, location: { directory: root }, permissions: [] }],
+      ]);
+      const removeCalls: string[] = [];
+      let phase: "pending" | "unsettled" = "pending";
+      let releaseWait: (() => void) | undefined;
+      const waitGate = new Promise<void>((resolve) => {
+        releaseWait = resolve;
+      });
+      const childID = "child-unsettled-cancel";
+      const ctx = createBrokerContext({
+        root,
+        storage,
+        sessions,
+        nextChildID: () => childID,
+        wait: async ({ sessionID }) => {
+          if (sessionID !== childID) return;
+          if (phase === "pending") await waitGate;
+          if (phase === "unsettled") throw new Error("child did not settle");
+        },
+        interrupt: async ({ sessionID }) => {
+          if (sessionID === childID) {
+            phase = "unsettled";
+            releaseWait?.();
+          }
+        },
+        remove: (sessionID) => {
+          removeCalls.push(sessionID);
+        },
+        context: async () => [],
+      });
+      const broker = new SubagentBroker(ctx, root);
+      try {
+        const server = await broker.buildMcpServer("p1", root, "build");
+        expect(server).toBeDefined();
+        const runRes = await callBrokerMcp(server!, "tools/call", {
+          name: "run",
+          arguments: { description: "Background task", prompt: "Inspect module", agent: "reviewer" },
+        });
+        expect(runRes.body.result.isError).toBe(false);
+        const cancelRes = await callBrokerMcp(server!, "tools/call", {
+          name: "cancel",
+          arguments: { sessionID: childID },
+        });
+        expect(cancelRes.status).toBe(200);
+        expect(cancelRes.body.result.isError).toBe(false);
+      } finally {
+        releaseWait?.();
+        await broker.dispose();
+      }
+      expect(removeCalls).toEqual([childID]);
+    });
+  });
+
+  test("finishRun clears reload cancellation suppression once a restored child run succeeds", async () => {
+    await withTempDir("agy-subagent-restore-success-", async (root) => {
+      const storage = createReloadTestStorage();
+      const parentID = "p1";
+      const childID = "child-restored-success";
+      const model = { providerID: "openai", id: "gpt-5.4" };
+      const sessions = new Map<string, any>([
+        [parentID, { id: parentID, agent: "build", model: { providerID: "agy-client", id: "gemini-3-pro" }, location: { directory: root }, permissions: [] }],
+        [
+          childID,
+          {
+            id: childID,
+            parentID,
+            agent: "reviewer",
+            model,
+            location: { directory: root },
+            metadata: { opencodeAgyClientSubagent: { parentSessionID: parentID, agent: "reviewer", model: "openai/gpt-5.4" } },
+          },
+        ],
+      ]);
+      storage.data.set("opencode-agy-client:interrupted-subagents", {
+        savedAt: Date.now(),
+        runs: [
+          {
+            runID: "run-restored-success",
+            parentSessionID: parentID,
+            childSessionID: childID,
+            parentCwd: root,
+            description: "Restored task",
+            agent: "reviewer",
+            model,
+            readOnly: false,
+          },
+        ],
+      });
+      let syntheticDelivered = false;
+      const ctx = createBrokerContext({
+        root,
+        storage,
+        sessions,
+        nextChildID: () => "unused-child",
+        wait: async () => {},
+        context: async () =>
+          syntheticDelivered
+            ? [{ type: "assistant", finish: "stop", content: [{ type: "text", text: "restored done" }] }]
+            : [],
+        synthetic: async () => {
+          syntheticDelivered = true;
+        },
+      });
+      const broker = new SubagentBroker(ctx, root);
+      try {
+        await broker.hydrateReloadCancelledChildren();
+        expect(broker.shouldSuppressCancelledNotice(childID)).toBe(true);
+        await broker.restoreInterruptedRuns();
+        await waitUntil(() => !broker.hasActiveRuns(parentID));
+        expect(syntheticDelivered).toBe(true);
+        expect(broker.hasActiveRuns(parentID)).toBe(false);
+        expect(broker.shouldSuppressCancelledNotice(childID)).toBe(false);
+      } finally {
+        await broker.dispose();
+      }
+    });
+  });
+});

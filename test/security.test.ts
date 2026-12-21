@@ -1062,3 +1062,108 @@ describe("scrubSecrets query parameter scanner parity", () => {
     }
   });
 });
+
+  test("requestPinnedTarget supports HEAD while keeping Host authoritative", async () => {
+    const seen: Array<{ readonly method?: string; readonly host?: string; readonly marker?: string }> = [];
+    const server = http.createServer((req, res) => {
+      seen.push({ method: req.method, host: req.headers.host, marker: typeof req.headers["x-marker"] === "string" ? req.headers["x-marker"] : undefined });
+      res.writeHead(200, { "Content-Type": "text/plain", "X-Reply": "ok" });
+      if (req.method === "HEAD") res.end(); else res.end("hello");
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    try {
+      const address = server.address() as { readonly port: number };
+      const expectedHost = "127.0.0.1:" + address.port;
+      const target = { url: new URL("http://127.0.0.1:" + address.port + "/path?x=1"), hostname: "127.0.0.1", address: "127.0.0.1", family: 4 };
+      const headRes = await requestPinnedTarget(target as any, { Host: "evil.example", "X-Marker": "head" }, undefined, "HEAD");
+      expect(headRes.statusCode).toBe(200);
+      expect(headRes.headers["x-reply"]).toBe("ok");
+      headRes.resume();
+      expect(seen).toEqual([{ method: "HEAD", host: expectedHost, marker: "head" }]);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+describe("scoped permission save patterns", () => {
+  test("deriveSafeShellSavePattern scopes clean single commands and fails closed on unsafe, compound, or sensitive commands", () => {
+    const cwd = process.cwd();
+    const insideFile = path.join(cwd, "test", "guardrails.test.ts");
+
+    // Clean guardrails-specific commands not covered by the security property cases
+    expect(deriveSafeShellSavePattern('git commit -m "fix: handle scoped save"', cwd)).toBe("git commit *");
+    expect(deriveSafeShellSavePattern('git log --format="%H%n%s" -n 5', cwd)).toBe("git log *");
+    expect(deriveSafeShellSavePattern("npm test", cwd)).toBe("npm test *");
+    expect(deriveSafeShellSavePattern("npm run build -- --watch", cwd)).toBe("npm run build *");
+    expect(deriveSafeShellSavePattern("bun test test/guardrails.test.ts", cwd)).toBe("bun test *");
+    expect(deriveSafeShellSavePattern(`bun test "${insideFile}"`, cwd)).toBe("bun test *");
+    expect(deriveSafeShellSavePattern("bun run typecheck", cwd)).toBe("bun run typecheck *");
+    expect(deriveSafeShellSavePattern("pnpm run lint", cwd)).toBe("pnpm run lint *");
+    expect(deriveSafeShellSavePattern("docker compose ps", cwd)).toBe("docker compose ps *");
+    expect(deriveSafeShellSavePattern("cargo nextest run", cwd)).toBe("cargo nextest run *");
+    expect(deriveSafeShellSavePattern("go test ./...", cwd)).toBe("go test *");
+    expect(deriveSafeShellSavePattern("tsc --noEmit", cwd)).toBe("tsc *");
+    expect(deriveSafeShellSavePattern('rg "handlePermissionRequest" src', cwd)).toBe("rg *");
+    expect(deriveSafeShellSavePattern('rg "foo$" src', cwd)).toBe("rg *");
+    expect(deriveSafeShellSavePattern('rg "foo\\$bar" src', cwd)).toBe("rg *");
+    expect(deriveSafeShellSavePattern("Get-ChildItem src", cwd)).toBe("Get-ChildItem *");
+
+    // Guardrails-specific compound forms not covered by the security property cases
+    for (const compound of [
+      'Get-Content "$env:APPDATA/file"',
+      "echo %APPDATA%",
+      "(git status)",
+      "git status # trailing comment",
+      'git commit -m "unclosed',
+      "",
+      "   ",
+    ]) {
+      expect(deriveSafeShellSavePattern(compound, cwd)).toBeUndefined();
+    }
+
+    // Sensitive forms not covered by the security property cases
+    for (const sensitive of [
+      "bun test --config=/etc/hosts",
+      "git log --author=sk-ant-api03-1234567890abcdef1234",
+    ]) {
+      expect(deriveSafeShellSavePattern(sensitive, cwd)).toBeUndefined();
+    }
+
+    // Unsafe executables, destructive/exec subcommands, ambiguous flags, and incomplete arity
+    for (const unsafe of [
+      "rm -rf tmp",
+      "Remove-Item -Recurse tmp",
+      'bash -c "git status"',
+      'sh -c "ls"',
+      'pwsh -Command "git status"',
+      "powershell -EncodedCommand AAA",
+      "cmd /c dir",
+      "sudo git status",
+      "env FOO=1 git status",
+      "FOO=1 git status",
+      'node -e "process.exit(0)"',
+      'python -c "print(1)"',
+      "curl https://example.com",
+      "npx some-tool",
+      "agy usage",
+      "./scripts/run.sh",
+      "git push origin main",
+      "git reset --hard HEAD",
+      "git clean -fd",
+      "git config user.name test",
+      "git worktree remove wt-1",
+      "git -C sub status",
+      "git --no-pager status",
+      "git",
+      "npm run",
+      "npm exec foo",
+      'bun -e "1+1"',
+      'bun eval "1+1"',
+      "bun x cowsay hi",
+      "docker exec -it app sh",
+      "rg --pre evil foo",
+    ]) {
+      expect(deriveSafeShellSavePattern(unsafe, cwd)).toBeUndefined();
+    }
+  });
+});

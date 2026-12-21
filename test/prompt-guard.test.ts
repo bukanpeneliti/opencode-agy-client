@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { APICallError } from "@ai-sdk/provider";
 import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
@@ -35,9 +35,11 @@ import {
   summarizeTitleFromMessages,
 } from "../src/prompt-guard.js";
 import {
+  AgyNotFoundError,
   clearAgyBinaryCache,
   clearAgyQuotaCache,
   fetchAgyQuotaStructured,
+  getLastSeenAgyQuota,
   resolveAgyBinary,
   resolveAgyBinaryDiagnostic,
   shouldFallbackToPlainAgyUsage,
@@ -3650,5 +3652,644 @@ describe("decideHistorySync slice-free tool-call boundary checks", () => {
     const prefixWrapped = wrapNoPrefixSlice([...pendingInPrefix]);
     expect(decideHistorySync(prefixWrapped.arr, prefixSaved.checkpoints)).toEqual({ kind: "changed" });
     expect(prefixWrapped.getPrefixSliceCalls()).toBe(0);
+  });
+});
+
+describe("summarizeTitleFromMessages local title extraction", () => {
+  test("parses standard <message> prompts and OpenCode v2 <conversation> regeneration prompts cleanly", () => {
+    expect(
+      summarizeTitleFromMessages([
+        {
+          role: "user",
+          content: [{ type: "text", text: "Here is the first message of the conversation:\n<message>\nFix OAuth redirect loop\n</message>" }],
+        },
+      ]),
+    ).toBe("Fix OAuth redirect loop");
+
+    expect(
+      summarizeTitleFromMessages([
+        {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text:
+                "Here is the conversation so far:\n<conversation>\nOriginal request:\nRefactor session bridge error handling\n\nRecent conversation:\nUser: Refactor session bridge error handling\nAssistant: Sure, updating session-bridge.ts now.\n</conversation>",
+            },
+          ],
+        },
+      ]),
+    ).toBe("Refactor session bridge error handling");
+
+    expect(
+      summarizeTitleFromMessages([
+        {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text:
+                "<conversation>\nOriginal request:\nFix line 1\nand line 2\n\nRecent conversation:\nUser: Follow-up detail\n</conversation>",
+            },
+          ],
+        },
+      ]),
+    ).toBe("Fix line 1 and line 2");
+
+    expect(
+      summarizeTitleFromMessages([
+        {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text:
+                "Here is the conversation so far:\n<conversation>\nOriginal request:\nUnclosed conversation prompt for title refresh\n\nRecent conversation:\nUser: More context",
+            },
+          ],
+        },
+      ]),
+    ).toBe("Unclosed conversation prompt for title refresh");
+
+    expect(
+      summarizeTitleFromMessages([
+        {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text:
+                "Here is the conversation so far:\n<conversation>\nRecent conversation:\nUser: Investigate flaky tear model tests\nAssistant: Looking at the seed now.\n</conversation>",
+            },
+          ],
+        },
+      ]),
+    ).toBe("Investigate flaky tear model tests");
+
+    // Nested tags inside content must not confuse outer prompt detection.
+    expect(
+      summarizeTitleFromMessages([
+        {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text:
+                "Here is the conversation so far:\n<conversation>\nOriginal request:\nParse <message> wrapper cleanly\n\nRecent conversation:\nUser: Done\n</conversation>",
+            },
+          ],
+        },
+      ]),
+    ).toBe("Parse <message> wrapper cleanly");
+
+    expect(
+      summarizeTitleFromMessages([
+        {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: "Here is the first message of the conversation:\n<message>\nHandle <conversation> tag in parser\n</message>",
+            },
+          ],
+        },
+      ]),
+    ).toBe("Handle <conversation> tag in parser");
+
+    // Long original request is truncated at a word boundary within 60 chars.
+    const longTitle = summarizeTitleFromMessages([
+      {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text:
+              "Here is the conversation so far:\n<conversation>\nOriginal request:\nImplement typed APICallError classification across all hard upstream failure paths in session bridge\n\nRecent conversation:\nUser: Thanks\n</conversation>",
+          },
+        ],
+      },
+    ]);
+    expect(longTitle).toBeDefined();
+    expect(longTitle!.length).toBeLessThanOrEqual(60);
+    expect(longTitle!.endsWith("...")).toBe(true);
+    expect(longTitle).not.toContain("Here is the conversation so far");
+    expect(longTitle).not.toContain("<conversation>");
+  });
+});
+
+describe("typed APICallError emission for hard upstream failures", () => {
+  test("toUpstreamApiCallError classifies overflow, auth, ToS, quota, overload, and generic failures as non-retryable APICallError", () => {
+    const overflow = toUpstreamApiCallError(new Error("INVALID_ARGUMENT: input token count exceeds the maximum allowed context length"));
+    expect(APICallError.isInstance(overflow)).toBe(true);
+    expect(overflow.statusCode).toBe(400);
+    expect(overflow.isRetryable).toBe(false);
+    expect(overflow.responseBody).toContain("context_length_exceeded");
+
+    const payload = toUpstreamApiCallError(new Error("HTTP 413 Payload Too Large"));
+    expect(payload.statusCode).toBe(413);
+    expect(payload.isRetryable).toBe(false);
+
+    const auth = toUpstreamApiCallError(new Error("401 UNAUTHENTICATED: invalid api key"));
+    expect(auth.statusCode).toBe(401);
+    expect(auth.isRetryable).toBe(false);
+    expect(auth.responseBody).toContain("authentication_error");
+
+    const tos = toUpstreamApiCallError(new Error("Antigravity is disabled in this account for violation of Terms of Service."));
+    expect(tos.statusCode).toBe(403);
+    expect(tos.isRetryable).toBe(false);
+    expect(tos.responseHeaders?.["retry-after"]).toBeUndefined();
+
+    const overloaded = toUpstreamApiCallError(new Error("503 UNAVAILABLE: model overloaded, please retry in 45s"));
+    expect(overloaded.statusCode).toBe(503);
+    expect(overloaded.isRetryable).toBe(false);
+    expect(overloaded.responseHeaders?.["retry-after"]).toBe("45");
+
+    const crash = toUpstreamApiCallError(new Error("agy acp exited (code=1, signal=null): crashed in 5s"));
+    expect(crash.statusCode).toBe(500);
+    expect(crash.isRetryable).toBe(false);
+    expect(crash.responseHeaders?.["retry-after"]).toBeUndefined();
+
+    // Retryable APICallError inputs are coerced to non-retryable to preserve zero-retry compliance.
+    const coerced = toUpstreamApiCallError(
+      new APICallError({
+        message: "upstream 429",
+        url: "acp://agy",
+        requestBodyValues: {},
+        statusCode: 429,
+        isRetryable: true,
+      }),
+    );
+    expect(coerced.statusCode).toBe(429);
+    expect(coerced.isRetryable).toBe(false);
+
+    // Secrets are scrubbed from APICallError message and responseBody.
+    const scrubbed = createAcpApiCallError({
+      message: "Authorization: Bearer sk-secret-token-1234567890 failed",
+      statusCode: 401,
+      errorCode: "authentication_error",
+    });
+    expect(scrubbed.message).not.toContain("sk-secret-token-1234567890");
+    expect(scrubbed.responseBody).not.toContain("sk-secret-token-1234567890");
+  });
+});
+
+describe("OpenCode v2 permission rejection continuation", () => {
+  test("classifies Tool.Error wrapping Permission.BlockedError as blocked with the policy reason", () => {
+    const classified = classifyPermissionAssertError({
+      _tag: "Tool.Error",
+      message: "Permission denied: edit",
+      error: { _tag: "Permission.BlockedError", message: "Permission denied: edit" },
+    });
+    expect(classified.kind).toBe("blocked");
+    expect(classified.message).toBe("Permission denied: edit");
+  });
+
+  test("classifies Tool.Error wrapping Permission.CorrectedError as corrected with the feedback", () => {
+    const classified = classifyPermissionAssertError({
+      _tag: "Tool.Error",
+      message: "Use staging",
+      error: { _tag: "Permission.CorrectedError", feedback: "Use staging" },
+    });
+    expect(classified.kind).toBe("corrected");
+    expect(classified.message).toBe("Use staging");
+  });
+
+  test("fails closed to declined for unknown errors", () => {
+    expect(classifyPermissionAssertError(new Error("boom"))).toEqual({ kind: "declined" });
+    expect(classifyPermissionAssertError(undefined)).toEqual({ kind: "declined" });
+  });
+});
+
+const pbtCappedStringGen = gen.oneOf(
+  gen.constantFrom(
+    "plain",
+    'quote"back\\slash',
+    "ghp_1234567890abcdef123456",
+    "line1\nline2",
+    "😀".repeat(2_000),
+    "x".repeat(6_000),
+  ),
+  gen
+    .tuple(gen.constantFrom("a", '"', "\\", "é", "🚀"), gen.int({ min: 1, max: 600 }))
+    .map(([ch, count]) => ch.repeat(count)),
+);
+
+const pbtCappedPayloadGen = gen.oneOf(
+  pbtCappedStringGen,
+  gen.record({ text: pbtCappedStringGen, nested: gen.record({ value: pbtCappedStringGen }) }),
+  gen.array(pbtCappedStringGen, { minLength: 0, maxLength: 4 }),
+  gen.record({ a: pbtCappedStringGen, b: pbtCappedStringGen }),
+);
+
+propTest(
+  "serializeCappedToolInput honors maxChars, yields valid JSON when maxChars >= 2, and scrubs secrets by default",
+  property(
+    gen.record({
+      payload: pbtCappedPayloadGen,
+      maxChars: gen.oneOf(
+        gen.constantFrom(0, 1, 2, 8, 17, 18, 19, 31, 32, 33, 64, 100, 128, 255, 256, 512, 1024, 2048, 8192, 65_536),
+        gen.int({ min: 0, max: 4_096 }),
+      ),
+      scrubMode: gen.constantFrom("default", "true", "false"),
+    }),
+    ({ payload, maxChars, scrubMode }) => {
+      const max = Math.max(0, Math.trunc(maxChars));
+      const options = { maxChars, ...(scrubMode === "default" ? {} : { scrub: scrubMode === "true" }) };
+      const out = serializeCappedToolInput(payload, options);
+      expect(typeof out).toBe("string");
+      expect(out.length).toBeLessThanOrEqual(max);
+      if (max >= 2) expect(() => JSON.parse(out)).not.toThrow();
+      else expect(out).toBe("");
+      const scrubEffective = scrubMode !== "false";
+      if (scrubEffective) expect(out).not.toContain("ghp_1234567890abcdef123456");
+      if (!scrubEffective && JSON.stringify(payload).length <= max) {
+        expect(out).toBe(JSON.stringify(payload));
+      }
+      expect(serializeCappedToolInput(payload, options)).toBe(out);
+    },
+  ),
+);
+
+const jsonUsage = (group: string) =>
+  JSON.stringify({
+    command: {
+      data: {
+        groups: [
+          {
+            name: group,
+            buckets: [{ name: "5 Hour Remaining", remaining_fraction: 0.75, reset_time: "2026-12-12T05:00:00Z" }],
+          },
+        ],
+      },
+    },
+  });
+
+describe("binary quota cache", () => {
+  let prevAgyBin: string | undefined;
+  beforeEach(() => {
+    prevAgyBin = process.env.AGY_BIN;
+    process.env.AGY_BIN = process.execPath;
+    clearAgyQuotaCache();
+  });
+  afterEach(() => {
+    clearAgyQuotaCache();
+    if (prevAgyBin === undefined) delete process.env.AGY_BIN;
+    else process.env.AGY_BIN = prevAgyBin;
+  });
+
+  test("caches successes and failures until TTL expiry and never caches AgyNotFoundError", async () => {
+    let now = 1_000_000;
+    let calls = 0;
+    const base = { authMethod: "oauth-personal", apiKey: "alpha-key", agyVersion: "1.6.0", cacheTtlMs: 1000, failureCacheTtlMs: 500, nowMs: () => now };
+    const runner = async () => {
+      calls += 1;
+      return jsonUsage("Gemini");
+    };
+    const first = await fetchAgyQuotaStructured({ ...base, usageRunner: runner });
+    expect(first.buckets).toEqual([{ group: "Gemini", window: "5 Hour", percentRemaining: 75, resetTimeIso: "2026-12-12T05:00:00.000Z" }]);
+    expect(await fetchAgyQuotaStructured({ ...base, usageRunner: runner })).toBe(first);
+    expect(calls).toBe(1);
+    now += 1000;
+    await fetchAgyQuotaStructured({ ...base, usageRunner: runner });
+    expect(calls).toBe(2);
+
+    clearAgyQuotaCache();
+    let failCalls = 0;
+    const failingRunner = async () => {
+      failCalls += 1;
+      throw new Error("RESOURCE_EXHAUSTED (code 429)");
+    };
+    const failBase = { ...base, apiKey: "beta-key", usageRunner: failingRunner };
+    await expect(fetchAgyQuotaStructured(failBase)).rejects.toThrow("RESOURCE_EXHAUSTED (code 429)");
+    await expect(fetchAgyQuotaStructured(failBase)).rejects.toThrow("RESOURCE_EXHAUSTED (code 429)");
+    expect(failCalls).toBe(1);
+    now += 500;
+    await expect(fetchAgyQuotaStructured(failBase)).rejects.toThrow("RESOURCE_EXHAUSTED (code 429)");
+    expect(failCalls).toBe(2);
+
+    clearAgyQuotaCache();
+    let notFoundCalls = 0;
+    const notFoundRunner = async () => {
+      notFoundCalls += 1;
+      throw new AgyNotFoundError("agy");
+    };
+    const notFoundBase = { ...base, apiKey: "gamma-key", usageRunner: notFoundRunner };
+    await expect(fetchAgyQuotaStructured(notFoundBase)).rejects.toBeInstanceOf(AgyNotFoundError);
+    await expect(fetchAgyQuotaStructured(notFoundBase)).rejects.toBeInstanceOf(AgyNotFoundError);
+    expect(notFoundCalls).toBe(2);
+  });
+
+  test("pre-aborted signal rejects without invoking usageRunner or caching failure", async () => {
+    let calls = 0;
+    const usageRunner = async () => {
+      calls += 1;
+      return jsonUsage("Gemini");
+    };
+    const base = { authMethod: "oauth-personal", apiKey: "pre-aborted-key", agyVersion: "1.6.0", cacheTtlMs: 0, failureCacheTtlMs: 10_000, nowMs: () => 5_000, usageRunner };
+    const controller = new AbortController();
+    controller.abort();
+    const rejection = await fetchAgyQuotaStructured({ ...base, signal: controller.signal }).then(
+      () => undefined,
+      (err) => err,
+    );
+    expect(rejection).toBeInstanceOf(Error);
+    expect((rejection as Error).name).toBe("AbortError");
+    expect(calls).toBe(0);
+    const snapshot = await fetchAgyQuotaStructured(base);
+    expect(calls).toBe(1);
+    expect(snapshot.buckets[0].group).toBe("Gemini");
+  });
+
+  test("aborting one coalesced caller rejects it while the remaining caller resolves", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let calls = 0;
+    const usageRunner = async () => {
+      calls += 1;
+      await gate;
+      return jsonUsage("Gemini");
+    };
+    const base = { authMethod: "oauth-personal", apiKey: "coalesced-abort-key", agyVersion: "1.6.0", cacheTtlMs: 0, failureCacheTtlMs: 10_000, nowMs: () => 6_000, usageRunner };
+    const controller = new AbortController();
+    const first = fetchAgyQuotaStructured({ ...base, signal: controller.signal });
+    const second = fetchAgyQuotaStructured(base);
+    controller.abort();
+    const rejection = await first.then(
+      () => undefined,
+      (err) => err,
+    );
+    expect(rejection).toBeInstanceOf(Error);
+    expect((rejection as Error).name).toBe("AbortError");
+    expect(calls).toBe(1);
+    release();
+    const snapshot = await second;
+    expect(calls).toBe(1);
+    expect(snapshot.buckets[0].group).toBe("Gemini");
+  });
+
+  test("coalesces concurrent fetches and isolates cache and last-seen keys by auth and fingerprint", async () => {
+    let now = 2_000_000;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let coalescedCalls = 0;
+    const coalescedRunner = async () => {
+      coalescedCalls += 1;
+      await gate;
+      return jsonUsage("Gemini");
+    };
+    const coalescedBase = { authMethod: "oauth-personal", apiKey: "alpha-key", agyVersion: "1.6.0", cacheTtlMs: 5000, nowMs: () => now, usageRunner: coalescedRunner };
+    const p1 = fetchAgyQuotaStructured(coalescedBase);
+    const p2 = fetchAgyQuotaStructured(coalescedBase);
+    release();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(coalescedCalls).toBe(1);
+    expect(r2).toBe(r1);
+
+    clearAgyQuotaCache();
+    let seq = 0;
+    const isolatedRunner = async () => jsonUsage(`Gemini #${++seq}`);
+    const isolatedBase = { ...coalescedBase, usageRunner: isolatedRunner };
+    const authA = await fetchAgyQuotaStructured({ ...isolatedBase, authMethod: "oauth-personal", apiKey: "alpha-key" });
+    expect(await fetchAgyQuotaStructured({ ...isolatedBase, authMethod: "oauth-personal", apiKey: "alpha-key" })).toBe(authA);
+    const authB = await fetchAgyQuotaStructured({ ...isolatedBase, authMethod: "gemini-api-key", apiKey: "alpha-key" });
+    const keyB = await fetchAgyQuotaStructured({ ...isolatedBase, authMethod: "oauth-personal", apiKey: "beta-key" });
+    expect(seq).toBe(3);
+    expect(authA.buckets[0].group).toBe("Gemini #1");
+    expect(authB.buckets[0].group).toBe("Gemini #2");
+    expect(keyB.buckets[0].group).toBe("Gemini #3");
+    const lastSeen = (authMethod: string, apiKey: string) =>
+      getLastSeenAgyQuota({ authMethod, apiKey, nowMs: now, maxAgeMs: 1000 })?.snapshot;
+    expect(lastSeen("oauth-personal", "alpha-key")).toBe(authA);
+    expect(lastSeen("gemini-api-key", "alpha-key")).toBe(authB);
+    expect(lastSeen("oauth-personal", "beta-key")).toBe(keyB);
+    expect(getLastSeenAgyQuota({ authMethod: "oauth-personal", apiKeyFingerprint: "other-fp", nowMs: now, maxAgeMs: 1000 })).toBeUndefined();
+  });
+
+  test("falls back from --json to plain TSV on unsupported flag errors", async () => {
+    const calls: string[][] = [];
+    const usageRunner = async (args: readonly string[]) => {
+      calls.push([...args]);
+      if (args.includes("--json")) throw new Error("unknown flag: --json");
+      return "Gemini\t5 Hour Remaining\t42\t2026-12-12T05:00:00Z\n";
+    };
+    const snapshot = await fetchAgyQuotaStructured({ authMethod: "oauth-personal", agyVersion: "1.6.0", cacheTtlMs: 0, nowMs: () => 1_000, usageRunner });
+    expect(calls).toEqual([["usage", "--json"], ["usage"]]);
+    expect(snapshot.buckets).toEqual([{ group: "Gemini", window: "5 Hour", percentRemaining: 42, resetTimeIso: "2026-12-12T05:00:00.000Z" }]);
+  });
+
+  test("parses counted and unavailable buckets into text while leaving metered buckets unchanged", async () => {
+    const payload = JSON.stringify({
+      command: {
+        data: {
+          groups: [
+            {
+              name: "Gemini",
+              buckets: [{ name: "5 Hour Remaining", remaining_fraction: 0.5, reset_time: "2026-12-12T05:00:00Z" }],
+            },
+            {
+              name: "Claude",
+              buckets: [
+                { name: "Weekly Remaining", remaining_amount: 5, reset_time: "2026-12-19T05:00:00Z" },
+                { name: "5 Hour Remaining" },
+              ],
+            },
+          ],
+        },
+      },
+    });
+    const snapshot = await fetchAgyQuotaStructured({
+      authMethod: "oauth-personal",
+      apiKey: "counted-key",
+      agyVersion: "1.5.29",
+      cacheTtlMs: 0,
+      nowMs: () => 1_000,
+      usageRunner: async () => payload,
+    });
+    expect(snapshot.buckets).toEqual([
+      { group: "Gemini", window: "5 Hour", percentRemaining: 50, resetTimeIso: "2026-12-12T05:00:00.000Z" },
+    ]);
+    expect(snapshot.text).toContain("## Antigravity Quota");
+    expect(snapshot.text).toContain("| Gemini | 5 Hour | 50% |");
+    expect(snapshot.text).toContain("| Claude | Weekly | 5 remaining |");
+    expect(snapshot.text).toContain("| Claude | 5 Hour | Unavailable |");
+  });
+
+  test("renders informational-only plans and non-TSV response text as a readable quota section", async () => {
+    const infoPayload = JSON.stringify({
+      command: {
+        data: {
+          groups: [
+            { name: "Workspace", description: "Workspace plan includes managed model access.", buckets: [] },
+          ],
+        },
+      },
+    });
+    const infoSnapshot = await fetchAgyQuotaStructured({
+      authMethod: "oauth-personal",
+      apiKey: "info-key",
+      agyVersion: "1.5.29",
+      cacheTtlMs: 0,
+      nowMs: () => 2_000,
+      usageRunner: async () => infoPayload,
+    });
+    expect(infoSnapshot.buckets).toEqual([]);
+    expect(infoSnapshot.text).toContain("## Antigravity Quota");
+    expect(infoSnapshot.text).toContain("### Workspace");
+    expect(infoSnapshot.text).toContain("Workspace plan includes managed model access.");
+    expect(infoSnapshot.text).not.toContain("No Antigravity quota data available.");
+
+    const responseSnapshot = await fetchAgyQuotaStructured({
+      authMethod: "oauth-personal",
+      apiKey: "response-key",
+      agyVersion: "1.5.29",
+      cacheTtlMs: 0,
+      nowMs: () => 3_000,
+      usageRunner: async () => JSON.stringify({ response: "Team plan: unlimited standard usage." }),
+    });
+    expect(responseSnapshot.buckets).toEqual([]);
+    expect(responseSnapshot.text).toContain("## Antigravity Quota");
+    expect(responseSnapshot.text).toContain("Team plan: unlimited standard usage.");
+  });
+
+  test("getLastSeenAgyQuota honors maxAgeMs and evicts stale entries", async () => {
+    const now = 3_000_000;
+    await fetchAgyQuotaStructured({ authMethod: "oauth-personal", apiKey: "alpha-key", agyVersion: "1.6.0", usageRunner: async () => jsonUsage("Gemini"), nowMs: () => now });
+    const fresh = getLastSeenAgyQuota({ authMethod: "oauth-personal", apiKey: "alpha-key", nowMs: now + 1000, maxAgeMs: 1000 });
+    expect(fresh?.fetchedAtMs).toBe(now);
+    expect(fresh?.ageMs).toBe(1000);
+    expect(getLastSeenAgyQuota({ authMethod: "oauth-personal", apiKey: "alpha-key", nowMs: now + 1001, maxAgeMs: 1000 })).toBeUndefined();
+    expect(getLastSeenAgyQuota({ authMethod: "oauth-personal", apiKey: "alpha-key", nowMs: now + 500, maxAgeMs: 1000 })).toBeUndefined();
+  });
+});
+
+function withTempDir<T>(prefix: string, fn: (dir: string) => T | Promise<T>): Promise<T> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return Promise.resolve()
+    .then(() => fn(dir))
+    .finally(() => {
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+}
+
+describe("server polish shell and push hooks", () => {
+  test("searchWindowsPathForAgy deduplicates normalized PATH directories and matches PATHEXT case-insensitively", async () => {
+    clearAgyBinaryCache();
+    await withTempDir("agy-win-path-dedup-", async (root) => {
+      const binDir = path.join(root, "BinDir");
+      fs.mkdirSync(binDir, { recursive: true });
+      const statSpy = spyOn(fs, "statSync");
+      const env: NodeJS.ProcessEnv = {
+        PATH: `${binDir}${path.delimiter}${binDir}${path.sep}${path.delimiter}${binDir.toLowerCase()}`,
+        pathext: ".exe;.cmd",
+        LOCALAPPDATA: path.join(root, "empty-local"),
+        USERPROFILE: path.join(root, "empty-home"),
+        HOME: path.join(root, "empty-home"),
+      };
+      try {
+        expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: null, error: null });
+        const checkedInBin = statSpy.mock.calls.filter(([p]) => {
+          const s = String(p).toLowerCase();
+          return s.startsWith(binDir.toLowerCase());
+        });
+        expect(checkedInBin.length).toBe(4);
+      } finally {
+        statSpy.mockRestore();
+        clearAgyBinaryCache();
+      }
+    });
+  });
+
+  test("resolveAgyBinaryDiagnostic memoizes positive hits within the TTL without re-statting", async () => {
+    clearAgyBinaryCache();
+    await withTempDir("agy-bin-ttl-", async (root) => {
+      const binDir = path.join(root, "bin");
+      fs.mkdirSync(binDir, { recursive: true });
+      const exe = path.join(binDir, "agy.exe");
+      fs.writeFileSync(exe, "");
+      const env: NodeJS.ProcessEnv = {
+        PATH: binDir,
+        PATHEXT: ".EXE",
+        LOCALAPPDATA: path.join(root, "empty-local"),
+        USERPROFILE: path.join(root, "empty-home"),
+        HOME: path.join(root, "empty-home"),
+      };
+      try {
+        expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: exe, error: null });
+        fs.unlinkSync(exe);
+        expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: exe, error: null });
+        clearAgyBinaryCache();
+        expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: null, error: null });
+      } finally {
+        clearAgyBinaryCache();
+      }
+    });
+  });
+
+  test("resolveAgyBinaryDiagnostic resolves POSIX ~/.local/bin and HOMEBREW_PREFIX fallbacks with isolated cache keys", async () => {
+    clearAgyBinaryCache();
+    await withTempDir("agy-bin-posix-", async (root) => {
+      const homeA = path.join(root, "home-a");
+      const homeAgy = path.join(homeA, ".local", "bin", "agy");
+      const brewB = path.join(root, "brew-b");
+      const brewAgy = path.join(brewB, "bin", "agy");
+      const emptyHome = path.join(root, "empty-home");
+      fs.mkdirSync(path.dirname(homeAgy), { recursive: true });
+      fs.mkdirSync(path.dirname(brewAgy), { recursive: true });
+      fs.mkdirSync(emptyHome, { recursive: true });
+      fs.writeFileSync(homeAgy, "");
+      fs.writeFileSync(brewAgy, "");
+      if (process.platform !== "win32") {
+        fs.chmodSync(homeAgy, 0o755);
+        fs.chmodSync(brewAgy, 0o755);
+      }
+      try {
+        expect(resolveAgyBinaryDiagnostic({ PATH: "", HOME: homeA }, "darwin")).toEqual({ path: homeAgy, error: null });
+        expect(resolveAgyBinaryDiagnostic({ PATH: "", HOME: emptyHome, HOMEBREW_PREFIX: brewB }, "darwin")).toEqual({ path: brewAgy, error: null });
+        expect(resolveAgyBinaryDiagnostic({ PATH: "", HOME: emptyHome, HOMEBREW_PREFIX: brewB }, "linux")).toEqual({ path: brewAgy, error: null });
+        if (process.platform !== "win32") {
+          const nonExecHome = path.join(root, "non-exec-home");
+          const nonExecAgy = path.join(nonExecHome, ".local", "bin", "agy");
+          fs.mkdirSync(path.dirname(nonExecAgy), { recursive: true });
+          fs.writeFileSync(nonExecAgy, "");
+          fs.chmodSync(nonExecAgy, 0o644);
+          expect(resolveAgyBinaryDiagnostic({ PATH: "", HOME: nonExecHome, HOMEBREW_PREFIX: brewB }, "linux")).toEqual({ path: brewAgy, error: null });
+        }
+      } finally {
+        clearAgyBinaryCache();
+      }
+    });
+  });
+
+  test("resolveAgyBinaryDiagnostic rejects Windows .cmd shim when native agy.exe is absent", async () => {
+    clearAgyBinaryCache();
+    await withTempDir("agy-bin-win-shim-", async (root) => {
+      const shimDir = path.join(root, "shim");
+      const emptyDir = path.join(root, "empty");
+      const shimPath = path.join(shimDir, "agy.cmd");
+      fs.mkdirSync(shimDir, { recursive: true });
+      fs.mkdirSync(emptyDir, { recursive: true });
+      fs.writeFileSync(shimPath, "@echo off\r\n");
+      try {
+        const diagnostic = resolveAgyBinaryDiagnostic(
+          { PATH: shimDir, HOME: emptyDir, USERPROFILE: emptyDir, LOCALAPPDATA: emptyDir },
+          "win32",
+        );
+        expect(diagnostic.path).toBeNull();
+        expect(diagnostic.error).toContain("native agy.exe");
+        expect(diagnostic.error).toContain(shimPath);
+      } finally {
+        clearAgyBinaryCache();
+      }
+    });
+  });
+
+  test("AgyNotFoundError includes opencode service set env AGY_BIN guidance", () => {
+    const message = new AgyNotFoundError("agy").message;
+    expect(message).toContain("opencode service set env AGY_BIN <path>");
+    expect(message).toContain("set AGY_BIN");
   });
 });

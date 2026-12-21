@@ -550,9 +550,15 @@ export class SubagentBroker {
     this.settledChildren.set(childSessionID, Date.now());
   }
 
-  shouldSuppressCancelledNotice(childSessionID: string): boolean {
+  cancelledNoticeSuppressionReason(childSessionID: string): "reload" | "active" | undefined {
     this.pruneMapByAge(this.reloadCancelledChildren, RELOAD_RESUME_TTL_MS);
-    return this.reloadCancelledChildren.has(childSessionID) || this.childRuns.has(childSessionID);
+    if (this.reloadCancelledChildren.has(childSessionID)) return "reload";
+    if (this.childRuns.has(childSessionID)) return "active";
+    return undefined;
+  }
+
+  shouldSuppressCancelledNotice(childSessionID: string): boolean {
+    return this.cancelledNoticeSuppressionReason(childSessionID) !== undefined;
   }
 
   private interruptedRunsStorageKey = () =>

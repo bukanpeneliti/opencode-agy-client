@@ -6840,6 +6840,8 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
     const ownedChildren = new Set(["ses_child_wait_1", "ses_child_wait_2", "ses_child_suppressed"]);
     const activeChildren = new Set(["ses_child_wait_2"]);
     const suppressCancelled = new Set(["ses_child_suppressed"]);
+    const settledChildren = new Set<string>();
+    const suppressionReasons = new Map<string, "reload" | "active" | undefined>();
     const fakeBroker: any = {
       ownsChildSession: (_parent: string, childId: string) => ownedChildren.has(childId),
       hasOtherActiveRuns: (_parent: string, exclude: readonly string[]) => {
@@ -6849,7 +6851,13 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
         }
         return false;
       },
-      consumeSettledChildIds: () => new Set<string>(),
+      consumeSettledChildIds: (ids: readonly string[]) => {
+        const hit = new Set<string>();
+        for (const id of ids) {
+          if (settledChildren.delete(id)) hit.add(id);
+        }
+        return hit;
+      },
       shouldSuppressCancelledNotice: (childId: string) => suppressCancelled.has(childId),
       revokeSession: async () => {},
     };
@@ -6879,7 +6887,34 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       const suppressed = await drainParts(
         (await model.doStream({ prompt: [userMsg(bgCancelled)], headers: headersFor("ses_v265_suppressed") } as any)).stream,
       );
-      assertLocalStatusStop(suppressed, "subagent_background_suppressed", "Skipped duplicate or cancelled background subagent notice; no reply needed.");
+      assertLocalStatusStop(suppressed, "subagent_background_suppressed", "_Background task was cancelled earlier._");
+
+      fakeBroker.cancelledNoticeSuppressionReason = (childId: string) => suppressionReasons.get(childId);
+
+      suppressionReasons.set("ses_child_reload", "reload");
+      const bgReload = '<background-result kind="subagent" sessionID="ses_child_reload" state="cancelled">Cancelled</background-result>';
+      const suppressedReload = await drainParts(
+        (await model.doStream({ prompt: [userMsg(bgReload)], headers: headersFor("ses_v265_suppressed_reload") } as any)).stream,
+      );
+      assertLocalStatusStop(
+        suppressedReload,
+        "subagent_background_suppressed",
+        "_Background task was interrupted by a plugin reload or server restart and is resuming automatically._",
+      );
+
+      suppressionReasons.set("ses_child_active", "active");
+      const bgActive = '<background-result kind="subagent" sessionID="ses_child_active" state="cancelled">Cancelled</background-result>';
+      const suppressedActive = await drainParts(
+        (await model.doStream({ prompt: [userMsg(bgActive)], headers: headersFor("ses_v265_suppressed_active") } as any)).stream,
+      );
+      assertLocalStatusStop(suppressedActive, "subagent_background_suppressed", "_Background task is still running._");
+
+      settledChildren.add("ses_child_duplicate");
+      const bgDuplicate = '<background-result kind="subagent" sessionID="ses_child_duplicate" state="completed">Done</background-result>';
+      const suppressedDuplicate = await drainParts(
+        (await model.doStream({ prompt: [userMsg(bgDuplicate)], headers: headersFor("ses_v265_suppressed_duplicate") } as any)).stream,
+      );
+      assertLocalStatusStop(suppressedDuplicate, "subagent_background_suppressed", "_Background task update was already shown above._");
 
       const flushSession = "ses_v265_flushed";
       const s = (bridge as any).getOrCreateSession(flushSession);
@@ -6887,13 +6922,13 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       const flushed = await drainParts(
         (await model.doStream({ prompt: [userMsg("[opencode-agy-client:batch-flush]")], headers: headersFor(flushSession) } as any)).stream,
       );
-      assertLocalStatusStop(flushed, "subagent_batch_flushed", "Background subagent results were already delivered; no further reply needed.");
+      assertLocalStatusStop(flushed, "subagent_batch_flushed", "_Background task update was already shown above._");
 
       const bgWaiting = '<background-result kind="subagent" sessionID="ses_child_wait_1" state="completed">Wait result</background-result>';
       const waiting = await drainParts(
         (await model.doStream({ prompt: [userMsg(bgWaiting)], headers: headersFor("ses_v265_waiting") } as any)).stream,
       );
-      assertLocalStatusStop(waiting, "subagent_batch_waiting", "Buffered completed subagent result; waiting for the remaining background subagents before replying.");
+      assertLocalStatusStop(waiting, "subagent_batch_waiting", "_One background task finished. Waiting for the others..._");
     } finally {
       await bridge.disposeAll({ allowHandover: false });
     }
@@ -6976,7 +7011,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       const t2 = await drainParts((await model.doStream({ prompt: [...history], headers } as any)).stream);
       expect(t2.rawFinish).toBe("subagent_batch_waiting");
       expect(t2.unifiedFinish).toBe("stop");
-      expect(t2.text).toBe("Buffered completed subagent result; waiting for the remaining background subagents before replying.");
+      expect(t2.text).toBe("_One background task finished. Waiting for the others..._");
       expect(sentPrompts.length).toBe(0);
       history.push(assistantLocal(t2.text));
 
@@ -6985,7 +7020,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       const t3 = await drainParts((await model.doStream({ prompt: [...history], headers } as any)).stream);
       expect(t3.rawFinish).toBe("subagent_batch_waiting");
       expect(t3.unifiedFinish).toBe("stop");
-      expect(t3.text).toBe("Buffered completed subagent result; waiting for the remaining background subagents before replying.");
+      expect(t3.text).toBe("_One background task finished. Waiting for the others..._");
       expect(sentPrompts.length).toBe(0);
       history.push(assistantLocal(t3.text));
 
@@ -7011,7 +7046,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       const f1 = await drainParts((await model.doStream({ prompt: [userMsg(bg1)], headers: freshHeaders } as any)).stream);
       expect(f1.rawFinish).toBe("subagent_batch_waiting");
       expect(f1.unifiedFinish).toBe("stop");
-      expect(f1.text).toBe("Buffered completed subagent result; waiting for the remaining background subagents before replying.");
+      expect(f1.text).toBe("_One background task finished. Waiting for the others..._");
       activeChildren.delete("ses_b2");
       sessionState = "fresh";
       const f2 = await drainParts(

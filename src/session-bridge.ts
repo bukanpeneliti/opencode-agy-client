@@ -1051,6 +1051,7 @@ function filterSettledBackgroundPrompt(
   priorSuppressed?: ReadonlyMap<string, number>,
 ): {
   readonly suppressTurn: boolean;
+  readonly suppressedReason?: "reload" | "active" | "cancelled" | "duplicate";
   readonly prompt: readonly any[];
   readonly nextSuppressedCounts: ReadonlyMap<string, number>;
 } {
@@ -1077,15 +1078,32 @@ function filterSettledBackgroundPrompt(
   const hasPrior = Boolean(priorSuppressed && priorSuppressed.size > 0);
   if (ids.length === 0 && !hasPrior) return { suppressTurn: false, prompt, nextSuppressedCounts: new Map() };
   const settled = broker && ids.length > 0 ? broker.consumeSettledChildIds([...new Set(ids)]) : new Set<string>();
-  const suppressedCancelled = broker && cancelledIds.size > 0
-    ? new Set([...cancelledIds].filter((id) => !settled.has(id) && broker.shouldSuppressCancelledNotice(id)))
-    : new Set<string>();
+  const suppressedCancelled = new Set<string>();
+  const suppressedCancelledReasons = new Map<string, "reload" | "active" | "cancelled">();
+  if (broker && cancelledIds.size > 0) {
+    for (const id of cancelledIds) {
+      if (settled.has(id)) continue;
+      if (typeof broker.cancelledNoticeSuppressionReason === "function") {
+        const reason = broker.cancelledNoticeSuppressionReason(id);
+        if (reason) {
+          suppressedCancelledReasons.set(id, reason);
+          suppressedCancelled.add(id);
+        }
+      } else if (broker.shouldSuppressCancelledNotice(id)) {
+        suppressedCancelledReasons.set(id, "cancelled");
+        suppressedCancelled.add(id);
+      }
+    }
+  }
   if (settled.size === 0 && suppressedCancelled.size === 0 && !hasPrior) return { suppressTurn: false, prompt, nextSuppressedCounts: new Map() };
 
   const remainingQuota = new Map(priorSuppressed ?? []);
   const nextCounts = new Map<string, number>();
   let strippedInTrailing = false;
   let hasRemainingTrailing = false;
+  let sawReload = false;
+  let sawActive = false;
+  let sawCancelled = false;
   const replaceBlocks = (text: string, isTrailing: boolean): string => {
     SUBAGENT_BG_RESULT_RE.lastIndex = 0;
     return text.replace(SUBAGENT_BG_RESULT_RE, (full: string, attrText: string) => {
@@ -1100,6 +1118,12 @@ function filterSettledBackgroundPrompt(
         return "";
       }
       if (isTrailing && (settled.has(a.sessionID) || (a.state === "cancelled" && suppressedCancelled.has(a.sessionID)))) {
+        if (a.state === "cancelled" && suppressedCancelled.has(a.sessionID)) {
+          const reason = suppressedCancelledReasons.get(a.sessionID);
+          if (reason === "reload") sawReload = true;
+          else if (reason === "active") sawActive = true;
+          else sawCancelled = true;
+        }
         nextCounts.set(k, (nextCounts.get(k) ?? 0) + 1);
         strippedInTrailing = true;
         return "";
@@ -1142,7 +1166,15 @@ function filterSettledBackgroundPrompt(
     nextCounts.delete(oldest);
   }
   const suppressTurn = strippedInTrailing && !hasRemainingTrailing;
-  return { suppressTurn, prompt: suppressTurn ? prompt : filtered, nextSuppressedCounts: nextCounts };
+  const suppressedReason = suppressTurn
+    ? (sawReload ? "reload" : sawActive ? "active" : sawCancelled ? "cancelled" : "duplicate")
+    : undefined;
+  return {
+    suppressTurn,
+    ...(suppressedReason ? { suppressedReason } : {}),
+    prompt: suppressTurn ? prompt : filtered,
+    nextSuppressedCounts: nextCounts,
+  };
 }
 
 function mergeDiscoveredCatalog(live: readonly AcpDiscoveredModel[], saved: readonly AcpDiscoveredModel[], limits?: ReadonlyMap<string, number>): readonly AcpDiscoveredModel[] {
@@ -4529,19 +4561,28 @@ export class AgySessionBridge {
         let flushBufferedOnly = false;
         if (bgFilter.suppressTurn) {
           if (s.bufferedBackgroundResults?.length && !broker?.hasOtherActiveRuns(sessionID, [])) flushBufferedOnly = true;
-          else return { stream: bridge.immediateStream("subagent_background_suppressed", "Skipped duplicate or cancelled background subagent notice; no reply needed.", prevCtx) };
+          else {
+            const suppressedText = bgFilter.suppressedReason === "reload"
+              ? "_Background task was interrupted by a plugin reload or server restart and is resuming automatically._"
+              : bgFilter.suppressedReason === "active"
+                ? "_Background task is still running._"
+                : bgFilter.suppressedReason === "cancelled"
+                  ? "_Background task was cancelled earlier._"
+                  : "_Background task update was already shown above._";
+            return { stream: bridge.immediateStream("subagent_background_suppressed", suppressedText, prevCtx) };
+          }
         }
         const effectivePrompt = bgFilter.prompt, lastTrailingText = msgText(extractTrailingUserMessages(effectivePrompt).at(-1));
         if (!flushBufferedOnly && s.pendingBatchFlush && lastTrailingText === BATCH_FLUSH_MARKER) {
           if (s.bufferedBackgroundResults?.length) flushBufferedOnly = true;
-          else { s.pendingBatchFlush = false; return { stream: bridge.immediateStream("subagent_batch_flushed", "Background subagent results were already delivered; no further reply needed.", prevCtx) }; }
+          else { s.pendingBatchFlush = false; return { stream: bridge.immediateStream("subagent_batch_flushed", "_Background task update was already shown above._", prevCtx) }; }
         }
         if (!flushBufferedOnly && broker) {
           const bg = inspectBackgroundOnlyPrompt(effectivePrompt);
           if (bg.isBackgroundOnly && !bg.hasNonCompleted && bg.childIds.every((id) => broker.ownsChildSession(sessionID, id)) && broker.hasOtherActiveRuns(sessionID, bg.childIds)) {
             const buf = (s.bufferedBackgroundResults ??= []), seen = new Set(buf);
             for (const raw of bg.rawBlocks) { const cap = capSubagentBackgroundResults(raw); if (!seen.has(cap)) { seen.add(cap); buf.push(cap); } }
-            bridge.scheduleBatchFlush(s); return { stream: bridge.immediateStream("subagent_batch_waiting", "Buffered completed subagent result; waiting for the remaining background subagents before replying.", prevCtx) };
+            bridge.scheduleBatchFlush(s); return { stream: bridge.immediateStream("subagent_batch_waiting", "_One background task finished. Waiting for the others..._", prevCtx) };
           }
         }
         const permissionContinueTurn = lastTrailingText.startsWith(PERMISSION_CONTINUE_PREFIX);

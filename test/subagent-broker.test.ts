@@ -3479,13 +3479,59 @@ describe("SubagentBroker regression: dispose race, settled cancel, and reload re
       const broker = new SubagentBroker(ctx, root);
       try {
         await broker.hydrateReloadCancelledChildren();
+        expect(broker.cancelledNoticeSuppressionReason(childID)).toBe("reload");
         expect(broker.shouldSuppressCancelledNotice(childID)).toBe(true);
         await broker.restoreInterruptedRuns();
         await waitUntil(() => !broker.hasActiveRuns(parentID));
         expect(syntheticDelivered).toBe(true);
         expect(broker.hasActiveRuns(parentID)).toBe(false);
+        expect(broker.cancelledNoticeSuppressionReason(childID)).toBeUndefined();
         expect(broker.shouldSuppressCancelledNotice(childID)).toBe(false);
       } finally {
+        await broker.dispose();
+      }
+    });
+  });
+
+  test("cancelledNoticeSuppressionReason returns active while running and undefined after completion", async () => {
+    await withTempDir("agy-subagent-suppress-active-", async (root) => {
+      const storage = createReloadTestStorage();
+      const parentID = "p1";
+      const childID = "child-active-suppress";
+      const sessions = new Map<string, any>([
+        [parentID, { id: parentID, agent: "build", model: { providerID: "agy-client", id: "gemini-3-pro" }, location: { directory: root }, permissions: [] }],
+      ]);
+      let releaseWait: (() => void) | undefined;
+      const waitGate = new Promise<void>((resolve) => {
+        releaseWait = resolve;
+      });
+      const ctx = createBrokerContext({
+        root,
+        storage,
+        sessions,
+        nextChildID: () => childID,
+        wait: async ({ sessionID }) => {
+          if (sessionID === childID) await waitGate;
+        },
+        context: async () => [{ type: "assistant", finish: "stop", content: [{ type: "text", text: "done" }] }],
+      });
+      const broker = new SubagentBroker(ctx, root);
+      try {
+        const server = await broker.buildMcpServer(parentID, root, "build");
+        expect(server).toBeDefined();
+        const runRes = await callBrokerMcp(server!, "tools/call", {
+          name: "run",
+          arguments: { description: "Background task", prompt: "Inspect module", agent: "reviewer" },
+        });
+        expect(runRes.body.result.isError).toBe(false);
+        expect(broker.cancelledNoticeSuppressionReason(childID)).toBe("active");
+        expect(broker.shouldSuppressCancelledNotice(childID)).toBe(true);
+        releaseWait?.();
+        await waitUntil(() => !broker.hasActiveRuns(parentID));
+        expect(broker.cancelledNoticeSuppressionReason(childID)).toBeUndefined();
+        expect(broker.shouldSuppressCancelledNotice(childID)).toBe(false);
+      } finally {
+        releaseWait?.();
         await broker.dispose();
       }
     });

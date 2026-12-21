@@ -1019,7 +1019,7 @@ export class CodeModeHost {
     const toTerminate: ChildProcess[] = [];
     if (workers) { this.activeWorkers.delete(sessionID); toTerminate.push(...workers); }
     const warmWorkers = revokedWorkspaceKey && !this.hasActiveCapabilityForWorkspace(revokedWorkspaceKey) ? this.evictWarmWorker(revokedWorkspaceKey) : [];
-    if (warmWorkers.length > 0) toTerminate.push(...warmWorkers);
+    for (const warmWorker of warmWorkers) void this.trackTermination(terminateProcessTree(warmWorker, 0));
     if (toTerminate.length > 0) await Promise.allSettled(toTerminate.map((w) => terminateProcessTree(w, 0)));
     if (jobs.length > 0) await Promise.allSettled([...this.pendingTerminations]);
   }

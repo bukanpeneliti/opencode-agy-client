@@ -3834,6 +3834,47 @@ describe("CodeModeHost P1 pre-spawn and P3 direct output scrubbing", () => {
     }
   });
 
+  test("revokeSession evicts an idle warm worker and tracks its termination for dispose without blocking", async () => {
+    const cwd = process.cwd();
+    const host = new CodeModeHost(cwd, { enabled: true }, () => [], undefined, () => "build");
+    const hostAny = host as any;
+    try {
+      await host.buildMcpServer("revoke-warm-tracked", cwd);
+      expect(hostAny.activeWorkers.size).toBe(0);
+      expect(hostAny.activeJobs.size).toBe(0);
+      expect(hostAny.warmWorkers.size).toBe(1);
+      const pool = [...hostAny.warmWorkers.values()][0];
+      expect(pool.slots.length).toBe(1);
+      const child = pool.slots[0].child;
+      expect(typeof child.pid).toBe("number");
+
+      const trackedTerminations: Promise<unknown>[] = [];
+      const origTrackTermination = hostAny.trackTermination.bind(host);
+      hostAny.trackTermination = (p: Promise<unknown>) => {
+        trackedTerminations.push(p);
+        return origTrackTermination(p);
+      };
+
+      await host.revokeSession("revoke-warm-tracked");
+      expect(hostAny.warmWorkers.size).toBe(0);
+      expect(trackedTerminations.length).toBe(1);
+
+      await host.dispose();
+      expect(hostAny.pendingTerminations.size).toBe(0);
+      const waitForProcessExit = async (c: any) => {
+        if (c.exitCode !== null || c.signalCode !== null) return true;
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 2_000);
+          c.once("exit", () => { clearTimeout(timer); resolve(); });
+        });
+        return c.exitCode !== null || c.signalCode !== null;
+      };
+      expect(await waitForProcessExit(child)).toBe(true);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
   test("executeRegisteredMcpTool scrubs object output without JSON.stringify/JSON.parse roundtrip", async () => {
     const cwd = process.cwd();
     const secret = "reg_secret_value_99";

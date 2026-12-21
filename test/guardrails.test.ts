@@ -18,6 +18,7 @@ import {
   mapElicitationToOpenCodeForm,
   mapFormAnswerToElicitationContent,
 } from "../src/session-forms.js";
+import { AcpProcess } from "../src/acp-client.js";
 import { canonicalizePluginMcpToolName, isCodeModeToolName, resolveWorktreeToolKind } from "../src/session-permissions.js";
 import {
   formatCodeModeToolOutput,
@@ -6172,6 +6173,227 @@ describe("scoped permission save patterns", () => {
       expect("save" in asserted.at(-1)).toBe(false);
     } finally {
       await bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("handlePermissionRequest never selects allow_always or reject_always and attaches ACP-only edit metadata", async () => {
+    const asserted: any[] = [];
+    let shouldDeny = false;
+    const directory = process.cwd();
+    const bridge = new AgySessionBridge(
+      {
+        location: { directory, project: { id: "proj_perm_hardening" } },
+        storage: createReloadTestStorage(),
+        permission: {
+          assert: async (req: any) => {
+            asserted.push(req);
+            if (shouldDeny) throw new Error("Permission denied by test");
+          },
+        },
+        provider: { reload: async () => {} },
+        session: { get: async () => ({ data: { id: "ses_perm_hardening" } }) },
+      } as any,
+      directory,
+      { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false },
+    );
+
+    try {
+      const s = (bridge as any).getOrCreateSession("ses_perm_hardening");
+      s.cwd = directory;
+      s.agent = "build";
+      const filePath = path.join(directory, "src", "app.ts");
+      const envPath = path.join(directory, ".env");
+      const editToolCall = (extra: Record<string, unknown>) => ({
+        toolCallId: "edit-1",
+        kind: "edit",
+        name: "edit_file",
+        title: "Edit src/app.ts",
+        rawInput: {},
+        ...extra,
+      });
+
+      // Only allow_always offered on allow -> cancelled, never allow_always.
+      shouldDeny = false;
+      const allowAlwaysOutcome = await (bridge as any).handlePermissionRequest(s, {
+        sessionId: "acp-hardening",
+        options: [
+          { optionId: "allow_always", kind: "allow_always", name: "Allow always" },
+          { optionId: "reject_once", kind: "reject_once", name: "Reject" },
+        ],
+        toolCall: { toolCallId: "sh-always", kind: "execute", name: "run_command", rawInput: { CommandLine: "git status" } },
+      });
+      expect(allowAlwaysOutcome).toEqual({ outcome: "cancelled" });
+
+      // Only reject_always offered on deny -> cancelled, never reject_always.
+      shouldDeny = true;
+      const rejectAlwaysOutcome = await (bridge as any).handlePermissionRequest(s, {
+        sessionId: "acp-hardening",
+        options: [
+          { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
+          { optionId: "reject_always", kind: "reject_always", name: "Reject always" },
+        ],
+        toolCall: { toolCallId: "sh-always-deny", kind: "execute", name: "run_command", rawInput: { CommandLine: "git status" } },
+      });
+      expect(rejectAlwaysOutcome).toEqual({ outcome: "cancelled" });
+
+      // Edit with locations and a diff block -> scrubbed filepath and diff metadata.
+      shouldDeny = false;
+      const editOutcome = await (bridge as any).handlePermissionRequest(s, {
+        sessionId: "acp-hardening",
+        options: [
+          { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
+          { optionId: "reject_once", kind: "reject_once", name: "Reject" },
+        ],
+        toolCall: editToolCall({
+          locations: [{ path: filePath }],
+          content: [{ type: "diff", path: filePath, oldText: "const token=oldsecretvalue", newText: "const token=supersecretvalue123" }],
+        }),
+      });
+      expect(editOutcome).toEqual({ outcome: "selected", optionId: "allow_once" });
+      expect(asserted.at(-1).action).toBe("edit");
+      expect(asserted.at(-1).metadata.filepath).toBe(filePath);
+      expect(asserted.at(-1).metadata.diff).toContain(`--- ${filePath}`);
+      expect(asserted.at(-1).metadata.diff).toContain(`+++ ${filePath}`);
+      expect(asserted.at(-1).metadata.diff).toContain("- const token=[REDACTED]");
+      expect(asserted.at(-1).metadata.diff).toContain("+ const token=[REDACTED]");
+      expect(asserted.at(-1).metadata.diff).not.toContain("supersecretvalue123");
+      expect(asserted.at(-1).metadata.diff).not.toContain("oldsecretvalue");
+
+      // Sensitive .env diff -> diff omitted.
+      await (bridge as any).handlePermissionRequest(s, {
+        sessionId: "acp-hardening",
+        options: [
+          { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
+          { optionId: "reject_once", kind: "reject_once", name: "Reject" },
+        ],
+        toolCall: editToolCall({
+          locations: [{ path: envPath }],
+          content: [{ type: "diff", path: envPath, oldText: "A=1", newText: "A=2" }],
+        }),
+      });
+      expect(asserted.at(-1).metadata.filepath).toBe(envPath);
+      expect("diff" in asserted.at(-1).metadata).toBe(false);
+
+      // Oversized diff -> capped at 64 KiB with a truncation marker.
+      await (bridge as any).handlePermissionRequest(s, {
+        sessionId: "acp-hardening",
+        options: [
+          { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
+          { optionId: "reject_once", kind: "reject_once", name: "Reject" },
+        ],
+        toolCall: editToolCall({
+          locations: [{ path: filePath }],
+          content: [{ type: "diff", path: filePath, oldText: "", newText: "x".repeat(70 * 1024) }],
+        }),
+      });
+      expect(asserted.at(-1).metadata.diff.length).toBeLessThanOrEqual(64 * 1024);
+      expect(asserted.at(-1).metadata.diff.endsWith("\n... [truncated]")).toBe(true);
+
+      // Worktree remove maps to edit but omits edit metadata.
+      await (bridge as any).handlePermissionRequest(s, {
+        sessionId: "acp-hardening",
+        options: [
+          { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
+          { optionId: "reject_once", kind: "reject_once", name: "Reject" },
+        ],
+        toolCall: {
+          toolCallId: "wt-remove-1",
+          kind: "edit",
+          name: "mcp_opencode-worktree_worktree_remove",
+          locations: [{ path: filePath }],
+          content: [{ type: "diff", path: filePath, oldText: "old", newText: "new" }],
+          rawInput: { directory: path.resolve(directory, "..", "wt-old") },
+        },
+      });
+      expect(asserted.at(-1).action).toBe("edit");
+      expect("filepath" in asserted.at(-1).metadata).toBe(false);
+      expect("diff" in asserted.at(-1).metadata).toBe(false);
+
+      // Non-edit action omits edit metadata even with locations and a diff block.
+      await (bridge as any).handlePermissionRequest(s, {
+        sessionId: "acp-hardening",
+        options: [
+          { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
+          { optionId: "reject_once", kind: "reject_once", name: "Reject" },
+        ],
+        toolCall: {
+          toolCallId: "sh-meta-1",
+          kind: "execute",
+          name: "run_command",
+          locations: [{ path: filePath }],
+          content: [{ type: "diff", path: filePath, oldText: "old", newText: "new" }],
+          rawInput: { CommandLine: "git status" },
+        },
+      });
+      expect(asserted.at(-1).action).toBe("shell");
+      expect("filepath" in asserted.at(-1).metadata).toBe(false);
+      expect("diff" in asserted.at(-1).metadata).toBe(false);
+    } finally {
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("AcpProcess normalizes an unlisted permission optionId and never falls back to reject_always", async () => {
+    const fakeChildScript = `
+const pending = new Map();
+let buffered = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buffered += chunk;
+  let newline = buffered.indexOf("\\n");
+  while (newline !== -1) {
+    const text = buffered.slice(0, newline);
+    buffered = buffered.slice(newline + 1);
+    newline = buffered.indexOf("\\n");
+    if (!text.trim()) continue;
+    let message;
+    try { message = JSON.parse(text); } catch { continue; }
+    if (message.method === undefined && pending.has(String(message.id))) {
+      pending.get(String(message.id))(message);
+      pending.delete(String(message.id));
+      continue;
+    }
+    if (message.method === "probe") {
+      const serverId = String(message.id);
+      new Promise((resolve) => pending.set(serverId, resolve)).then((reply) => {
+        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { reply } }) + "\\n");
+      });
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: serverId, method: "session/request_permission", params: message.params }) + "\\n");
+    }
+  }
+});
+process.stdin.on("end", () => process.exit(0));
+`;
+    const proc = new AcpProcess({
+      command: process.execPath,
+      args: ["-e", fakeChildScript],
+      onPermissionRequest: async () => ({ outcome: "selected", optionId: "bogus" }),
+    });
+    try {
+      const onceOpts = [
+        { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
+        { optionId: "reject_once", kind: "reject_once", name: "Reject" },
+      ];
+      const invalid = await proc.request("probe", { options: onceOpts }, 3000);
+      expect(invalid.reply.result).toEqual({ outcome: { outcome: "cancelled" } });
+
+      (proc as any).rebindHandlers({ onPermissionRequest: async () => ({ outcome: "selected", optionId: "allow_once" }) });
+      const valid = await proc.request("probe", { options: onceOpts }, 3000);
+      expect(valid.reply.result).toEqual({ outcome: { outcome: "selected", optionId: "allow_once" } });
+
+      (proc as any).rebindHandlers({ onPermissionRequest: undefined });
+      const noHandlerAlways = await proc.request("probe", {
+        options: [
+          { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
+          { optionId: "reject_always", kind: "reject_always", name: "Reject always" },
+        ],
+      }, 3000);
+      expect(noHandlerAlways.reply.result).toEqual({ outcome: { outcome: "cancelled" } });
+
+      const noHandlerOnce = await proc.request("probe", { options: onceOpts }, 3000);
+      expect(noHandlerOnce.reply.result).toEqual({ outcome: { outcome: "selected", optionId: "reject_once" } });
+    } finally {
+      await proc.dispose(0);
     }
   });
 });

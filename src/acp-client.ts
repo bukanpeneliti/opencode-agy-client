@@ -30,6 +30,7 @@ export interface AcpPermissionRequestParams {
   readonly toolCall?: {
     readonly toolCallId?: string; readonly title?: string; readonly name?: string; readonly kind?: string;
     readonly rawInput?: unknown; readonly locations?: ReadonlyArray<{ readonly path?: string; readonly line?: number }>;
+    readonly content?: ReadonlyArray<unknown>;
   };
   readonly options?: ReadonlyArray<AcpPermissionOption>;
 }
@@ -323,10 +324,20 @@ export class AcpProcess {
         );
       if (msg.method === "session/request_permission") {
         const handler = this.options.onPermissionRequest;
+        const reqOpts = Array.isArray(msg.params?.options) ? msg.params.options : [];
         if (handler) {
-          replyAsync(() => handler(msg.params as AcpPermissionRequestParams), (outcome) => ({ outcome }), { outcome: { outcome: "cancelled" } });
+          replyAsync(
+            () => handler(msg.params as AcpPermissionRequestParams),
+            (outcome) => ({
+              outcome: outcome?.outcome === "selected" && (typeof outcome.optionId !== "string" || !reqOpts.some((o: any) => o?.optionId === outcome.optionId))
+                ? { outcome: "cancelled" }
+                : outcome,
+            }),
+            { outcome: { outcome: "cancelled" } },
+          );
         } else {
-          const rej = (Array.isArray(msg.params?.options) ? msg.params.options : []).find((o: any) => typeof o?.kind === "string" && o.kind.toLowerCase().includes("reject"));
+          const rej = reqOpts.find((o: any) => o?.kind === "reject_once")
+            ?? reqOpts.find((o: any) => !o?.kind && typeof o?.optionId === "string" && /reject|deny/i.test(o.optionId) && !/always/i.test(o.optionId));
           this.write({ jsonrpc: "2.0", id: msg.id, result: { outcome: typeof rej?.optionId === "string" ? { outcome: "selected", optionId: rej.optionId } : { outcome: "cancelled" } } });
         }
       } else if (msg.method === "elicitation/create") {

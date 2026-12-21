@@ -37,7 +37,7 @@ import {
 } from "./session-permissions.js";
 import {
   DEFAULT_TOOL_INPUT_MAX_CHARS, GENERIC_CALL_MCP_TITLE_RE, QUESTION_TOOL_DISPLAY_NAME, SUPPRESSED_ACP_UI_TOOLS, TOOL_OUTPUT_MAX_CHARS,
-  buildCodeModeInstructionBlock, deriveToolTitle, extractStepsFromPayload, extractToolContentText, extractToolExitCode,
+  buildCodeModeInstructionBlock, deriveToolTitle, extractEditPermissionMetadata, extractStepsFromPayload, extractToolContentText, extractToolExitCode,
   formatCodeModeToolOutput, formatStepsChecklist, formatStepsTitle, joinHeadTailWithCap, normalizeToolDisplayName, normalizeToolInput, scrubAndTruncateToolOutput, scrubUnknownValueBounded,
   serializeCappedToolInput, stepsSignature, toOpenCodeTodos, truncateToolOutput, unwrapLazyMcpToolCall, type NormalizedStep,
 } from "./session-tools.js";
@@ -2819,8 +2819,8 @@ export class AgySessionBridge {
 
   private async handlePermissionRequest(s: BridgeSession, params: AcpPermissionRequestParams): Promise<AcpPermissionOutcome> {
     const opts = params.options ?? [];
-    const allowOpt = opts.find((o) => o.kind === "allow_once") ?? opts.find((o) => o.kind === "allow_always") ?? opts.find((o) => o.optionId.toLowerCase().includes("allow"));
-    const denyOpt = opts.find((o) => o.kind === "reject_once") ?? opts.find((o) => o.kind === "reject_always") ?? opts.find((o) => /reject|deny/i.test(o.optionId));
+    const allowOpt = opts.find((o) => o.kind === "allow_once") ?? opts.find((o) => !o.kind && o.optionId.toLowerCase().includes("allow") && !/always/i.test(o.optionId));
+    const denyOpt = opts.find((o) => o.kind === "reject_once") ?? opts.find((o) => !o.kind && /reject|deny/i.test(o.optionId) && !/always/i.test(o.optionId));
     const rawTool = String(params.toolCall?.name ?? params.toolCall?.kind ?? "unknown"), rawKind = String(params.toolCall?.kind ?? "").toLowerCase();
     const { effectiveName, effectiveInput, unwrapped } = unwrapLazyMcpToolCall(rawTool, params.toolCall?.rawInput);
     const inputObj = effectiveInput && typeof effectiveInput === "object" && !Array.isArray(effectiveInput) ? (effectiveInput as Record<string, unknown>) : undefined;
@@ -2892,9 +2892,10 @@ export class AgySessionBridge {
     const displayName = normalizeToolDisplayName(unwrapped ? effectiveName : String(params.toolCall?.name ?? ""), typeof params.toolCall?.kind === "string" ? params.toolCall.kind : undefined);
     if (this.disposed) return { outcome: "cancelled" };
     const token = Symbol("acp-permission"), assertedAt = Date.now();
+    const editMeta = mappedAction === "edit" && !wtTool ? extractEditPermissionMetadata(params.toolCall) : undefined;
     const assertP = this.ctx.permission.assert({
       sessionID: s.sessionID, agent: s.agent, action: mappedAction, resources: resources.map((r) => scrubSecrets(r)), ...(save?.length ? { save } : {}),
-      metadata: { tool: effectiveName, title: scrubSecrets(title), ...(warningText ? { securityWarning: warningText } : {}), ...(codeMode ? { readOnly: true, network: true } : { rawInput: scrubUnknownValueBounded(normalizeToolInput(effectiveInput, displayName)) }) },
+      metadata: { tool: effectiveName, title: scrubSecrets(title), ...(warningText ? { securityWarning: warningText } : {}), ...(codeMode ? { readOnly: true, network: true } : { rawInput: scrubUnknownValueBounded(normalizeToolInput(effectiveInput, displayName)) }), ...(editMeta ?? {}) },
     });
     return new Promise<AcpPermissionOutcome>((resolve) => {
       let settled = false, timer: ReturnType<typeof setTimeout> | undefined;

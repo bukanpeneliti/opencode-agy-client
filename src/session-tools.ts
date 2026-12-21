@@ -1,5 +1,6 @@
-import type { AcpSessionUpdate } from "./acp-client.js";
+import type { AcpPermissionRequestParams, AcpSessionUpdate } from "./acp-client.js";
 import { scrubSecrets } from "./binary.js";
+import { isSensitiveResource } from "./security.mjs";
 import { canonicalizePluginMcpToolName, isCodeModeToolName } from "./session-permissions.js";
 
 export const GENERIC_CALL_MCP_TITLE_RE = /^(?:run\s+)?call[_\s-]?mcp[_\s-]?tool$/i;
@@ -431,16 +432,44 @@ function unwrapStructuredToolOutput(value: unknown): unknown {
   return value;
 }
 
+function formatDiffBlock(b: any): string {
+  const file = b.path ? String(b.path) : "(file)", dl = (s: unknown, p: string) => (typeof s === "string" ? s.split(/\r?\n/).map((l) => `${p} ${l}`).join("\n") : "");
+  return [`--- ${file}`, `+++ ${file}`, dl(b.oldText, "-"), dl(b.newText, "+")].filter(Boolean).join("\n");
+}
+
+/** Extracts ACP-only edit permission metadata from a permission tool call without reading files from disk. */
+export function extractEditPermissionMetadata(toolCall: AcpPermissionRequestParams["toolCall"]): { filepath?: string; diff?: string } {
+  const content = Array.isArray(toolCall?.content) ? toolCall.content : [];
+  const diffPath = (b: any): string => typeof b?.path === "string" && b.path.trim() ? b.path.trim() : typeof b?.filepath === "string" && b.filepath.trim() ? b.filepath.trim() : "";
+  const locationPath = (Array.isArray(toolCall?.locations) ? toolCall.locations : [])
+    .map((l) => typeof l?.path === "string" ? l.path.trim() : "")
+    .find((p) => p) ?? "";
+  const fallbackPath = content
+    .filter((b: any) => b && typeof b === "object" && b.type === "diff" && typeof b.path === "string" && b.path.trim())
+    .map((b: any) => b.path.trim())[0] ?? "";
+  const filepath = scrubSecrets(locationPath || fallbackPath).trim();
+  const blocks: string[] = [];
+  for (const b of content as any[]) {
+    if (!b || typeof b !== "object" || b.type !== "diff") continue;
+    const candidate = diffPath(b) || filepath;
+    if (candidate && isSensitiveResource(candidate)) continue;
+    blocks.push(formatDiffBlock(b));
+  }
+  let diff = blocks.length > 0 ? scrubSecrets(blocks.join("\n\n")) : "";
+  if (diff.length > 64 * 1024) {
+    const suffix = "\n... [truncated]";
+    diff = `${diff.slice(0, 64 * 1024 - suffix.length)}${suffix}`;
+  }
+  return { ...(filepath ? { filepath } : {}), ...(diff ? { diff } : {}) };
+}
+
 export function extractToolContentText(update: AcpSessionUpdate): unknown {
   if (update.rawOutput !== undefined && update.rawOutput !== null) return unwrapStructuredToolOutput(update.rawOutput);
   if (Array.isArray(update.content)) {
     const texts = (update.content as any[]).map((b) => {
       const txt = readBlockText(b);
       if (txt !== undefined) return txt;
-      if (b?.type === "diff") {
-        const file = b.path ? String(b.path) : "(file)", dl = (s: unknown, p: string) => (typeof s === "string" ? s.split(/\r?\n/).map((l) => `${p} ${l}`).join("\n") : "");
-        return [`--- ${file}`, `+++ ${file}`, dl(b.oldText, "-"), dl(b.newText, "+")].filter(Boolean).join("\n");
-      }
+      if (b?.type === "diff") return formatDiffBlock(b);
       return JSON.stringify(b);
     });
     if (texts.length === 1) return unwrapStructuredToolOutput(texts[0]);

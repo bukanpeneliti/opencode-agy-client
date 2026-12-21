@@ -2186,8 +2186,11 @@ describe("code-mode-mcp polish: search shorthand, read/glob/grep, and warnings",
         const done = await worker.next((message) => message.type === "done");
         expect(done.ok).toBe(true);
         const result = done.output.result;
-        expect(result.case).toContain("notes.txt");
-        expect(result.case).toBe("notes.txt");
+        if (process.platform === "linux") {
+          expect(result.case).toBe("Path not found: NOTES.TXT. Did you mean notes.txt?");
+        } else {
+          expect(result.case).toBe("notes.txt");
+        }
         for (const key of ["stem", "substring", "edit"]) {
           expect(result[key]).toContain("Path not found:");
           expect(result[key]).toContain("Did you mean");

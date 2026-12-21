@@ -71,6 +71,7 @@ interface AgyBridgeOptions {
   readonly getOpenCodeMcpServers?: () => ReadonlyArray<readonly [string, any]>;
   readonly isWebsearchDisabled?: () => boolean; readonly isTodoToolEnabled?: () => boolean;
   readonly subagentBroker?: SubagentBroker; readonly subagentWarning?: string;
+  readonly batchFlushGraceMs?: number;
   readonly skills?: boolean; readonly worktrees?: boolean; readonly disableHandover?: boolean;
   readonly deferredShutdownCloseMs?: number;
   readonly resolveSessionProviderID?: (sessionID: string) => Promise<string | undefined>;
@@ -152,7 +153,7 @@ const TEARDOWN_DISPOSE_GRACE_MS = 500;
 const COOLDOWN_STORAGE_KEY = "opencode-agy-client:cooldowns:v1", INTERRUPTED_TURNS_STORAGE_KEY = "opencode-agy-client:interrupted-turns";
 const RELOAD_RESUME_TTL_MS = 60_000, SHUTDOWN_RESUME_TTL_MS = 10 * 60_000;
 const DEFAULT_RESUME_RETRY_DELAYS_MS = [500, 1_500, 3_000, 5_000] as const;
-const BATCH_COALESCE_MAX_WAIT_MS = 120_000, BATCH_FLUSH_MARKER = "[opencode-agy-client:batch-flush]";
+const BATCH_IDLE_FLUSH_GRACE_MS = 1_500, BATCH_FLUSH_MARKER = "[opencode-agy-client:batch-flush]";
 const REVERSE_REQUEST_TIMEOUT_MS = 5 * 60_000, TOOL_HEARTBEAT_FIRST_MS = 60_000, TOOL_HEARTBEAT_INTERVAL_MS = 60_000;
 const TOOL_HEARTBEAT_CHECK_MS = 15_000, PERMISSION_WAIT_LOG_MAX = 50, RELOAD_HANDOVER_MS = 10_000, DEFERRED_SHUTDOWN_CLOSE_MS = 5_000, SESSION_IDLE_TIMEOUT_MS = 15 * 60_000;
 const FORM_FALLBACK_POLL_MS = 15_000, COMPACT_TIMEOUT_MS = 90_000;
@@ -1413,6 +1414,7 @@ export class AgySessionBridge {
     options?: AgyBridgeOptions & { readonly createProc?: (options: AcpProcessOptions) => AcpProcess },
   ) {
     this.bridgeOptions = options ?? {};
+    this.bridgeOptions.subagentBroker?.setOnParentRunsDrained?.((parentSessionID) => { this.notifySubagentRunsDrained(parentSessionID); });
     this.isDefaultCwdTemp = isTempDirectory(defaultCwd);
     this.locationKey = handoverLocationKey(defaultCwd);
     flushDeferredShutdownTurns(this.locationKey);
@@ -3593,14 +3595,21 @@ export class AgySessionBridge {
     s.bufferedBackgroundResults = undefined;
     return drained;
   }
-  private scheduleBatchFlush(s: BridgeSession): void {
-    if (s.batchFlushTimer || this.disposed) return;
-    s.batchFlushTimer = setTimeout(() => {
+  notifySubagentRunsDrained(parentSessionID: string): void {
+    if (this.disposed) return;
+    const s = this.sessions.get(parentSessionID);
+    if (!s || s.deleted || !s.bufferedBackgroundResults?.length || s.pendingBatchFlush || s.batchFlushTimer) return;
+    if (this.bridgeOptions.subagentBroker?.hasActiveRuns(parentSessionID)) return;
+    const graceMs = Math.max(0, this.bridgeOptions.batchFlushGraceMs ?? BATCH_IDLE_FLUSH_GRACE_MS);
+    const trigger = () => {
       s.batchFlushTimer = undefined;
-      if (this.disposed || !s.bufferedBackgroundResults?.length) return;
+      if (this.disposed || s.deleted || !s.bufferedBackgroundResults?.length || s.pendingBatchFlush || s.activeTurn) return;
+      if (this.bridgeOptions.subagentBroker?.hasActiveRuns(parentSessionID)) return;
       s.pendingBatchFlush = true;
-      void this.ctx.session.synthetic({ sessionID: s.sessionID, text: BATCH_FLUSH_MARKER, description: "opencode-agy-client batch flush", resume: true }, { signal: this.disposeAbort.signal }).catch(() => { s.pendingBatchFlush = false; });
-    }, BATCH_COALESCE_MAX_WAIT_MS);
+      void this.ctx.session.synthetic({ sessionID: s.sessionID, text: BATCH_FLUSH_MARKER, resume: true }, { signal: this.disposeAbort.signal }).catch(() => { s.pendingBatchFlush = false; });
+    };
+    if (graceMs === 0) { trigger(); return; }
+    s.batchFlushTimer = setTimeout(trigger, graceMs);
     s.batchFlushTimer.unref?.();
   }
 
@@ -3696,6 +3705,7 @@ export class AgySessionBridge {
     if (this.disposePromise) return allowHandover ? this.disposePromise : this.disposePromise.then(() => clearReloadHandoverForLocation(this.defaultCwd).catch(() => {}));
     if (isShutdown) this.disposedForShutdown = true;
     this.disposed = true; this.pendingCatalogReprobe = false;
+    this.bridgeOptions.subagentBroker?.setOnParentRunsDrained?.(undefined);
     if (this.lateResumeCallback) {
       const { activeBridges } = getReloadCoordinator();
       const set = activeBridges.get(this.locationKey);
@@ -4579,10 +4589,16 @@ export class AgySessionBridge {
         }
         if (!flushBufferedOnly && broker) {
           const bg = inspectBackgroundOnlyPrompt(effectivePrompt);
-          if (bg.isBackgroundOnly && !bg.hasNonCompleted && bg.childIds.every((id) => broker.ownsChildSession(sessionID, id)) && broker.hasOtherActiveRuns(sessionID, bg.childIds)) {
-            const buf = (s.bufferedBackgroundResults ??= []), seen = new Set(buf);
-            for (const raw of bg.rawBlocks) { const cap = capSubagentBackgroundResults(raw); if (!seen.has(cap)) { seen.add(cap); buf.push(cap); } }
-            bridge.scheduleBatchFlush(s); return { stream: bridge.immediateStream("subagent_batch_waiting", "_One background task finished. Waiting for the others..._", prevCtx) };
+          if (bg.isBackgroundOnly && !bg.hasNonCompleted && bg.childIds.every((id) => broker.ownsChildSession(sessionID, id))) {
+            const remainingCount = typeof broker.countOtherActiveRuns === "function"
+              ? broker.countOtherActiveRuns(sessionID, bg.childIds)
+              : (broker.hasOtherActiveRuns(sessionID, bg.childIds) ? 1 : 0);
+            if (remainingCount > 0) {
+              const buf = (s.bufferedBackgroundResults ??= []), seen = new Set(buf);
+              for (const raw of bg.rawBlocks) { const cap = capSubagentBackgroundResults(raw); if (!seen.has(cap)) { seen.add(cap); buf.push(cap); } }
+              const finished = buf.length;
+              return { stream: bridge.immediateStream("subagent_batch_waiting", `_${finished} of ${finished + remainingCount} background tasks finished (${remainingCount} still running)..._`, prevCtx) };
+            }
           }
         }
         const permissionContinueTurn = lastTrailingText.startsWith(PERMISSION_CONTINUE_PREFIX);

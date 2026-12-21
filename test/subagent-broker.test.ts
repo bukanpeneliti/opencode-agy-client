@@ -142,6 +142,7 @@ interface HarnessOptions {
   readonly checkAgyModelBlocked?: (modelID: string) => string | undefined;
   readonly getChildAcpSessionID?: (sessionID: string) => string | undefined;
   readonly homeDir?: string;
+  readonly onParentRunsDrained?: (parentSessionID: string) => void;
   readonly onPermissionAssert?: () => void;
 }
 
@@ -345,6 +346,7 @@ function createHarness(rootOrOpts: string | HarnessOptions = process.cwd()): Bro
     ...(options.checkAgyModelBlocked ? { checkAgyModelBlocked: options.checkAgyModelBlocked } : {}),
     ...(options.getChildAcpSessionID ? { getChildAcpSessionID: options.getChildAcpSessionID } : {}),
     ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+    ...(options.onParentRunsDrained ? { onParentRunsDrained: options.onParentRunsDrained } : {}),
   });
   return harness;
 }
@@ -3535,5 +3537,153 @@ describe("SubagentBroker regression: dispose race, settled cancel, and reload re
         await broker.dispose();
       }
     });
+  });
+});
+
+describe("SubagentBroker parent drain notifications", () => {
+  const waitUntil = async (predicate: () => boolean, timeoutMs = 2_000): Promise<void> => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate() && Date.now() < deadline) await yieldTick();
+  };
+
+  const installControllableChildren = (harness: BrokerHarness) => {
+    const ctx: any = (harness.broker as any).ctx;
+    const waitResolvers = new Map<string, () => void>();
+    ctx.session.prompt = async () => {};
+    ctx.session.wait = async ({ sessionID }: { readonly sessionID: string }) => {
+      await new Promise<void>((resolve) => {
+        waitResolvers.set(sessionID, resolve);
+      });
+    };
+    const finishChild = async (childID: string) => {
+      const child = harness.sessions.get(childID) as ChildState;
+      child.messages.push({ type: "assistant", finish: "stop", content: [{ type: "text", text: "finished" }] });
+      await waitUntil(() => waitResolvers.has(childID));
+      const resolve = waitResolvers.get(childID);
+      waitResolvers.delete(childID);
+      resolve?.();
+    };
+    return { finishChild };
+  };
+
+  test("countOtherActiveRuns counts active siblings excluding completed, settled, and awaitingBackground runs", async () => {
+    const harness = createHarness();
+    const { finishChild } = installControllableChildren(harness);
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+      const started: string[] = [];
+      for (const label of ["a", "b", "c", "d"]) {
+        const outcome = await callTool(harness, "run", { description: `count sibling ${label}`, prompt: "work", agent: "explore" });
+        expect(outcome.ok).toBe(true);
+        started.push(outcome.childSessionID!);
+      }
+      const [a, b, c, d] = started as [string, string, string, string];
+      expect(harness.broker.countOtherActiveRuns("p1", [])).toBe(4);
+      expect(harness.broker.countOtherActiveRuns("p1", [a])).toBe(3);
+      expect(harness.broker.countOtherActiveRuns("p1", [a, b])).toBe(2);
+      expect(harness.broker.countOtherActiveRuns("p1", [a, b, c, d])).toBe(0);
+      expect(harness.broker.countOtherActiveRuns("other-parent", [])).toBe(0);
+      expect(harness.broker.hasOtherActiveRuns("p1", [a, b])).toBe(true);
+      expect(harness.broker.hasOtherActiveRuns("p1", [a, b, c, d])).toBe(false);
+
+      harness.hookRefs["experimental.idle"]?.({
+        sessionID: c,
+        background: [{ kind: "shell", sessionID: c, shellID: "sh_count", command: "sleep 1" }],
+      });
+      expect(harness.broker.countOtherActiveRuns("p1", [])).toBe(3);
+      expect(harness.broker.countOtherActiveRuns("p1", [a, b])).toBe(1);
+
+      const runForD = [...((harness.broker as any).runs.values() as Iterable<any>)].find((r) => r.childSessionID === d);
+      expect(runForD).toBeDefined();
+      runForD.childSettled = true;
+      expect(harness.broker.countOtherActiveRuns("p1", [])).toBe(2);
+      expect(harness.broker.countOtherActiveRuns("p1", [a])).toBe(1);
+      expect(harness.broker.countOtherActiveRuns("p1", [a, b])).toBe(0);
+      expect(harness.broker.hasOtherActiveRuns("p1", [a, b])).toBe(false);
+
+      for (const id of started) await finishChild(id);
+      await waitUntil(() => !harness.broker.hasActiveRuns("p1"));
+    } finally {
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("notifies onParentRunsDrained only when the last active run for a parent finishes, including setter replacement", async () => {
+    const drained: string[] = [];
+    const harness = createHarness({ onParentRunsDrained: (parentID) => drained.push(parentID) });
+    const { finishChild } = installControllableChildren(harness);
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+      const first = await callTool(harness, "run", { description: "drain sibling one", prompt: "work", agent: "explore" });
+      const second = await callTool(harness, "run", { description: "drain sibling two", prompt: "work", agent: "explore" });
+      expect(first.ok && second.ok).toBe(true);
+      const firstID = first.childSessionID!;
+      const secondID = second.childSessionID!;
+      expect(harness.broker.countOtherActiveRuns("p1", [])).toBe(2);
+
+      await finishChild(firstID);
+      await waitUntil(() => !(harness.broker as any).childRuns.has(firstID));
+      expect(harness.broker.hasActiveRuns("p1")).toBe(true);
+      expect(drained).toEqual([]);
+
+      await finishChild(secondID);
+      await waitUntil(() => drained.length > 0);
+      expect(drained).toEqual(["p1"]);
+      expect(harness.broker.hasActiveRuns("p1")).toBe(false);
+
+      const setterDrained: string[] = [];
+      harness.broker.setOnParentRunsDrained((parentID) => setterDrained.push(parentID));
+      const third = await callTool(harness, "run", { description: "drain sibling three", prompt: "work", agent: "explore" });
+      expect(third.ok).toBe(true);
+      await finishChild(third.childSessionID!);
+      await waitUntil(() => setterDrained.length > 0);
+      expect(setterDrained).toEqual(["p1"]);
+      expect(drained).toEqual(["p1"]);
+
+      harness.broker.setOnParentRunsDrained(undefined);
+      const fourth = await callTool(harness, "run", { description: "drain sibling four", prompt: "work", agent: "explore" });
+      expect(fourth.ok).toBe(true);
+      await finishChild(fourth.childSessionID!);
+      await waitUntil(() => !harness.broker.hasActiveRuns("p1"));
+      expect(setterDrained).toEqual(["p1"]);
+      expect(drained).toEqual(["p1"]);
+    } finally {
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("does not notify onParentRunsDrained when dispose tears down active runs", async () => {
+    const drained: string[] = [];
+    const harness = createHarness({ onParentRunsDrained: (parentID) => drained.push(parentID) });
+    let releaseGate = () => {};
+    let activeRun: Promise<ToolOutcome> | undefined;
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+      harness.childPromptGate = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      activeRun = callTool(harness, "run", { description: "dispose drain sibling", prompt: "work", agent: "explore" });
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline && (harness.broker as any).childRuns.size === 0) await yieldTick();
+      expect(harness.broker.hasActiveRuns("p1")).toBe(true);
+
+      const disposePromise = harness.broker.dispose();
+      releaseGate();
+      harness.childPromptGate = undefined;
+      await disposePromise;
+      await activeRun;
+      expect(drained).toEqual([]);
+    } finally {
+      releaseGate();
+      harness.childPromptGate = undefined;
+      await (activeRun ?? Promise.resolve()).catch(() => undefined);
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
   });
 });

@@ -433,6 +433,7 @@ export class SubagentBroker {
   private resolveSessionProviderID?: (sessionID: string) => Promise<string | undefined>;
   private checkAgyModelBlocked?: (modelID: string) => string | undefined;
   private getChildAcpSessionID?: (sessionID: string) => string | undefined;
+  private onParentRunsDrainedCb?: (parentSessionID: string) => void;
   private readonly homeDir: string;
 
   constructor(
@@ -442,6 +443,7 @@ export class SubagentBroker {
       readonly resolveSessionProviderID?: (sessionID: string) => Promise<string | undefined>;
       readonly checkAgyModelBlocked?: (modelID: string) => string | undefined;
       readonly getChildAcpSessionID?: (sessionID: string) => string | undefined;
+      readonly onParentRunsDrained?: (parentSessionID: string) => void;
       readonly homeDir?: string;
     },
   ) {
@@ -450,6 +452,7 @@ export class SubagentBroker {
     this.resolveSessionProviderID = options?.resolveSessionProviderID;
     this.checkAgyModelBlocked = options?.checkAgyModelBlocked;
     this.getChildAcpSessionID = options?.getChildAcpSessionID;
+    this.onParentRunsDrainedCb = options?.onParentRunsDrained;
     this.homeDir = options?.homeDir?.trim() ? options.homeDir.trim() : os.homedir();
     this.mcpServer = new LoopbackMcpHttpServer<Capability>({
       label: "SubagentBroker", maxBodyBytes: MAX_REQUEST_BYTES,
@@ -623,14 +626,24 @@ export class SubagentBroker {
 
   hasActiveRuns = (parentSessionID: string) => (this.parentRuns.get(parentSessionID)?.size ?? 0) > 0;
 
-  hasOtherActiveRuns(parentSessionID: string, completedChildIds: readonly string[]): boolean {
+  setOnParentRunsDrained(callback?: (parentSessionID: string) => void): void {
+    this.onParentRunsDrainedCb = callback;
+  }
+
+  countOtherActiveRuns(parentSessionID: string, completedChildIds: readonly string[]): number {
     const ids = this.parentRuns.get(parentSessionID);
-    if (!ids?.size) return false;
+    if (!ids?.size) return 0;
     const completed = new Set(completedChildIds);
-    return [...ids].some((id) => {
+    let count = 0;
+    for (const id of ids) {
       const r = this.runs.get(id);
-      return Boolean(r && !r.childSettled && !r.awaitingBackground && (!r.childSessionID || !completed.has(r.childSessionID)));
-    });
+      if (r && !r.childSettled && !r.awaitingBackground && (!r.childSessionID || !completed.has(r.childSessionID))) count += 1;
+    }
+    return count;
+  }
+
+  hasOtherActiveRuns(parentSessionID: string, completedChildIds: readonly string[]): boolean {
+    return this.countOtherActiveRuns(parentSessionID, completedChildIds) > 0;
   }
 
   listActiveRuns(parentSessionID: string): ReadonlyArray<{ readonly sessionID: string; readonly agent: string; readonly description: string }> {
@@ -1646,11 +1659,21 @@ export class SubagentBroker {
     run.idleHasBackground = false;
     run.wokenByJobEnd = false;
     this.runs.delete(run.runID);
+    let parentDrained = false;
     const parentSet = this.parentRuns.get(run.parentSessionID);
-    if (parentSet) { parentSet.delete(run.runID); if (parentSet.size === 0) this.parentRuns.delete(run.parentSessionID); }
+    if (parentSet) {
+      parentSet.delete(run.runID);
+      if (parentSet.size === 0) {
+        this.parentRuns.delete(run.parentSessionID);
+        parentDrained = true;
+      }
+    }
     if (run.childSessionID && run.succeeded) this.reloadCancelledChildren.delete(run.childSessionID);
     const claimedChildID = run.childSessionID ?? run.continueSessionID;
     if (claimedChildID && this.childRuns.get(claimedChildID) === run) this.childRuns.delete(claimedChildID);
+    if (parentDrained && !this.disposed) {
+      try { this.onParentRunsDrainedCb?.(run.parentSessionID); } catch {}
+    }
   }
 
   private async withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {

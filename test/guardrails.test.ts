@@ -6613,6 +6613,8 @@ describe("subagent batch suppression deduplication", () => {
         }
         return false;
       },
+      countOtherActiveRuns: (_parent: string, exclude: readonly string[]) =>
+        [...activeChildren].filter((id) => !exclude.includes(id)).length,
       consumeSettledChildIds: () => new Set<string>(),
       shouldSuppressCancelledNotice: () => false,
       revokeSession: async () => {},
@@ -6663,11 +6665,13 @@ describe("subagent batch suppression deduplication", () => {
       activeChildren.delete("ses_child_1");
       const r1 = await drainStream((await model.doStream({ prompt: [userMsg(bg1)], headers } as any)).stream);
       expect(r1.rawFinish).toBe("subagent_batch_waiting");
+      expect(r1.text).toBe("_1 of 3 background tasks finished (2 still running)..._");
 
       // 2. child_2 completes while child_3 is still active; OpenCode omitted empty assistant message so trailing has [bg1, bg2]
       activeChildren.delete("ses_child_2");
       const r2 = await drainStream((await model.doStream({ prompt: [userMsg(bg1), userMsg(bg2)], headers } as any)).stream);
       expect(r2.rawFinish).toBe("subagent_batch_waiting");
+      expect(r2.text).toBe("_2 of 3 background tasks finished (1 still running)..._");
 
       // 3. child_3 completes (all active runs done); OpenCode omitted empty assistant messages so trailing has [bg1, bg2, bg3]
       activeChildren.delete("ses_child_3");
@@ -6814,6 +6818,275 @@ describe("subagent batch suppression deduplication", () => {
   });
 });
 
+describe("subagent batch idle-drain flush", () => {
+  const createFakeBatchBroker = (activeChildren: Set<string>, ownedChildren: Set<string>, extra: Record<string, unknown> = {}): any => ({
+    ownsChildSession: (_parent: string, childId: string) => ownedChildren.has(childId),
+    hasOtherActiveRuns: (_parent: string, exclude: readonly string[]) => [...activeChildren].some((id) => !exclude.includes(id)),
+    countOtherActiveRuns: (_parent: string, exclude: readonly string[]) => [...activeChildren].filter((id) => !exclude.includes(id)).length,
+    consumeSettledChildIds: () => new Set<string>(),
+    shouldSuppressCancelledNotice: () => false,
+    revokeSession: async () => {},
+    ...extra,
+  });
+
+  const createBatchBridge = (options: {
+    readonly projectID: string;
+    readonly fakeBroker: any;
+    readonly syntheticCalls: any[];
+    readonly sentPrompts: any[][];
+    readonly batchFlushGraceMs?: number;
+  }) => {
+    const directory = process.cwd();
+    const bridge = new AgySessionBridge(
+      {
+        location: { directory, project: { id: options.projectID } },
+        storage: createReloadTestStorage(),
+        session: { synthetic: async (input: any) => { options.syntheticCalls.push(input); } },
+      } as any,
+      directory,
+      {
+        disableHandover: true,
+        codeMode: { enabled: false },
+        skills: false,
+        worktrees: false,
+        subagentBroker: options.fakeBroker,
+        ...(options.batchFlushGraceMs !== undefined ? { batchFlushGraceMs: options.batchFlushGraceMs } : {}),
+      },
+    );
+    const fakeProc: any = {
+      alive: true,
+      supportsCloseSession: () => false,
+      stop: async () => {},
+      prompt: async (_acpId: string, blocks: any[]) => {
+        options.sentPrompts.push(blocks);
+        return { stopReason: "end_turn" };
+      },
+    };
+    (bridge as any).ensureAcpSession = async (s: any, modelId: string) => {
+      s.proc = fakeProc;
+      s.acpSessionId = "acp-batch-idle-1";
+      s.lastModelId = modelId;
+      return { proc: fakeProc, acpSessionId: "acp-batch-idle-1", sessionState: "live" as const };
+    };
+    (bridge as any).inspectExternalHistory = async () => ({ contextList: [] });
+    return bridge;
+  };
+
+  const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
+  const headersFor = (sessionID: string) => ({ "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID });
+  const promptText = (blocks: any[]) =>
+    blocks
+      .filter((b: any) => b?.type === "text" && typeof b.text === "string")
+      .map((b: any) => b.text)
+      .join("\n");
+
+  test("formats multi-sibling progress counts and schedules no mid-batch timer", async () => {
+    const activeChildren = new Set(["ses_prog_3", "ses_prog_4", "ses_prog_5"]);
+    const ownedChildren = new Set(["ses_prog_1", "ses_prog_2", "ses_prog_3", "ses_prog_4", "ses_prog_5"]);
+    const fakeBroker = createFakeBatchBroker(activeChildren, ownedChildren);
+    const syntheticCalls: any[] = [];
+    const sentPrompts: any[][] = [];
+    const bridge = createBatchBridge({ projectID: "proj_batch_progress", fakeBroker, syntheticCalls, sentPrompts });
+    try {
+      const model = bridge.createLanguageModel("gemini-4-neon");
+      const sessionID = "ses_parent_progress";
+      const bg1 = '<background-result kind="subagent" sessionID="ses_prog_1" state="completed">Result one</background-result>';
+      const bg2 = '<background-result kind="subagent" sessionID="ses_prog_2" state="completed">Result two</background-result>';
+      const result = await drainStream((await model.doStream({
+        prompt: [userMsg(bg1), userMsg(bg2)],
+        headers: headersFor(sessionID),
+      } as any)).stream);
+      expect(result.rawFinish).toBe("subagent_batch_waiting");
+      expect(result.unifiedFinish).toBe("stop");
+      expect(result.text).toBe("_2 of 5 background tasks finished (3 still running)..._");
+      const s = (bridge as any).sessions.get(sessionID);
+      expect(s.batchFlushTimer).toBeUndefined();
+      expect(s.pendingBatchFlush).toBeFalsy();
+      expect(s.bufferedBackgroundResults).toHaveLength(2);
+      expect(sentPrompts).toHaveLength(0);
+    } finally {
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("wires setOnParentRunsDrained to a synthetic flush without a timeline description", async () => {
+    const activeChildren = new Set(["ses_drain_2"]);
+    const ownedChildren = new Set(["ses_drain_1", "ses_drain_2"]);
+    const syntheticCalls: any[] = [];
+    const sentPrompts: any[][] = [];
+    let drainedCallback: ((parentSessionID: string) => void) | undefined;
+    const fakeBroker = createFakeBatchBroker(activeChildren, ownedChildren, {
+      hasActiveRuns: (parent: string) => parent === "ses_parent_drain" && activeChildren.size > 0,
+      setOnParentRunsDrained: (callback?: (parentSessionID: string) => void) => {
+        drainedCallback = callback;
+      },
+    });
+    const bridge = createBatchBridge({
+      projectID: "proj_batch_drain",
+      fakeBroker,
+      syntheticCalls,
+      sentPrompts,
+      batchFlushGraceMs: 10,
+    });
+    try {
+      expect(typeof drainedCallback).toBe("function");
+      const model = bridge.createLanguageModel("gemini-4-neon");
+      const sessionID = "ses_parent_drain";
+      const bg1 = '<background-result kind="subagent" sessionID="ses_drain_1" state="completed">Result one</background-result>';
+      const waiting = await drainStream((await model.doStream({
+        prompt: [userMsg(bg1)],
+        headers: headersFor(sessionID),
+      } as any)).stream);
+      expect(waiting.rawFinish).toBe("subagent_batch_waiting");
+      const s = (bridge as any).sessions.get(sessionID);
+      expect(s.batchFlushTimer).toBeUndefined();
+
+      drainedCallback?.(sessionID);
+      expect(s.batchFlushTimer).toBeUndefined();
+      await delay(30);
+      expect(syntheticCalls).toHaveLength(0);
+
+      activeChildren.delete("ses_drain_2");
+      drainedCallback?.(sessionID);
+      expect(s.batchFlushTimer).toBeDefined();
+      const deadline = Date.now() + 1_000;
+      while (Date.now() < deadline && syntheticCalls.length === 0) await delay(5);
+      expect(syntheticCalls).toHaveLength(1);
+      const call = syntheticCalls[0];
+      expect(call).toEqual({ sessionID, text: "[opencode-agy-client:batch-flush]", resume: true });
+      expect("description" in call).toBe(false);
+      expect(Object.keys(call).sort()).toEqual(["resume", "sessionID", "text"]);
+      expect(s.pendingBatchFlush).toBe(true);
+      expect(s.batchFlushTimer).toBeUndefined();
+    } finally {
+      await bridge.disposeAll({ allowHandover: false });
+    }
+    expect(drainedCallback).toBeUndefined();
+  });
+
+  test("cancels the idle-drain safety timer when buffered results drain before the grace window", async () => {
+    const modes = [
+      { name: "last-sibling", drainBlock: '<background-result kind="subagent" sessionID="ses_timer_2" state="completed">Result two</background-result>', marker: "Result two" },
+      { name: "error", drainBlock: '<background-result kind="subagent" sessionID="ses_timer_2" state="error">Error two</background-result>', marker: "Error two" },
+      { name: "cancelled", drainBlock: '<background-result kind="subagent" sessionID="ses_timer_2" state="cancelled">Cancelled two</background-result>', marker: "Cancelled two" },
+      { name: "user-message", drainBlock: "Please continue now", marker: "Please continue now" },
+    ] as const;
+    for (const mode of modes) {
+      const activeChildren = new Set(["ses_timer_2"]);
+      const ownedChildren = new Set(["ses_timer_1", "ses_timer_2"]);
+      const syntheticCalls: any[] = [];
+      const sentPrompts: any[][] = [];
+      let drainedCallback: ((parentSessionID: string) => void) | undefined;
+      const fakeBroker = createFakeBatchBroker(activeChildren, ownedChildren, {
+        hasActiveRuns: () => activeChildren.size > 0,
+        setOnParentRunsDrained: (callback?: (parentSessionID: string) => void) => {
+          drainedCallback = callback;
+        },
+      });
+      const bridge = createBatchBridge({
+        projectID: `proj_batch_timer_${mode.name}`,
+        fakeBroker,
+        syntheticCalls,
+        sentPrompts,
+        batchFlushGraceMs: 80,
+      });
+      try {
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const sessionID = `ses_parent_timer_${mode.name}`;
+        const headers = headersFor(sessionID);
+        const bg1 = '<background-result kind="subagent" sessionID="ses_timer_1" state="completed">Result one</background-result>';
+        const waiting = await drainStream((await model.doStream({
+          prompt: [userMsg(bg1)],
+          headers,
+        } as any)).stream);
+        expect(waiting.rawFinish).toBe("subagent_batch_waiting");
+        expect(waiting.text).toBe("_1 of 2 background tasks finished (1 still running)..._");
+        const s = (bridge as any).sessions.get(sessionID);
+        expect(s.bufferedBackgroundResults).toHaveLength(1);
+        expect(s.batchFlushTimer).toBeUndefined();
+
+        activeChildren.delete("ses_timer_2");
+        drainedCallback?.(sessionID);
+        expect(s.batchFlushTimer).toBeDefined();
+
+        const drained = await drainStream((await model.doStream({
+          prompt: [userMsg(mode.drainBlock)],
+          headers,
+        } as any)).stream);
+        expect(drained.rawFinish).toBe("end_turn");
+        expect(sentPrompts).toHaveLength(1);
+        const sent = promptText(sentPrompts[0]);
+        expect(sent).toContain("Result one");
+        expect(sent).toContain(mode.marker);
+        expect(s.batchFlushTimer).toBeUndefined();
+        expect(s.pendingBatchFlush).toBeFalsy();
+        expect(s.bufferedBackgroundResults).toBeUndefined();
+
+        await delay(120);
+        expect(syntheticCalls).toHaveLength(0);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+      expect(drainedCallback).toBeUndefined();
+    }
+  });
+
+  test("flushes buffered results immediately on error, cancelled, or user turns while siblings remain active", async () => {
+    const modes = [
+      { name: "error", drainBlock: '<background-result kind="subagent" sessionID="ses_flush_2" state="error">Error two</background-result>', marker: "Error two" },
+      { name: "cancelled", drainBlock: '<background-result kind="subagent" sessionID="ses_flush_2" state="cancelled">Cancelled two</background-result>', marker: "Cancelled two" },
+      { name: "user-message", drainBlock: "Proceed with the task", marker: "Proceed with the task" },
+    ] as const;
+    for (const mode of modes) {
+      const activeChildren = new Set(["ses_flush_2", "ses_flush_3"]);
+      const ownedChildren = new Set(["ses_flush_1", "ses_flush_2", "ses_flush_3"]);
+      const syntheticCalls: any[] = [];
+      const sentPrompts: any[][] = [];
+      const fakeBroker = createFakeBatchBroker(activeChildren, ownedChildren, {
+        hasActiveRuns: () => activeChildren.size > 0,
+        setOnParentRunsDrained: () => {},
+      });
+      const bridge = createBatchBridge({
+        projectID: `proj_batch_flush_${mode.name}`,
+        fakeBroker,
+        syntheticCalls,
+        sentPrompts,
+      });
+      try {
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const sessionID = `ses_parent_flush_${mode.name}`;
+        const headers = headersFor(sessionID);
+        const bg1 = '<background-result kind="subagent" sessionID="ses_flush_1" state="completed">Flush result one</background-result>';
+        const waiting = await drainStream((await model.doStream({
+          prompt: [userMsg(bg1)],
+          headers,
+        } as any)).stream);
+        expect(waiting.rawFinish).toBe("subagent_batch_waiting");
+        expect(waiting.text).toBe("_1 of 3 background tasks finished (2 still running)..._");
+        const s = (bridge as any).sessions.get(sessionID);
+        expect(s.bufferedBackgroundResults).toHaveLength(1);
+        expect(activeChildren.size).toBe(2);
+
+        const flushed = await drainStream((await model.doStream({
+          prompt: [userMsg(mode.drainBlock)],
+          headers,
+        } as any)).stream);
+        expect(flushed.rawFinish).toBe("end_turn");
+        expect(sentPrompts).toHaveLength(1);
+        const sent = promptText(sentPrompts[0]);
+        expect(sent).toContain("Flush result one");
+        expect(sent).toContain(mode.marker);
+        expect(s.batchFlushTimer).toBeUndefined();
+        expect(s.pendingBatchFlush).toBeFalsy();
+        expect(s.bufferedBackgroundResults).toBeUndefined();
+        expect(syntheticCalls).toHaveLength(0);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    }
+  });
+});
+
 describe("OpenCode v2.6.5 empty-stop guards", () => {
   const drainParts = async (stream: ReadableStream<any>) => {
     const parts: any[] = [];
@@ -6851,6 +7124,8 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
         }
         return false;
       },
+      countOtherActiveRuns: (_parent: string, exclude: readonly string[]) =>
+        [...activeChildren].filter((id) => !exclude.includes(id)).length,
       consumeSettledChildIds: (ids: readonly string[]) => {
         const hit = new Set<string>();
         for (const id of ids) {
@@ -6928,7 +7203,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       const waiting = await drainParts(
         (await model.doStream({ prompt: [userMsg(bgWaiting)], headers: headersFor("ses_v265_waiting") } as any)).stream,
       );
-      assertLocalStatusStop(waiting, "subagent_batch_waiting", "_One background task finished. Waiting for the others..._");
+      assertLocalStatusStop(waiting, "subagent_batch_waiting", "_1 of 2 background tasks finished (1 still running)..._");
     } finally {
       await bridge.disposeAll({ allowHandover: false });
     }
@@ -6947,6 +7222,8 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
         }
         return false;
       },
+      countOtherActiveRuns: (_parent: string, exclude: readonly string[]) =>
+        [...activeChildren].filter((id) => !exclude.includes(id)).length,
       consumeSettledChildIds: () => new Set<string>(),
       shouldSuppressCancelledNotice: () => false,
       revokeSession: async () => {},
@@ -7011,7 +7288,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       const t2 = await drainParts((await model.doStream({ prompt: [...history], headers } as any)).stream);
       expect(t2.rawFinish).toBe("subagent_batch_waiting");
       expect(t2.unifiedFinish).toBe("stop");
-      expect(t2.text).toBe("_One background task finished. Waiting for the others..._");
+      expect(t2.text).toBe("_1 of 3 background tasks finished (2 still running)..._");
       expect(sentPrompts.length).toBe(0);
       history.push(assistantLocal(t2.text));
 
@@ -7020,7 +7297,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       const t3 = await drainParts((await model.doStream({ prompt: [...history], headers } as any)).stream);
       expect(t3.rawFinish).toBe("subagent_batch_waiting");
       expect(t3.unifiedFinish).toBe("stop");
-      expect(t3.text).toBe("_One background task finished. Waiting for the others..._");
+      expect(t3.text).toBe("_2 of 3 background tasks finished (1 still running)..._");
       expect(sentPrompts.length).toBe(0);
       history.push(assistantLocal(t3.text));
 
@@ -7046,7 +7323,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       const f1 = await drainParts((await model.doStream({ prompt: [userMsg(bg1)], headers: freshHeaders } as any)).stream);
       expect(f1.rawFinish).toBe("subagent_batch_waiting");
       expect(f1.unifiedFinish).toBe("stop");
-      expect(f1.text).toBe("_One background task finished. Waiting for the others..._");
+      expect(f1.text).toBe("_1 of 2 background tasks finished (1 still running)..._");
       activeChildren.delete("ses_b2");
       sessionState = "fresh";
       const f2 = await drainParts(

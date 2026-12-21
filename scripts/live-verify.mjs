@@ -13,7 +13,7 @@ import {
   findOpenCodeExeOnWindows,
   formatSessionError,
   latestMessage,
-  truncate,
+  resolveCrossModel,
 } from "./lib/isolated-opencode.mjs";
 
 export { findOpenCodeExeOnWindows };
@@ -167,7 +167,7 @@ function normalizeVariantIds(variants) {
 async function loadLiveScenarios() {
   const modulePath = path.join(repoRoot, "scripts", "lib", "live-scenarios.mjs");
   if (!existsSync(modulePath)) {
-    throw new Error(`scenario suite module not found at ${modulePath}; merge the live-scenarios branch before using --suite, --scenarios, --list-scenarios, or --with-ui`);
+    throw new Error(`scenario suite module not found at ${modulePath}; scripts/lib/live-scenarios.mjs is missing or failed to load`);
   }
   try {
     return await import(pathToFileURL(modulePath).href);
@@ -382,36 +382,10 @@ async function main() {
       const modelInfos = Array.isArray(modelFetch.models) ? modelFetch.models : [];
       const allModels = Array.isArray(modelFetch.allModels) ? modelFetch.allModels : modelInfos;
       const orchestratorInfo = modelInfos.find((entry) => entry?.providerID === "agy-client" && /orchestrator/i.test(entry.id ?? ""));
-      const crossCandidates = allModels.filter((entry) =>
-        entry && typeof entry === "object" && entry.providerID && entry.providerID !== "agy-client" && entry.id
-        && !/embed|embedding|transcrib|tts|speech|whisper|image|audio|video|rerank|moderation/i.test(`${entry.id} ${entry.providerID}`),
-      );
-      const requestedCrossRaw = typeof options.crossModel === "string" ? options.crossModel.trim() : "";
-      let requestedCrossProvider;
-      let requestedCrossId;
-      if (requestedCrossRaw) {
-        const slash = requestedCrossRaw.indexOf("/");
-        if (slash > 0) {
-          requestedCrossProvider = requestedCrossRaw.slice(0, slash);
-          requestedCrossId = requestedCrossRaw.slice(slash + 1);
-        } else {
-          requestedCrossId = requestedCrossRaw;
-        }
-      }
-      const requestedCrossVariant = typeof options.crossVariant === "string" && options.crossVariant.trim()
-        ? options.crossVariant.trim()
-        : undefined;
-      const cross = (requestedCrossProvider && requestedCrossId
-          ? crossCandidates.find((entry) => entry.providerID === requestedCrossProvider && entry.id === requestedCrossId)
-          : undefined)
-        ?? crossCandidates.find((entry) => entry.providerID === "deepseek" && entry.id === "deepseek-flash")
-        ?? crossCandidates.find((entry) => entry.providerID === "opencode-go")
-        ?? crossCandidates.find((entry) => /opencode-go/i.test(entry.providerID))
-        ?? crossCandidates[0];
-      const crossVariants = Array.isArray(cross?.variants) ? cross.variants : [];
-      const crossVariant = requestedCrossVariant && crossVariants.includes(requestedCrossVariant)
-        ? requestedCrossVariant
-        : (["low", "medium", "minimal", "high"].find((candidate) => crossVariants.includes(candidate)) ?? crossVariants[0]);
+      const { cross, crossVariant } = resolveCrossModel(allModels, {
+        crossModel: options.crossModel,
+        crossVariant: options.crossVariant,
+      });
       const state = {
         chosenModel,
         chosenVariant: variant ?? null,

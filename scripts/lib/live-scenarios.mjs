@@ -5,6 +5,16 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { deflateSync } from "node:zlib";
+import {
+  detectRpcFailure,
+  extractAssistantText,
+  formatSessionError,
+  latestMessage,
+  resolveCrossModel,
+  sleep,
+  truncate,
+  unwrapRpcOutput,
+} from "./isolated-opencode.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const DEFAULT_TIMEOUT_MS = 60_000;
@@ -24,7 +34,7 @@ const FULL_SCENARIOS = [
   "mid-turn-and-restart",
 ];
 
-export const SUITES = {
+const SUITES = {
   smoke: ["smoke"],
   full: [...FULL_SCENARIOS],
   all: [...FULL_SCENARIOS, ...UI_SCENARIO_NAMES],
@@ -44,7 +54,7 @@ export const SCENARIO_DESCRIPTIONS = {
   "tui-ui": "Run the ConPTY TUI verification suite against the isolated server.",
 };
 
-export class SoftMissError extends Error {
+class SoftMissError extends Error {
   constructor(message) {
     super(message);
     this.name = "SoftMissError";
@@ -53,7 +63,7 @@ export class SoftMissError extends Error {
   }
 }
 
-export async function withSoftMissRetry(fn, { maxRetries = 1 } = {}) {
+async function withSoftMissRetry(fn, { maxRetries = 1 } = {}) {
   let attempt = 0;
   for (;;) {
     try {
@@ -170,15 +180,6 @@ export function buildInitialConfig({ scenarioNames = [], probeRoot, fixtureMcpPa
   return config;
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function truncate(text, max = 500) {
-  const value = typeof text === "string" ? text : String(text ?? "");
-  return value.length > max ? `${value.slice(0, max)}...` : value;
-}
-
 async function pace(ms = 200) {
   await sleep(ms);
 }
@@ -219,40 +220,6 @@ function pickArray(value, keys, depth = 0) {
     }
   }
   return [];
-}
-
-function unwrapRpcOutput(data) {
-  if (data === null || typeof data !== "object" || Array.isArray(data)) return data;
-  if (Object.prototype.hasOwnProperty.call(data, "output")) return data.output;
-  if (data.data !== null && typeof data.data === "object" && !Array.isArray(data.data)) return data.data;
-  return data;
-}
-
-function detectRpcFailure(res) {
-  if (!res.ok) {
-    let detail = "";
-    if (res.data && typeof res.data === "object") {
-      detail = [res.data.type, res.data.message ?? (typeof res.data.error === "string" ? res.data.error : undefined)]
-        .filter(Boolean)
-        .join(": ");
-    }
-    if (!detail) detail = truncate(res.text, 400);
-    return `HTTP ${res.status}${detail ? ` (${detail})` : ""}`;
-  }
-  const data = res.data;
-  if (!data || typeof data !== "object" || Array.isArray(data)) return undefined;
-  for (const candidate of [data, data.error, data.data, data.output]) {
-    if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) continue;
-    if (typeof candidate.type === "string" && (candidate.type.startsWith("rpc.") || candidate.type === "settings_error" || candidate.type.endsWith("_error"))) {
-      return `${candidate.type}${candidate.message ? `: ${candidate.message}` : ""}`;
-    }
-    if (typeof candidate.error === "string" && candidate.error) return candidate.error;
-    if (candidate.error && typeof candidate.error === "object" && typeof candidate.error.message === "string") return candidate.error.message;
-    if (candidate.ok === false || candidate.success === false) {
-      return String(candidate.message ?? candidate.reason ?? "RPC call failed");
-    }
-  }
-  return undefined;
 }
 
 async function rpcCall(ctx, method, input) {
@@ -482,37 +449,10 @@ async function populateModelState(ctx) {
     : pickPreferredVariant(chosen.variants, ["low", "medium", "high", "minimal"]);
 
   const orchestrator = models.find((entry) => entry.providerID === "agy-client" && /orchestrator/i.test(entry.id));
-  const crossCandidates = models.filter((entry) =>
-    entry.providerID && entry.providerID !== "agy-client" && entry.id
-    && !/embed|embedding|transcrib|tts|speech|whisper|image|audio|video|rerank|moderation/i.test(`${entry.id} ${entry.providerID}`),
-  );
-  const requestedCrossRaw = typeof ctx.options?.crossModel === "string" ? ctx.options.crossModel.trim() : "";
-  let requestedCrossProvider;
-  let requestedCrossId;
-  if (requestedCrossRaw) {
-    const slash = requestedCrossRaw.indexOf("/");
-    if (slash > 0) {
-      requestedCrossProvider = requestedCrossRaw.slice(0, slash);
-      requestedCrossId = requestedCrossRaw.slice(slash + 1);
-    } else {
-      requestedCrossId = requestedCrossRaw;
-    }
-  }
-  const requestedCrossVariant = typeof ctx.options?.crossVariant === "string" && ctx.options.crossVariant.trim()
-    ? ctx.options.crossVariant.trim()
-    : undefined;
-  const cross = (requestedCrossProvider && requestedCrossId
-      ? crossCandidates.find((entry) => entry.providerID === requestedCrossProvider && entry.id === requestedCrossId)
-      : undefined)
-    ?? crossCandidates.find((entry) => entry.providerID === "deepseek" && entry.id === "deepseek-flash")
-    ?? crossCandidates.find((entry) => entry.providerID === "opencode-go")
-    ?? crossCandidates.find((entry) => /opencode-go/i.test(entry.providerID))
-    ?? crossCandidates[0];
-  const crossVariant = cross
-    ? (requestedCrossVariant && cross.variants.includes(requestedCrossVariant)
-        ? requestedCrossVariant
-        : pickPreferredVariant(cross.variants, ["low", "medium", "minimal", "high"]))
-    : undefined;
+  const { cross, crossVariant } = resolveCrossModel(models, {
+    crossModel: ctx.options?.crossModel,
+    crossVariant: ctx.options?.crossVariant,
+  });
 
   state.chosenModel = chosen.id;
   state.chosenVariant = chosenVariant ?? null;
@@ -584,62 +524,6 @@ async function withSession(ctx, options, fn) {
   } finally {
     await deleteSessionSafe(ctx.harness, created.id);
   }
-}
-
-function extractAssistantText(message) {
-  if (!message || typeof message !== "object") return "";
-  const parts = [];
-  if (Array.isArray(message.content)) {
-    for (const part of message.content) {
-      if (typeof part === "string") parts.push(part);
-      else if (part && typeof part === "object" && typeof part.text === "string") parts.push(part.text);
-    }
-  }
-  if (parts.length > 0) return parts.join("\n").trim();
-  if (typeof message.text === "string") return message.text.trim();
-  return "";
-}
-
-function messageTime(message) {
-  const value = message?.time?.created ?? message?.created;
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (typeof value === "string") {
-    const numeric = Number(value);
-    if (Number.isFinite(numeric) && numeric > 0) return numeric;
-    const parsed = Date.parse(value);
-    if (Number.isFinite(parsed)) return parsed;
-  }
-  return 0;
-}
-
-function latestMessage(messages, type) {
-  if (!Array.isArray(messages)) return undefined;
-  const matches = messages.filter((message) => message && typeof message === "object" && (message.type === type || message.role === type));
-  if (matches.length === 0) return undefined;
-  const timed = matches.map((message) => ({ message, time: messageTime(message) })).filter((entry) => entry.time > 0);
-  if (timed.length > 0) {
-    timed.sort((left, right) => right.time - left.time);
-    return timed[0].message;
-  }
-  return matches[matches.length - 1];
-}
-
-function formatSessionError(error) {
-  if (!error) return undefined;
-  if (typeof error === "string") return truncate(error, 1000);
-  if (typeof error === "object") {
-    const parts = [];
-    if (error.type) parts.push(String(error.type));
-    if (error.status !== undefined) parts.push(`status ${error.status}`);
-    if (error.message) parts.push(String(error.message));
-    if (parts.length > 0) return truncate(parts.join(": "), 1000);
-    try {
-      return truncate(JSON.stringify(error), 1000);
-    } catch {
-      return truncate(String(error), 1000);
-    }
-  }
-  return truncate(String(error), 1000);
 }
 
 function extractMessageArray(raw) {
@@ -1388,7 +1272,6 @@ async function scenarioSessionCore(ctx) {
           const infos = watcher.observed.permissions.map(permissionInfo);
           const editOrShell = infos.filter((info) => /edit|shell|write|patch/i.test(`${info.action} ${info.tool}`));
           const fileExists = existsSync(permPath);
-          const content = fileExists ? readFileSync(permPath, "utf8") : "";
           if (editOrShell.length === 0 && !fileExists) {
             throw new SoftMissError("session-core turn 3: model finished without edit/shell permission or perm-check.txt");
           }

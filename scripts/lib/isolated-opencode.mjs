@@ -20,7 +20,7 @@ export function samePath(a, b) {
   return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
 }
 
-export function isInsideDir(root, target) {
+function isInsideDir(root, target) {
   const norm = (value) => {
     const resolved = path.resolve(value);
     return process.platform === "win32" ? resolved.toLowerCase() : resolved;
@@ -29,7 +29,7 @@ export function isInsideDir(root, target) {
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
-export function is2xx(status) {
+function is2xx(status) {
   return typeof status === "number" && status >= 200 && status < 300;
 }
 
@@ -90,7 +90,7 @@ export function detectRpcFailure(res) {
   return undefined;
 }
 
-export function extractList(data, keys) {
+function extractList(data, keys) {
   if (Array.isArray(data)) return data;
   if (data && typeof data === "object") {
     for (const key of keys) {
@@ -100,7 +100,7 @@ export function extractList(data, keys) {
   return [];
 }
 
-export function pluginEntryMatches(entry, worktreePath) {
+function pluginEntryMatches(entry, worktreePath) {
   if (!entry || typeof entry !== "object") return false;
   const values = [
     entry.id,
@@ -123,7 +123,7 @@ export function pluginEntryMatches(entry, worktreePath) {
   return false;
 }
 
-export function pluginEntryError(entry) {
+function pluginEntryError(entry) {
   if (!entry || typeof entry !== "object") return undefined;
   const state = entry.state;
   if (state && typeof state === "object") {
@@ -134,7 +134,7 @@ export function pluginEntryError(entry) {
   return undefined;
 }
 
-export function summarizePluginEntry(entry) {
+function summarizePluginEntry(entry) {
   const summary = {
     id: entry?.id ?? null,
     source: entry?.source ?? null,
@@ -167,7 +167,7 @@ function normalizeModelEntry(entry) {
   };
 }
 
-export function extractAllModels(modelData) {
+function extractAllModels(modelData) {
   const list = extractList(modelData, ["data", "items", "models"]);
   const models = [];
   for (const entry of list) {
@@ -178,7 +178,7 @@ export function extractAllModels(modelData) {
   return models;
 }
 
-export function extractAgyModelIds(modelData) {
+function extractAgyModelIds(modelData) {
   const list = extractList(modelData, ["data", "items", "models"]);
   const allModels = extractAllModels(modelData);
   const models = allModels.filter((entry) => entry.providerID === "agy-client");
@@ -204,8 +204,8 @@ export function extractSubagentsState(statusRoot, statusOutput) {
   return null;
 }
 
-function messageTime(message) {
-  const value = message?.time?.created;
+export function messageTime(message) {
+  const value = message?.time?.created ?? message?.created;
   if (typeof value === "number" && Number.isFinite(value)) return value;
   if (typeof value === "string") {
     const numeric = Number(value);
@@ -217,14 +217,15 @@ function messageTime(message) {
 }
 
 export function latestMessage(messages, type) {
-  const matches = messages.filter((message) => message && typeof message === "object" && message.type === type);
+  if (!Array.isArray(messages)) return undefined;
+  const matches = messages.filter((message) => message && typeof message === "object" && (message.type === type || message.role === type));
   if (matches.length === 0) return undefined;
   const timed = matches.map((message) => ({ message, time: messageTime(message) })).filter((entry) => entry.time > 0);
   if (timed.length > 0) {
     timed.sort((left, right) => right.time - left.time);
     return timed[0].message;
   }
-  return matches[0];
+  return matches[matches.length - 1];
 }
 
 export function extractAssistantText(message) {
@@ -234,9 +235,8 @@ export function extractAssistantText(message) {
     for (const part of message.content) {
       if (typeof part === "string") {
         parts.push(part);
-      } else if (part && typeof part === "object") {
-        if (part.type === "text" && typeof part.text === "string") parts.push(part.text);
-        else if (typeof part.text === "string" && part.type === undefined) parts.push(part.text);
+      } else if (part && typeof part === "object" && typeof part.text === "string") {
+        parts.push(part.text);
       }
     }
   }
@@ -266,7 +266,39 @@ export function formatSessionError(error) {
   return truncate(String(error), 1000);
 }
 
-export async function getFreeLoopbackPort() {
+export function resolveCrossModel(models, { crossModel, crossVariant } = {}) {
+  const candidates = (Array.isArray(models) ? models : []).filter((entry) =>
+    entry && typeof entry === "object" && entry.providerID && entry.providerID !== "agy-client" && entry.id
+    && !/embed|embedding|transcrib|tts|speech|whisper|image|audio|video|rerank|moderation/i.test(`${entry.id} ${entry.providerID}`),
+  );
+  const requestedRaw = typeof crossModel === "string" ? crossModel.trim() : "";
+  let requestedProvider;
+  let requestedId;
+  if (requestedRaw) {
+    const slash = requestedRaw.indexOf("/");
+    if (slash > 0) {
+      requestedProvider = requestedRaw.slice(0, slash);
+      requestedId = requestedRaw.slice(slash + 1);
+    } else {
+      requestedId = requestedRaw;
+    }
+  }
+  const requestedVariant = typeof crossVariant === "string" && crossVariant.trim() ? crossVariant.trim() : undefined;
+  const cross = (requestedProvider && requestedId
+      ? candidates.find((entry) => entry.providerID === requestedProvider && entry.id === requestedId)
+      : undefined)
+    ?? candidates.find((entry) => entry.providerID === "deepseek" && entry.id === "deepseek-flash")
+    ?? candidates.find((entry) => entry.providerID === "opencode-go")
+    ?? candidates.find((entry) => /opencode-go/i.test(entry.providerID))
+    ?? candidates[0];
+  const variants = Array.isArray(cross?.variants) ? cross.variants : [];
+  const variant = requestedVariant && variants.includes(requestedVariant)
+    ? requestedVariant
+    : (["low", "medium", "minimal", "high"].find((candidate) => variants.includes(candidate)) ?? variants[0]);
+  return { cross, crossVariant: cross ? variant : undefined };
+}
+
+async function getFreeLoopbackPort() {
   return await new Promise((resolve, reject) => {
     const server = net.createServer();
     server.once("error", reject);
@@ -1055,15 +1087,15 @@ export function createIsolatedHarness(options = {}) {
   const installSignalHandlers = () => {
     if (signalHandlersInstalled) return;
     signalHandlersInstalled = true;
-    const makeHandler = (signal, exitCode) => () => {
+    const makeHandler = (exitCode) => () => {
       if (signalCleanupStarted) return;
       signalCleanupStarted = true;
       cleanup()
         .catch(() => {})
         .finally(() => process.exit(exitCode));
     };
-    sigintHandler = makeHandler("SIGINT", 130);
-    sigtermHandler = makeHandler("SIGTERM", 143);
+    sigintHandler = makeHandler(130);
+    sigtermHandler = makeHandler(143);
     process.on("SIGINT", sigintHandler);
     process.on("SIGTERM", sigtermHandler);
   };

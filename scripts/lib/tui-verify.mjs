@@ -6,6 +6,7 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { errorMessage, samePath, sleep } from "./isolated-opencode.mjs";
 
 const USAGE = `Usage: node scripts/lib/tui-verify.mjs --help
 
@@ -59,23 +60,9 @@ const QUOTA_PATTERNS = [
 const DIALOG_OPEN_PATTERN = /enter close|↑\/↓ scroll|↓ scroll/;
 const INPUT_PLACEHOLDER_PATTERN = /ask anything|type (?:a )?message|what do you want/i;
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 function tailText(text, maxLength) {
   const value = typeof text === "string" ? text : String(text ?? "");
   return value.length > maxLength ? value.slice(-maxLength) : value;
-}
-
-function errorMessage(error) {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function samePath(a, b) {
-  const left = path.resolve(a);
-  const right = path.resolve(b);
-  return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
 }
 
 function requireNonEmptyString(value, name) {
@@ -310,7 +297,7 @@ async function dismissDialogIfOpen(terminal, text) {
   await sleep(300);
 }
 
-export async function runTuiVerification(options) {
+async function runTuiVerification(options) {
   const { opencodeExe, serverUrl, wsDir, isolatedEnv, probeRoot, timeoutMs, cleanupRunner } = validateOptions(options);
   const redact = createRedactor(isolatedEnv.OPENCODE_PASSWORD);
   const tuiRunnerDir = path.join(path.resolve(probeRoot), "tui-runner");

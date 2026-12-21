@@ -3753,6 +3753,56 @@ describe("core turn trim consistency", () => {
     });
   });
 
+  test("preserves structured non-Code-Mode tool results containing JSON-escaped secrets", async () => {
+    await withTempDir("agy-core-trim-scrub-escaped-", async (directory) => {
+      const tokenSecret = `ghp_${"C".repeat(36)}`;
+      const apiSecret = ["placeholder", "api", "value", "123"].join("_");
+      const rawOutput = {
+        snippet: `const token = "${tokenSecret}";\n`,
+        config: `api_key="${apiSecret}"`,
+        ok: true,
+      };
+      const harness = createBridgeHarness(directory, {
+        onPrompt: async ({ sessionId, handlers }) => {
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_escaped_structured",
+            name: "read",
+            title: "Read escaped structured",
+            rawInput: { path: "escaped.json" },
+          });
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc_escaped_structured",
+            status: "completed",
+            rawOutput,
+          });
+          return { stopReason: "end_turn" };
+        },
+      });
+      const { bridge } = harness;
+      const sid = "ses_core_trim_scrub_escaped";
+      try {
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
+        const parts = await drainStream(stream);
+        const toolResult = parts.find((part) => part.type === "tool-result" && part.toolCallId === "tc_escaped_structured");
+        expect(toolResult).toBeDefined();
+        const result = typeof toolResult.result === "string" ? toolResult.result : toolResult.result?.value ?? toolResult.result;
+        expect(typeof result).toBe("object");
+        expect(result).not.toBeNull();
+        expect(result.snippet).toBe("const token=[REDACTED];\n");
+        expect(result.config).toBe("api_key=[REDACTED]");
+        expect(result.ok).toBe(true);
+        const serialized = JSON.stringify(result);
+        expect(serialized).not.toContain(tokenSecret);
+        expect(serialized).not.toContain(apiSecret);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
   test("reuses resolvedOpenCodeSkills when signature and generation match, and clears on change or invalidation", async () => {
     await withTempDir("agy-core-trim-skills-", async (directory) => {
       const harness = createBridgeHarness(directory);

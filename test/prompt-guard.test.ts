@@ -2165,6 +2165,39 @@ describe("sanitizeForNonAcpModel v2 tool-call shapes", () => {
     expect(messages[0].content).toEqual([toolCall]);
     expect(messages[1].content).toEqual([toolResult]);
   });
+
+  test("returns identical rewritten text across repeated calls over the same historical tool parts", () => {
+    const tokenSecret = `ghp_${"D".repeat(24)}`;
+    const toolCallPart = {
+      type: "tool-call",
+      toolCallId: "call-memo-1",
+      toolName: "acp_read",
+      providerExecuted: true,
+      input: { path: "src/example.ts", auth: `token=${tokenSecret}` },
+    };
+    const toolResultPart = {
+      type: "tool-result",
+      toolCallId: "call-memo-1",
+      toolName: "acp_read",
+      output: { type: "text", value: `const key = "${tokenSecret}";\nok` },
+    };
+    const historyMsg = { role: "assistant", content: [toolCallPart, toolResultPart] };
+    const firstPass = [historyMsg];
+    const secondPass = [historyMsg];
+    const thirdPass = [{ role: "assistant", content: [toolCallPart, toolResultPart] }];
+
+    sanitizeForNonAcpModel(firstPass);
+    sanitizeForNonAcpModel(secondPass);
+    sanitizeForNonAcpModel(thirdPass);
+
+    expect(secondPass).toEqual(firstPass);
+    expect(thirdPass).toEqual(firstPass);
+    const text = firstPass[0].content[0].text as string;
+    expect(text).toContain("[Antigravity tool call `acp_read`: ");
+    expect(text).toContain("[Antigravity tool `acp_read` result: ");
+    expect(text).not.toContain(tokenSecret);
+    expect(text).toContain("[REDACTED]");
+  });
 });
 
 const acpToolPartSpecGen = gen.record({

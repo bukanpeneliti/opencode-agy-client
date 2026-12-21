@@ -1020,6 +1020,9 @@ export function sanitizeForAcpModel(messages: any[]): void {
   });
 }
 
+const nonAcpToolCallTextCache = new WeakMap<object, string>();
+const nonAcpToolResultTextCache = new WeakMap<object, string>();
+
 /** Rewrites Antigravity providerExecuted tool parts into plain text when switching to a non-ACP model. */
 export function sanitizeForNonAcpModel(messages: any[]): void {
   rewriteMsgContents(messages, (msg) => {
@@ -1041,11 +1044,21 @@ export function sanitizeForNonAcpModel(messages: any[]): void {
       if (p.type === "tool-call" && (p.providerExecuted === true || Boolean(callId && embeddedIds.has(callId))) && (hasAcpMeta(p) || msgIsAcp || name.startsWith("acp_") || Boolean(callId && embeddedIds.has(callId)))) {
         changed = true;
         if (callId) rewrittenIds.add(callId);
-        return { type: "text", text: scrubSecrets(`[Antigravity tool call \`${name}\`: ${stringifyCompact(p.input ?? p.args, 1200)}]`) };
+        let text = nonAcpToolCallTextCache.get(p);
+        if (text === undefined) {
+          text = scrubSecrets(`[Antigravity tool call \`${name}\`: ${stringifyCompact(p.input ?? p.args, 1200)}]`);
+          nonAcpToolCallTextCache.set(p, text);
+        }
+        return { type: "text", text };
       }
       if (p.type === "tool-result" && (hasAcpMeta(p) || msgIsAcp || name.startsWith("acp_") || Boolean(callId && rewrittenIds.has(callId)))) {
         changed = true;
-        return { type: "text", text: scrubSecrets(`[Antigravity tool \`${name}\` ${toolResultStatus(p)}: ${summarizeToolResultValue(toolResultPayload(p))}]`) };
+        let text = nonAcpToolResultTextCache.get(p);
+        if (text === undefined) {
+          text = scrubSecrets(`[Antigravity tool \`${name}\` ${toolResultStatus(p)}: ${summarizeToolResultValue(toolResultPayload(p))}]`);
+          nonAcpToolResultTextCache.set(p, text);
+        }
+        return { type: "text", text };
       }
       return p;
     });

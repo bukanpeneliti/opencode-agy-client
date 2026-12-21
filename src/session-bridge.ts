@@ -13,7 +13,7 @@ import { AgyNotFoundError, getLastSeenAgyQuota, hasEnvGeminiApiKey, isKnownAcpAu
 import { buildForwardedMcpServers, normalizeCodeModeOptions, resolveCodeModeRuntimeDiagnostic, resolveCodeModeRuntimeDiagnosticAsync, type AcpMcpServer, type CodeModeOptions, type CodeModeRuntimeDiagnostic, type McpForwardOptions } from "./code-mode-config.js";
 import { CodeModeHost } from "./code-mode-host.js";
 import { normalizePathKey } from "./mcp-http.js";
-import { isPathInsideRoot, isSensitiveResource, utf8SafePrefixEnd } from "./security.mjs";
+import { isPathInsideRoot, isSensitiveResource, scrubDeepValue, utf8SafePrefixEnd } from "./security.mjs";
 import { WorktreeBridgeHost, buildOpenCodeWorktreeInstructionBlock, isOpenCodeWorktreeToolName } from "./worktree-bridge.js";
 import {
   SkillBridgeHost, buildOpenCodeSkillsInstructionBlockAsync, hasManualOpenCodeSkills, isOpenCodeSkillToolName,
@@ -4194,11 +4194,9 @@ export class AgySessionBridge {
       const rawJson = JSON.stringify(resultPayload) ?? "{}";
       if (rawJson.length > TOOL_OUTPUT_MAX_CHARS) resultPayload = scrubAndTruncateToolOutput(rawJson);
       else {
-        const scrubbed = scrubSecrets(rawJson);
-        if (scrubbed.length > TOOL_OUTPUT_MAX_CHARS) resultPayload = truncateToolOutput(scrubbed);
-        else if (scrubbed !== rawJson) {
-          try { resultPayload = JSON.parse(scrubbed); } catch { resultPayload = truncateToolOutput(scrubbed); }
-        }
+        const scrubbedPayload = scrubDeepValue(resultPayload);
+        const scrubbedJson = JSON.stringify(scrubbedPayload) ?? "{}";
+        resultPayload = scrubbedJson.length > TOOL_OUTPUT_MAX_CHARS ? truncateToolOutput(scrubbedJson) : scrubbedPayload;
       }
     }
     this.emitToolResult(turn, callId, toolState.displayName, resultPayload, isErr);

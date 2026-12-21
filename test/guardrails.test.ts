@@ -22,11 +22,13 @@ import { AcpProcess } from "../src/acp-client.js";
 import { canonicalizePluginMcpToolName, isCodeModeToolName, resolveWorktreeToolKind } from "../src/session-permissions.js";
 import {
   extractEditPermissionMetadata,
+  extractToolContentText,
   formatCodeModeToolOutput,
   normalizeToolInput,
   serializeCappedToolInput,
   truncateToolOutput,
 } from "../src/session-tools.js";
+import { scrubSecrets } from "../src/security.mjs";
 import {
   ANTIGRAVITY_NATIVE_RULE_MAX_BYTES,
   ANTIGRAVITY_NATIVE_RULE_OVERLAP_BYTES,
@@ -6411,6 +6413,125 @@ describe("scoped permission save patterns", () => {
     } as any);
     expect(envMeta.filepath).toBe(envFallback);
     expect("diff" in envMeta).toBe(false);
+  });
+
+  test("scrubSecrets redacts Bearer, auth headers, prefixes, and key-value secrets on short and long strings while leaving clean text untouched", () => {
+    const pad = "clean line 0123456789 abcdefghijklmnopqrstuvwxyz\n".repeat(12);
+    expect(pad.length).toBeGreaterThan(256);
+
+    const cases: ReadonlyArray<{ label: string; sample: string; expected: string }> = [
+      {
+        label: "bearer",
+        sample: "header Bearer abcdef12345.67890_~+/==",
+        expected: "header Bearer [REDACTED]",
+      },
+      {
+        label: "auth header",
+        sample: "Authorization: Basic dXNlcjpwYXNz",
+        expected: "Authorization: [REDACTED]",
+      },
+      {
+        label: "api key header",
+        sample: "x-api-key: live_key_value_12345",
+        expected: "x-api-key: [REDACTED]",
+      },
+      {
+        label: "cookie header",
+        sample: "Cookie: session=opaquevalue123",
+        expected: "Cookie: [REDACTED]",
+      },
+      {
+        label: "jwt prefix",
+        sample: "eyJhbGciOiJIUzI1NiJ9.abcdefghijk.lmnopqrstuv",
+        expected: "[REDACTED]",
+      },
+      {
+        label: "sk prefix",
+        sample: "sk-proj-supersecretvalue1234567890",
+        expected: "[REDACTED]",
+      },
+      {
+        label: "ghp prefix",
+        sample: "ghp_1234567890abcdef",
+        expected: "[REDACTED]",
+      },
+      {
+        label: "akia prefix",
+        sample: "AKIAIOSFODNN7EXAMPLE",
+        expected: "[REDACTED]",
+      },
+      {
+        label: "xoxb prefix",
+        sample: "xoxb-123456-abcdef",
+        expected: "[REDACTED]",
+      },
+      {
+        label: "key-value password",
+        sample: "password=supersecretvalue",
+        expected: "password=[REDACTED]",
+      },
+      {
+        label: "key-value env var",
+        sample: 'APP_TOKEN="tok_value_987654"',
+        expected: "APP_TOKEN=[REDACTED]",
+      },
+    ];
+
+    for (const { label, sample, expected } of cases) {
+      expect(scrubSecrets(sample), `short ${label}`).toBe(expected);
+      expect(scrubSecrets(`${pad}${sample}\n${pad}`), `long ${label}`).toBe(`${pad}${expected}\n${pad}`);
+    }
+
+    const cleanShort = "plain status ok: 200, count = 42";
+    const cleanLong = `${pad}${cleanShort}\n${pad}`;
+    expect(scrubSecrets(cleanShort)).toBe(cleanShort);
+    expect(scrubSecrets(cleanLong)).toBe(cleanLong);
+  });
+
+  test("extractToolContentText bounds multi-megabyte diff blocks and preserves exact small diff formatting", () => {
+    const bigOld = `${"old line ".padEnd(90, "a")}\n`.repeat(30_000);
+    const bigNew = `${"new line ".padEnd(90, "b")}\n`.repeat(30_000);
+    expect(bigOld.length).toBeGreaterThan(2 * 1024 * 1024);
+    expect(bigNew.length).toBeGreaterThan(2 * 1024 * 1024);
+
+    const start = performance.now();
+    const capped = extractToolContentText({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "diff-big",
+      content: [{ type: "diff", path: "big.txt", oldText: bigOld, newText: bigNew }],
+    } as any);
+    const elapsedMs = performance.now() - start;
+
+    expect(typeof capped).toBe("string");
+    const cappedText = capped as string;
+    expect(cappedText.startsWith("--- big.txt\n+++ big.txt\n- old line ")).toBe(true);
+    expect(cappedText.length).toBeLessThanOrEqual(64 * 1024 + 32_768);
+    expect(cappedText.endsWith("\n... [truncated]")).toBe(true);
+    expect(elapsedMs).toBeLessThan(1_000);
+
+    expect(
+      extractToolContentText({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "diff-small",
+        content: [{ type: "diff", path: "a.ts", oldText: "old1\r\nold2", newText: "new1\nnew2" }],
+      } as any),
+    ).toBe("--- a.ts\n+++ a.ts\n- old1\n- old2\n+ new1\n+ new2");
+
+    expect(
+      extractToolContentText({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "diff-empty-old",
+        content: [{ type: "diff", path: "b.ts", oldText: "", newText: "one\r\ntwo\n" }],
+      } as any),
+    ).toBe("--- b.ts\n+++ b.ts\n- \n+ one\n+ two\n+ ");
+
+    expect(
+      extractToolContentText({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "diff-no-old",
+        content: [{ type: "diff", path: "c.ts", newText: "only new" }],
+      } as any),
+    ).toBe("--- c.ts\n+++ c.ts\n+ only new");
   });
 
   test("AcpProcess normalizes an unlisted permission optionId and never falls back to reject_always", async () => {

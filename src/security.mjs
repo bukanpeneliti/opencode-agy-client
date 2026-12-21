@@ -76,7 +76,13 @@ const SECRET_PREFIXES = [
   "glpat-", "AKIA", "ASIA",
   "xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-",
 ];
-const SECRET_PREFIX_RE = new RegExp(SECRET_PREFIXES.map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"));
+function hasSecretPrefix(text) {
+  for (const prefix of SECRET_PREFIXES) {
+    if (text.includes(prefix)) return true;
+  }
+  return false;
+}
+
 const URL_USERINFO_PRECHECK_RE = /\/\/[^\s/@]+@/;
 
 /** Returns true if `text` matches any built-in secret trigger checked by `scrubSecrets`. */
@@ -93,10 +99,7 @@ export function mightContainSecret(text) {
   ) {
     return true;
   }
-  for (const prefix of SECRET_PREFIXES) {
-    if (text.includes(prefix)) return true;
-  }
-  return false;
+  return hasSecretPrefix(text);
 }
 
 /** Returns the largest byte offset `<= maxBytes` that does not split a UTF-8 sequence in `buffer`. */
@@ -218,9 +221,7 @@ function scrubSecretsWithSorted(text, sorted) {
   if (scrubbed.includes("?") || scrubbed.includes("&")) {
     scrubbed = redactSensitiveQueryParams(scrubbed);
   }
-  if (BEARER_TRIGGER_RE.test(scrubbed)) {
-    scrubbed = scrubbed.replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]");
-  }
+  scrubbed = scrubbed.replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]");
   if (scrubbed.includes(":")) {
     let authCandidate = true;
     if (scrubbed.length > 256) {
@@ -229,11 +230,11 @@ function scrubSecretsWithSorted(text, sorted) {
       authCandidate =
         longLower.includes("authorization") || longLower.includes("cookie") || longLower.includes("x-api-key");
     }
-    if (authCandidate && AUTH_HEADER_TRIGGER_RE.test(scrubbed)) {
+    if (authCandidate) {
       scrubbed = scrubbed.replace(/\b(authorization|proxy-authorization|x-api-key|cookie|set-cookie)\s*:\s*([^\r\n]+)/gi, (_m, h) => `${h}: [REDACTED]`);
     }
   }
-  if (SECRET_PREFIX_RE.test(scrubbed)) {
+  if (hasSecretPrefix(scrubbed)) {
     if (scrubbed.includes("eyJ")) scrubbed = scrubbed.replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]");
     if (scrubbed.includes("ya29.")) scrubbed = scrubbed.replace(/\bya29\.[A-Za-z0-9._-]{10,}\b/g, "[REDACTED]");
     if (scrubbed.includes("1//")) scrubbed = scrubbed.replace(/\b1\/\/[A-Za-z0-9._-]{10,}\b/g, "[REDACTED]");
@@ -273,7 +274,7 @@ function scrubSecretsWithSorted(text, sorted) {
         longLower.includes("_key") ||
         longLower.includes("apikey");
     }
-    if (keyValueCandidate && KEY_VALUE_TRIGGER_RE.test(scrubbed)) {
+    if (keyValueCandidate) {
       scrubbed = scrubbed.replace(
         /\b(password|passwd|pwd|token|secret|api_key|apikey|access_key|private_key|client_secret|[A-Z0-9_]+_(?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]\s*("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|`(?:[^`\\\r\n]|\\.)*`|["'`][^\s]*|[^\s"'`{}()[\],;][^\s"'`]*)/gi,
         (_m, name) => `${name}=[REDACTED]`,

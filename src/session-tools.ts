@@ -437,8 +437,37 @@ const EDIT_DIFF_TRUNC_SUFFIX = "\n... [truncated]";
 const EDIT_DIFF_PRECAP_CHARS = EDIT_DIFF_MAX_CHARS + SCRUB_BOUNDARY_MARGIN_CHARS;
 
 function formatDiffBlock(b: any): string {
-  const file = b.path ? String(b.path) : "(file)", dl = (s: unknown, p: string) => (typeof s === "string" ? s.split(/\r?\n/).map((l) => `${p} ${l}`).join("\n") : "");
-  return [`--- ${file}`, `+++ ${file}`, dl(b.oldText, "-"), dl(b.newText, "+")].filter(Boolean).join("\n");
+  const file = b.path ? String(b.path) : "(file)";
+  const header = `--- ${file}\n+++ ${file}`;
+  if (header.length > EDIT_DIFF_PRECAP_CHARS) {
+    const maxBody = EDIT_DIFF_PRECAP_CHARS - EDIT_DIFF_TRUNC_SUFFIX.length;
+    return `${header.slice(0, safeHeadEnd(header, maxBody))}${EDIT_DIFF_TRUNC_SUFFIX}`;
+  }
+  const parts = [header];
+  let remaining = EDIT_DIFF_PRECAP_CHARS - header.length;
+  let truncated = false;
+  for (const [raw, prefix] of [[b.oldText, "-"], [b.newText, "+"]] as const) {
+    if (typeof raw !== "string") continue;
+    if (remaining <= 1) {
+      truncated = true;
+      break;
+    }
+    remaining -= 1;
+    const res = formatCappedDiffLines(raw, prefix, remaining);
+    if (res.text) {
+      parts.push(res.text);
+      remaining -= res.text.length;
+    }
+    if (res.truncated) {
+      truncated = true;
+      break;
+    }
+  }
+  const rawBody = parts.join("\n");
+  if (!truncated) return rawBody;
+  const maxBody = EDIT_DIFF_PRECAP_CHARS - EDIT_DIFF_TRUNC_SUFFIX.length;
+  const body = rawBody.length > maxBody ? rawBody.slice(0, safeHeadEnd(rawBody, maxBody)) : rawBody;
+  return `${body}${EDIT_DIFF_TRUNC_SUFFIX}`;
 }
 
 function formatCappedDiffLines(raw: string, prefix: string, maxChars: number): { text: string; truncated: boolean } {

@@ -3142,6 +3142,152 @@ describe("Rune host runtime", () => {
     harness.dispose();
   });
 
+  test("inactive origin server (Servers.Current returns null) rejects in-flight results and ignores rpc events, badges, and pill", async () => {
+    const harness = createRuneHarness({ hostServices: true, serverKey: "srv-a" });
+    const pendingSettings: Array<(value: any) => void> = [];
+    const pendingQuota: Array<(value: any) => void> = [];
+    let settingsCalls = 0;
+    let quotaCalls = 0;
+    harness.rpcHandlers.set("getSettings", () => {
+      settingsCalls += 1;
+      if (settingsCalls === 1) return Promise.resolve(rpcOutput(settingsPayload()));
+      return new Promise<any>((resolve) => {
+        pendingSettings.push(resolve);
+      });
+    });
+    harness.rpcHandlers.set("quota", () => {
+      quotaCalls += 1;
+      if (quotaCalls === 1) {
+        return Promise.resolve(rpcOutput({
+          entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }],
+          text: "",
+        }));
+      }
+      return new Promise<any>((resolve) => {
+        pendingQuota.push(resolve);
+      });
+    });
+    harness.sessions.routed = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s2", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+
+    const pill = harness.composerPills[0];
+    expect(pill.show({ sessionId: "s2" }).label).toBe("AGY 82%");
+    expect(harness.modelBadgesCalls).toHaveLength(1);
+
+    const page = harness.settingsPages[0];
+    findByKey(page.renderActions(harness.view), "agy-settings-refresh").props.onPress();
+    await flushMicrotasks();
+    expect(pendingSettings).toHaveLength(1);
+
+    harness.commands.find((command) => command.id === "quota").run();
+    await flushMicrotasks();
+    expect(pendingQuota).toHaveLength(1);
+
+    const memoryBefore = JSON.parse(JSON.stringify(harness.storeMemory("agy-quota-state-v1")));
+    const badgesBefore = harness.modelBadgesCalls.length;
+    const toastsBefore = harness.toasts.length;
+
+    harness.setServerKeyWithoutChanged(null as any);
+
+    pendingSettings[0](rpcOutput(settingsPayload({ effective: { gui: { quotaPill: false } } })));
+    pendingQuota[0](rpcOutput({
+      entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 10 }],
+      text: "",
+    }));
+    await flushMicrotasks();
+
+    expect(harness.storeMemory("agy-quota-state-v1")).toEqual(memoryBefore);
+    expect(harness.modelBadgesCalls).toHaveLength(badgesBefore);
+    expect(harness.toasts).toHaveLength(toastsBefore);
+    expect(harness.dialogOpens.filter((dialog) => dialog.id === "quota")).toHaveLength(0);
+    expect(pill.show({ sessionId: "s2" })).toBeNull();
+
+    harness.emit("rpc.agy-client.state_changed", {
+      kind: "cooldown",
+      untilMs: NOW + 45000,
+      message: "Antigravity cooldown active.",
+    });
+    harness.emit("rpc.agy-client.quota_updated", {
+      entries: [{ name: "claude", label: "Claude", percentRemaining: 10 }],
+      updatedAt: NOW + 5000,
+    });
+    harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { quotaPill: false } } }));
+    harness.emitModelsChanged();
+
+    expect(harness.storeMemory("agy-quota-state-v1")).toEqual(memoryBefore);
+    expect(harness.modelBadgesCalls).toHaveLength(badgesBefore);
+    expect(harness.toasts).toHaveLength(toastsBefore);
+    expect(pill.show({ sessionId: "s2" })).toBeNull();
+
+    harness.dispose();
+  });
+
+  test("server switch to an inactive origin clears state without loading settings, and switching back reloads cleanly", async () => {
+    const harness = createRuneHarness({ hostServices: true, serverKey: "srv-a" });
+    let settingsCalls = 0;
+    let quotaCalls = 0;
+    harness.rpcHandlers.set("getSettings", async () => {
+      settingsCalls += 1;
+      return rpcOutput(settingsPayload());
+    });
+    harness.rpcHandlers.set("quota", async () => {
+      quotaCalls += 1;
+      return rpcOutput({
+        entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }],
+        text: "",
+      });
+    });
+    harness.sessions.routed = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s2", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+
+    const pill = harness.composerPills[0];
+    expect(pill.show({ sessionId: "s2" }).label).toBe("AGY 82%");
+    expect(settingsCalls).toBe(1);
+    expect(quotaCalls).toBe(1);
+
+    harness.emit("rpc.agy-client.state_changed", {
+      kind: "cooldown",
+      untilMs: NOW + 45000,
+      message: "Antigravity cooldown active.",
+    });
+    expect(pill.show({ sessionId: "s2" }).label).toBe("AGY paused · 45s");
+
+    const badgesBeforeInactive = harness.modelBadgesCalls.length;
+    harness.switchServer(null as any);
+    await flushMicrotasks();
+
+    expect(settingsCalls).toBe(1);
+    expect(quotaCalls).toBe(1);
+    expect(pill.show({ sessionId: "s2" })).toBeNull();
+    expect(harness.storeMemory("agy-quota-state-v1")).toMatchObject({
+      quotaServerKey: "",
+      quotaEntries: [],
+      block: { kind: "none" },
+      alert: "",
+    });
+    harness.emitModelsChanged();
+    expect(harness.modelBadgesCalls).toHaveLength(badgesBeforeInactive);
+
+    harness.switchServer("srv-a");
+    await flushMicrotasks();
+
+    expect(settingsCalls).toBe(2);
+    expect(quotaCalls).toBe(2);
+    expect(pill.show({ sessionId: "s2" }).label).toBe("AGY 82%");
+    expect(harness.storeMemory("agy-quota-state-v1")).toMatchObject({
+      quotaServerKey: "srv-a",
+      quotaEntries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }],
+      block: { kind: "none" },
+      alert: "",
+    });
+
+    harness.dispose();
+  });
+
   test("rpc events from another server are ignored while matching serverId events update state", async () => {
     const harness = createRuneHarness({ serverKey: "server-a" });
     harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));

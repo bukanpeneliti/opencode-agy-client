@@ -38,6 +38,8 @@ module.exports = plugin.defineWindow((ctx) => {
         if (!Servers || typeof Servers.Current !== "function") return "";
         try { return String(Servers.Current() || ""); } catch { return ""; }
     };
+    const hasServersService = Boolean(Servers && typeof Servers.Current === "function");
+    const isOriginServerInactive = () => hasServersService && currentServerKey() === "";
     let activeServerKey = currentServerKey();
     /**
      * @param {string} serverKey
@@ -45,6 +47,7 @@ module.exports = plugin.defineWindow((ctx) => {
      */
     const isStaleServerKey = (serverKey) => {
         const current = currentServerKey();
+        if (hasServersService && current === "") return true;
         return serverKey !== "" && current !== "" && serverKey !== current;
     };
 
@@ -59,7 +62,7 @@ module.exports = plugin.defineWindow((ctx) => {
     });
     const storedQuotaRaw = quotaMemory.Get();
     const storedServerKey = helpers.isRecord(storedQuotaRaw) && typeof storedQuotaRaw.quotaServerKey === "string" ? storedQuotaRaw.quotaServerKey : "";
-    const storedMatchesServer = storedServerKey === "" || activeServerKey === "" || storedServerKey === activeServerKey;
+    const storedMatchesServer = !isOriginServerInactive() && (storedServerKey === "" || activeServerKey === "" || storedServerKey === activeServerKey);
     const storedQuota = /** @type {any} */ (helpers.isRecord(storedQuotaRaw) && storedMatchesServer ? storedQuotaRaw : {});
     const storedBlock =
         helpers.isRecord(storedQuota.block) &&
@@ -174,7 +177,7 @@ module.exports = plugin.defineWindow((ctx) => {
     };
     const quotaPillDisabled = () => getQuotaPillMode() === "off";
     function publishModelBadges() {
-        if (disposed || !Models || typeof Models.SetBadges !== "function" || typeof Models.List !== "function") return;
+        if (disposed || isOriginServerInactive() || !Models || typeof Models.SetBadges !== "function" || typeof Models.List !== "function") return;
         if (typeof helpers.buildModelQuotaBadges !== "function") return;
         let badges = /** @type {any[]} */ ([]);
         let inputKey = "disabled";
@@ -1017,6 +1020,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
     /** @param {string} sessionId @returns {any} */
     function resolvePillContext(sessionId) {
+        if (isOriginServerInactive()) return undefined;
         const mode = getQuotaPillMode();
         if (mode === "off") return undefined;
         const s = Sessions.Get(sessionId);
@@ -1281,6 +1285,7 @@ module.exports = plugin.defineWindow((ctx) => {
         },
     );
     const stopRpcEventConn = Server.OnEvent("rpc.agy-client.").Connect((e) => {
+        if (isOriginServerInactive()) return;
         const eventServerId = e && typeof e.serverId === "string" ? e.serverId : "";
         const active = currentServerKey();
         if (eventServerId !== "" && active !== "" && eventServerId !== active) return;
@@ -1369,7 +1374,7 @@ module.exports = plugin.defineWindow((ctx) => {
         fireSettings();
         fireQuota();
         publishModelBadges();
-        void loadSettings();
+        if (!isOriginServerInactive()) void loadSettings();
     }
 
     const stopServersChanged = Servers && Servers.Changed && typeof Servers.Changed.Connect === "function" ? Servers.Changed.Connect(() => {

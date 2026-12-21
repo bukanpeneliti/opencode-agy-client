@@ -235,18 +235,18 @@ for (const s of sites) {
 
 const readmePath = join(repoRoot, "README.md");
 if (!existsSync(readmePath)) {
-  fail("version sync: README.md exists for opencode-agy-client@x.y.z scan");
+  fail("version sync: README.md exists for opencode-agy-client@/#x.y.z scan");
 } else {
   const readmeText = readFileSync(readmePath, "utf8");
-  const readmeMatches = [...readmeText.matchAll(/opencode-agy-client@(\d+\.\d+\.\d+)/g)];
+  const readmeMatches = [...readmeText.matchAll(/opencode-agy-client[@#](\d+\.\d+\.\d+)/g)];
   const readmeVersions = [...new Set(readmeMatches.map((m) => m[1]))].sort();
   const mismatched = readmeVersions.filter((v) => v !== pkgVersion);
   if (readmeMatches.length > 0 && mismatched.length === 0) {
-    pass(`version sync: README.md opencode-agy-client@ literals are exactly {${pkgVersion}} (${readmeMatches.length} occurrence(s))`);
+    pass(`version sync: README.md opencode-agy-client@/# literals are exactly {${pkgVersion}} (${readmeMatches.length} occurrence(s))`);
   } else if (readmeMatches.length === 0) {
-    fail(`version sync: README.md opencode-agy-client@ literals are exactly {${pkgVersion}} (found none)`);
+    fail(`version sync: README.md opencode-agy-client@/# literals are exactly {${pkgVersion}} (found none)`);
   } else {
-    fail(`version sync: README.md opencode-agy-client@ literals are exactly {${pkgVersion}} (found {${readmeVersions.join(", ")}})`);
+    fail(`version sync: README.md opencode-agy-client@/# literals are exactly {${pkgVersion}} (found {${readmeVersions.join(", ")}})`);
   }
 }
 

@@ -51,13 +51,12 @@ async function mapWithBoundedConcurrency(items, limit, fn) {
   await Promise.all(workers);
   return results;
 }
-const CODE_MODE_ENV_KEYS = ["OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES", "OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES", "OPENCODE_AGY_CLIENT_CODE_MODE_MAX_TOOL_CALLS", "OPENCODE_AGY_CLIENT_CODE_MODE_TIMEOUT_MS", "OPENCODE_AGY_CLIENT_WORKSPACE_ROOT"];
+const CODE_MODE_ENV_KEYS = ["OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES", "OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES", "OPENCODE_AGY_CLIENT_CODE_MODE_TIMEOUT_MS", "OPENCODE_AGY_CLIENT_WORKSPACE_ROOT"];
 const BINARY_EXTENSIONS = new Set([".7z", ".avi", ".bmp", ".db", ".dll", ".dta", ".dylib", ".eot", ".exe", ".gif", ".gz", ".ico", ".jpeg", ".jpg", ".lockb", ".mov", ".mp3", ".mp4", ".parquet", ".pdf", ".png", ".pyc", ".rar", ".so", ".sqlite", ".sqlite3", ".tar", ".ttf", ".wasm", ".wav", ".webp", ".woff", ".woff2", ".zip"]);
 const DIAGNOSTIC_KINDS = new Set(["ParseError", "UnsupportedSyntax", "UnknownTool", "InvalidToolInput", "InvalidToolOutput", "InvalidDataValue", "ToolCallLimitExceeded", "TimeoutExceeded", "ToolFailure", "ExecutionFailure", "Truncated"]);
 const NAMED_HTML_ENTITIES = { "&nbsp;": " ", "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'", "&apos;": "'", "&ndash;": "-", "&mdash;": "--", "&hellip;": "...", "&copy;": "(c)", "&rarr;": "->", "&larr;": "<-" };
 
 const readEnvNumber = (name, fallback, min, max) => { const value = Number(process.env[name]); return process.env[name] !== undefined && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.floor(value))) : fallback; };
-const readOptionalPositiveIntEnv = (name, max) => { const raw = process.env[name]; if (raw === undefined || !/^\s*\d+\s*$/.test(raw)) return undefined; const value = Number(raw); return Number.isFinite(value) && value > 0 ? Math.min(max, Math.floor(value)) : undefined; };
 const formatError = (error) => scrubSecrets(error instanceof Error ? error.message : String(error)).slice(0, 4_000);
 const boundedNumber = (value, fallback, min, max) => typeof value === "number" && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.floor(value))) : fallback;
 
@@ -1398,7 +1397,7 @@ function startCodeModeWorker() {
   if (!workspaceRoot || !path.isAbsolute(workspaceRoot)) { process.stderr.write("opencode-agy-client Code Mode worker requires an absolute OPENCODE_AGY_CLIENT_WORKSPACE_ROOT\n"); process.exit(1); }
   const limits = {
     workspaceRoot, timeoutMs: readEnvNumber("OPENCODE_AGY_CLIENT_CODE_MODE_TIMEOUT_MS", 120_000, 1_000, 900_000), maxOutputBytes: readEnvNumber("OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES", 512 * 1024, 1_024, 8 * 1024 * 1024),
-    maxFileBytes: readEnvNumber("OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES", 2 * 1024 * 1024, 1_024, 16 * 1024 * 1024), maxToolCalls: readOptionalPositiveIntEnv("OPENCODE_AGY_CLIENT_CODE_MODE_MAX_TOOL_CALLS", 1_000),
+    maxFileBytes: readEnvNumber("OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES", 2 * 1024 * 1024, 1_024, 16 * 1024 * 1024),
   };
   sanitizeProcessEnv(CODE_MODE_ENV_KEYS);
 

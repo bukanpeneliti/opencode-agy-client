@@ -116,6 +116,7 @@ interface App {
   badPermissionCalls: number;
   removeCalls: number;
   duplicateRemoves: number;
+  overlappedRemoves: number;
   deniedRemoveCalls: number;
   readonly removeCallsByDir: Map<string, number>;
   readonly activeRemoveCalls: Map<string, Set<{ overlapped: boolean }>>;
@@ -138,6 +139,10 @@ interface Snap {
   readonly recordedAllowAvailable: boolean;
   readonly recordedFaultAvailable: boolean;
   readonly duplicateRemoves: number;
+  readonly createCalls: number;
+  readonly validMoveCalls: number;
+  readonly overlappedRemoves: number;
+  readonly deniedPermissionCalls: number;
   readonly deniedRemoveCalls: number;
   readonly unrecordedRemoveCalls: number;
   readonly cwdRemoveCalls: number;
@@ -192,6 +197,7 @@ const worktreeHost = host<App, Action, Reply, Snap>({
       badPermissionCalls: 0,
       removeCalls: 0,
       duplicateRemoves: 0,
+      overlappedRemoves: 0,
       deniedRemoveCalls: 0,
       removeCallsByDir: new Map(),
       activeRemoveCalls: new Map(),
@@ -398,6 +404,10 @@ const worktreeHost = host<App, Action, Reply, Snap>({
       recordedAllowAvailable: app.recorded.has(normalizePathKey(app.recordedAllowDir)),
       recordedFaultAvailable: app.recorded.has(normalizePathKey(app.recordedFaultDir)),
       duplicateRemoves: app.duplicateRemoves,
+      createCalls: app.createCalls,
+      validMoveCalls: app.moveCalls,
+      overlappedRemoves: app.overlappedRemoves,
+      deniedPermissionCalls: app.deniedRemoveCalls,
       deniedRemoveCalls: app.removeCallsByDir.get(normalizePathKey(app.recordedDenyDir)) ?? 0,
       unrecordedRemoveCalls: app.removeCallsByDir.get(normalizePathKey(app.unrecordedDir)) ?? 0,
       cwdRemoveCalls: app.removeCallsByDir.get(normalizePathKey(app.workspaceDir)) ?? 0,
@@ -496,6 +506,13 @@ function gateKindForAction(app: App, action: Action): string | null {
   return null;
 }
 
+function normalizeTmpText(app: App, text: string): string {
+  let out = text.split(app.root).join("<TMP_ROOT>");
+  const forwardRoot = app.root.replace(/\\/g, "/");
+  if (forwardRoot !== app.root) out = out.split(forwardRoot).join("<TMP_ROOT>");
+  return out.replace(/tear-worktree-bridge-[A-Za-z0-9_-]+/g, "tear-worktree-bridge-TMP");
+}
+
 async function rawToolCall(
   app: App,
   sid: SessionID,
@@ -512,22 +529,26 @@ async function rawToolCall(
       signal: AbortSignal.timeout(4000),
     });
     const raw = await response.text().catch(() => "");
-    if (response.status !== 200) return { status: response.status, resultKind: "httpError", text: raw };
+    if (response.status !== 200) return { status: response.status, resultKind: "httpError", text: normalizeTmpText(app, raw) };
     let parsed: any;
     try {
       parsed = JSON.parse(raw);
     } catch {
-      return { status: response.status, resultKind: "httpError", text: raw };
+      return { status: response.status, resultKind: "httpError", text: normalizeTmpText(app, raw) };
     }
     if (parsed?.error) {
-      return { status: response.status, resultKind: "rpcError", text: String(parsed.error.message ?? JSON.stringify(parsed.error)) };
+      return {
+        status: response.status,
+        resultKind: "rpcError",
+        text: normalizeTmpText(app, String(parsed.error.message ?? JSON.stringify(parsed.error))),
+      };
     }
     const result = parsed?.result;
     if (result && typeof result === "object" && Array.isArray(result.content)) {
-      const text = result.content
-        .map((part: any) => (typeof part?.text === "string" ? part.text : ""))
-        .join("\n")
-        .replace(/tear-worktree-bridge-[A-Za-z0-9_-]+/g, "tear-worktree-bridge-TMP");
+      const text = normalizeTmpText(
+        app,
+        result.content.map((part: any) => (typeof part?.text === "string" ? part.text : "")).join("\n"),
+      );
       return { status: response.status, resultKind: result.isError === true ? "toolError" : "ok", text };
     }
     return { status: response.status, resultKind: "httpError", text: raw };
@@ -693,6 +714,7 @@ async function runAction(app: App, action: Action): Promise<Reply> {
     result = await rawToolCall(app, action.sid, toolName, args);
   } finally {
     if (removeOverlap) {
+      if (removeOverlap.entry.overlapped) app.overlappedRemoves += 1;
       const active = app.activeRemoveCalls.get(removeOverlap.key);
       active?.delete(removeOverlap.entry);
       if (active && active.size === 0) app.activeRemoveCalls.delete(removeOverlap.key);
@@ -704,7 +726,7 @@ async function runAction(app: App, action: Action): Promise<Reply> {
     sessionActiveAtStart,
     status: result.status,
     resultKind: result.resultKind,
-    text: result.text,
+    text: normalizeTmpText(app, result.text),
     refreshDelta: app.refreshCalls - before.refresh,
     createDelta: app.createCalls - before.create,
     moveDelta: app.moveCalls - before.move,
@@ -726,6 +748,12 @@ export default test<Action, Record<string, never>, { worktree: typeof worktreeHo
   id: "worktree-bridge",
   maxSteps: 12,
   concurrency: 2,
+  cover: {
+    create: 5,
+    "session-move": 5,
+    "concurrent-remove": 5,
+    "denied-remove": 5,
+  },
   hosts: { worktree: worktreeHost },
   state: () => ({}),
   choices(w): Choice<Action>[] {
@@ -948,6 +976,10 @@ export default test<Action, Record<string, never>, { worktree: typeof worktreeHo
   },
   check(w) {
     const snap = w.snapshots.worktree;
+    if (snap.createCalls > 0) w.collect("create");
+    if (snap.validMoveCalls > 0) w.collect("session-move");
+    if (snap.overlappedRemoves > 0) w.collect("concurrent-remove");
+    if (snap.deniedPermissionCalls > 0) w.collect("denied-remove");
     assert(snap.unexpectedErrors === "", "host-coordination-no-unexpected-errors", snap.unexpectedErrors);
     assert(
       snap.deniedRemoveCalls === 0,

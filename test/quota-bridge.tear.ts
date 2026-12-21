@@ -17,6 +17,9 @@ interface App {
   closeStarted: boolean;
   firstCloseDone: boolean;
   closeTimedOut: boolean;
+  blocked503s: number;
+  providerThrow503s: number;
+  fetchThrow502s: number;
 }
 
 interface Snap {
@@ -24,6 +27,9 @@ interface Snap {
   readonly closeStarted: boolean;
   readonly firstCloseDone: boolean;
   readonly closeTimedOut: boolean;
+  readonly blocked503s: number;
+  readonly providerThrow503s: number;
+  readonly fetchThrow502s: number;
   readonly active: boolean;
 }
 
@@ -117,6 +123,9 @@ const quotaHost = host<App, Act, Reply, Snap>({
       closeStarted: false,
       firstCloseDone: false,
       closeTimedOut: false,
+      blocked503s: 0,
+      providerThrow503s: 0,
+      fetchThrow502s: 0,
     };
     const handle = await startAgyQuotaBridge({
       getAgyVersion: () => {
@@ -182,6 +191,9 @@ const quotaHost = host<App, Act, Reply, Snap>({
           headers: { Authorization: `Bearer ${VALID_TOKEN}` },
         });
         const error = parseError(await res.text().catch(() => ""));
+        if (res.status === 503 && app.globalBlocked && !app.pauseThrows) app.blocked503s += 1;
+        if (res.status === 503 && app.pauseThrows) app.providerThrow503s += 1;
+        if (res.status === 502 && !app.globalBlocked && !app.pauseThrows) app.fetchThrow502s += 1;
         return {
           op: "reqAuthorized",
           status: res.status,
@@ -226,6 +238,9 @@ const quotaHost = host<App, Act, Reply, Snap>({
       closeStarted: app.closeStarted,
       firstCloseDone: app.firstCloseDone,
       closeTimedOut: app.closeTimedOut,
+      blocked503s: app.blocked503s,
+      providerThrow503s: app.providerThrow503s,
+      fetchThrow502s: app.fetchThrow502s,
       active: app.handle.active,
     };
   },
@@ -244,6 +259,12 @@ export default test<Act, Record<string, never>, { quotaHost: typeof quotaHost }>
   id: "quota-bridge-close",
   maxSteps: 8,
   concurrency: 2,
+  cover: {
+    "blocked-503": 5,
+    "provider-throw-503": 5,
+    "fetch-throw-502": 5,
+    closed: 5,
+  },
   hosts: { quotaHost },
   state: () => ({}),
   choices(w): Choice<Act>[] {
@@ -307,6 +328,10 @@ export default test<Act, Record<string, never>, { quotaHost: typeof quotaHost }>
   },
   check(w) {
     const snap = w.snapshots.quotaHost;
+    if (snap.blocked503s > 0) w.collect("blocked-503");
+    if (snap.providerThrow503s > 0) w.collect("provider-throw-503");
+    if (snap.fetchThrow502s > 0) w.collect("fetch-throw-502");
+    if (snap.firstCloseDone) w.collect("closed");
     assert(
       snap.fetchCalledWhileBlocked === 0,
       "no-fetch-quota-while-blocked",

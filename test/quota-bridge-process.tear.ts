@@ -636,6 +636,13 @@ export default test<Action, Record<string, never>, { bridge: typeof bridgeHost }
   id: "quota-bridge-process",
   maxSteps: 8,
   concurrency: 2,
+  cover: {
+    "json-ok": 5,
+    "tsv-fallback": 5,
+    "timeout-kill": 5,
+    "oversized-kill": 5,
+    closed: 5,
+  },
   hosts: { bridge: bridgeHost },
   state: () => ({}),
   choices(w): Choice<Action>[] {
@@ -655,6 +662,11 @@ export default test<Action, Record<string, never>, { bridge: typeof bridgeHost }
   },
   check(w) {
     const snap = w.snapshots.bridge;
+    if (snap.callbacks.fetchedJson > 0) w.collect("json-ok");
+    if (snap.callbacks.fetchedFallback > 0) w.collect("tsv-fallback");
+    if (snap.callbacks.errorTimeout > 0) w.collect("timeout-kill");
+    if (snap.callbacks.errorOversized > 0) w.collect("oversized-kill");
+    if (snap.closeDone) w.collect("closed");
     assert(
       snap.lateCallbacks === 0,
       "no-late-callbacks-after-close",

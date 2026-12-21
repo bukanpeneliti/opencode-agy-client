@@ -98,6 +98,7 @@ interface App {
   manualDelaySuccesses: number;
   deniedManualSuccesses: number;
   invalidCompanionViolations: number;
+  interruptedCalls: number;
   stageGate: StageGate | null;
   unexpectedErrors: string[];
 }
@@ -121,6 +122,7 @@ interface Snap {
   readonly manualDelaySuccesses: number;
   readonly deniedManualSuccesses: number;
   readonly invalidCompanionViolations: number;
+  readonly interruptedCalls: number;
   readonly unexpectedErrors: string;
 }
 
@@ -227,6 +229,7 @@ const skillHost = host<App, Action, Reply, Snap>({
       manualDelaySuccesses: 0,
       deniedManualSuccesses: 0,
       invalidCompanionViolations: 0,
+      interruptedCalls: 0,
       stageGate: null,
       unexpectedErrors: [],
     };
@@ -348,6 +351,7 @@ const skillHost = host<App, Action, Reply, Snap>({
             ...(delaySkill ? { skillId: "manual-delay" } : {}),
             gate,
           };
+          app.interruptedCalls += 1;
           const opPromise = runAction(app, opAction).then((reply) => ({
             ...reply,
             interruptedBy: interruptAction.op as "revokeSession" | "dispose",
@@ -410,6 +414,7 @@ const skillHost = host<App, Action, Reply, Snap>({
       manualDelaySuccesses: app.manualDelaySuccesses,
       deniedManualSuccesses: app.deniedManualSuccesses,
       invalidCompanionViolations: app.invalidCompanionViolations,
+      interruptedCalls: app.interruptedCalls,
       unexpectedErrors: app.unexpectedErrors.join("; "),
     };
   },
@@ -432,6 +437,13 @@ function sessionActive(app: App, sid: SessionID): boolean {
   return Boolean(cap && target && cap.token === target.token);
 }
 
+function normalizeTmpText(app: App, text: string): string {
+  let out = text.split(app.root).join("<TMP_ROOT>");
+  const forwardRoot = app.root.replace(/\\/g, "/");
+  if (forwardRoot !== app.root) out = out.split(forwardRoot).join("<TMP_ROOT>");
+  return out.replace(/tear-skill-bridge-[A-Za-z0-9_-]+/g, "tear-skill-bridge-TMP");
+}
+
 async function rawToolCall(
   app: App,
   sid: SessionID,
@@ -448,22 +460,26 @@ async function rawToolCall(
       signal: AbortSignal.timeout(4000),
     });
     const raw = await response.text().catch(() => "");
-    if (response.status !== 200) return { status: response.status, resultKind: "httpError", text: raw };
+    if (response.status !== 200) return { status: response.status, resultKind: "httpError", text: normalizeTmpText(app, raw) };
     let parsed: any;
     try {
       parsed = JSON.parse(raw);
     } catch {
-      return { status: response.status, resultKind: "httpError", text: raw };
+      return { status: response.status, resultKind: "httpError", text: normalizeTmpText(app, raw) };
     }
     if (parsed?.error) {
-      return { status: response.status, resultKind: "rpcError", text: String(parsed.error.message ?? JSON.stringify(parsed.error)) };
+      return {
+        status: response.status,
+        resultKind: "rpcError",
+        text: normalizeTmpText(app, String(parsed.error.message ?? JSON.stringify(parsed.error))),
+      };
     }
     const result = parsed?.result;
     if (result && typeof result === "object" && Array.isArray(result.content)) {
-      const text = result.content
-        .map((part: any) => (typeof part?.text === "string" ? part.text : ""))
-        .join("\n")
-        .replace(/tear-skill-bridge-[A-Za-z0-9_-]+/g, "tear-skill-bridge-TMP");
+      const text = normalizeTmpText(
+        app,
+        result.content.map((part: any) => (typeof part?.text === "string" ? part.text : "")).join("\n"),
+      );
       return { status: response.status, resultKind: result.isError === true ? "toolError" : "ok", text };
     }
     return { status: response.status, resultKind: "httpError", text: raw };
@@ -635,7 +651,7 @@ async function runAction(app: App, action: Action): Promise<Reply> {
     sessionActiveAtStart,
     status: result.status,
     resultKind: result.resultKind,
-    text: result.text,
+    text: normalizeTmpText(app, result.text),
   };
 }
 
@@ -651,6 +667,11 @@ export default test<Action, Record<string, never>, { skill: typeof skillHost }>(
   id: "skill-bridge",
   maxSteps: 12,
   concurrency: 2,
+  cover: {
+    "manual-allow": 5,
+    "manual-deny": 5,
+    "revoked-disposed-interrupt": 5,
+  },
   hosts: { skill: skillHost },
   state: () => ({}),
   choices(w): Choice<Action>[] {
@@ -901,6 +922,9 @@ export default test<Action, Record<string, never>, { skill: typeof skillHost }>(
   },
   check(w) {
     const snap = w.snapshots.skill;
+    if (snap.manualAllowSuccesses > 0) w.collect("manual-allow");
+    if (snap.manualDenyPermissionCalls > 0) w.collect("manual-deny");
+    if (snap.interruptedCalls > 0) w.collect("revoked-disposed-interrupt");
     assert(snap.unexpectedErrors === "", "skill-host-coordination-no-unexpected-errors", snap.unexpectedErrors);
     assert(
       snap.deniedManualSuccesses === 0,

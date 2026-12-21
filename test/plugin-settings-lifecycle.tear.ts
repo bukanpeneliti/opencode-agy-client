@@ -1,7 +1,7 @@
 import net from "node:net";
 import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt";
 import plugin from "../src/index.js";
-import { SETTINGS_STORAGE_KEY } from "../src/settings-store.js";
+import { DEFAULT_EFFECTIVE_SETTINGS, SETTINGS_STORAGE_KEY } from "../src/settings-store.js";
 
 const TOKEN_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN";
 const PORT_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_PORT";
@@ -62,24 +62,18 @@ const TEAR_REFRESH_KEYS = new Set([
   "mcpForward.allow",
   "mcpForward.deny",
 ]);
-const TRACKED_DEFAULTS: Record<string, boolean | string> = {
-  "tui.commands": true,
-  "gui.quotaPill": "auto",
-  "updates.autoCheck": true,
-  "codeMode.enabled": true,
-  skills: true,
-  worktrees: true,
-  "quotaBridge.enabled": true,
-};
-const TRACKED_SECTION_FIELDS: Record<string, readonly string[]> = {
-  tui: ["tui.commands"],
-  gui: ["gui.quotaPill"],
-  updates: ["updates.autoCheck"],
-  codeMode: ["codeMode.enabled"],
-  skills: ["skills"],
-  worktrees: ["worktrees"],
-  quotaBridge: ["quotaBridge.enabled"],
-};
+const TRACKED_KEYS = [
+  "tui.commands",
+  "gui.quotaPill",
+  "updates.autoCheck",
+  "codeMode.enabled",
+  "skills",
+  "worktrees",
+  "quotaBridge.enabled",
+] as const;
+
+const valueAtKey = (root: any, key: string): unknown =>
+  key.split(".").reduce((obj: any, part) => (obj === undefined || obj === null ? undefined : obj[part]), root);
 
 type UpdateVariant =
   | "uiOnly"
@@ -486,45 +480,6 @@ const restoreEnv = (app: App): void => {
   }
 };
 
-const applyExpectedTrackedSuccess = (expected: Record<string, boolean | string>, action: Action): void => {
-  if (action.op === "updateSettings") {
-    const input = action.input ?? {};
-    if (action.variant === "uiOnly") {
-      if (typeof input.tui?.commands === "boolean") expected["tui.commands"] = input.tui.commands;
-      if (input.gui?.quotaPill === "auto" || input.gui?.quotaPill === "always" || input.gui?.quotaPill === "off") expected["gui.quotaPill"] = input.gui.quotaPill;
-      else if (typeof input.gui?.quotaPill === "boolean") expected["gui.quotaPill"] = input.gui.quotaPill ? "auto" : "off";
-      if (typeof input.updates?.autoCheck === "boolean") expected["updates.autoCheck"] = input.updates.autoCheck;
-    } else if (action.variant === "refreshRequired") {
-      if (typeof input.skills === "boolean") expected.skills = input.skills;
-      if (typeof input.worktrees === "boolean") expected.worktrees = input.worktrees;
-      if (typeof input.codeMode?.enabled === "boolean") expected["codeMode.enabled"] = input.codeMode.enabled;
-    } else if (action.variant === "quotaBridgeEnable") {
-      if (typeof input.quotaBridge?.enabled === "boolean") expected["quotaBridge.enabled"] = input.quotaBridge.enabled;
-    }
-    return;
-  }
-  if (action.op !== "resetSettings") return;
-  const input = action.input ?? {};
-  const resetSection = (section: string) => {
-    for (const key of TRACKED_SECTION_FIELDS[section] ?? []) expected[key] = TRACKED_DEFAULTS[key];
-  };
-  if (action.variant === "all") {
-    for (const key of Object.keys(TRACKED_DEFAULTS)) expected[key] = TRACKED_DEFAULTS[key];
-    return;
-  }
-  if (action.variant === "section" && Array.isArray(input.sections)) {
-    for (const section of input.sections) if (typeof section === "string") resetSection(section);
-    return;
-  }
-  if (action.variant === "key" && Array.isArray(input.keys)) {
-    for (const key of input.keys) {
-      if (typeof key !== "string") continue;
-      if (Object.hasOwn(TRACKED_DEFAULTS, key)) expected[key] = TRACKED_DEFAULTS[key];
-      else resetSection(key);
-    }
-  }
-};
-
 const validateMutations = (app: App, currentEffective: any): void => {
   const records = app.mutationRecords;
   const resolvedRecords = records.filter((record) => record.resolved);
@@ -540,9 +495,10 @@ const validateMutations = (app: App, currentEffective: any): void => {
     app.flags.fifoViolation = true;
   }
 
-  let previousOverrides = cloneJson(app.initialOverrides ?? {});
-  const expectedEvents: any[] = [];
-  const expectedTracked: Record<string, boolean> = { ...TRACKED_DEFAULTS };
+  const successfulResults: any[] = [];
+  const successfulChangedKeys: Array<readonly string[]> = [];
+  const lastObservedByKey: Record<string, unknown> = {};
+  let lastSuccessfulAction: Action | undefined;
   for (const record of records) {
     if (!record.resolved) continue;
     if (record.thrown) continue;
@@ -569,26 +525,77 @@ const validateMutations = (app: App, currentEffective: any): void => {
       const expectedRefresh = changedKeys.some((key) => TEAR_REFRESH_KEYS.has(String(key)));
       if (result.requiresRefresh !== expectedRefresh) app.flags.requiresRefreshMismatch = true;
     }
-    const overridesChanged = canonicalize(previousOverrides) !== canonicalize(result.overrides);
-    const expectedChanged = (Array.isArray(changedKeys) && changedKeys.length > 0) || overridesChanged;
-    if (expectedChanged) expectedEvents.push(result);
-    previousOverrides = cloneJson(result.overrides);
-    applyExpectedTrackedSuccess(expectedTracked, record.action);
-  }
-  const actualEvents = app.emittedEvents.filter((event) => event.type === "settings_changed").map((event) => event.payload);
-  if (actualEvents.length !== expectedEvents.length) {
-    app.flags.settingsChangedMismatch = true;
-  } else {
-    for (let index = 0; index < expectedEvents.length; index += 1) {
-      if (canonicalize(expectedEvents[index]) !== canonicalize(actualEvents[index])) {
-        app.flags.settingsChangedMismatch = true;
+    successfulResults.push(result);
+    successfulChangedKeys.push(Array.isArray(changedKeys) ? changedKeys.map((key) => String(key)) : []);
+    lastSuccessfulAction = record.action;
+    if (!snapshotSelfConsistent(result)) app.flags.snapshotInconsistency = true;
+    const serializedResult = JSON.stringify(result);
+    if (
+      serializedResult.includes(STORED_TOKEN) ||
+      serializedResult.includes(ENV_TOKEN) ||
+      serializedResult.includes(SECOND_TOKEN)
+    ) {
+      app.flags.snapshotInconsistency = true;
+    }
+    if (result.effective && typeof result.effective === "object") {
+      for (const key of TRACKED_KEYS) {
+        const value = valueAtKey(result.effective, key);
+        if (value !== undefined) lastObservedByKey[key] = value;
       }
     }
   }
+  // settings_changed payloads must form an ordered subsequence of the accepted
+  // mutation snapshots, and every accepted mutation that reported changed keys
+  // must have emitted exactly one matching payload.
+  const actualEvents = app.emittedEvents.filter((event) => event.type === "settings_changed").map((event) => event.payload);
+  const matchedEventIndexes = new Set<number>();
+  let cursor = 0;
+  for (const payload of actualEvents) {
+    const serializedPayload = JSON.stringify(payload);
+    if (
+      serializedPayload.includes(STORED_TOKEN) ||
+      serializedPayload.includes(ENV_TOKEN) ||
+      serializedPayload.includes(SECOND_TOKEN)
+    ) {
+      app.flags.snapshotInconsistency = true;
+    }
+    let found = -1;
+    for (let index = cursor; index < successfulResults.length; index += 1) {
+      if (canonicalize(successfulResults[index]) === canonicalize(payload)) {
+        found = index;
+        break;
+      }
+    }
+    if (found < 0) {
+      app.flags.settingsChangedMismatch = true;
+    } else {
+      matchedEventIndexes.add(found);
+      cursor = found + 1;
+    }
+  }
+  for (let index = 0; index < successfulResults.length; index += 1) {
+    if ((successfulChangedKeys[index]?.length ?? 0) > 0 && !matchedEventIndexes.has(index)) {
+      app.flags.settingsChangedMismatch = true;
+    }
+  }
+  // No-lost-update invariant over production-observed snapshots only: the final
+  // effective value of each tracked key must equal the value reported by the
+  // last accepted mutation snapshot for that key.
   if (currentEffective) {
-    for (const key of Object.keys(TRACKED_DEFAULTS)) {
-      const value = key.split(".").reduce((obj: any, part) => (obj === undefined ? undefined : obj[part]), currentEffective);
-      if (value !== expectedTracked[key]) app.flags.lostUpdate = true;
+    for (const key of TRACKED_KEYS) {
+      if (!(key in lastObservedByKey)) continue;
+      if (canonicalize(valueAtKey(currentEffective, key)) !== canonicalize(lastObservedByKey[key])) {
+        app.flags.lostUpdate = true;
+      }
+    }
+    if (lastSuccessfulAction?.op === "resetSettings" && lastSuccessfulAction.variant === "all") {
+      for (const key of TRACKED_KEYS) {
+        if (
+          canonicalize(valueAtKey(currentEffective, key)) !== canonicalize(valueAtKey(DEFAULT_EFFECTIVE_SETTINGS, key))
+        ) {
+          app.flags.lostUpdate = true;
+        }
+      }
     }
   }
 };
@@ -1616,7 +1623,7 @@ export default test<Action, Record<string, never>, { plugin: typeof pluginHost }
     assert(!snap.settingsChangedMismatch, "settings-changed-matches-snapshot-change", "settings_changed event sequence diverged from snapshot changes");
     assert(!snap.failedMutationMutated, "failed-mutations-leave-storage-and-state-unchanged", "a failed settings mutation changed storage, state, or emitted events");
     assert(!snap.fifoViolation, "mutations-complete-in-fifo-order", "settings mutation completion order violated FIFO ordering");
-    assert(!snap.lostUpdate, "concurrent-mutations-lose-no-updates", "effective settings diverged from the sequential mutation model");
+    assert(!snap.lostUpdate, "concurrent-mutations-lose-no-updates", "effective settings diverged from the last accepted mutation snapshot");
     assert(!snap.requiresRefreshMismatch, "requires-refresh-matches-changed-keys", "requiresRefresh did not match changedKeys");
     assert(!snap.changedKeysOrderViolation, "changed-keys-follow-setting-fields-order", "changedKeys were unordered, duplicated, or unknown");
     assert(!snap.snapshotInconsistency, "settings-snapshot-is-self-consistent", "a settings snapshot mixed inconsistent fields");

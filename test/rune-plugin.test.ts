@@ -3784,6 +3784,48 @@ describe("Rune host runtime", () => {
     expect("sound" in harness.notifications.at(-1)).toBe(false);
   });
 
+  test("Notifications.Notify omits stale state.quotaServerKey when currentServerKey() is empty", async () => {
+    const harness = createRuneHarness({
+      hostServices: true,
+      serverKey: "server-a",
+      pluginList: [{ id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client" } }],
+      checkedPluginList: [
+        {
+          id: "opencode-agy-client",
+          source: { type: "package", target: "opencode-agy-client", version: "9.9.9", outdated: true },
+        },
+      ],
+    });
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", async () =>
+      rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }], text: "" }),
+    );
+    harness.sessions.routed = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s2", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+
+    expect(harness.storeMemory("agy-quota-state-v1").quotaServerKey).toBe("server-a");
+    expect(harness.notifications).toEqual([]);
+
+    harness.setServerKeyWithoutChanged("");
+    const autoCheck = (harness.taskHandles as any[]).find((handle: any) => typeof handle.run === "function" && handle.seconds === 1.5) as any;
+    expect(autoCheck).toBeDefined();
+    autoCheck.run();
+    await flushMicrotasks();
+
+    expect(harness.notifications).toEqual([
+      {
+        id: "agy-client.update.9.9.9",
+        title: "Antigravity Update Available",
+        body: "Update available for Antigravity plugin (current: 9.9.9).",
+        sessionId: "s2",
+      },
+    ]);
+    expect("server" in harness.notifications[0]).toBe(false);
+    expect(harness.storeMemory("agy-quota-state-v1").quotaServerKey).toBe("server-a");
+  });
+
 
   test("Rune pill uses I18n Date and Number formatters when present and manual formatting otherwise", async () => {
     const day = 24 * 60 * 60 * 1000;

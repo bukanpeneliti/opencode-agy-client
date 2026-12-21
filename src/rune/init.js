@@ -243,7 +243,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const notifySessionAndServer = () => {
         const routed = routedSession();
         const sessionId = routed && routed.providerId === PROVIDER_ID && typeof routed.id === "string" && routed.id !== "" ? routed.id : (typeof state.quotaSessionId === "string" && state.quotaSessionId !== "" ? state.quotaSessionId : "");
-        const server = currentServerKey() || state.quotaServerKey || "";
+        const server = currentServerKey();
         return { sessionId, server };
     };
     /** @param {any} spec */

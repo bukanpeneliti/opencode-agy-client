@@ -206,7 +206,16 @@ const canonicalPathForCompare = (dir: string): string => {
 const canonicalPathForCompareAsync = async (dir: string): Promise<string> => {
   const resolved = path.resolve(dir);
   let canonical = resolved;
-  try { canonical = await fs.promises.realpath(resolved); } catch {}
+  try {
+    canonical = await fs.promises.realpath(resolved);
+  } catch {
+    const parent = path.dirname(resolved);
+    if (parent !== resolved) {
+      try {
+        canonical = path.join(await fs.promises.realpath(parent), path.basename(resolved));
+      } catch {}
+    }
+  }
   return process.platform === "win32" ? canonical.toLowerCase() : canonical;
 };
 const handoverLocationKey = (dir: string) => canonicalPathForCompare(dir);

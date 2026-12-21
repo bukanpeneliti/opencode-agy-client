@@ -5841,4 +5841,43 @@ describe("Track A startup and session performance", () => {
       }
     });
   });
+
+  test("A5b: expired native rule cache matches deleted rule file through symlinked parent directory", async () => {
+    clearInstructionRuleCache();
+    await withTempDir("agy-rule-symlink-", async (root) => {
+      const realRepo = path.join(root, "real-repo");
+      const linkRepo = path.join(root, "link-repo");
+      const homeDir = path.join(root, "home");
+      fs.mkdirSync(path.join(realRepo, ".git"), { recursive: true });
+      fs.mkdirSync(homeDir, { recursive: true });
+      const realRuleFile = path.join(realRepo, "AGENTS.md");
+      const linkRuleFile = path.join(linkRepo, "AGENTS.md");
+      fs.writeFileSync(realRuleFile, "# Rules\nRule content.");
+      fs.symlinkSync(realRepo, linkRepo, process.platform === "win32" ? "junction" : "dir");
+      const system = [
+        { role: "system", text: "base" },
+        {
+          role: "system",
+          metadata: {
+            experimental: {
+              instructions: [{ key: "core/instructions", text: `Instructions from: ${linkRuleFile}\n# Rules\nRule content.` }],
+            },
+          },
+        },
+      ];
+      const realNow = Date.now;
+      let fakeNow = realNow();
+      const nowSpy = spyOn(Date, "now").mockImplementation(() => fakeNow);
+      try {
+        expect(await extractOpenCodeInstructionsAsync(system, { cwd: linkRepo, homeDir })).toBeUndefined();
+        fs.unlinkSync(realRuleFile);
+
+        fakeNow += 31_000;
+        expect(await extractOpenCodeInstructionsAsync(system, { cwd: linkRepo, homeDir })).toBeUndefined();
+      } finally {
+        nowSpy.mockRestore();
+        clearInstructionRuleCache();
+      }
+    });
+  });
 });

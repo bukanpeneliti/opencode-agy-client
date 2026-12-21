@@ -1,5 +1,46 @@
 # Changelog
 
+## Unreleased
+
+## 0.11.0 - 2026-12-21
+
+### Highlights
+
+- **Desktop Quota Pill Modes and Rune Polish**: Adds `auto`, `always`, and `off` modes for `gui.quotaPill` (default `auto`), coalesces same-server Rune quota fetches across sessions, pins the update badge in Side-Tabs layout, and fixes stale server-key matching and TUI timer cleanup. ([`0f696df`](https://github.com/bukanpeneliti/opencode-agy-client/commit/0f696df), [`63fc938`](https://github.com/bukanpeneliti/opencode-agy-client/commit/63fc938), [`ac9186b`](https://github.com/bukanpeneliti/opencode-agy-client/commit/ac9186b), [`204f039`](https://github.com/bukanpeneliti/opencode-agy-client/commit/204f039), [`ac2403f`](https://github.com/bukanpeneliti/opencode-agy-client/commit/ac2403f))
+- **Restart Continuity and Permission Dock Metadata**: Preserves native OpenCode restart continuity on shutdown, enforces one-shot ACP permission options, attaches edit diff and `metadata.input` payloads for the desktop permission dock, and restores OpenCode `2.6.5+` stop finishes. ([`631f846`](https://github.com/bukanpeneliti/opencode-agy-client/commit/631f846), [`e826bf2`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e826bf2), [`785cb42`](https://github.com/bukanpeneliti/opencode-agy-client/commit/785cb42), [`ba84c65`](https://github.com/bukanpeneliti/opencode-agy-client/commit/ba84c65))
+- **Faster Code Mode, Scrubbing, and Session Setup**: Pre-warms `psychoscript` `Runtime.make` inside standby workers, speeds up file walking and single-pass secret scrubbing, adds head-and-tail truncation on large outputs, and adds SWR quota RPCs with parallelized startup. ([`84d6ae5`](https://github.com/bukanpeneliti/opencode-agy-client/commit/84d6ae5), [`1dc5186`](https://github.com/bukanpeneliti/opencode-agy-client/commit/1dc5186), [`c4b236f`](https://github.com/bukanpeneliti/opencode-agy-client/commit/c4b236f), [`0b1c4ff`](https://github.com/bukanpeneliti/opencode-agy-client/commit/0b1c4ff), [`04efa60`](https://github.com/bukanpeneliti/opencode-agy-client/commit/04efa60))
+- **Streamlined Docs and Leaner npm Package**: Rewrites [README.md](https://github.com/bukanpeneliti/opencode-agy-client/blob/main/README.md) with Quick start up front, syncs [docs/advanced.md](https://github.com/bukanpeneliti/opencode-agy-client/blob/main/docs/advanced.md) for `agy 1.6.1` and OpenCode Web `2.6.6+`, and excludes build-only Rune helper sources from the npm package. ([`d413eba`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d413eba), [`df1f65f`](https://github.com/bukanpeneliti/opencode-agy-client/commit/df1f65f), [`f9b1dd9`](https://github.com/bukanpeneliti/opencode-agy-client/commit/f9b1dd9), [`25c25ab`](https://github.com/bukanpeneliti/opencode-agy-client/commit/25c25ab))
+
+### Provider
+
+#### Improvements
+
+- Added `auto`, `always`, and `off` modes for the Rune Desktop quota pill (`gui.quotaPill`, default `auto`, migrating legacy `true` to `auto` and `false` to `off`) and added quota pill search keywords in Settings. ([`0f696df`](https://github.com/bukanpeneliti/opencode-agy-client/commit/0f696df), [`df1f65f`](https://github.com/bukanpeneliti/opencode-agy-client/commit/df1f65f))
+- Preserved native OpenCode restart continuity on shutdown so active sessions resume cleanly across server restarts. ([`631f846`](https://github.com/bukanpeneliti/opencode-agy-client/commit/631f846))
+- Attached ACP edit diff metadata and `metadata.input` payloads to permission prompts for the OpenCode desktop permission dock, and pre-capped ACP edit diffs before line formatting and secret scrubbing. ([`e826bf2`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e826bf2), [`785cb42`](https://github.com/bukanpeneliti/opencode-agy-client/commit/785cb42), [`d42a397`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d42a397))
+- Sped up session preparation, ACP streaming, and secret scrubbing with incremental NDJSON buffering, SWR quota RPCs, parallelized startup and MCP/skill prep, async native rules and skill loading, structural prompt fingerprint caching, a 5 s negative cache for missing CLI binaries, surrogate-safe head-and-tail tool output truncation, single-pass `scrubSecrets` regexes, and cached query-parameter checks. ([`04efa60`](https://github.com/bukanpeneliti/opencode-agy-client/commit/04efa60), [`c4b236f`](https://github.com/bukanpeneliti/opencode-agy-client/commit/c4b236f), [`b452821`](https://github.com/bukanpeneliti/opencode-agy-client/commit/b452821), [`b6a517b`](https://github.com/bukanpeneliti/opencode-agy-client/commit/b6a517b), [`c558b1a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/c558b1a), [`b439ec7`](https://github.com/bukanpeneliti/opencode-agy-client/commit/b439ec7), [`2553129`](https://github.com/bukanpeneliti/opencode-agy-client/commit/2553129), [`1dc5186`](https://github.com/bukanpeneliti/opencode-agy-client/commit/1dc5186))
+- Rewrote [README.md](https://github.com/bukanpeneliti/opencode-agy-client/blob/main/README.md) for faster onboarding, synced [docs/advanced.md](https://github.com/bukanpeneliti/opencode-agy-client/blob/main/docs/advanced.md) and bug-report templates for `agy 1.6.1` and OpenCode Web `2.6.6+`, verified `README.md` `#version` pins, and excluded build-only `src/rune-helpers-entry.ts` and `src/gui-helpers.ts` from the npm tarball. ([`d413eba`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d413eba), [`f9b1dd9`](https://github.com/bukanpeneliti/opencode-agy-client/commit/f9b1dd9), [`25c25ab`](https://github.com/bukanpeneliti/opencode-agy-client/commit/25c25ab), [`ac2403f`](https://github.com/bukanpeneliti/opencode-agy-client/commit/ac2403f), [`df1f65f`](https://github.com/bukanpeneliti/opencode-agy-client/commit/df1f65f), [`6ff549a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/6ff549a))
+
+#### Bug fixes
+
+- Restored `unified: "stop"` finishes on cancelled, disposed, and internal subagent batching turns so OpenCode `2.6.5+` settles cleanly without `provider.invalid-output` errors. ([`ba84c65`](https://github.com/bukanpeneliti/opencode-agy-client/commit/ba84c65))
+- Coalesced same-server Rune quota RPCs across sessions, gated startup and disabled-pill background polling, pinned the update badge in Side-Tabs layout (`alwaysInTitlebar: true`), gated server-key matching when the origin server is inactive, dropped the stale `quotaServerKey` fallback in notifications, deduplicated Rune/TUI state updates, and cleaned up closed TUI dialog copy timers. ([`63fc938`](https://github.com/bukanpeneliti/opencode-agy-client/commit/63fc938), [`ac9186b`](https://github.com/bukanpeneliti/opencode-agy-client/commit/ac9186b), [`204f039`](https://github.com/bukanpeneliti/opencode-agy-client/commit/204f039), [`ac2403f`](https://github.com/bukanpeneliti/opencode-agy-client/commit/ac2403f))
+- Enforced one-shot ACP permission options so ACP prompts never persist unexpected allow-always choices. ([`e826bf2`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e826bf2))
+- Sanitized canonical v2 embedded tool parts on non-ACP compaction hooks, scrubbed structured tool outputs via `scrubDeepValue`, and memoized non-ACP sanitization. ([`32052ec`](https://github.com/bukanpeneliti/opencode-agy-client/commit/32052ec), [`aca994a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/aca994a))
+
+### Code Mode
+
+#### Improvements
+
+- Pre-warmed `psychoscript` and `Runtime.make` compile/execute paths inside standby workers, switched runtime checks to a cached lazy async probe, and dropped the unused Code Mode env key. ([`51395c5`](https://github.com/bukanpeneliti/opencode-agy-client/commit/51395c5), [`35be4ef`](https://github.com/bukanpeneliti/opencode-agy-client/commit/35be4ef), [`2bc8bf2`](https://github.com/bukanpeneliti/opencode-agy-client/commit/2bc8bf2), [`56dc977`](https://github.com/bukanpeneliti/opencode-agy-client/commit/56dc977), [`84d6ae5`](https://github.com/bukanpeneliti/opencode-agy-client/commit/84d6ae5), [`6ff549a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/6ff549a))
+- Sped up safe file walks, glob/path checks, `readTool` line-window slicing, HTML conversion, and PEM/URL/prefix secret scans, preserved head and tail on large UTF-8 background results, and isolated MCP cache invalidation from unrelated OpenCode list caches. ([`0b1c4ff`](https://github.com/bukanpeneliti/opencode-agy-client/commit/0b1c4ff), [`6461bba`](https://github.com/bukanpeneliti/opencode-agy-client/commit/6461bba), [`01833b1`](https://github.com/bukanpeneliti/opencode-agy-client/commit/01833b1), [`48c7c17`](https://github.com/bukanpeneliti/opencode-agy-client/commit/48c7c17))
+
+### Subagents
+
+#### Improvements
+
+- Used head-and-tail UTF-8 truncation for subagent background outputs and a strip-only visibility check on background completion. ([`04efa60`](https://github.com/bukanpeneliti/opencode-agy-client/commit/04efa60), [`d3fb8ba`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d3fb8ba))
+
 ## 0.10.1 - 2026-12-20
 
 ### Highlights

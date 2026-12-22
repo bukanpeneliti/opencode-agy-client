@@ -3514,6 +3514,48 @@ describe("multi-line secret redaction whole-string fast path", () => {
     },
     WORKER_TEST_TIMEOUT_MS,
   );
+
+  test(
+    "returns clean text unchanged on the fast path and preserves line counts on newline-collapsing fallback",
+    async () => {
+      await withWorkerFixture(
+        async (worker, root) => {
+          const clean = "plain line one\nplain line two\n| col A | col B |\n| ----- | ----- |";
+          fs.writeFileSync(path.join(root, "clean-fast-path.txt"), clean, "utf8");
+          fs.writeFileSync(
+            path.join(root, "collapse-fallback.txt"),
+            "Bearer\nnext-line-value\napi_key=inline-secret\nvisible tail",
+            "utf8",
+          );
+          const code = [
+            'const clean = await tools.read({ path: "clean-fast-path.txt" });',
+            'const fallback = await tools.read({ path: "collapse-fallback.txt" });',
+            "return { clean, fallback };",
+          ].join("\n");
+          worker.send({ type: "run", code });
+          const done = await worker.next((message) => message.type === "done");
+          const exit = await worker.exited;
+          expect(exit.timedOut).toBe(false);
+          expect(exit.code).toBe(0);
+          expect(done.ok).toBe(true);
+          const { clean: cleanResult, fallback } = done.output.result;
+          expect(cleanResult.totalLines).toBe(4);
+          expect(cleanResult.truncated).toBe(false);
+          expect(cleanResult.content).toBe(clean);
+          expect(fallback.totalLines).toBe(4);
+          expect(fallback.truncated).toBe(false);
+          expect(fallback.content.split("\n")).toHaveLength(4);
+          expect(fallback.content).toBe("Bearer\nnext-line-value\napi_key=[REDACTED]\nvisible tail");
+          expect(fallback.content).not.toContain("inline-secret");
+        },
+        {
+          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "262144",
+          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: "65536",
+        },
+      );
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
 });
 
 function withTempDir<T>(prefix: string, fn: (dir: string) => T | Promise<T>): Promise<T> {

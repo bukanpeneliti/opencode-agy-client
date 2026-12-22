@@ -685,6 +685,194 @@ test("isSensitiveRelativePath checks single-dot extensions accurately", () => {
   }
 });
 
+describe("isSensitiveRelativePath segment-boundary scanner parity", () => {
+  const REF_ENV_TEMPLATE_BASENAMES = new Set([".env.example", ".env.sample", ".env.template"]);
+  const REF_SENSITIVE_DIRECTORIES = new Set([".agy", ".antigravity", ".aws", ".azure", ".docker", ".gemini", ".gnupg", ".kube", ".secrets", ".ssh", "credentials", "credential", "secrets", "gcloud"]);
+  const REF_SENSITIVE_BASENAMES = new Set([
+    ".env", ".envrc", ".git-credentials", ".htpasswd", ".my.cnf", ".netrc", ".npmrc", ".pgpass", ".pypirc", ".vault-token",
+    "application_default_credentials.json", "auth.json", "credentials", "credentials.json", "id_dsa", "id_ecdsa",
+    "id_ed25519", "id_rsa", "known_hosts", "ntuser.dat", "oauth_creds.json", "secrets.json", "service-account.json", "service_account.json",
+  ]);
+  const REF_SENSITIVE_EXTENSIONS = new Set([".jks", ".kdbx", ".key", ".keystore", ".mobileconfig", ".ovpn", ".p12", ".p8", ".pem", ".pfx", ".ppk", ".tfvars"]);
+
+  function referenceIsSensitiveRelativePath(relativePath: unknown, options: Record<string, any> = {}): boolean {
+    let norm = String(relativePath ?? "").replaceAll("\\", "/");
+    if (options.allowDrivePrefix === true) norm = norm.replace(/^\/?[a-z]:\//i, "");
+    const segments = norm.toLowerCase().split("/").filter(Boolean);
+    if (segments.length === 0) return false;
+    const hasTraversal = segments.includes("..");
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i]!;
+      if (options.blockColonSegments === true && seg.includes(":")) return true;
+      for (const part of seg.includes(":") ? seg.split(":").filter(Boolean) : [seg]) {
+        const s = part.replace(/[. ]+$/, "");
+        if (s === ".gemini" && !hasTraversal && segments[i + 1] === "config" && segments[i + 2] === "skills") continue;
+        if (REF_SENSITIVE_DIRECTORIES.has(s) || (options.blockGitDir && s === ".git")) return true;
+        if ((s === ".env" || s.startsWith(".env.")) && !REF_ENV_TEMPLATE_BASENAMES.has(s)) return true;
+        if (/^(?:id_rsa|id_dsa|id_ecdsa|id_ed25519)(?:\.|$)/i.test(s)) return true;
+      }
+    }
+    const last = segments[segments.length - 1]!;
+    for (const part of last.includes(":") ? last.split(":").filter(Boolean) : [last]) {
+      const base = part.replace(/[. ]+$/, "");
+      const dot = base.lastIndexOf(".");
+      if (
+        REF_SENSITIVE_BASENAMES.has(base) ||
+        /^terraform\.tfstate(?:\.|$)/i.test(base) ||
+        /^(?:service[-_]?account|token).+\.json$/i.test(base) ||
+        base === "token.json" ||
+        (dot >= 0 && REF_SENSITIVE_EXTENSIONS.has(base.slice(dot)))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  const optionVariants: Array<Record<string, any>> = [
+    {},
+    { allowDrivePrefix: true },
+    { blockGitDir: true },
+    { blockColonSegments: true },
+    { allowDrivePrefix: true, blockGitDir: true, blockColonSegments: true },
+    { allowDrivePrefix: false, blockGitDir: "truthy", blockColonSegments: false },
+  ];
+
+  const parityCases: Array<[unknown, Record<string, any>, boolean]> = [
+    ["C:\\repo\\src\\index.ts", { allowDrivePrefix: true }, false],
+    ["C:\\repo\\src\\index.ts", { allowDrivePrefix: true, blockColonSegments: true }, false],
+    ["C:\\repo\\src\\index.ts", { blockColonSegments: true }, true],
+    ["/C:/repo/src/index.ts", { allowDrivePrefix: true }, false],
+    ["\\D:\\work\\.env", { allowDrivePrefix: true }, true],
+    ["C:\\repo\\.ssh\\id_rsa", { allowDrivePrefix: true }, true],
+    ["C:relative\\.env", { allowDrivePrefix: true }, true],
+    ["//C:/repo/src/index.ts", { allowDrivePrefix: true, blockColonSegments: true }, true],
+    ["1:/repo/src/index.ts", { allowDrivePrefix: true }, false],
+    ["SRC\\Nested\\ID_RSA", {}, true],
+    ["Repo\\.GEMINI\\CONFIG\\SKILLS\\MySkill\\SKILL.md", {}, false],
+    ["REPO\\SECRETS\\file.txt", {}, true],
+    [".env", {}, true],
+    ["config/.env.local", {}, true],
+    ["config/.env.production", {}, true],
+    ["config/.env.example", {}, false],
+    ["config/.env.sample", {}, false],
+    ["config/.env.template", {}, false],
+    ["config/.ENV.EXAMPLE", {}, false],
+    ["config/.env.example.bak", {}, true],
+    ["config/.envrc", {}, true],
+    [".env.", {}, true],
+    [".env . ", {}, true],
+    [".env\t", {}, false],
+    [".env.example.", {}, false],
+    [".ssh. /config", {}, true],
+    [".gemini. /config/skills/a/SKILL.md", {}, false],
+    ["certs/key.pem. ", {}, true],
+    ["notes.txt:Zone.Identifier", {}, false],
+    ["notes.txt:Zone.Identifier", { blockColonSegments: true }, true],
+    ["src/file.txt::$DATA", {}, false],
+    ["src/file.txt::$DATA", { blockColonSegments: true }, true],
+    ["HEAD:.env", {}, true],
+    ["HEAD:.env", { blockColonSegments: true }, true],
+    [".env::$DATA", {}, true],
+    [".gemini:foo/config/skills/x", {}, false],
+    [".gemini:foo/config/skills/x", { blockColonSegments: true }, true],
+    ["foo:.gemini/config/skills/x", {}, false],
+    ["foo:.gemini/config/skills/x", { blockColonSegments: true }, true],
+    ["foo:bar:baz.txt", {}, false],
+    ["foo:token.json", {}, true],
+    ["foo:key.pem", {}, true],
+    ["foo:bar:key.pem", {}, true],
+    [":::", {}, false],
+    [":::", { blockColonSegments: true }, true],
+    [".gemini/config/skills/my-skill/SKILL.md", {}, false],
+    [".gemini/config/skills/../../settings.json", {}, true],
+    ["../.gemini/config/skills/my-skill/SKILL.md", {}, true],
+    [".gemini/../config/skills/x", {}, true],
+    [".gemini/config/../skills/x", {}, true],
+    [".gemini/config/skills/../x", {}, true],
+    [".gemini/.. /config/skills/x", {}, true],
+    ["foo/.gemini/config/skills/x", {}, false],
+    [".gemini/config/skills", {}, false],
+    [".gemini/config/skillsx/x", {}, true],
+    [".gemini/config/x/skills", {}, true],
+    [".gemini//config//skills//x", {}, false],
+    [".gemini\\config\\skills\\x", {}, false],
+    [".gemini/config/skills/.env", {}, true],
+    [".gemini/config/skills/.git/config", { blockGitDir: true }, true],
+    [".gemini/config/skills/.git/config", { blockGitDir: false }, false],
+    ["config/serviceaccount.json", {}, false],
+    ["config/serviceaccount-prod.json", {}, true],
+    ["config/service-account.json", {}, true],
+    ["config/service_account.json", {}, true],
+    ["config/serviceaccount1.json", {}, true],
+    ["config/token.json", {}, true],
+    ["config/token.json.bak", {}, false],
+    ["config/tokendata.json", {}, true],
+    ["infra/terraform.tfstate", {}, true],
+    ["infra/terraform.tfstate.backup", {}, true],
+    ["infra/terraform.tfstatex", {}, false],
+    ["infra/terraform.tfstate.", {}, true],
+    ["keys/id_rsa", {}, true],
+    ["keys/id_ed25519.pub", {}, true],
+    ["keys/id_ecdsa.pub.old", {}, true],
+    ["keys/id_dsa.txt", {}, true],
+    ["keys/id_rsax", {}, false],
+    ["keys/my_id_rsa", {}, false],
+    ["keys/ID_RSA", {}, true],
+    ["src/credentials/file.txt", {}, true],
+    ["a/b/.aws/credentials", {}, true],
+    ["a/b/secrets/c.txt", {}, true],
+    ["a/b/gcloud/config", {}, true],
+    ["a/b/.kube/config", {}, true],
+    ["a/b/.git/config", { blockGitDir: true }, true],
+    ["a/b/.git/config", { blockGitDir: false }, false],
+    ["a/b/git/config", {}, false],
+    ["", {}, false],
+    ["///", {}, false],
+    ["\\\\", {}, false],
+    [null, {}, false],
+    [undefined, {}, false],
+    [null, { allowDrivePrefix: true }, false],
+    [42, {}, false],
+    [false, {}, false],
+    [[], {}, false],
+    [["a", ".env"], {}, false],
+    [["a/.env"], {}, true],
+    ["İ/.env", {}, true],
+    ["ΟΣ/.ENV", {}, true],
+    ["K/.env", {}, true],
+  ];
+
+  test("matches the original implementation on explicit edge cases", () => {
+    for (const [input, options, expected] of parityCases) {
+      expect(referenceIsSensitiveRelativePath(input, options)).toBe(expected);
+      expect(isSensitiveRelativePath(input, options)).toBe(expected);
+    }
+  });
+
+  test("matches the original implementation across generated path shapes and option combinations", () => {
+    const pieces = [
+      "a", "src", "File", ".env", ".env.local", ".env.example", ".ssh", ".gemini", ".git", "config", "skills",
+      "CONFIG", "SKILLS", "..", ".", " ", ":", "::", ".gemini.", ".gemini ", "id_rsa", "id_ed25519.pub",
+      "serviceaccount.json", "serviceaccount-prod.json", "terraform.tfstate", "terraform.tfstate.backup", "token.json",
+      "x.pem", "İ", "ΟΣ", "K", "é", "/", "\\", "//", "C:", "C:/", "/C:/", "Z:\\", "foo", "bar.json", "credentials", "secrets",
+    ];
+    let state = 0x12345678;
+    const next = () => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return state;
+    };
+    for (let index = 0; index < 2_000; index += 1) {
+      let candidate = "";
+      const pieceCount = next() % 9;
+      for (let piece = 0; piece < pieceCount; piece += 1) candidate += pieces[next() % pieces.length]!;
+      for (const options of optionVariants) {
+        expect(isSensitiveRelativePath(candidate, options)).toBe(referenceIsSensitiveRelativePath(candidate, options));
+      }
+    }
+  });
+});
+
 test("mightContainSecret matches benign text as false and secret triggers as true", () => {
   expect(mightContainSecret("")).toBe(false);
   expect(mightContainSecret("plain line one\nplain line two\n| a | b |\n| ----- | ----- |")).toBe(false);
@@ -1059,6 +1247,51 @@ describe("scrubSecrets query parameter scanner parity", () => {
       const length = 1 + (next() % 24);
       for (let part = 0; part < length; part += 1) text += pieces[next() % pieces.length]!;
       expect(scrubSecrets(text)).toBe(referenceScrubSecrets(text));
+    }
+  });
+
+  test("matches reference on query separator, terminator, and camelCase edge cases", () => {
+    const cases: Array<[string, string]> = [
+      ["??token=abc&&key=def&page=1&sig=xyz", "??token=[REDACTED]&&key=[REDACTED]&page=1&sig=[REDACTED]"],
+      ["?foo?token=abc&key=def", "?foo?token=[REDACTED]&key=[REDACTED]"],
+      ["?token=a=b&key=c?d", "?token=[REDACTED]&key=[REDACTED]"],
+      ["?token=abc#frag&key=def", "?token=[REDACTED]#frag&key=[REDACTED]"],
+      ["?token=abc\ttail&key=def", "?token=[REDACTED]\ttail&key=[REDACTED]"],
+      ["?token=abc\ntail&key=def", "?token=[REDACTED]\ntail&key=[REDACTED]"],
+      ["?token=abc\u00a0tail&key=def", "?token=[REDACTED]\u00a0tail&key=[REDACTED]"],
+      ["?token=abc\u2028tail&key=def", "?token=[REDACTED]\u2028tail&key=[REDACTED]"],
+      ["?token=abc tail", "?token=[REDACTED] tail"],
+      ['?token="abc"&key=def', "?token=[REDACTED]&key=[REDACTED]"],
+      ["?token=&key=def", "?token=[REDACTED]"],
+      ["?accessToken=abc&refreshToken=xyz", "?accessToken=[REDACTED]&refreshToken=[REDACTED]"],
+      ["?clientSecret=shh&apiKey=123&page=2", "?clientSecret=[REDACTED]&apiKey=[REDACTED]&page=2"],
+      ["?authToken=aaa&user_password=bbb", "?authToken=[REDACTED]&user_password=[REDACTED]"],
+      ["?monkey=banana&tokenizer=abc", "?monkey=banana&tokenizer=abc"],
+    ];
+    for (const [input, expected] of cases) {
+      expect(scrubSecrets(input)).toBe(expected);
+      expect(scrubSecrets(input)).toBe(referenceScrubSecrets(input));
+    }
+  });
+
+  test("matches reference on mixed-case Bearer variants and gate edge cases", () => {
+    const cases: Array<[string, string]> = [
+      ["Bearer abcdefghijklmnop", "Bearer [REDACTED]"],
+      ["bEaReR abcdef", "Bearer [REDACTED]"],
+      ["BEARER\tabc==", "Bearer [REDACTED]"],
+      ["prefix BeArEr\nabc.def-g_hi~j/k+l== suffix", "prefix Bearer [REDACTED] suffix"],
+      ["Bearer  token", "Bearer [REDACTED]"],
+      ["Bearer one and BeArEr two", "Bearer [REDACTED] and Bearer [REDACTED]"],
+      ["foo-Bearer token", "foo-Bearer [REDACTED]"],
+      ["Bearer", "Bearer"],
+      ["Bearer ", "Bearer "],
+      ["Bearerabc token", "Bearerabc token"],
+      ["XBearer token", "XBearer token"],
+      ["bearer\t===", "bearer\t==="],
+    ];
+    for (const [input, expected] of cases) {
+      expect(scrubSecrets(input)).toBe(expected);
+      expect(scrubSecrets(input)).toBe(referenceScrubSecrets(input));
     }
   });
 });

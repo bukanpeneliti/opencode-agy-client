@@ -282,6 +282,12 @@ async function readTextFile(root, absolute, maxFileBytes, knownStat) {
 
 const MULTILINE_REDACTED_LINES = (block) => Array.from({ length: block.split(/\r?\n/).length }, () => "[REDACTED]").join("\n");
 
+function countNewlines(str) {
+  let count = 0;
+  for (let index = str.indexOf("\n"); index !== -1; index = str.indexOf("\n", index + 1)) count += 1;
+  return count;
+}
+
 function redactMultilineSecrets(rawText) {
   const replaced = PEM_TRIGGER_RE.test(rawText)
     ? rawText.replace(
@@ -294,9 +300,8 @@ function redactMultilineSecrets(rawText) {
   }
   const normalized = replaced.includes("\r") ? replaced.replace(/\r\n/g, "\n") : replaced;
   const scrubbed = scrubSecrets(normalized);
-  const normalizedLineCount = (normalized.match(/\n/g) ?? []).length;
-  const scrubbedLineCount = (scrubbed.match(/\n/g) ?? []).length;
-  if (normalizedLineCount === scrubbedLineCount) return scrubbed;
+  if (scrubbed === normalized) return scrubbed;
+  if (countNewlines(normalized) === countNewlines(scrubbed)) return scrubbed;
   return normalized.split("\n").map((line) => scrubSecrets(line)).join("\n");
 }
 

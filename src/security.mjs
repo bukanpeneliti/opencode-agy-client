@@ -136,14 +136,22 @@ function redactSensitiveQueryParams(text) {
   let out = null;
   let last = 0;
   let i = 0;
-  while (i < text.length) {
-    const sep = text.charCodeAt(i);
-    if (sep !== 63 && sep !== 38) {
-      i += 1;
-      continue;
+  const length = text.length;
+  let nextQ = text.indexOf("?");
+  let nextAmp = text.indexOf("&");
+  while (i < length) {
+    if (nextQ !== -1 && nextQ < i) nextQ = text.indexOf("?", i);
+    if (nextAmp !== -1 && nextAmp < i) nextAmp = text.indexOf("&", i);
+    if (nextQ === -1) {
+      if (nextAmp === -1) break;
+      i = nextAmp;
+    } else if (nextAmp === -1 || nextQ < nextAmp) {
+      i = nextQ;
+    } else {
+      i = nextAmp;
     }
     let j = i + 1;
-    while (j < text.length) {
+    while (j < length) {
       const c = text.charCodeAt(j);
       if (!((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 46 || c === 45)) break;
       j += 1;
@@ -154,7 +162,7 @@ function redactSensitiveQueryParams(text) {
     }
     const valueStart = j + 1;
     let k = valueStart;
-    while (k < text.length) {
+    while (k < length) {
       const c = text.charCodeAt(k);
       const valueChar = c > 32 && c < 127
         ? c !== 34 && c !== 35 && c !== 38 && c !== 39
@@ -221,7 +229,9 @@ function scrubSecretsWithSorted(text, sorted) {
   if (scrubbed.includes("?") || scrubbed.includes("&")) {
     scrubbed = redactSensitiveQueryParams(scrubbed);
   }
-  scrubbed = scrubbed.replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]");
+  if (BEARER_TRIGGER_RE.test(scrubbed)) {
+    scrubbed = scrubbed.replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]");
+  }
   if (scrubbed.includes(":")) {
     let authCandidate = true;
     if (scrubbed.length > 256) {
@@ -298,36 +308,182 @@ export function isPathInsideRoot(root, candidate) {
   return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
 }
 
+function hasUppercaseOrNonAscii(text) {
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text.charCodeAt(i);
+    if ((c >= 65 && c <= 90) || c > 127) return true;
+  }
+  return false;
+}
+
+function hasPathTraversalSegment(text, start, length) {
+  let i = start;
+  while (i < length) {
+    while (i < length) {
+      const c = text.charCodeAt(i);
+      if (c !== 47 && c !== 92) break;
+      i += 1;
+    }
+    const segmentStart = i;
+    while (i < length) {
+      const c = text.charCodeAt(i);
+      if (c === 47 || c === 92) break;
+      i += 1;
+    }
+    if (i - segmentStart === 2 && text.charCodeAt(segmentStart) === 46 && text.charCodeAt(segmentStart + 1) === 46) return true;
+  }
+  return false;
+}
+
+function segmentLowerEquals(text, start, end, expected) {
+  const length = end - start;
+  if (length === expected.length) {
+    let ascii = true;
+    for (let i = 0; i < length; i += 1) {
+      let c = text.charCodeAt(start + i);
+      if (c > 127) {
+        ascii = false;
+        break;
+      }
+      if (c >= 65 && c <= 90) c += 32;
+      if (c !== expected.charCodeAt(i)) return false;
+    }
+    if (ascii) return true;
+  }
+  return text.slice(start, end).toLowerCase() === expected;
+}
+
 export function isSensitiveRelativePath(relativePath, options = {}) {
-  let norm = String(relativePath ?? "").replaceAll("\\", "/");
-  if (options.allowDrivePrefix === true) norm = norm.replace(/^\/?[a-z]:\//i, "");
-  const segments = norm.toLowerCase().split("/").filter(Boolean);
-  if (segments.length === 0) return false;
-  const hasTraversal = segments.includes("..");
-  for (let i = 0; i < segments.length; i++) {
-    const seg = segments[i];
-    if (options.blockColonSegments === true && seg.includes(":")) return true;
-    for (const part of seg.includes(":") ? seg.split(":").filter(Boolean) : [seg]) {
-      const s = part.replace(/[. ]+$/, "");
-      if (s === ".gemini" && !hasTraversal && segments[i + 1] === "config" && segments[i + 2] === "skills") continue;
-      if (SENSITIVE_DIRECTORIES.has(s) || (options.blockGitDir && s === ".git")) return true;
-      if ((s === ".env" || s.startsWith(".env.")) && !ENV_TEMPLATE_BASENAMES.has(s)) return true;
-      if (/^(?:id_rsa|id_dsa|id_ecdsa|id_ed25519)(?:\.|$)/i.test(s)) return true;
+  let raw = relativePath ?? "";
+  if (typeof raw !== "string") raw = String(raw);
+  const length = raw.length;
+  let scanStart = 0;
+  if (options.allowDrivePrefix === true) {
+    let p = 0;
+    if (p < length) {
+      const c = raw.charCodeAt(p);
+      if (c === 47 || c === 92) p += 1;
+    }
+    if (p + 2 < length) {
+      const drive = raw.charCodeAt(p);
+      const sep = raw.charCodeAt(p + 2);
+      if (
+        ((drive >= 65 && drive <= 90) || (drive >= 97 && drive <= 122)) &&
+        raw.charCodeAt(p + 1) === 58 &&
+        (sep === 47 || sep === 92)
+      ) {
+        scanStart = p + 3;
+      }
     }
   }
-  const last = segments[segments.length - 1];
-  for (const part of last.includes(":") ? last.split(":").filter(Boolean) : [last]) {
-    const base = part.replace(/[. ]+$/, "");
-    const dot = base.lastIndexOf(".");
-    if (
-      SENSITIVE_BASENAMES.has(base) ||
-      /^terraform\.tfstate(?:\.|$)/i.test(base) ||
-      /^(?:service[-_]?account|token).+\.json$/i.test(base) ||
-      base === "token.json" ||
-      (dot >= 0 && SENSITIVE_EXTENSIONS.has(base.slice(dot)))
-    ) {
-      return true;
+  let pos = scanStart;
+  let sawSegment = false;
+  let traversal;
+  let lastLowerSegment = "";
+  while (true) {
+    while (pos < length) {
+      const c = raw.charCodeAt(pos);
+      if (c !== 47 && c !== 92) break;
+      pos += 1;
     }
+    if (pos >= length) break;
+    const segmentStart = pos;
+    while (pos < length) {
+      const c = raw.charCodeAt(pos);
+      if (c === 47 || c === 92) break;
+      pos += 1;
+    }
+    const segmentEnd = pos;
+    const segment = raw.slice(segmentStart, segmentEnd);
+    const lowerSegment = hasUppercaseOrNonAscii(segment) ? segment.toLowerCase() : segment;
+    lastLowerSegment = lowerSegment;
+    sawSegment = true;
+    if (options.blockColonSegments === true && lowerSegment.includes(":")) return true;
+    for (let partStart = 0; ; ) {
+      let partEnd = lowerSegment.indexOf(":", partStart);
+      if (partEnd === -1) partEnd = lowerSegment.length;
+      if (partEnd > partStart) {
+        let trimmedEnd = partEnd;
+        while (trimmedEnd > partStart) {
+          const c = lowerSegment.charCodeAt(trimmedEnd - 1);
+          if (c !== 46 && c !== 32) break;
+          trimmedEnd -= 1;
+        }
+        const s = partStart === 0 && trimmedEnd === lowerSegment.length ? lowerSegment : lowerSegment.slice(partStart, trimmedEnd);
+        let skip = false;
+        if (s === ".gemini") {
+          if (traversal === undefined) traversal = hasPathTraversalSegment(raw, scanStart, length);
+          if (!traversal) {
+            let p = segmentEnd;
+            while (p < length) {
+              const c = raw.charCodeAt(p);
+              if (c !== 47 && c !== 92) break;
+              p += 1;
+            }
+            const firstStart = p;
+            while (p < length) {
+              const c = raw.charCodeAt(p);
+              if (c === 47 || c === 92) break;
+              p += 1;
+            }
+            const firstEnd = p;
+            while (p < length) {
+              const c = raw.charCodeAt(p);
+              if (c !== 47 && c !== 92) break;
+              p += 1;
+            }
+            const secondStart = p;
+            while (p < length) {
+              const c = raw.charCodeAt(p);
+              if (c === 47 || c === 92) break;
+              p += 1;
+            }
+            const secondEnd = p;
+            if (
+              firstEnd > firstStart &&
+              secondEnd > secondStart &&
+              segmentLowerEquals(raw, firstStart, firstEnd, "config") &&
+              segmentLowerEquals(raw, secondStart, secondEnd, "skills")
+            ) {
+              skip = true;
+            }
+          }
+        }
+        if (!skip) {
+          if (SENSITIVE_DIRECTORIES.has(s) || (options.blockGitDir && s === ".git")) return true;
+          if ((s === ".env" || s.startsWith(".env.")) && !ENV_TEMPLATE_BASENAMES.has(s)) return true;
+          if (s.startsWith("id_") && /^(?:id_rsa|id_dsa|id_ecdsa|id_ed25519)(?:\.|$)/i.test(s)) return true;
+        }
+      }
+      if (partEnd === lowerSegment.length) break;
+      partStart = partEnd + 1;
+    }
+  }
+  if (!sawSegment) return false;
+  for (let partStart = 0; ; ) {
+    let partEnd = lastLowerSegment.indexOf(":", partStart);
+    if (partEnd === -1) partEnd = lastLowerSegment.length;
+    if (partEnd > partStart) {
+      let trimmedEnd = partEnd;
+      while (trimmedEnd > partStart) {
+        const c = lastLowerSegment.charCodeAt(trimmedEnd - 1);
+        if (c !== 46 && c !== 32) break;
+        trimmedEnd -= 1;
+      }
+      const base = partStart === 0 && trimmedEnd === lastLowerSegment.length ? lastLowerSegment : lastLowerSegment.slice(partStart, trimmedEnd);
+      const dot = base.lastIndexOf(".");
+      if (
+        SENSITIVE_BASENAMES.has(base) ||
+        (base.startsWith("terraform.tfstate") && (base.length === 17 || base.charCodeAt(17) === 46)) ||
+        ((base.startsWith("service") || base.startsWith("token")) && /^(?:service[-_]?account|token).+\.json$/i.test(base)) ||
+        base === "token.json" ||
+        (dot >= 0 && SENSITIVE_EXTENSIONS.has(base.slice(dot)))
+      ) {
+        return true;
+      }
+    }
+    if (partEnd === lastLowerSegment.length) break;
+    partStart = partEnd + 1;
   }
   return false;
 }

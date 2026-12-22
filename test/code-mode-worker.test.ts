@@ -1711,6 +1711,80 @@ describe("code-mode-mcp worker subprocess", () => {
   );
 
   test(
+    "console.log beyond 100 calls sets logsTruncated and retains exactly the first 100 scrubbed logs",
+    async () => {
+      await withWorkerFixture(
+        async (worker) => {
+          worker.send({
+            type: "run",
+            code: 'for (let i = 0; i < 150; i += 1) console.log(i + " token=logsecret" + i); return "done";',
+          });
+          const done = await worker.next((message) => message.type === "done");
+          const exit = await worker.exited;
+          expect(exit.timedOut).toBe(false);
+          expect(exit.code).toBe(0);
+          expect(done.ok).toBe(true);
+          expect(done.output.result).toBe("done");
+          expect(done.output.logsTruncated).toBe(true);
+          expect(done.output.logs).toHaveLength(100);
+          expect(done.output.logs[0]).toBe("0 token=[REDACTED]");
+          expect(done.output.logs[99]).toBe("99 token=[REDACTED]");
+          for (const log of done.output.logs) expect(log).not.toContain("logsecret");
+        },
+        {
+          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: "65536",
+          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "4096",
+        },
+      );
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "default **/* glob and grep match runtime path.matchesGlob semantics on normal and dot paths",
+    async () => {
+      await withWorkerFixture(
+        async (worker, root) => {
+          const write = (rel: string, content: string) => {
+            const target = path.join(root, ...rel.split("/"));
+            fs.mkdirSync(path.dirname(target), { recursive: true });
+            fs.writeFileSync(target, content, "utf8");
+          };
+          write("probe/visible.txt", "needle visible\n");
+          write("probe/.hidden", "needle hidden\n");
+          write("probe/sub/visible.txt", "needle sub\n");
+          write("probe/sub/.hidden", "needle subhidden\n");
+          worker.send({
+            type: "run",
+            code: [
+              'const paths = (r) => r.files.map((f) => (typeof f === "string" ? f : f.path)).sort();',
+              'const mpaths = (r) => r.matches.map((m) => m.path).sort();',
+              "return {",
+              '  glob: paths(await tools.glob({ pattern: "**/*", path: "probe" })),',
+              '  grep: mpaths(await tools.grep({ pattern: "needle", path: "probe" })),',
+              "};",
+            ].join("\n"),
+          });
+          const done = await worker.next((message) => message.type === "done");
+          const exit = await worker.exited;
+          expect(exit.timedOut).toBe(false);
+          expect(exit.code).toBe(0);
+          expect(done.ok).toBe(true);
+          const rels = ["visible.txt", ".hidden", "sub/visible.txt", "sub/.hidden"];
+          const expected = rels.filter((rel) => path.matchesGlob(rel, "**/*")).map((rel) => `probe/${rel}`).sort();
+          expect(done.output.result.glob).toEqual(expected);
+          expect(done.output.result.grep).toEqual(expected);
+        },
+        {
+          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: "65536",
+          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "4096",
+        },
+      );
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
     "sessionID global is visible only when supplied in the run payload",
     async () => {
       await withWorkerFixture(async (worker) => {

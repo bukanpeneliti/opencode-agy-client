@@ -800,6 +800,48 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
     });
   });
 
+  test("concurrent worktree_list refresh calls for the same project coalesce into one refresh", async () => {
+    await withTempDir("agy-worktree-refresh-singleflight-", async (root) => {
+      const recorded = [{ directory: path.join(root, "wt-single") }];
+      const refreshCalls: Array<{ projectID: string }> = [];
+      const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+      let releaseRefresh: (() => void) | undefined;
+      const refreshGate = new Promise<void>((resolve) => { releaseRefresh = resolve; });
+      const host = new WorktreeBridgeHost(
+        {
+          projectID: "proj_single",
+          worktree: {
+            list: async () => recorded,
+            refresh: async (input) => {
+              refreshCalls.push(input);
+              await refreshGate;
+            },
+          },
+        },
+        () => "build",
+      );
+      try {
+        const server = await host.buildMcpServer("ses_single", root);
+        expect(server).toBeDefined();
+        const calls = Array.from({ length: 5 }, () => callTool(server!, "worktree_list", { refresh: true }));
+        const startDeadline = Date.now() + 2_000;
+        while (refreshCalls.length < 1 && Date.now() < startDeadline) await wait(5);
+        expect(refreshCalls.length).toBe(1);
+        await wait(50);
+        expect(refreshCalls.length).toBe(1);
+        releaseRefresh?.();
+        const results = await Promise.all(calls);
+        for (const result of results) {
+          expect(result.isError).toBeUndefined();
+          expect(JSON.parse(result.content[0].text)).toEqual({ worktrees: recorded });
+        }
+        expect(refreshCalls).toEqual([{ projectID: "proj_single" }]);
+      } finally {
+        await host.dispose().catch(() => {});
+      }
+    });
+  });
+
   test("worktree_remove reconciles via refresh on lookup miss and surfaces WorktreeError.forceRequired cleanly", async () => {
     await withTempDir("agy-worktree-refresh-remove-", async (root) => {
       const cwd = path.join(root, "current");

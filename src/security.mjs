@@ -76,23 +76,23 @@ const SECRET_PREFIXES = [
   "glpat-", "AKIA", "ASIA",
   "xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-",
 ];
+const SECRET_PREFIX_RE = new RegExp(SECRET_PREFIXES.map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"));
 function hasSecretPrefix(text) {
-  for (const prefix of SECRET_PREFIXES) {
-    if (text.includes(prefix)) return true;
-  }
-  return false;
+  return SECRET_PREFIX_RE.test(text);
 }
 
 const URL_USERINFO_PRECHECK_RE = /\/\/[^\s/@]+@/;
+const QUERY_PARAM_ASSIGN_RE = /[?&][A-Za-z0-9_.-]+=/;
+const AUTH_HEADER_HINT_RE = /authorization|cookie|x-api-key/i;
+const KEY_VALUE_HINT_RE = /password|passwd|pwd|token|secret|_key|apikey/i;
 
 /** Returns true if `text` matches any built-in secret trigger checked by `scrubSecrets`. */
 export function mightContainSecret(text) {
   if (!text) return false;
   if (
     PEM_TRIGGER_RE.test(text) ||
-    (text.includes("://") && text.includes("@")) ||
-    text.includes("?") ||
-    text.includes("&") ||
+    (text.includes("://") && text.includes("@") && URL_USERINFO_PRECHECK_RE.test(text)) ||
+    ((text.includes("?") || text.includes("&")) && QUERY_PARAM_ASSIGN_RE.test(text)) ||
     BEARER_TRIGGER_RE.test(text) ||
     AUTH_HEADER_TRIGGER_RE.test(text) ||
     KEY_VALUE_TRIGGER_RE.test(text)
@@ -211,8 +211,6 @@ export function scrubSecrets(text, secrets) {
 function scrubSecretsWithSorted(text, sorted) {
   if (!text) return text;
   let scrubbed = text;
-  let longLower;
-  let longLowerSource;
   if (sorted) {
     for (const v of sorted) {
       if (scrubbed.includes(v)) scrubbed = scrubbed.split(v).join("[REDACTED]");
@@ -235,10 +233,7 @@ function scrubSecretsWithSorted(text, sorted) {
   if (scrubbed.includes(":")) {
     let authCandidate = true;
     if (scrubbed.length > 256) {
-      longLower = scrubbed.toLowerCase();
-      longLowerSource = scrubbed;
-      authCandidate =
-        longLower.includes("authorization") || longLower.includes("cookie") || longLower.includes("x-api-key");
+      authCandidate = AUTH_HEADER_HINT_RE.test(scrubbed);
     }
     if (authCandidate) {
       scrubbed = scrubbed.replace(/\b(authorization|proxy-authorization|x-api-key|cookie|set-cookie)\s*:\s*([^\r\n]+)/gi, (_m, h) => `${h}: [REDACTED]`);
@@ -271,18 +266,7 @@ function scrubSecretsWithSorted(text, sorted) {
   if (scrubbed.includes(":") || scrubbed.includes("=")) {
     let keyValueCandidate = true;
     if (scrubbed.length > 256) {
-      if (longLowerSource !== scrubbed) {
-        longLower = scrubbed.toLowerCase();
-        longLowerSource = scrubbed;
-      }
-      keyValueCandidate =
-        longLower.includes("password") ||
-        longLower.includes("passwd") ||
-        longLower.includes("pwd") ||
-        longLower.includes("token") ||
-        longLower.includes("secret") ||
-        longLower.includes("_key") ||
-        longLower.includes("apikey");
+      keyValueCandidate = KEY_VALUE_HINT_RE.test(scrubbed);
     }
     if (keyValueCandidate) {
       scrubbed = scrubbed.replace(

@@ -132,6 +132,10 @@ async function resolveExistingPath(root, candidate) {
   return real;
 }
 
+// Path.matchesGlob dot-segment behavior differs between Node and Bun, so calibrate it once at module load.
+const STAR_GLOB_MATCHES_DOT = path.matchesGlob(".hidden", "**/*") && path.matchesGlob("a/.hidden", "**/*");
+const DOT_SEGMENT_RE = /(?:^|\/)\./;
+
 export function normalizeGlobPattern(pattern) {
   if (typeof pattern !== "string" || !pattern.trim()) throw new TypeError("pattern must be a non-empty string");
   let normalized = pattern.trim().replaceAll("\\", "/");
@@ -235,7 +239,9 @@ async function* iterateSafeFiles(root, start, pattern, options) {
         if (globPrecheck && !globPrecheck(entry.name)) continue;
         const relToStart = startPrefixPosix ? relPosix.slice(startPrefixPosix.length) : relPosix;
         let globMatched;
-        if (globIsExt && entry.name.endsWith(globExtSuffix) && !relToStart.startsWith(".") && !relToStart.includes("/.")) {
+        if (pattern === "**/*") {
+          globMatched = STAR_GLOB_MATCHES_DOT || !DOT_SEGMENT_RE.test(relToStart);
+        } else if (globIsExt && entry.name.endsWith(globExtSuffix) && !relToStart.startsWith(".") && !relToStart.includes("/.")) {
           globMatched = true;
         } else if (globIsExact && entry.name === globTail) {
           const slash = relToStart.lastIndexOf("/");
@@ -1337,6 +1343,8 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
   const normalizeSearchInput = (input) => (typeof input === "string" ? { query: input } : input ?? {});
   const searchTool = Host.fn(async ([input]) => runStep("__mcp_search", normalizeSearchInput(input)), { type: "async" });
   const logTool = Host.fn((args) => {
+    if (logsTruncated) return;
+    if (logs.length >= 100) { logsTruncated = true; return; }
     const rendered = scrubSecrets(args.map((v) => (typeof v === "string" ? v : JSON.stringify(v))).join(" "));
     const size = Buffer.byteLength(rendered, "utf8");
     if (!logsTruncated && logBytes + size <= limits.maxOutputBytes && logs.length < 100) { logs.push(rendered); logBytes += size; }

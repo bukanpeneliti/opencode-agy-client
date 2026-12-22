@@ -254,6 +254,7 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
   private disposePromise?: Promise<void>;
   private isDisposed = false;
   private readonly maxBodyBytes: number;
+  private readonly inFlightRequests = new Map<string, AbortController>();
 
   constructor(
     private readonly options: {
@@ -356,9 +357,17 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
     return this.boundPort;
   }
 
+  private abortInFlightRequests(): void {
+    for (const [key, ac] of [...this.inFlightRequests]) {
+      this.inFlightRequests.delete(key);
+      ac.abort();
+    }
+  }
+
   dispose(): Promise<void> {
     this.isDisposed = true;
     this.capabilities.clear();
+    this.abortInFlightRequests();
     return (this.disposePromise ??= (async () => {
       if (this.startPromise) await this.startPromise.catch(() => {});
       const server = this.server;
@@ -406,11 +415,19 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
       try { message = JSON.parse(bodyBuf.toString("utf8")); } catch { return rpcErr(400, null, -32700, "Parse error"); }
       if (!message || message.jsonrpc !== "2.0" || typeof message.method !== "string") return rpcErr(400, message?.id, -32600, "Invalid Request");
       if (message.id === undefined || message.id === null) {
+        if (message.method === "notifications/cancelled" && message.params && typeof message.params === "object") {
+          const requestId = (message.params as { requestId?: unknown }).requestId;
+          if (typeof requestId === "string" || typeof requestId === "number") {
+            this.inFlightRequests.get(`${sessionID}\0${String(requestId)}`)?.abort();
+          }
+        }
         if (!res.writableEnded && !res.destroyed) { res.writeHead(202); res.end(); }
         return;
       }
 
       const ac = new AbortController();
+      const reqKey = typeof message.id === "string" || typeof message.id === "number" ? `${sessionID}\0${String(message.id)}` : undefined;
+      if (reqKey) this.inFlightRequests.set(reqKey, ac);
       const onClose = () => { if (!res.writableFinished) ac.abort(); };
       res.on("close", onClose);
       try {
@@ -420,6 +437,7 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
         else rpcErr(200, message.id, -32603, this.options.formatError(err));
       } finally {
         res.off("close", onClose);
+        if (reqKey && this.inFlightRequests.get(reqKey) === ac) this.inFlightRequests.delete(reqKey);
       }
     } catch {
       jsonErr(500, "Internal server error");

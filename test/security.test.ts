@@ -904,6 +904,87 @@ test("mightContainSecret matches benign text as false and secret triggers as tru
   }
 });
 
+describe("scrubSecrets and mightContainSecret differential parity", () => {
+  const prefixPayloads = [
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart123",
+    "ya29.AbCdEfGhij123456",
+    "1//0gAbCdEfGhij123456",
+    "sk-1234567890abcdef",
+    "AIzaSyD1234567890abcd",
+    "ghp_1234567890abcdefghij",
+    "gho_1234567890abcdefghij",
+    "ghu_1234567890abcdefghij",
+    "ghs_1234567890abcdefghij",
+    "ghr_1234567890abcdefghij",
+    "github_pat_1234567890abcdefghijklmnop",
+    "sk_live_1234567890abcd",
+    "sk_test_1234567890abcd",
+    "npm_1234567890abcdef",
+    "hf_1234567890abcdef",
+    "glpat-1234567890abcdef",
+    "AKIAIOSFODNN7EXAMPLE",
+    "ASIAIOSFODNN7EXAMPLE",
+    "xoxb-1234567890-abcdef",
+    "xoxa-1234567890-abcdef",
+    "xoxp-1234567890-abcdef",
+    "xoxr-1234567890-abcdef",
+    "xoxs-1234567890-abcdef",
+  ];
+  const longPad = "lorem ipsum dolor sit amet ".repeat(12);
+
+  test("every scrubbed secret family is detected by mightContainSecret", () => {
+    const cases: string[] = [
+      ...prefixPayloads.map((payload) => `leak ${payload} end`),
+      "-----BEGIN PRIVATE KEY-----\npembodysecret123456\n-----END PRIVATE KEY-----",
+      "https://user:pass123@example.com/x",
+      "https://tokenvalue123@example.com/x",
+      "https://api.example.com/search?token=abc",
+      "https://api.example.com/search?page=2&api_key=xyz",
+      "?clientSecret=shh",
+      "?x-api-key=abc",
+      "Bearer abcdefghijklmnop",
+      "Authorization: Basic abcdefghijklmnop",
+      "proxy-authorization: Basic abcdefghijklmnop",
+      "x-api-key: abcdefghijklmnop",
+      "Cookie: session=abcdefghijklmnop",
+      "Set-Cookie: sid=abcdefghijklmnop",
+      `${longPad} aUtHoRiZaTiOn: abcdefghijklmnop`,
+      `${longPad} PrOxY-AuThOrIzAtIoN: abcdefghijklmnop`,
+      `${longPad} X-ApI-KeY: abcdefghijklmnop`,
+      `${longPad} CoOkIe: session=abcdefghijklmnop`,
+      `${longPad} SeT-CoOkIe: sid=abcdefghijklmnop`,
+      `${longPad} PaSsWoRd=hunter2secret`,
+      `${longPad} ToKeN=abc123secret`,
+      `${longPad} SeCrEt=abc123secret`,
+      `${longPad} My_KeY=topsecretvalue`,
+      `${longPad} My_ToKeN=topsecretvalue`,
+      `${longPad} My_SeCrEt=topsecretvalue`,
+      `${longPad} My_PaSsWoRd=topsecretvalue`,
+      `${longPad} API_KEY=abc123secret`,
+    ];
+    for (const text of cases) {
+      expect(scrubSecrets(text)).not.toBe(text);
+      expect(mightContainSecret(text)).toBe(true);
+    }
+  });
+
+  test("non-secret TypeScript and JavaScript syntax is not flagged while real secrets are", () => {
+    const cleanCode = [
+      'const pick = (value?: string): string => (value && value.trim() ? value : "https://example.com/docs");',
+      'const label = user?.profile?.name ?? "anonymous";',
+      'if (ready && enabled) load("https://api.example.com/v1/items");',
+      'const fn = async (url?: string) => (url && url.startsWith("https://") ? url : "");',
+    ];
+    for (const text of cleanCode) {
+      expect(scrubSecrets(text)).toBe(text);
+      expect(mightContainSecret(text)).toBe(false);
+    }
+    expect(mightContainSecret("https://example.com/search?token=abc")).toBe(true);
+    expect(mightContainSecret("?token=abc")).toBe(true);
+    expect(mightContainSecret("https://user:pass@host/path")).toBe(true);
+  });
+});
+
 test("utf8SafePrefixEnd never splits multi-byte UTF-8 sequences", () => {
   expect(utf8SafePrefixEnd(Buffer.from(""), 10)).toBe(0);
   expect(utf8SafePrefixEnd(Buffer.from("hello"), 0)).toBe(0);

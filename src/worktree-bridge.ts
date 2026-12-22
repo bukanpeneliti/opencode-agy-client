@@ -129,6 +129,7 @@ export class WorktreeBridgeHost {
   private enabled: boolean;
   private readonly server: LoopbackMcpHttpServer<WorktreeSessionCapability>;
   private readonly activeRemovals = new Set<string>();
+  private readonly refreshInFlight = new Map<string, Promise<void>>();
 
   constructor(
     private readonly openCodeCtx: OpenCodeWorktreeHostContext,
@@ -267,7 +268,17 @@ export class WorktreeBridgeHost {
     const list = this.openCodeCtx.worktree?.list, projectID = this.projectID();
     if (typeof list !== "function" || !projectID) return fail("worktree_list is unavailable in this OpenCode host.");
     if (refresh.value === true && typeof this.openCodeCtx.worktree?.refresh === "function") {
-      try { await this.openCodeCtx.worktree.refresh.call(this.openCodeCtx.worktree, { projectID }); } catch (error) {
+      try {
+        let pending = this.refreshInFlight.get(projectID);
+        if (!pending) {
+          const p: Promise<void> = Promise.resolve(this.openCodeCtx.worktree.refresh.call(this.openCodeCtx.worktree, { projectID }))
+            .then(() => undefined)
+            .finally(() => { if (this.refreshInFlight.get(projectID) === p) this.refreshInFlight.delete(projectID); });
+          pending = p;
+          this.refreshInFlight.set(projectID, p);
+        }
+        await pending;
+      } catch (error) {
         return fail(`Failed to refresh OpenCode worktrees: ${extractWorktreeError(error)?.message ?? (error instanceof Error ? error.message : String(error))}`);
       }
     }

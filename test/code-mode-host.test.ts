@@ -22,7 +22,7 @@ import {
   type CodeModeRuntimeProbeResult,
 } from "../src/code-mode-config.js";
 import { buildCodeModeInstructionBlock, deriveCodeModeSummary, formatCodeModeToolOutput, normalizeToolInput } from "../src/session-tools.js";
-import { isAllowedLoopbackOrigin, isLoopbackHostHeader, sha256, verifyBearerAuthorization } from "../src/mcp-http.js";
+import { LoopbackMcpHttpServer, isAllowedLoopbackOrigin, isLoopbackHostHeader, sha256, verifyBearerAuthorization, type McpSessionCapability } from "../src/mcp-http.js";
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -1324,6 +1324,57 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
     }
   });
 
+  test("queued execute calls beyond six wait for slots and complete instead of failing prematurely", async () => {
+    const s = makeScenarioHost();
+    try {
+      const server = await s.host.buildMcpServer("s1", s.cwd);
+      expect(server).toBeDefined();
+      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+      const hostAny = s.host as any;
+      const running = Array.from({ length: 6 }, () => runExecute(target, "return await tools.fake.get_weather({ delayMs: 400 });"));
+      const runningDeadline = Date.now() + 3_000;
+      while (hostAny.activeExecutions !== 6 && Date.now() < runningDeadline) await sleep(10);
+      expect(hostAny.activeExecutions).toBe(6);
+      const queued = Array.from({ length: 7 }, () => runExecute(target, "return await tools.fake.get_weather({ delayMs: 0 });"));
+      const queuedDeadline = Date.now() + 2_000;
+      while (hostAny.executionWaiters.length !== 7 && Date.now() < queuedDeadline) await sleep(10);
+      expect(hostAny.executionWaiters.length).toBe(7);
+      const controller = new AbortController();
+      const abortable = fetch(target.url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: target.auth },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 98,
+          method: "tools/call",
+          params: { name: "execute", arguments: { code: "return 3;" } },
+        }),
+        signal: controller.signal,
+      });
+      const abortWaitDeadline = Date.now() + 2_000;
+      while (hostAny.executionWaiters.length !== 8 && Date.now() < abortWaitDeadline) await sleep(10);
+      expect(hostAny.executionWaiters.length).toBe(8);
+      const abortedAt = Date.now();
+      controller.abort();
+      const abortOutcome = await Promise.race([
+        abortable.then(() => "resolved", () => "rejected"),
+        sleep(1_000).then(() => "timeout"),
+      ]);
+      expect(abortOutcome).toBe("rejected");
+      expect(Date.now() - abortedAt).toBeLessThan(1_000);
+      const waiterDeadline = Date.now() + 1_000;
+      while (hostAny.executionWaiters.length !== 7 && Date.now() < waiterDeadline) await sleep(10);
+      expect(hostAny.executionWaiters.length).toBe(7);
+      const results = await Promise.all([...running, ...queued]);
+      expect(results.every((r) => r.ok && r.result?.ok === true)).toBe(true);
+      expect(hostAny.activeExecutions).toBe(0);
+      expect(hostAny.executionWaiters.length).toBe(0);
+      expect((s.host as any).activeWorkers.size).toBe(0);
+    } finally {
+      await s.host.dispose().catch(() => {});
+    }
+  });
+
   test("config clamps execution timeout to background limit, preserves protocol, and excludes builtin MCP names", () => {
     const builtinNames = ["search", "read", "glob", "grep", "webfetch", "fetch", "builtin"];
     const entries: Array<readonly [string, any]> = [
@@ -1535,6 +1586,58 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       const ok = await hostAny.handleProxiedCall(cap, { server: "reg", tool: "lookup", args: validArgs }, Date.now() + 5_000);
       expect(ok).toEqual({ ok: true });
       expect(executed).toEqual([validArgs]);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("empty enum schemas summarize as never and reject any supplied argument before execution", async () => {
+    const cwd = process.cwd();
+    const executed: Array<Record<string, unknown>> = [];
+    const handler: any = {
+      name: "empty_enum_lookup",
+      description: "Empty enums",
+      options: { namespace: "regenum" },
+      input: {
+        type: "object",
+        properties: {
+          query: { type: "string" },
+          mode: { type: "string", enum: [] },
+        },
+        required: ["query"],
+      },
+      execute: async (args: Record<string, unknown>) => {
+        executed.push(args);
+        return { output: { ok: true } };
+      },
+    };
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true, mcpAllow: ["regenum"] },
+      () => [["regenum", { type: "remote", url: "https://mcp.example.com" }]],
+      { tool: { list: async () => [handler] } } as any,
+      () => "build",
+    );
+    try {
+      const hostAny = host as any;
+      const found = await hostAny.handleProxiedSearch({ query: "empty_enum_lookup", server: "regenum" }, Date.now() + 5_000);
+      expect(found[0]?.tool).toBe("empty_enum_lookup");
+      expect(found[0]?.params).toEqual({ query: "string (required)", mode: "never" });
+      const server = await host.buildMcpServer("s1", cwd);
+      expect(server).toBeDefined();
+      const cap = hostAny.server.capabilities.get("s1");
+      for (const value of ["fast", "", null, 0, false, {}]) {
+        const err = await hostAny
+          .handleProxiedCall(cap, { server: "regenum", tool: "empty_enum_lookup", args: { query: "q", mode: value } }, Date.now() + 5_000)
+          .catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(TypeError);
+        expect(String((err as Error).message)).toContain("Invalid argument mode: expected never (empty enum)");
+        expect(String((err as Error).message)).toContain("Expected input:");
+      }
+      expect(executed.length).toBe(0);
+      const ok = await hostAny.handleProxiedCall(cap, { server: "regenum", tool: "empty_enum_lookup", args: { query: "q" } }, Date.now() + 5_000);
+      expect(ok).toEqual({ ok: true });
+      expect(executed).toEqual([{ query: "q" }]);
     } finally {
       await host.dispose().catch(() => {});
     }
@@ -6078,3 +6181,74 @@ propTest(
     }
   }).example([{ token: "abc123", variant: "correct" }]).example([{ token: "abc123", variant: "wrong-case-scheme" }]).example([{ token: "abc123", variant: "empty-token" }]),
 );
+
+describe("LoopbackMcpHttpServer in-flight request cancellation", () => {
+  test("notifications/cancelled aborts only the matching in-flight request immediately", async () => {
+    const signals = new Map<string, AbortSignal>();
+    let releaseSibling: (() => void) | undefined;
+    const server = new LoopbackMcpHttpServer<McpSessionCapability>({
+      label: "cancel-test",
+      formatError: (err) => (err instanceof Error ? err.message : String(err)),
+      onRpc: async (_cap, message, signal) => {
+        const id = String(message.id);
+        signals.set(id, signal);
+        if (id === "1") {
+          await new Promise<void>((resolve) => {
+            if (signal.aborted) return resolve();
+            signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+          return { id, aborted: signal.aborted };
+        }
+        await new Promise<void>((resolve) => { releaseSibling = resolve; });
+        return { id, aborted: signal.aborted };
+      },
+    });
+    try {
+      const issued = await server.issueSessionServer({
+        sessionID: "s1",
+        serverName: "cancel-test",
+        create: (base) => base,
+      });
+      expect(issued).toBeDefined();
+      const url = issued!.url;
+      const auth = issued!.headers?.[0]?.value ?? "";
+      const post = (body: unknown) => fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: auth },
+        body: JSON.stringify(body),
+      });
+      const req1 = post({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
+      const req2 = post({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
+      const startDeadline = Date.now() + 2_000;
+      while (signals.size < 2 && Date.now() < startDeadline) await sleep(5);
+      expect(signals.size).toBe(2);
+      expect(signals.get("1")!.aborted).toBe(false);
+      expect(signals.get("2")!.aborted).toBe(false);
+
+      const cancelled = await post({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1 } });
+      expect(cancelled.status).toBe(202);
+      await cancelled.text();
+
+      const firstOutcome = await Promise.race([
+        req1.then((res) => res.json(), () => "err"),
+        sleep(1_000).then(() => "timeout"),
+      ]);
+      expect(firstOutcome).not.toBe("timeout");
+      expect(firstOutcome).toEqual({ jsonrpc: "2.0", id: 1, result: { id: "1", aborted: true } });
+      expect(signals.get("1")!.aborted).toBe(true);
+      expect(signals.get("2")!.aborted).toBe(false);
+
+      const siblingStillPending = await Promise.race([
+        req2.then(() => "settled"),
+        sleep(50).then(() => "pending"),
+      ]);
+      expect(siblingStillPending).toBe("pending");
+      releaseSibling?.();
+      const secondBody = await (await req2).json();
+      expect(secondBody).toEqual({ jsonrpc: "2.0", id: 2, result: { id: "2", aborted: false } });
+      expect(signals.get("2")!.aborted).toBe(false);
+    } finally {
+      await server.dispose().catch(() => {});
+    }
+  });
+});

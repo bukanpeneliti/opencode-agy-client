@@ -213,7 +213,10 @@ function summarizeInputSchema(schema: Record<string, unknown>): Record<string, s
   };
   function describe(d: any, depth: number): string {
     if (!d || typeof d !== "object") return "unknown";
-    if (Array.isArray(d.enum) && d.enum.length > 0) return `enum(${d.enum.slice(0, 5).map((v: unknown) => JSON.stringify(v)).join("|")}${d.enum.length > 5 ? "|..." : ""})`;
+    if (Array.isArray(d.enum)) {
+      if (d.enum.length === 0) return "never";
+      return `enum(${d.enum.slice(0, 5).map((v: unknown) => JSON.stringify(v)).join("|")}${d.enum.length > 5 ? "|..." : ""})`;
+    }
     if (Array.isArray(d.anyOf) && d.anyOf.length > 0) return d.anyOf.slice(0, 3).map((item: any) => describe(item, depth + 1)).join(" | ");
     if (Array.isArray(d.oneOf) && d.oneOf.length > 0) return d.oneOf.slice(0, 3).map((item: any) => describe(item, depth + 1)).join(" | ");
     if (Array.isArray(d.allOf) && d.allOf.length > 0) return d.allOf.slice(0, 3).map((item: any) => describe(item, depth + 1)).join(" & ");
@@ -276,7 +279,8 @@ function validateMcpToolArguments(inputSchema: Record<string, unknown>, callArgs
     const propRaw = properties[key];
     if (!isPlainObject(propRaw)) continue;
     const prop = propRaw as Record<string, unknown>;
-    if (Array.isArray(prop.enum) && prop.enum.length > 0) {
+    if (Array.isArray(prop.enum)) {
+      if (prop.enum.length === 0) throw new TypeError(`Invalid argument ${key}: expected never (empty enum)${suffix()}`);
       const matches = prop.enum.some((e) => (e !== null && typeof e === "object") || (val !== null && typeof val === "object") ? JSON.stringify(e) === JSON.stringify(val) : e === val);
       if (!matches) throw new TypeError(`Invalid argument ${key}: expected one of ${prop.enum.slice(0, 5).map((v) => JSON.stringify(v)).join(", ")}${prop.enum.length > 5 ? ", ..." : ""}${suffix()}`);
       continue;
@@ -1827,7 +1831,7 @@ export class CodeModeHost {
       const onAbort = () => { removeWaiter(); entry.reject(new Error("Code Mode execution was cancelled")); };
       const cleanup = () => { if (timer) clearTimeout(timer); abortSignal?.removeEventListener("abort", onAbort); };
       entry.cleanup = cleanup;
-      timer = setTimeout(() => { removeWaiter(); entry.reject(new Error(`Code Mode execution queue timed out after ${CODE_MODE_TIMEOUT_MS}ms`)); }, CODE_MODE_TIMEOUT_MS);
+      timer = setTimeout(() => { removeWaiter(); entry.reject(new Error(`Code Mode execution queue timed out after ${CODE_MODE_BACKGROUND_TIMEOUT_MS}ms`)); }, CODE_MODE_BACKGROUND_TIMEOUT_MS);
       timer.unref?.();
       this.executionWaiters.push(entry);
       abortSignal?.addEventListener("abort", onAbort, { once: true });
@@ -2118,8 +2122,8 @@ export class CodeModeHost {
         }
         if (this.activeJobs.get(jobId) === job) this.activeJobs.delete(jobId);
         const { secrets: currentSecrets } = getRunTargetsAndSecrets();
-        const finishedAt = Date.now(), fallbackCalls = this.sanitizeToolCalls([...executionCalls.values()], currentSecrets);
-        const toolCalls = Array.isArray(msgToolCalls) ? this.sanitizeToolCalls(msgToolCalls, currentSecrets) : fallbackCalls, errorText = err ? formatError(err, currentSecrets) : undefined;
+        const finishedAt = Date.now();
+        const toolCalls = Array.isArray(msgToolCalls) ? this.sanitizeToolCalls(msgToolCalls, currentSecrets) : this.sanitizeToolCalls([...executionCalls.values()], currentSecrets), errorText = err ? formatError(err, currentSecrets) : undefined;
         this.recentExecutions.push({ sessionID: cap.sessionID, startedAt, finishedAt, ok: !err, durationMs: Math.max(0, finishedAt - startedAt), toolCalls, ...(errorText ? { error: errorText } : {}) });
         while (this.recentExecutions.length > 10) this.recentExecutions.shift();
         this.activeCallsByExecution.delete(executionId); this.releaseExecutionSlot();

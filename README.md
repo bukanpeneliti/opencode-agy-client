@@ -15,7 +15,7 @@ https://github.com/user-attachments/assets/4162771d-cf2d-4357-8552-4fd60dd96833
 
 ## Quick start
 
-You need **OpenCode v2** (`v2.6.4+` recommended; `v2.6.6+` for OpenCode Web UI) and the **Antigravity CLI (`agy` `1.5.1+`, `1.6.1+` recommended)**.
+You need **OpenCode v2** (`v2.6.4+` recommended; `v2.6.7+` for OpenCode Web UI) and the **Antigravity CLI (`agy` `1.5.1+`, `1.6.2+` recommended)**.
 
 1. **Install and sign in to `agy`** (skip if you already use it): install the [Antigravity CLI](https://antigravity.google/docs/install/?tab=cli), run `agy` once, and complete sign-in.
 2. **Add the plugin to OpenCode**:
@@ -64,7 +64,7 @@ Everything works with zero configuration. New Antigravity models appear automati
 
 ### OpenCode Desktop (Rune), Web, and TUI
 
-- **Desktop (Rune) and OpenCode Web (`v2.6.6+`)**: Loads automatically with an **Antigravity** Settings page, a live composer quota pill (with pace details and one-click refresh), quota badges in the model picker, a titlebar update indicator, and alerts.
+- **Desktop (Rune) and OpenCode Web (`v2.6.7+`)**: Loads automatically with an **Antigravity** Settings page, a live composer quota pill (with pace details and one-click refresh), quota badges in the model picker, a titlebar update indicator, and alerts.
 - **TUI**: Adds command-palette dialogs (**Antigravity: Settings**, **Antigravity: Show status**, **Antigravity: Show quota**), a footer quota badge, a sidebar quota and alert panel, and daily update checks.
 
 ![Antigravity Settings dialog in OpenCode TUI](https://raw.githubusercontent.com/bukanpeneliti/opencode-agy-client/main/docs/assets/tui.png)
@@ -197,7 +197,7 @@ If you skip `/connect`, the plugin uses your saved **Fallback sign-in method** o
 
 - **`agy` not found or invalid `AGY_BIN`**: Install the Antigravity CLI, sign in with `agy`, and add it to `PATH`. If OpenCode runs as a background service with a minimal `PATH`, run `opencode service set env AGY_BIN /path/to/agy`.
 - **Windows wrapper script only (`.cmd`, `.bat`, `.ps1`)**: Put the compiled `agy.exe` on `PATH` or point `AGY_BIN` to `agy.exe`.
-- **`agy` version too old**: Upgrade `agy` to `1.5.1+` (`1.6.1+` recommended).
+- **`agy` version too old**: Upgrade `agy` to `1.5.1+` (`1.6.2+` recommended).
 - **Code Mode runtime missing**: Install Node.js `24+` or Bun `1.4+`, or turn off **Code Mode** in Antigravity Settings. Run `/agy-status` for exact steps.
 - **Subagent model errors**: Pick a non-Orchestrator `agy-client/*` model or another model from your OpenCode provider plan.
 - **Claude models capped at 432k context in OpenCode 2.6+**: OpenCode's built-in `opencode.provider.claude-context-caps` plugin caps 1M-context Claude models at `432,000` tokens. Add `"-opencode.provider.claude-context-caps"` to `plugins` in `opencode.json` to opt out.

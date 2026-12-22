@@ -559,7 +559,7 @@ interface AgyUpdateFlowAdapter {
   recordLastCheckedAt(nowMs: number): void | Promise<void>; showInfo(message: string): void;
   showAutoUpdateAvailable(version: string | undefined, install?: AgyPackageInstallInfo): void; confirmInstall(version: string | undefined): Promise<boolean>;
   showUpdating?(): (() => void) | void; showUpdated(): void; showError(message: string): void;
-  describeUnavailableInstall?(install: Exclude<AgyPluginInstallInfo, AgyPackageInstallInfo>): string; readonly reportAutoCheckErrors?: boolean;
+  describeUnavailableInstall?(install: Exclude<AgyPluginInstallInfo, AgyPackageInstallInfo>): string;
 }
 
 export async function runAgyUpdateFlow(adapter: AgyUpdateFlowAdapter, options: { readonly manual: boolean }): Promise<void> {
@@ -594,7 +594,7 @@ export async function runAgyUpdateFlow(adapter: AgyUpdateFlowAdapter, options: {
     adapter.setUpdateAvailable?.(false);
     adapter.showUpdated();
   } catch (err) {
-    if (!adapter.isAborted() && (options.manual || adapter.reportAutoCheckErrors === true)) adapter.showError(formatRpcError(err));
+    if (!adapter.isAborted() && options.manual) adapter.showError(formatRpcError(err));
   } finally {
     adapter.setStatus("idle");
   }

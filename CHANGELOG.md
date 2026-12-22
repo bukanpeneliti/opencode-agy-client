@@ -14,6 +14,7 @@
 
 - Canonicalized parent directories when tracking missing rule files across symlinked paths. ([`b721570`](https://github.com/bukanpeneliti/opencode-agy-client/commit/b721570))
 - Clarified suppressed background subagent status notices to explain plugin reloads, active runs, and duplicate updates directly. ([`3644342`](https://github.com/bukanpeneliti/opencode-agy-client/commit/3644342))
+- Deferred Rune cold-boot automatic update checks until the local server reports connected and live, and silenced background auto-check error toasts while keeping manual update errors visible. ([`fc2da86`](https://github.com/bukanpeneliti/opencode-agy-client/commit/fc2da86))
 
 ### Code Mode
 

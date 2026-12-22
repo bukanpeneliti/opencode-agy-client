@@ -851,6 +851,9 @@ function readAcpSkillOpts(val: unknown): OpenCodeSkillEntry[] | undefined {
   }
   return out.length > 0 ? out : undefined;
 }
+function skillEntriesSignature(entries: readonly OpenCodeSkillEntry[]): string {
+  return JSON.stringify(entries.map((sk) => [sk.id, sk.description]));
+}
 
 export function writeAcpTurnContext(options: unknown, ctx: AcpTurnContext): void {
   if (!options || typeof options !== "object") return;
@@ -2233,7 +2236,7 @@ export class AgySessionBridge {
       s.resolvedOpenCodeSkillsGeneration = undefined;
       return;
     }
-    const nextSig = JSON.stringify(skills.map((sk) => [sk.id, sk.description]));
+    const nextSig = skillEntriesSignature(skills);
     const gen = this.getSkillCatalogGeneration();
     const unchanged = s.openCodeSkillsSignature === nextSig && s.resolvedOpenCodeSkillsGeneration === gen;
     s.openCodeSkills = skills;
@@ -2243,12 +2246,12 @@ export class AgySessionBridge {
       s.resolvedOpenCodeSkillsGeneration = undefined;
     }
   }
-  private async resolveSessionSkillsCached(s: BridgeSession, entries: readonly OpenCodeSkillEntry[], cwd: string): Promise<readonly ResolvedOpenCodeSkill[]> {
+  private async resolveSessionSkillsCached(s: BridgeSession, entries: readonly OpenCodeSkillEntry[], cwd: string, precomputedSig?: string): Promise<readonly ResolvedOpenCodeSkill[]> {
     if (entries.length === 0) return [];
     const gen = this.getSkillCatalogGeneration();
-    const sig = entries === s.openCodeSkills && s.openCodeSkillsSignature !== undefined
+    const sig = precomputedSig ?? (entries === s.openCodeSkills && s.openCodeSkillsSignature !== undefined
       ? s.openCodeSkillsSignature
-      : JSON.stringify(entries.map((sk) => [sk.id, sk.description]));
+      : skillEntriesSignature(entries));
     if (s.resolvedOpenCodeSkills !== undefined && s.openCodeSkillsSignature === sig && s.resolvedOpenCodeSkillsGeneration === gen) {
       return s.resolvedOpenCodeSkills;
     }
@@ -2282,7 +2285,9 @@ export class AgySessionBridge {
     const needsMcpRefresh = Boolean(this.codeModeEnabled && this.codeModeHost && !this.codeModeWarning);
     const skillsTurn = turnCtx?.skills ?? storedCtx?.skills;
     const skillsGenBefore = this.getSkillCatalogGeneration();
-    const skillsSigBefore = skillsTurn && skillsTurn === s.openCodeSkills ? s.openCodeSkillsSignature : undefined;
+    const skillsSig = skillsTurn?.length
+      ? (skillsTurn === s.openCodeSkills && s.openCodeSkillsSignature !== undefined ? s.openCodeSkillsSignature : skillEntriesSignature(skillsTurn))
+      : undefined;
     const needsSkills = Boolean(skillsTurn?.length && this.isSkillBridgeEnabled());
     const [proxiedMcpNames, resolvedSk] = await Promise.all([
       needsMcpRefresh
@@ -2291,12 +2296,12 @@ export class AgySessionBridge {
           : Promise.resolve(this.codeModeHost!.getProxiedMcpNames())
         : Promise.resolve(undefined),
       needsSkills
-        ? this.resolveSessionSkillsCached(s, skillsTurn!, s.cwd)
+        ? this.resolveSessionSkillsCached(s, skillsTurn!, s.cwd, skillsSig)
         : Promise.resolve(undefined),
     ]);
     const codeBlock = proxiedMcpNames && this.codeModeHost ? buildCodeModeInstructionBlock(proxiedMcpNames, this.codeModeHost.getOpenCodeToolNames()) : undefined;
     const wtBlock = wtAttached && this.worktreesEnabled && !this.worktreeBridgeWarning && this.worktreeBridgeHost ? buildOpenCodeWorktreeInstructionBlock(this.worktreeBridgeHost.getAvailableToolNames()) : undefined;
-    const stableSkillsSig = skillsSigBefore !== undefined && s.openCodeSkills === skillsTurn && s.openCodeSkillsSignature === skillsSigBefore && this.getSkillCatalogGeneration() === skillsGenBefore ? skillsSigBefore : undefined;
+    const stableSkillsSig = skillsSig !== undefined && s.openCodeSkillsSignature === skillsSig && this.getSkillCatalogGeneration() === skillsGenBefore ? skillsSig : undefined;
     const skBlock = resolvedSk?.length
       ? await buildOpenCodeSkillsInstructionBlockAsync(resolvedSk, s.cwd, {
           useMcp: skAttached && !this.skillBridgeWarning,

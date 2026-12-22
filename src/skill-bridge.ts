@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import type { Plugin } from "@opencode/plugin";
@@ -474,6 +475,18 @@ async function getNativeSkillDirsAsync(scanCacheKey: string, cwd: string, homeDi
   return promise;
 }
 
+const skillContentDigestCache = new WeakMap<object, { readonly content: string; readonly digest: string }>();
+
+function skillContentDigest(skill: ResolvedOpenCodeSkill): string {
+  const content = skill.content;
+  if (content === undefined) return "";
+  const cached = skillContentDigestCache.get(skill);
+  if (cached && cached.content === content) return cached.digest;
+  const digest = createHash("sha256").update(content).digest("hex");
+  skillContentDigestCache.set(skill, { content, digest });
+  return digest;
+}
+
 function buildSkillInstructionCacheKey(
   skills: readonly (OpenCodeSkillEntry | ResolvedOpenCodeSkill)[],
   cwd: string,
@@ -486,7 +499,7 @@ function buildSkillInstructionCacheKey(
     ? `sig:${explicitSignature}`
     : JSON.stringify(skills.map((raw) => {
         const s = "path" in raw || "content" in raw || "autoinvoke" in raw ? (raw as ResolvedOpenCodeSkill) : undefined;
-        return [raw.id, raw.description, s?.autoinvoke ?? "", s?.path ?? "", s?.content ?? ""];
+        return [raw.id, raw.description, s?.autoinvoke ?? "", s?.path ?? "", s?.content !== undefined ? skillContentDigest(s) : ""];
       }));
   return `${normalizePathKey(cwd)}\0${normalizePathKey(homeDir)}\0${catalogGen}\0${useMcp ? 1 : 0}\0${sig}`;
 }

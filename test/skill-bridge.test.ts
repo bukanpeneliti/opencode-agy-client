@@ -5,7 +5,8 @@ import path from "node:path";
 import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
 import { buildForwardedMcpServers, resolveCodeModeMcpTargets } from "../src/code-mode-config.js";
-import { AgySessionBridge, unwrapLazyMcpToolCall } from "../src/session-bridge.js";
+import { ACP_PROVIDER_ID } from "../src/prompt-guard.js";
+import { AgySessionBridge, readAcpTurnContext, unwrapLazyMcpToolCall, writeAcpTurnContext } from "../src/session-bridge.js";
 import {
   SkillBridgeHost,
   buildOpenCodeSkillsInstructionBlockAsync,
@@ -2020,6 +2021,139 @@ describe("skill bridge perf caches and async companion walk", () => {
       } finally {
         realpathSpy.mockRestore();
         clearNativeSkillCaches();
+      }
+    });
+  });
+
+  test("buildOpenCodeSkillsInstructionBlockAsync unsigned key hits cache for identical large inline content and invalidates on same-length changes", async () => {
+    await withTempDir("agy-skill-inline-digest-", async (root) => {
+      clearNativeSkillCaches();
+      const homeDir = path.join(root, "home");
+      fs.mkdirSync(homeDir, { recursive: true });
+      const largeA = "a".repeat(1_000_000);
+      const largeB = "b".repeat(1_000_000);
+      const largeC = "c".repeat(1_000_000);
+      try {
+        const skill = { id: "inline-large", description: "Large inline", content: largeA };
+        const first = await buildOpenCodeSkillsInstructionBlockAsync([skill], root, { useMcp: true, homeDir });
+        expect(first).toContain("- inline-large: Large inline");
+        expect(skillBridgeCacheSizesForTests().instructionBlocks).toBe(1);
+
+        // Identical content (same object or a new object with equal content) reuses the cached block.
+        const sameObject = await buildOpenCodeSkillsInstructionBlockAsync([skill], root, { useMcp: true, homeDir });
+        expect(sameObject).toBe(first);
+        const sameContent = await buildOpenCodeSkillsInstructionBlockAsync(
+          [{ id: "inline-large", description: "Large inline", content: largeA }],
+          root,
+          { useMcp: true, homeDir },
+        );
+        expect(sameContent).toBe(first);
+        expect(skillBridgeCacheSizesForTests().instructionBlocks).toBe(1);
+
+        // Same-length content change on a new object produces a distinct cache key.
+        const changed = await buildOpenCodeSkillsInstructionBlockAsync(
+          [{ id: "inline-large", description: "Large inline", content: largeB }],
+          root,
+          { useMcp: true, homeDir },
+        );
+        expect(changed).toBe(first);
+        expect(skillBridgeCacheSizesForTests().instructionBlocks).toBe(2);
+
+        // Same-length in-place content mutation on the same object also misses the digest cache.
+        (skill as { content: string }).content = largeC;
+        await buildOpenCodeSkillsInstructionBlockAsync([skill], root, { useMcp: true, homeDir });
+        expect(skillBridgeCacheSizesForTests().instructionBlocks).toBe(3);
+      } finally {
+        clearNativeSkillCaches();
+      }
+    });
+  });
+
+  test("computeSessionInstructions reuses the skill signature key across readAcpTurnContext-cloned skill arrays and invalidates on skill or catalog changes", async () => {
+    await withTempDir("agy-skill-turn-sig-", async (root) => {
+      clearNativeSkillCaches();
+      let listCalls = 0;
+      const skillApi = {
+        list: async () => {
+          listCalls += 1;
+          return {
+            location: { directory: root },
+            data: [{ id: "sig-turn-skill", name: "Sig Turn Skill", description: "Turn desc", content: "Turn body v1" }],
+          };
+        },
+      };
+      const bridge = new AgySessionBridge(
+        {
+          location: { directory: root, project: { id: "proj_skill_turn_sig" } },
+          storage: {
+            get: async () => undefined,
+            set: async () => {},
+            delete: async () => {},
+            list: async () => ({ entries: [] }),
+          },
+          permission: { assert: async () => {} },
+          provider: { reload: async () => {} },
+          skill: skillApi,
+        } as any,
+        root,
+        { codeMode: { enabled: false }, skills: true, worktrees: false, disableHandover: true },
+      );
+      try {
+        const host = (bridge as any).ensureSkillBridgeHost() as SkillBridgeHost;
+        expect(host).toBeDefined();
+        const sid = "ses_skill_turn_sig";
+        const entries = [{ id: "sig-turn-skill", description: "Turn desc" }];
+        bridge.setSessionSkills(sid, entries);
+        const session = (bridge as any).getOrCreateSession(sid);
+        session.skillBridgeAttached = true;
+
+        const makeTurnCtx = (skills: readonly { readonly id: string; readonly description: string }[]) => {
+          const providerOptions: Record<string, unknown> = {};
+          const bag: Record<string, unknown> = {};
+          writeAcpTurnContext(bag, { skills });
+          providerOptions[ACP_PROVIDER_ID] = bag;
+          const turnCtx = readAcpTurnContext(providerOptions);
+          expect(turnCtx.skills).toBeDefined();
+          expect(turnCtx.skills).not.toBe(skills);
+          expect(turnCtx.skills).not.toBe(session.openCodeSkills);
+          return turnCtx;
+        };
+
+        const first = await (bridge as any).computeSessionInstructions(session, makeTurnCtx(entries));
+        expect(first.bridgeText).toContain("- sig-turn-skill: Turn desc");
+        expect(skillBridgeCacheSizesForTests().instructionBlocks).toBe(1);
+        expect(listCalls).toBe(1);
+
+        const stringifySpy = spyOn(JSON, "stringify");
+        try {
+          const second = await (bridge as any).computeSessionInstructions(session, makeTurnCtx(entries));
+          expect(second.bridgeText).toBe(first.bridgeText);
+          expect(second.hash).toBe(first.hash);
+          expect(skillBridgeCacheSizesForTests().instructionBlocks).toBe(1);
+          expect(listCalls).toBe(1);
+          expect(stringifySpy.mock.calls).toHaveLength(1);
+          expect(stringifySpy.mock.calls[0][0]).toEqual([["sig-turn-skill", "Turn desc"]]);
+        } finally {
+          stringifySpy.mockRestore();
+        }
+
+        // Changing setSessionSkills changes the signature and creates a fresh block cache entry.
+        const updatedEntries = [{ id: "sig-turn-skill", description: "Turn desc v2" }];
+        bridge.setSessionSkills(sid, updatedEntries);
+        const updated = await (bridge as any).computeSessionInstructions(session, makeTurnCtx(updatedEntries));
+        expect(updated.bridgeText).toContain("- sig-turn-skill: Turn desc v2");
+        expect(skillBridgeCacheSizesForTests().instructionBlocks).toBe(2);
+
+        // Advancing the catalog generation clears cached blocks and rebuilds from the catalog.
+        bridge.invalidateSkillCache();
+        expect(skillBridgeCacheSizesForTests().instructionBlocks).toBe(0);
+        const regenerated = await (bridge as any).computeSessionInstructions(session, makeTurnCtx(updatedEntries));
+        expect(regenerated.bridgeText).toContain("- sig-turn-skill: Turn desc v2");
+        expect(skillBridgeCacheSizesForTests().instructionBlocks).toBe(1);
+        expect(listCalls).toBe(2);
+      } finally {
+        clearNativeSkillCaches();
+        await bridge.disposeAll({ allowHandover: false });
       }
     });
   });

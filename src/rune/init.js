@@ -25,7 +25,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const Store = ctx.GetService("Store");
     const System = ctx.GetService("System");
     const Popover = ctx.GetService("Popover");
-    const Servers = typeof ctx.GetService === "function" ? (() => { try { return ctx.GetService("Servers"); } catch { return null; } })() : null;
+    const Servers = (() => { try { return ctx.GetService("Servers"); } catch { return null; } })();
     const Models = (() => { try { return ctx.GetService("Models"); } catch { return null; } })();
     const App = (() => { try { return ctx.GetService("App"); } catch { return null; } })();
     const Composer = (() => { try { return ctx.GetService("Composer"); } catch { return null; } })();

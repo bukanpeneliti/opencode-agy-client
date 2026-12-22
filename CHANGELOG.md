@@ -4,6 +4,11 @@
 
 ### Provider
 
+#### Improvements
+
+- Aligned plugin reload, resumed, and stopped status notices to structured blockquotes while keeping legacy plain reload strings recognized across upgrades. ([`4530db2`](https://github.com/bukanpeneliti/opencode-agy-client/commit/4530db2))
+- Lowered `engines.node` in `package.json` from `>=24` to `>=22` to match the Node 22+ runtime baseline and added bug-report template version checks to release automation. ([`59b0639`](https://github.com/bukanpeneliti/opencode-agy-client/commit/59b0639))
+
 #### Bug fixes
 
 - Canonicalized parent directories when tracking missing rule files across symlinked paths. ([`b721570`](https://github.com/bukanpeneliti/opencode-agy-client/commit/b721570))
@@ -14,12 +19,15 @@
 #### Improvements
 
 - Tracked idle warm-worker termination asynchronously during `revokeSession` so session resets return immediately while `dispose()` still drains process cleanup. ([`9984fd4`](https://github.com/bukanpeneliti/opencode-agy-client/commit/9984fd4))
+- Pre-warmed the standby worker `runCodeMode` tool path with zero stdout, switched `redactMultilineSecrets` to whole-string redaction with a newline-count parity fallback, and cached Code Mode tool search indexing and schema summaries. ([`beb76c7`](https://github.com/bukanpeneliti/opencode-agy-client/commit/beb76c7))
 
 ### Subagents
 
 #### Improvements
 
 - Hid the internal batch-flush timeline card, replaced the 120-second mid-batch flush timer with an idle-drain grace hook when the last active sibling finishes, and updated the waiting notice to report exact finished and running task counts. ([`c3bd29f`](https://github.com/bukanpeneliti/opencode-agy-client/commit/c3bd29f))
+- Rendered the background-task waiting notice as a structured blockquote with up to 5 clickable `session:<id>` child session links, Rune-safe Markdown escaping, and 60-code-point title truncation. ([`2e696d3`](https://github.com/bukanpeneliti/opencode-agy-client/commit/2e696d3))
+- Aligned suppressed background subagent notices and batch-flush notices to the same blockquote format with clickable `session:<id>` task links when descriptions are available. ([`4530db2`](https://github.com/bukanpeneliti/opencode-agy-client/commit/4530db2))
 
 ## 0.11.0 - 2026-12-21
 

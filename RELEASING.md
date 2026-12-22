@@ -23,14 +23,14 @@ Also confirm the maintainer npm account has 2FA with auth-and-writes enabled. Ex
 
 1. Update `CHANGELOG.md`: rename `## Unreleased` to `## X.Y.Z - YYYY-MM-DD` and write the entries in the split-area format (see [Release notes format](#release-notes-format)).
 2. Bump the version: `node scripts/bump-version.mjs X.Y.Z` (plain number, no leading `v`). This also restores an empty `## Unreleased` heading above the new release section in `CHANGELOG.md`.
-3. Run tests and the pre-commit gate: `bun test` (and `npm run test:tear` when concurrency or lifecycle code changed), plus `npm run build:rune`, `bun test test/rune-plugin.test.ts test/tui.test.ts`, and `npm run check:tui` whenever UI, RPC, or shared helper files changed, then `node scripts/release-check.mjs --online --skip-git`. It must PASS all checks (a WARN for "tag not created yet" is expected at this point).
+3. Run tests and the pre-commit gate: `bun test` (and `npm run test:tear` when concurrency or lifecycle code changed), plus `npm run build:rune`, `bun test test/rune-plugin.test.ts test/tui.test.ts`, and `npm run check:tui` whenever UI, RPC, or shared helper files changed, then `node scripts/release-check.mjs --online --skip-git`. It must PASS all checks (git status and tag checks are skipped here and verified in step 5).
    - The gate runs `tsc --noEmit` as check `3b` when `typescript` is installed in `node_modules` and `npm run check:tui` as check `3c` when `bun` is installed. When either tool is missing, the gate warns and skips that check, so install devDependencies and Bun before running the local gate.
 4. Live smoke test on the maintainer machine, in a session that prompts the model:
    - `/agy-status verbose` shows the `agy` binary, auth, Code Mode worker, and quota bridge lines.
    - The prompted-session `/agy-quota` delivers the quota table.
    - One normal read prompt succeeds.
    - `AgyRpc` `status` and `quota` calls return data. When testing TUI or Rune Desktop GUI changes, also check the optional `./tui` commands, settings dialog, sidebar quota panel, and footer quota badge, and the Rune Desktop GUI (`src/rune/`, exported via `./gui-experimental`) `Antigravity` settings page, commands, quota pill (including pace sublines, hover tooltips, and in-place `Refresh quota`), and status and quota dialogs.
-5. Commit the release changes, then run `node scripts/release-check.mjs --online` on the clean tree to verify the git status check before tagging.
+5. Commit the release changes, then run `node scripts/release-check.mjs --online` on the clean tree to verify the git status check before tagging (a WARN for "tag not created yet" is expected at this point).
 6. Trigger the release by either path:
    - (a) Create an annotated tag: `git tag -a X.Y.Z -m "opencode-agy-client X.Y.Z"`, then push the tag from the maintainer terminal: `git push origin X.Y.Z`. Note: direct `git push origin <tag>` from the agent shell was rejected by shell configuration policy in this environment on 2026-12-07, so push the tag from your own terminal.
    - (b) `gh release create X.Y.Z --title X.Y.Z --notes-file <notes>`, which creates the tag and triggers the release workflow. Use path (a) as the normal trigger; path (b) is only for manually creating the GitHub Release.

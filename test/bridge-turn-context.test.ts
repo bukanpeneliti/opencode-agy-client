@@ -824,12 +824,12 @@ function createLifecycleHarness(directory: string) {
         if (proc.isClosed) throw new Error("proc closed");
         return { sessionId: `acp-${id}`, models: { currentModelId: "gemini-4-neon" } };
       },
-      resumeSession: async (sessionId: string) => {
+      resumeSession: async (_sessionId: string) => {
         await yieldTick();
         if (proc.isClosed) throw new Error("proc closed");
         return { sessionId: `acp-${id}`, models: { currentModelId: "gemini-4-neon" } };
       },
-      forkSession: async (sessionId: string) => {
+      forkSession: async (_sessionId: string) => {
         await yieldTick();
         if (proc.isClosed) throw new Error("proc closed");
         return { sessionId: `acp-fork-${id}`, models: { currentModelId: "gemini-4-neon" } };

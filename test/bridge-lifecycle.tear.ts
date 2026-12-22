@@ -246,12 +246,12 @@ function fakeCreateProc(app: LifecycleApp) {
         if (proc.isClosed) throw new Error("proc closed");
         return { sessionId: `acp-${id}`, models: { currentModelId: "gemini-4-neon" } };
       },
-      async resumeSession(sessionId: string): Promise<any> {
+      async resumeSession(_sessionId: string): Promise<any> {
         await yieldTick();
         if (proc.isClosed) throw new Error("proc closed");
         return { sessionId: `acp-${id}`, models: { currentModelId: "gemini-4-neon" } };
       },
-      async forkSession(sessionId: string): Promise<any> {
+      async forkSession(_sessionId: string): Promise<any> {
         app.activeForkCount += 1;
         app.maxConcurrentForks = Math.max(app.maxConcurrentForks, app.activeForkCount);
         try {

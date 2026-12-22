@@ -25,6 +25,9 @@ const WORKTREE_KIND_SUFFIXES: ReadonlyArray<readonly [string, WorktreeToolKind]>
   [`_${WORKTREE_TOOL_LIST}`, "list"],
   [`_${WORKTREE_TOOL_CREATE}`, "create"],
   [`_${WORKTREE_TOOL_REMOVE}`, "remove"],
+  ["_list", "list"],
+  ["_create", "create"],
+  ["_remove", "remove"],
 ];
 
 /** Resolves the `opencode-worktree` tool behind an ACP or MCP tool name. */

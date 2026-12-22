@@ -7344,6 +7344,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
     let rawFinish: string | undefined;
     let unifiedFinish: string | undefined;
     let finishMeta: any;
+    let finishUsage: any;
     const reader = stream.getReader();
     while (true) {
       const next = await reader.read();
@@ -7354,9 +7355,10 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
         rawFinish = next.value.finishReason?.raw;
         unifiedFinish = next.value.finishReason?.unified;
         finishMeta = next.value.providerMetadata;
+        finishUsage = next.value.usage;
       }
     }
-    return { parts, text: textDeltas.join(""), rawFinish, unifiedFinish, finishMeta };
+    return { parts, text: textDeltas.join(""), rawFinish, unifiedFinish, finishMeta, finishUsage };
   };
 
   test("emits visible LOCAL_META status text with unified stop for suppressed and waiting subagent returns", async () => {
@@ -7406,6 +7408,10 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
         expect(textStart?.providerMetadata?.["agy-client"]?.localStatus).toBe(true);
         expect(textDelta?.delta).toBe(text);
         expect(res.finishMeta?.["agy-client"]?.localStatus).toBe(true);
+        expect(res.finishUsage?.inputTokens?.total).toBeUndefined();
+        expect(res.finishUsage?.inputTokens?.noCache).toBeUndefined();
+        expect(res.finishUsage?.inputTokens?.cacheRead).toBeUndefined();
+        expect(res.finishUsage?.outputTokens?.total).toBeUndefined();
       };
 
       const bgCancelled = '<background-result kind="subagent" sessionID="ses_child_suppressed" state="cancelled">Cancelled</background-result>';
@@ -7915,6 +7921,109 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
     expect(aborted.rawFinish).toBe("plugin_disposed");
     expect(aborted.unifiedFinish).toBe("stop");
     expect(aborted.text).toBe("");
+  });
+
+  test("zero-LLM immediate streams emit no synthetic token usage and preserve lastContextUsed", async () => {
+    const ownedChildren = new Set(["ses_child_wait_1", "ses_child_wait_2", "ses_child_suppressed"]);
+    const activeChildren = new Set(["ses_child_wait_2"]);
+    const suppressCancelled = new Set(["ses_child_suppressed"]);
+    const settledChildren = new Set<string>();
+    const fakeBroker: any = {
+      ownsChildSession: (_parent: string, childId: string) => ownedChildren.has(childId),
+      hasOtherActiveRuns: (_parent: string, exclude: readonly string[]) => {
+        const excluded = new Set(exclude);
+        for (const id of activeChildren) {
+          if (!excluded.has(id)) return true;
+        }
+        return false;
+      },
+      countOtherActiveRuns: (_parent: string, exclude: readonly string[]) =>
+        [...activeChildren].filter((id) => !exclude.includes(id)).length,
+      consumeSettledChildIds: (ids: readonly string[]) => {
+        const hit = new Set<string>();
+        for (const id of ids) {
+          if (settledChildren.delete(id)) hit.add(id);
+        }
+        return hit;
+      },
+      shouldSuppressCancelledNotice: (childId: string) => suppressCancelled.has(childId),
+      revokeSession: async () => {},
+    };
+    const directory = process.cwd();
+    const bridge = new AgySessionBridge(
+      { location: { directory, project: { id: "proj_v265_no_synthetic_usage" } }, storage: createReloadTestStorage() } as any,
+      directory,
+      { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false, subagentBroker: fakeBroker },
+    );
+    try {
+      const model = bridge.createLanguageModel("gemini-4-neon");
+      const orchestratorModel = bridge.createLanguageModel("orchestrator");
+      const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
+      const headersFor = (sessionID: string) => ({ "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID });
+      const ctxUsed = 199_366;
+      const seedSession = (sessionID: string) => {
+        const s = (bridge as any).getOrCreateSession(sessionID);
+        s.lastContextUsed = ctxUsed;
+        return s;
+      };
+      const assertNoSyntheticUsage = (res: Awaited<ReturnType<typeof drainParts>>, rawFinish: string, sessionID: string) => {
+        expect(res.rawFinish).toBe(rawFinish);
+        expect(res.finishUsage?.inputTokens?.total).toBeUndefined();
+        expect(res.finishUsage?.inputTokens?.noCache).toBeUndefined();
+        expect(res.finishUsage?.inputTokens?.cacheRead).toBeUndefined();
+        expect(res.finishUsage?.outputTokens?.total).toBeUndefined();
+        expect((bridge as any).getOrCreateSession(sessionID).lastContextUsed).toBe(ctxUsed);
+      };
+      const run = async (
+        sessionID: string,
+        prompt: any[],
+        options: { headers?: Record<string, string>; abortSignal?: AbortSignal } = {},
+        streamModel: any = model,
+      ) => drainParts(
+        (await streamModel.doStream({
+          prompt,
+          headers: { ...headersFor(sessionID), ...(options.headers ?? {}) },
+          ...(options.abortSignal ? { abortSignal: options.abortSignal } : {}),
+        } as any)).stream,
+      );
+
+      const localSession = "ses_v265_usage_local";
+      seedSession(localSession);
+      bridge.setPendingCommandReply(localSession, "status", "Local status reply");
+      assertNoSyntheticUsage(await run(localSession, [userMsg("/status")]), "local_command", localSession);
+
+      const suppressedSession = "ses_v265_usage_suppressed";
+      seedSession(suppressedSession);
+      const bgCancelled = '<background-result kind="subagent" sessionID="ses_child_suppressed" state="cancelled">Cancelled</background-result>';
+      assertNoSyntheticUsage(await run(suppressedSession, [userMsg(bgCancelled)]), "subagent_background_suppressed", suppressedSession);
+
+      const flushSession = "ses_v265_usage_flushed";
+      seedSession(flushSession).pendingBatchFlush = true;
+      assertNoSyntheticUsage(await run(flushSession, [userMsg("[opencode-agy-client:batch-flush]")]), "subagent_batch_flushed", flushSession);
+
+      const waitingSession = "ses_v265_usage_waiting";
+      seedSession(waitingSession);
+      const bgWaiting = '<background-result kind="subagent" sessionID="ses_child_wait_1" state="completed">Wait result</background-result>';
+      assertNoSyntheticUsage(await run(waitingSession, [userMsg(bgWaiting)]), "subagent_batch_waiting", waitingSession);
+
+      const orchestratorSession = "ses_v265_usage_orchestrator";
+      seedSession(orchestratorSession);
+      assertNoSyntheticUsage(
+        await run(orchestratorSession, [userMsg("Hello")], { headers: { "x-opencode-agent": "orchestrator" } }, orchestratorModel),
+        "orchestrator_model_disallowed",
+        orchestratorSession,
+      );
+
+      const abortedSession = "ses_v265_usage_aborted";
+      seedSession(abortedSession);
+      const ac = new AbortController();
+      ac.abort();
+      const abortedRes = await run(abortedSession, [userMsg("Hello")], { abortSignal: ac.signal });
+      assertNoSyntheticUsage(abortedRes, "error", abortedSession);
+      expect(abortedRes.unifiedFinish).toBe("error");
+    } finally {
+      await bridge.disposeAll({ allowHandover: false });
+    }
   });
 });
 

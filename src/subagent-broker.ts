@@ -73,7 +73,16 @@ const BLOCKED_SUBAGENT_NAMES = new Set([
   "mcp_opencode-delegate_run", "mcp_opencode-delegate_status", "mcp_opencode-delegate_cancel",
 ]);
 const BLOCKED_SUBAGENT_NAMESPACES = new Set(["opencode-subagent", "opencode_subagent", "opencode-delegate", "opencode_delegate", "opencode-agy-client", "agy-client", "subagent", "opencode-worktree", "opencode_worktree", "opencode.session"]);
-const BLOCKED_PREFIXES = ["mcp_opencode-subagent_", "mcp_opencode-delegate_", "mcp_opencode-worktree_", "opencode_agy_client.", "opencode-subagent:", "opencode-subagent/", "opencode-delegate:", "opencode-delegate/", "opencode-worktree:", "opencode-worktree/", "opencode.session.", "antigravity."];
+const BLOCKED_PREFIXES = [
+  "mcp_opencode-subagent_", "mcp_opencode_subagent_", "opencode-subagent_", "opencode_subagent_",
+  "mcp_opencode-delegate_", "mcp_opencode_delegate_", "opencode-delegate_", "opencode_delegate_",
+  "mcp_opencode-worktree_", "mcp_opencode_worktree_", "opencode-worktree_", "opencode_worktree_",
+  "opencode_agy_client.",
+  "opencode-subagent:", "opencode-subagent/", "opencode_subagent:", "opencode_subagent/",
+  "opencode-delegate:", "opencode-delegate/", "opencode_delegate:", "opencode_delegate/",
+  "opencode-worktree:", "opencode-worktree/", "opencode_worktree:", "opencode_worktree/",
+  "opencode.session.", "antigravity.",
+];
 const BLOCKED_HASH_SUFFIX_RE = /^((?:mcp_)?(?:opencode[-_]subagent|opencode[-_]delegate|opencode[-_]worktree))_[0-9a-f]{8}(?=$|[_:/])/i;
 const BLOCKED_AGY_CHILD_ANTIGRAVITY_ACTIONS = new Set([
   "antigravity.opencode_worktree",
@@ -1326,6 +1335,8 @@ export class SubagentBroker {
       const { info: parent } = await this.revalidateParent(run);
       this.throwIfAborted(run);
 
+      const nextTitle = Array.from(run.description).slice(0, 120).join("");
+      const nextSubagentMeta = { runID: run.runID, parentSessionID: run.parentSessionID, agent: run.agent, model: formatModel(run.model), description: run.description, readOnly: run.readOnly, ...(run.promptHash ? { promptHash: run.promptHash } : {}) };
       let child: SessionInfo, priorAssistantCount = 0;
       if (run.continueSessionID) {
         child = await this.verifyOwnedChildSession(run.parentSessionID, run.continueSessionID, run);
@@ -1334,8 +1345,8 @@ export class SubagentBroker {
         const rawPerms = Array.isArray(parent.permissions) ? parent.permissions : [];
         const childPermissions = run.readOnly ? rawPerms : rawPerms.filter((p: any) => !(nonEmpty(p?.effect).toLowerCase() === "deny" && ["edit", "subagent"].includes(nonEmpty(p?.action).toLowerCase())));
         child = await this.ctx.session.create({
-          parentID: run.parentSessionID, title: Array.from(run.description).slice(0, 120).join(""), agent: run.agent, model: run.model, permissions: childPermissions,
-          metadata: { ...(isRecord(parent.metadata) ? parent.metadata : {}), opencodeAgyClientSubagent: { runID: run.runID, parentSessionID: run.parentSessionID, agent: run.agent, model: formatModel(run.model), description: run.description, readOnly: run.readOnly, ...(run.promptHash ? { promptHash: run.promptHash } : {}) } },
+          parentID: run.parentSessionID, title: nextTitle, agent: run.agent, model: run.model, permissions: childPermissions,
+          metadata: { ...(isRecord(parent.metadata) ? parent.metadata : {}), opencodeAgyClientSubagent: nextSubagentMeta },
         });
         if (this.disposed || run.abortCode === "DISPOSED") {
           if (child?.id) await this.withTimeout(Promise.resolve(this.ctx.session.remove({ sessionID: child.id })), CHILD_SETTLE_MS).catch(() => {});
@@ -1347,6 +1358,19 @@ export class SubagentBroker {
       this.childRuns.set(child.id, run);
       this.checkChildModel(run, child);
       this.throwIfAborted(run);
+      if (run.continueSessionID && typeof this.ctx.session.update === "function") {
+        await this.withTimeout(
+          Promise.resolve(
+            this.ctx.session.update({
+              sessionID: child.id,
+              title: nextTitle,
+              metadata: { ...(isRecord(child.metadata) ? child.metadata : {}), opencodeAgyClientSubagent: nextSubagentMeta },
+            }),
+          ),
+          CHILD_SETTLE_MS,
+        ).catch(() => {});
+        this.throwIfAborted(run);
+      }
       await this.waitWithAbort(Promise.resolve(this.ctx.session.prompt({ sessionID: child.id, text: prompt, delivery: "steer" })), run);
       run.promptDispatched = true;
       return { childSessionID: child.id, priorAssistantCount };

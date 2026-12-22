@@ -56,9 +56,10 @@ interface ChildState {
   readonly id: string;
   readonly parentID: string;
   agent: string;
+  title?: string;
   model: { readonly providerID: string; readonly id: string };
   readonly location: { readonly directory: string };
-  readonly metadata: Record<string, unknown>;
+  metadata: Record<string, unknown>;
   readonly permissions: readonly unknown[];
   inFlightPrompts: number;
   readonly messages: any[];
@@ -82,6 +83,7 @@ interface BrokerHarness {
   readonly removedChildIDs: Set<string>;
   readonly seededResumeChildIDs: Set<string>;
   readonly promptedSeededChildIDs: Set<string>;
+  readonly sessionUpdateCalls: Array<any>;
   driftedChildPrompted: boolean;
   nextChildId: number;
   nextRpcId: number;
@@ -215,6 +217,7 @@ function makeBrokerContext(harness: BrokerHarness, root = process.cwd(), options
           id,
           parentID: input.parentID,
           agent: input.agent,
+          title: typeof input.title === "string" ? input.title : undefined,
           model: input.model,
           location: { directory: root },
           metadata: input.metadata ?? {},
@@ -228,11 +231,20 @@ function makeBrokerContext(harness: BrokerHarness, root = process.cwd(), options
           id: child.id,
           parentID: child.parentID,
           agent: child.agent,
+          title: child.title,
           model: child.model,
           location: child.location,
           metadata: child.metadata,
           permissions: child.permissions,
         };
+      },
+      async update(input: any): Promise<void> {
+        await yieldTick();
+        harness.sessionUpdateCalls.push(input);
+        const child = harness.sessions.get(input?.sessionID) as ChildState | undefined;
+        if (!child) return;
+        if (typeof input.title === "string") child.title = input.title;
+        if (input.metadata && typeof input.metadata === "object") child.metadata = { ...input.metadata };
       },
       async prompt({ sessionID }: { readonly sessionID: string }): Promise<void> {
         await runChildPrompt(sessionID);
@@ -336,6 +348,7 @@ function createHarness(rootOrOpts: string | HarnessOptions = process.cwd()): Bro
     removedChildIDs: new Set(),
     seededResumeChildIDs: new Set(),
     promptedSeededChildIDs: new Set(),
+    sessionUpdateCalls: [],
     driftedChildPrompted: false,
     nextChildId: 0,
     nextRpcId: 0,
@@ -524,6 +537,130 @@ describe("SubagentBroker node tests", () => {
       releaseGate();
       harness.childPromptGate = undefined;
       await (activeRun ?? Promise.resolve()).catch(() => undefined);
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("child hooks block flattened opencode_worktree tools for writable and read-only children", async () => {
+    for (const agent of ["general", "explore"] as const) {
+      const harness = createHarness();
+      let releaseGate = () => {};
+      let activeRun: Promise<ToolOutcome> | undefined;
+      try {
+        await harness.broker.start();
+        harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+        harness.childPromptGate = new Promise<void>((resolve) => {
+          releaseGate = resolve;
+        });
+        activeRun = callTool(harness, "run", { description: `worktree guard ${agent}`, prompt: "do work", agent });
+        const childID = await activeChildID(harness);
+        const evaluate = harness.hookRefs.evaluate;
+        const prepareContext = harness.hookRefs.context;
+        const beforeTool = harness.hookRefs.beforeTool;
+        expect(typeof evaluate).toBe("function");
+        expect(typeof prepareContext).toBe("function");
+        expect(typeof beforeTool).toBe("function");
+
+        const contextEvent: any = {
+          sessionID: childID,
+          tools: {
+            read: {},
+            opencode_worktree_remove: {},
+            "antigravity.opencode_worktree_remove": {},
+          },
+        };
+        prepareContext!(contextEvent);
+        expect(Object.keys(contextEvent.tools)).toEqual(["read"]);
+
+        for (const tool of ["opencode_worktree_remove", "antigravity.opencode_worktree_remove"]) {
+          expect(() => beforeTool!({ sessionID: childID, tool, args: {} })).toThrow(/disabled for OpenCode subagent sessions/);
+          const permEvent: any = { sessionID: childID, action: tool, resources: [], effect: undefined };
+          evaluate!(permEvent);
+          expect(permEvent.effect).toBe("deny");
+        }
+
+        releaseGate();
+        harness.childPromptGate = undefined;
+        expect((await activeRun).ok).toBe(true);
+      } finally {
+        releaseGate();
+        harness.childPromptGate = undefined;
+        await (activeRun ?? Promise.resolve()).catch(() => undefined);
+        await harness.broker.dispose();
+        expect(harness.activeHooks).toBe(0);
+      }
+    }
+  });
+
+  test("follow-up run persists new title and subagent metadata on the reused child session", async () => {
+    const harness = createHarness();
+    let releaseGate = () => {};
+    let roundTwo: Promise<ToolOutcome> | undefined;
+    let freshBroker: SubagentBroker | undefined;
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+      const roundOne = await callTool(harness, "run", { description: "round one task", prompt: "first prompt", agent: "explore" });
+      expect(roundOne.ok).toBe(true);
+      expect(roundOne.childSessionID).toBeTruthy();
+      const childID = roundOne.childSessionID!;
+      const drainDeadline = Date.now() + 2000;
+      while (harness.broker.hasActiveRuns("p1") && Date.now() < drainDeadline) await yieldTick();
+      expect(harness.broker.hasActiveRuns("p1")).toBe(false);
+      expect(harness.sessionUpdateCalls).toHaveLength(0);
+
+      const child = harness.sessions.get(childID) as ChildState;
+      expect(child).toBeDefined();
+      const roundOneMeta = child.metadata.opencodeAgyClientSubagent as any;
+      expect(roundOneMeta.description).toBe("round one task");
+      expect(typeof roundOneMeta.runID).toBe("string");
+      expect(roundOneMeta.runID.length).toBeGreaterThan(0);
+      expect(typeof roundOneMeta.promptHash).toBe("string");
+      expect(roundOneMeta.promptHash.length).toBeGreaterThan(0);
+      child.metadata.unrelatedKey = "keep-me";
+
+      harness.childPromptGate = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      roundTwo = callTool(harness, "run", { description: "round two task", prompt: "second prompt", sessionID: childID });
+      const updateDeadline = Date.now() + 2000;
+      while (harness.sessionUpdateCalls.length === 0 && Date.now() < updateDeadline) await yieldTick();
+      expect(harness.sessionUpdateCalls).toHaveLength(1);
+      const updateInput = harness.sessionUpdateCalls[0]!;
+      expect(updateInput.sessionID).toBe(childID);
+      expect(updateInput.title).toBe("round two task");
+      const updatedMeta = updateInput.metadata.opencodeAgyClientSubagent;
+      expect(updatedMeta.description).toBe("round two task");
+      expect(updatedMeta.parentSessionID).toBe("p1");
+      expect(updatedMeta.agent).toBe("explore");
+      expect(updatedMeta.runID).not.toBe(roundOneMeta.runID);
+      expect("promptHash" in updatedMeta).toBe(false);
+      expect(updateInput.metadata.unrelatedKey).toBe("keep-me");
+      expect(child.title).toBe("round two task");
+      expect((child.metadata.opencodeAgyClientSubagent as any).description).toBe("round two task");
+      expect("promptHash" in (child.metadata.opencodeAgyClientSubagent as any)).toBe(false);
+      expect(child.metadata.unrelatedKey).toBe("keep-me");
+
+      freshBroker = new SubagentBroker(makeBrokerContext(harness, process.cwd()), process.cwd());
+      const freshCtx: any = (freshBroker as any).ctx;
+      freshCtx.session.active = async () => ({ [childID]: { type: "running" } });
+      freshCtx.session.list = async () => ({ data: [harness.sessions.get(childID)] });
+      await freshBroker.start();
+      await freshBroker.reconcileActiveRuns("p1");
+      expect(freshBroker.listActiveRuns("p1")).toEqual([{ sessionID: childID, agent: "explore", description: "round two task" }]);
+
+      releaseGate();
+      harness.childPromptGate = undefined;
+      expect((await roundTwo).ok).toBe(true);
+      const freshDrainDeadline = Date.now() + 2000;
+      while (freshBroker.hasActiveRuns("p1") && Date.now() < freshDrainDeadline) await yieldTick();
+      expect(freshBroker.hasActiveRuns("p1")).toBe(false);
+    } finally {
+      releaseGate();
+      harness.childPromptGate = undefined;
+      await (roundTwo ?? Promise.resolve()).catch(() => undefined);
+      await freshBroker?.dispose().catch(() => undefined);
       await harness.broker.dispose();
       expect(harness.activeHooks).toBe(0);
     }

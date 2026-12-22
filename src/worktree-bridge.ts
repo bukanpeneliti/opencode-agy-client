@@ -31,7 +31,7 @@ const FORCE_REQUIRED_MESSAGE_RE = /uncommitted|untracked|modified|dirty|contains
 const SESSION_MOVE_NOTE = "Session move is queued and takes effect after this turn completes. End this turn without running destination-dependent edits or commands so the next turn starts in the destination directory.";
 
 export const isOpenCodeWorktreeToolName = (name: string): boolean =>
-  /^(?:mcp_)?opencode[-_]worktree(?:_[0-9a-f]{8})?(?:_(?:worktree_(?:list|create|remove)|session_move))?$/i.test(name.trim());
+  /^(?:mcp_)?opencode[-_]worktree(?:_[0-9a-f]{8})?(?:_(?:(?:worktree_)?(?:list|create|remove)|session_move))?$/i.test(name.trim());
 
 export type OpenCodeWorktreeHostContext = Partial<Pick<Plugin.Context, "worktree" | "session" | "permission">> & {
   readonly projectID?: string;

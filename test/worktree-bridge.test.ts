@@ -7,6 +7,7 @@ import { propTest } from "@anomaly/tear/pbt/bun";
 import { AgySessionBridge, deriveToolTitle, normalizeToolDisplayName } from "../src/session-bridge.js";
 import { canonicalizePath, canonicalizePathAsync, createNdjsonLineParser, normalizePathKey } from "../src/mcp-http.js";
 import { isBlockedSubagentName } from "../src/subagent-broker.js";
+import { resolveWorktreeToolKind } from "../src/session-permissions.js";
 import {
   WorktreeBridgeHost,
   buildOpenCodeWorktreeInstructionBlock,
@@ -63,12 +64,27 @@ describe("opencode-worktree tool names and instructions", () => {
       "mcp_opencode-worktree_worktree_remove",
       "mcp_opencode-worktree_session_move",
       "opencode_worktree_session_move",
+      "opencode_worktree_remove",
+      "opencode_worktree_create",
+      "opencode_worktree_list",
+      "opencode-worktree_remove",
+      "mcp_opencode_worktree_remove",
+      "opencode_worktree_deadbeef_remove",
     ]) {
       expect(isOpenCodeWorktreeToolName(name)).toBe(true);
     }
-    for (const name of ["opencode-skill", "mcp_opencode-skill_load", "opencode-worktree_other", "worktree_list"]) {
+    for (const name of ["opencode-skill", "mcp_opencode-skill_load", "opencode-worktree_other", "opencode_worktree_other", "worktree_list"]) {
       expect(isOpenCodeWorktreeToolName(name)).toBe(false);
     }
+  });
+
+  test("resolveWorktreeToolKind resolves flattened worktree tool names", () => {
+    expect(resolveWorktreeToolKind("opencode_worktree_remove")).toBe("remove");
+    expect(resolveWorktreeToolKind("opencode_worktree_create")).toBe("create");
+    expect(resolveWorktreeToolKind("opencode_worktree_list")).toBe("list");
+    expect(resolveWorktreeToolKind("opencode_worktree_session_move")).toBe("session_move");
+    expect(resolveWorktreeToolKind("mcp_opencode-worktree_worktree_remove")).toBe("remove");
+    expect(resolveWorktreeToolKind("antigravity.opencode_worktree_remove")).toBe("remove");
   });
 
   test("buildOpenCodeWorktreeInstructionBlock lists only available tools and notes queued moves", () => {
@@ -1246,12 +1262,28 @@ describe("session-bridge worktree integration", () => {
       "opencode-worktree/session_move",
       "opencode-worktree",
       "opencode_worktree",
+      "opencode_worktree_remove",
+      "opencode_worktree_create",
+      "opencode_worktree_list",
+      "opencode_worktree_session_move",
+      "opencode-worktree_worktree_remove",
+      "mcp_opencode_worktree_worktree_remove",
+      "mcp_opencode_worktree_deadbeef_worktree_create",
+      "opencode_worktree_deadbeef_remove",
+      "opencode_subagent_run",
+      "opencode-subagent_run",
+      "mcp_opencode_subagent_run",
+      "opencode_delegate_run",
+      "opencode_worktree:remove",
+      "opencode_worktree/remove",
     ]) {
       expect(isBlockedSubagentName(name)).toBe(true);
     }
     expect(isBlockedSubagentName("read_tool", "opencode-worktree")).toBe(true);
     expect(isBlockedSubagentName("read_tool", "opencode_worktree")).toBe(true);
     expect(isBlockedSubagentName("read")).toBe(false);
+    expect(isBlockedSubagentName("opencode_execute")).toBe(false);
+    expect(isBlockedSubagentName("worktree_notes")).toBe(false);
     expect(isBlockedSubagentName("mcp_opencode-skill_load")).toBe(false);
   });
 });
@@ -1279,7 +1311,7 @@ propTest(
         gen.constantFrom(
           "mcp_opencode-worktree_zzzzzzzz_worktree_list",
           "opencode-worktree_other",
-          "opencode-worktree_list",
+          "opencode-worktree_list_extra",
           "my_opencode-worktree_session_move",
           "mcp_opencode-skill_load",
           "worktree_list",

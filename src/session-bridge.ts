@@ -4353,22 +4353,22 @@ export class AgySessionBridge {
     if (turn.activeNativeTools.size === 0) this.maybeTriggerSteerPivot(s.sessionID);
   }
 
-  private immediateStream(rawFinish: string, text?: string, contextUsed?: number): ReadableStream<any> {
+  private immediateStream(rawFinish: string, text?: string): ReadableStream<any> {
     return new ReadableStream({
       start: (c) => {
         c.enqueue({ type: "stream-start", warnings: [] });
         if (text !== undefined && text.length > 0) { c.enqueue({ type: "text-start", id: "t_1", ...LOCAL_META }); c.enqueue({ type: "text-delta", id: "t_1", delta: text }); c.enqueue({ type: "text-end", id: "t_1", ...LOCAL_META }); }
-        c.enqueue({ type: "finish", finishReason: { unified: "stop", raw: rawFinish }, usage: buildUsage(undefined, contextUsed), ...LOCAL_META });
+        c.enqueue({ type: "finish", finishReason: { unified: "stop", raw: rawFinish }, usage: buildUsage(), ...LOCAL_META });
         c.close();
       },
     });
   }
 
-  private immediateErrorStream(error: Error, rawFinish = "error", contextUsed?: number): ReadableStream<any> {
+  private immediateErrorStream(error: Error, rawFinish = "error"): ReadableStream<any> {
     return new ReadableStream({
       start: (c) => {
         c.enqueue({ type: "stream-start", warnings: [] }); c.enqueue({ type: "error", error });
-        c.enqueue({ type: "finish", finishReason: { unified: "error", raw: rawFinish }, usage: buildUsage(undefined, contextUsed), ...LOCAL_META });
+        c.enqueue({ type: "finish", finishReason: { unified: "error", raw: rawFinish }, usage: buildUsage(), ...LOCAL_META });
         c.close();
       },
     });
@@ -4662,8 +4662,8 @@ export class AgySessionBridge {
         };
         const forkParentID = String(hdrs["x-opencode-fork-session-id"] ?? "").trim();
         if (forkParentID && !bridge.sessions.get(sessionID)?.acpSessionId) await bridge.ensureLazyForkFromParent(sessionID, forkParentID).catch(() => {});
-        const prevCtx = bridge.sessions.get(sessionID)?.lastContextUsed, pendingReply = bridge.consumePendingCommandReply(sessionID, options?.prompt);
-        if (pendingReply !== undefined) return { stream: bridge.immediateStream("local_command", pendingReply, prevCtx) };
+        const pendingReply = bridge.consumePendingCommandReply(sessionID, options?.prompt);
+        if (pendingReply !== undefined) return { stream: bridge.immediateStream("local_command", pendingReply) };
 
         const broker = bridge.bridgeOptions.subagentBroker, s = bridge.getOrCreateSession(sessionID);
         const priorSuppressed = await bridge.loadSuppressedBackgroundCounts(s);
@@ -4673,13 +4673,13 @@ export class AgySessionBridge {
         if (bgFilter.suppressTurn) {
           if (s.bufferedBackgroundResults?.length && !broker?.hasOtherActiveRuns(sessionID, [])) flushBufferedOnly = true;
           else {
-            return { stream: bridge.immediateStream("subagent_background_suppressed", formatSuppressedBackgroundStatus(bgFilter.suppressedReason, bgFilter.suppressedTasks), prevCtx) };
+            return { stream: bridge.immediateStream("subagent_background_suppressed", formatSuppressedBackgroundStatus(bgFilter.suppressedReason, bgFilter.suppressedTasks)) };
           }
         }
         const effectivePrompt = bgFilter.prompt, lastTrailingText = msgText(extractTrailingUserMessages(effectivePrompt).at(-1));
         if (!flushBufferedOnly && s.pendingBatchFlush && lastTrailingText === BATCH_FLUSH_MARKER) {
           if (s.bufferedBackgroundResults?.length) flushBufferedOnly = true;
-          else { s.pendingBatchFlush = false; return { stream: bridge.immediateStream("subagent_batch_flushed", formatSuppressedBackgroundStatus("duplicate"), prevCtx) }; }
+          else { s.pendingBatchFlush = false; return { stream: bridge.immediateStream("subagent_batch_flushed", formatSuppressedBackgroundStatus("duplicate")) }; }
         }
         if (!flushBufferedOnly && broker) {
           const bg = inspectBackgroundOnlyPrompt(effectivePrompt);
@@ -4695,7 +4695,7 @@ export class AgySessionBridge {
               const buf = (s.bufferedBackgroundResults ??= []), seen = new Set(buf);
               for (const raw of bg.rawBlocks) { const cap = capSubagentBackgroundResults(raw); if (!seen.has(cap)) { seen.add(cap); buf.push(cap); } }
               const finished = buf.length;
-              return { stream: bridge.immediateStream("subagent_batch_waiting", formatSubagentBatchWaitingStatus(finished, remainingCount, otherRuns), prevCtx) };
+              return { stream: bridge.immediateStream("subagent_batch_waiting", formatSubagentBatchWaitingStatus(finished, remainingCount, otherRuns)) };
             }
           }
         }
@@ -4707,7 +4707,7 @@ export class AgySessionBridge {
         if (turnContext.agent || reqAgent) { s.agent = agentForTurn; s.agentExplicit = true; }
         const target = resolveAcpModelTarget(bridge.catalog, modelID, variant);
         if (agentForTurn === "orchestrator" && (isOrchestratorModel(modelID) || isOrchestratorModel(target.acpModelId))) {
-          return { stream: bridge.immediateStream("orchestrator_model_disallowed", `The "orchestrator" agent cannot use ${modelID} because OpenCode subagents are disabled on Orchestrator models. Switch to gemini-4-neon, gemini-4-carbon, or gemini-4-hydrogen.`, prevCtx) };
+          return { stream: bridge.immediateStream("orchestrator_model_disallowed", `The "orchestrator" agent cannot use ${modelID} because OpenCode subagents are disabled on Orchestrator models. Switch to gemini-4-neon, gemini-4-carbon, or gemini-4-hydrogen.`) };
         }
 
         const priorPrompt = extractPriorPromptMessages(effectivePrompt);
@@ -4761,15 +4761,15 @@ export class AgySessionBridge {
         let savedHistory = initialSavedHistory, historyDecision = evalDecision(savedHistory);
         const tosDisabled = bridge.getTosDisabledState(s.authIdentity ?? bridge.getLastAuthIdentity());
         if (tosDisabled) {
-          return { stream: bridge.immediateErrorStream(createAcpApiCallError({ message: `Google disabled Antigravity on this account for a Terms of Service violation (${tosDisabled.reason}). Switch accounts or API keys with /connect, or reload after appeal.`, statusCode: 403, errorCode: "permission_denied" }), "tos_disabled", prevCtx) };
+          return { stream: bridge.immediateErrorStream(createAcpApiCallError({ message: `Google disabled Antigravity on this account for a Terms of Service violation (${tosDisabled.reason}). Switch accounts or API keys with /connect, or reload after appeal.`, statusCode: 403, errorCode: "permission_denied" }), "tos_disabled") };
         }
         const cooldown = bridge.cooldownForModel(modelID);
         if (cooldown) {
           const isG = cooldown.bucket === "global", code = isG ? "permission_denied" : cooldown.kind === "allowance" || cooldown.kind === "unavailable" ? "insufficient_quota" : "rate_limit_exceeded";
-          return { stream: bridge.immediateErrorStream(createAcpApiCallError({ message: formatCircuitOpenMessage(cooldown), statusCode: isG ? 403 : 429, retryAfterSeconds: Math.max(1, Math.ceil((cooldown.until - Date.now()) / 1000)), errorCode: code }), "circuit_open", prevCtx) };
+          return { stream: bridge.immediateErrorStream(createAcpApiCallError({ message: formatCircuitOpenMessage(cooldown), statusCode: isG ? 403 : 429, retryAfterSeconds: Math.max(1, Math.ceil((cooldown.until - Date.now()) / 1000)), errorCode: code }), "circuit_open") };
         }
 
-        const errorStream = (err: Error) => bridge.immediateErrorStream(err, "error", prevCtx);
+        const errorStream = (err: Error) => bridge.immediateErrorStream(err, "error");
         if (abortSignal?.aborted) return { stream: errorStream(new Error("Aborted")) };
         const prep = { abortSignal, cancelled: Boolean(abortSignal?.aborted), cleanup: undefined as (() => void) | undefined };
         if (abortSignal && !abortSignal.aborted) {
@@ -4785,10 +4785,10 @@ export class AgySessionBridge {
           if (!wasUserCancelled && !bridge.bridgeOptions.subagentBroker?.isChildSession?.(sessionID)) {
             await bridge.persistInterruptedTurns({ reason: bridge.persistedInterruptedReason, extraSessionIds: [sessionID], onlyExtra: true }).catch(() => {});
             notifyLiveBridgesForLocation(bridge.locationKey);
-            return { stream: bridge.immediateStream("plugin_disposed", PLUGIN_RELOADING_NOTICE, prevCtx) };
+            return { stream: bridge.immediateStream("plugin_disposed", PLUGIN_RELOADING_NOTICE) };
           }
           if (wasUserCancelled || abortSignal?.aborted) return { stream: errorStream(new Error("Aborted")) };
-          return { stream: bridge.immediateStream("plugin_disposed", PLUGIN_RELOADED_NOTICE, prevCtx) };
+          return { stream: bridge.immediateStream("plugin_disposed", PLUGIN_RELOADED_NOTICE) };
         };
         if (s.activeTurn) { await bridge.handleInterrupt(sessionID, "Superseded by new prompt"); historyDecision = evalDecision(savedHistory = await bridge.loadHistoryCheckpoints(s)); }
         let historyRebuilt = false;

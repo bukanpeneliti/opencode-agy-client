@@ -782,6 +782,7 @@ interface WorkerExit {
 interface WorkerHandle {
   readonly child: ChildProcessWithoutNullStreams;
   readonly messages: WorkerMessage[];
+  readonly rawStdout: string;
   next(predicate: (message: WorkerMessage) => boolean, timeoutMs?: number): Promise<WorkerMessage>;
   send(message: unknown): void;
   sendRaw(payload: string): Promise<void>;
@@ -804,7 +805,7 @@ function createWorkspaceFixture(): string {
   return root;
 }
 
-function startWorker(root: string, envOverrides: Record<string, string> = {}, binary: string = process.execPath): WorkerHandle {
+function startWorker(root: string, envOverrides: Record<string, string> = {}, binary: string = process.execPath, messageTimeoutMs: number = WORKER_MESSAGE_TIMEOUT_MS): WorkerHandle {
   const child = spawn(binary, [WORKER_PATH], {
     env: {
       ...process.env,
@@ -819,6 +820,8 @@ function startWorker(root: string, envOverrides: Record<string, string> = {}, bi
     shell: false,
   });
   const messages: WorkerMessage[] = [];
+  let rawStdout = "";
+  child.stdout.on("data", (chunk: Buffer | string) => { rawStdout += typeof chunk === "string" ? chunk : chunk.toString("utf8"); });
   const queued: WorkerMessage[] = [];
   const waiters: Array<{ predicate: (message: WorkerMessage) => boolean; resolve: (message: WorkerMessage) => void }> = [];
   const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
@@ -856,12 +859,12 @@ function startWorker(root: string, envOverrides: Record<string, string> = {}, bi
         child.kill("SIGKILL");
       } catch {}
       finish(null, null, true);
-    }, WORKER_MESSAGE_TIMEOUT_MS);
+    }, messageTimeoutMs);
     child.on("exit", (code, signal) => finish(code, signal, false));
     child.on("error", () => finish(null, null, false));
   });
 
-  function next(predicate: (message: WorkerMessage) => boolean, timeoutMs = WORKER_MESSAGE_TIMEOUT_MS): Promise<WorkerMessage> {
+  function next(predicate: (message: WorkerMessage) => boolean, timeoutMs = messageTimeoutMs): Promise<WorkerMessage> {
     const index = queued.findIndex(predicate);
     if (index >= 0) return Promise.resolve(queued.splice(index, 1)[0]!);
     return new Promise((resolve, reject) => {
@@ -885,6 +888,9 @@ function startWorker(root: string, envOverrides: Record<string, string> = {}, bi
   return {
     child,
     messages,
+    get rawStdout() {
+      return rawStdout;
+    },
     next,
     send(message) {
       child.stdin.write(JSON.stringify(message) + "\n", "utf8");
@@ -898,11 +904,11 @@ function startWorker(root: string, envOverrides: Record<string, string> = {}, bi
   };
 }
 
-async function withWorkerFixture(run: (worker: WorkerHandle, root: string) => Promise<void>, envOverrides: Record<string, string> = {}, binary: string = process.execPath): Promise<void> {
+async function withWorkerFixture(run: (worker: WorkerHandle, root: string) => Promise<void>, envOverrides: Record<string, string> = {}, binary: string = process.execPath, messageTimeoutMs: number = WORKER_MESSAGE_TIMEOUT_MS): Promise<void> {
   const root = createWorkspaceFixture();
   let worker: WorkerHandle | undefined;
   try {
-    worker = startWorker(root, envOverrides, binary);
+    worker = startWorker(root, envOverrides, binary, messageTimeoutMs);
     await run(worker, root);
   } finally {
     if (worker) {
@@ -966,6 +972,38 @@ describe("warm worker subprocess", () => {
       expect(exit.code).toBe(0);
     });
   });
+
+  test(
+    "emits zero stdout before receiving run and still executes search and read cleanly",
+    async () => {
+      await withWorkerFixture(
+        async (worker) => {
+          await new Promise((resolve) => setTimeout(resolve, 1_200));
+          expect(worker.rawStdout).toBe("");
+          worker.send({
+            type: "run",
+            code: "const found = await search({ query: 'w' }); const file = await tools.read({ path: 'notes.txt', offset: 1, limit: 2, lineNumbers: true }); return { found, content: file.content };",
+          });
+          const searchCall = await worker.next((message) => message.type === "mcp_search");
+          expect(searchCall.query).toBe("w");
+          worker.send({ type: "mcp_response", id: searchCall.id, ok: true, value: [{ server: "demo", tool: "ping_read" }] });
+          const done = await worker.next((message) => message.type === "done");
+          const exit = await worker.exited;
+          expect(exit.timedOut).toBe(false);
+          expect(exit.code).toBe(0);
+          expect(done.ok).toBe(true);
+          expect(done.output.result).toEqual({
+            found: [{ server: "demo", tool: "ping_read" }],
+            content: "1: alpha\n2: needle one",
+          });
+        },
+        {},
+        process.execPath,
+        15_000,
+      );
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
 });
 
 describe("erasable TypeScript annotations in execute scripts", () => {
@@ -3400,6 +3438,73 @@ describe("tools.read index-window slicing parity with split", () => {
               "7: ",
             ].join("\n"),
           );
+        },
+        {
+          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "262144",
+          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: "65536",
+        },
+      );
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+});
+
+describe("multi-line secret redaction whole-string fast path", () => {
+  test(
+    "normalizes CRLF, redacts PEM blocks and inline secrets, and preserves line counts on whole-string and fallback paths",
+    async () => {
+      await withWorkerFixture(
+        async (worker, root) => {
+          const mixedLines = [
+            "visible start",
+            "Authorization: Bearer inlinebearer123456",
+            "key sk-1234567890abcdef end",
+            "api_key=inlineapikey123456",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "pemlineone",
+            "pemlinetwo",
+            "-----END RSA PRIVATE KEY-----",
+            "visible end",
+          ];
+          fs.writeFileSync(path.join(root, "multiline-mixed.txt"), mixedLines.join("\r\n"), "utf8");
+          fs.writeFileSync(path.join(root, "multiline-fallback.txt"), "before\r\nconst token =\r\n  getToken()\r\nafter", "utf8");
+          const code = [
+            "const out = {};",
+            'out.mixed = await tools.read({ path: "multiline-mixed.txt", lineNumbers: true });',
+            'out.fallback = await tools.read({ path: "multiline-fallback.txt", lineNumbers: true });',
+            "return out;",
+          ].join("\n");
+          worker.send({ type: "run", code });
+          const done = await worker.next((message) => message.type === "done");
+          const exit = await worker.exited;
+          expect(exit.timedOut).toBe(false);
+          expect(exit.code).toBe(0);
+          expect(done.ok).toBe(true);
+          const { mixed, fallback } = done.output.result;
+          expect(mixed.totalLines).toBe(9);
+          expect(mixed.truncated).toBe(false);
+          expect(mixed.content).not.toContain("\r");
+          expect(mixed.content.split("\n")).toHaveLength(9);
+          expect(mixed.content).toBe(
+            [
+              "1: visible start",
+              "2: Authorization: [REDACTED]",
+              "3: key [REDACTED] end",
+              "4: api_key=[REDACTED]",
+              "5: [REDACTED]",
+              "6: [REDACTED]",
+              "7: [REDACTED]",
+              "8: [REDACTED]",
+              "9: visible end",
+            ].join("\n"),
+          );
+          for (const secret of ["inlinebearer123456", "sk-1234567890abcdef", "inlineapikey123456", "pemlineone", "pemlinetwo", "BEGIN RSA PRIVATE KEY", "END RSA PRIVATE KEY"]) {
+            expect(mixed.content).not.toContain(secret);
+          }
+          expect(fallback.totalLines).toBe(4);
+          expect(fallback.content).not.toContain("\r");
+          expect(fallback.content.split("\n")).toHaveLength(4);
+          expect(fallback.content).toBe("1: before\n2: const token =\n3:   getToken()\n4: after");
         },
         {
           OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "262144",

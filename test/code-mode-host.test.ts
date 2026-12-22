@@ -3335,6 +3335,102 @@ describe("Code Mode host perf caches", () => {
     }
   });
 
+  test("search word splitting handles camelCase, acronyms, digits, punctuation, and Unicode with stable cached results", async () => {
+    const cwd = process.cwd();
+    const makeHandler = (name: string, description: string, properties: Record<string, unknown> = {}) => ({
+      name,
+      description,
+      options: { namespace: "reg" },
+      input: { type: "object", properties },
+      execute: async () => ({ output: { ok: true } }),
+    });
+    const handlers = [
+      makeHandler("HTMLParser", "Parse html documents", { inputHTML: { type: "string" } }),
+      makeHandler("getEVCharging2Stations", "EV charging station lookup", { stationsLimit: { type: "integer" } }),
+      makeHandler("cafeMenuV2", "Caf\u00e9 \u65e5\u672c\u8a9e menu, punctuation foo/bar v1.2", { queryText: { type: "string" } }),
+    ];
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true, mcpAllow: ["reg"] },
+      () => [["reg", { type: "remote", url: "https://mcp.example.com" }]],
+      { tool: { list: async () => handlers } } as any,
+      () => "build",
+    );
+    try {
+      const hostAny = host as any;
+      const deadline = Date.now() + 10_000;
+      const search = (query: string) => hostAny.handleProxiedSearch({ query, server: "reg" }, deadline) as Promise<Array<Record<string, any>>>;
+      const tools = async (query: string) => (await search(query)).map((item) => item.tool);
+      expect((await tools("HTMLParser"))[0]).toBe("HTMLParser");
+      expect((await tools("html parser"))[0]).toBe("HTMLParser");
+      expect((await tools("parsers"))[0]).toBe("HTMLParser");
+      expect((await tools("getEVCharging2Stations"))[0]).toBe("getEVCharging2Stations");
+      expect((await tools("ev charging stations"))[0]).toBe("getEVCharging2Stations");
+      expect((await tools("charging2"))[0]).toBe("getEVCharging2Stations");
+      expect((await tools("get-ev.charging2:stations"))[0]).toBe("getEVCharging2Stations");
+      expect(await tools("foo/bar")).toContain("cafeMenuV2");
+      expect(await tools("v1.2")).toContain("cafeMenuV2");
+      expect(await tools("caf\u00e9")).toContain("cafeMenuV2");
+      expect(await tools("cafe\u0301")).toContain("cafeMenuV2");
+      expect(await tools("\u65e5\u672c\u8a9e")).toContain("cafeMenuV2");
+      const firstRepeat = await tools("html parser");
+      const secondRepeat = await tools("html parser");
+      expect(secondRepeat).toEqual(firstRepeat);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("repeated search calls with shared schema objects return isolated copies without summary cache mutation leaks", async () => {
+    const cwd = process.cwd();
+    const sharedSchema = {
+      type: "object",
+      required: ["q"],
+      properties: {
+        q: { type: "string", description: "Query text" },
+        mode: { type: "string", enum: ["fast", "slow"] },
+      },
+    };
+    const handlers = [
+      { name: "alpha_lookup", description: "Alpha lookup", options: { namespace: "reg" }, input: sharedSchema, execute: async () => ({ output: { ok: true } }) },
+      { name: "beta_lookup", description: "Beta lookup", options: { namespace: "reg" }, input: sharedSchema, execute: async () => ({ output: { ok: true } }) },
+    ];
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true, mcpAllow: ["reg"] },
+      () => [["reg", { type: "remote", url: "https://mcp.example.com" }]],
+      { tool: { list: async () => handlers } } as any,
+      () => "build",
+    );
+    try {
+      const hostAny = host as any;
+      const deadline = Date.now() + 10_000;
+      const search = (query: string) => hostAny.handleProxiedSearch({ query, server: "reg" }, deadline) as Promise<Array<Record<string, any>>>;
+      const expectedParams = { q: "string (required) - Query text", mode: 'enum("fast"|"slow")' };
+      const first = await search("alpha");
+      expect(first[0]?.tool).toBe("alpha_lookup");
+      expect(first[0]?.params).toEqual(expectedParams);
+      first[0]!.params.q = "tampered";
+      first[0]!.params.injected = "leak";
+      const repeated = await search("alpha");
+      expect(repeated[0]?.params).toEqual(expectedParams);
+      expect(repeated[0]?.params).not.toHaveProperty("injected");
+      repeated[0]!.params.mode = "tampered";
+      const beta = await search("beta");
+      expect(beta[0]?.tool).toBe("beta_lookup");
+      expect(beta[0]?.params).toEqual(expectedParams);
+      hostAny.searchCatalogCache.clear();
+      const rebuilt = await search("alpha");
+      expect(rebuilt[0]?.params).toEqual(expectedParams);
+      rebuilt[0]!.params.q = "tampered-again";
+      hostAny.searchCatalogCache.clear();
+      expect((await search("alpha"))[0]?.params).toEqual(expectedParams);
+      expect((await search("beta"))[0]?.params).toEqual(expectedParams);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
   test("repeated buildMcpServer refreshes warm slot idle timers without spawning replacements once warmed", async () => {
     const cwd = process.cwd();
     const host = new CodeModeHost(cwd, { enabled: true }, () => [], undefined, () => "build");

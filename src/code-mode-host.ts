@@ -145,6 +145,10 @@ class CodeModeDiagnosticError extends Error {
 
 const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const isFiniteNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+function copyCompactSearchItem(item: Record<string, unknown>): Record<string, unknown> {
+  const params = item.params;
+  return isPlainObject(params) ? { ...item, params: { ...params } } : { ...item };
+}
 const nonEmptyStr = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
 const formatError = (error: unknown, secrets?: Iterable<string>) => scrubSecrets(error instanceof Error ? error.message : String(error), secrets).slice(0, 4_000);
 
@@ -184,9 +188,17 @@ const strProp = (description: string, extra?: Record<string, unknown>) => ({ typ
 const boolProp = (description: string) => ({ type: "boolean", description });
 const intProp = (minimum: number, maximum: number | undefined, description: string) => ({ type: "integer", minimum, ...(maximum !== undefined ? { maximum } : {}), description });
 
+const inputSchemaSummaryCache = new WeakMap<Record<string, unknown>, Record<string, string>>();
+
 function summarizeInputSchema(schema: Record<string, unknown>): Record<string, string> {
-  const props = schema?.properties;
-  if (!isPlainObject(props)) return {};
+  if (!isPlainObject(schema)) return {};
+  const cached = inputSchemaSummaryCache.get(schema);
+  if (cached) return { ...cached };
+  const props = schema.properties;
+  if (!isPlainObject(props)) {
+    inputSchemaSummaryCache.set(schema, {});
+    return {};
+  }
   const MAX_SUMMARY_CHARS = 600, MAX_DESCRIPTION_CHARS = 120, MAX_DEPTH = 2;
   const descriptionSuffix = (d: any): string => {
     if (!d || typeof d !== "object" || typeof d.description !== "string") return "";
@@ -227,6 +239,7 @@ function summarizeInputSchema(schema: Record<string, unknown>): Record<string, s
     else out[last] = out[last]!.slice(0, out[last]!.length - excess);
     json = JSON.stringify(out);
   }
+  inputSchemaSummaryCache.set(schema, { ...out });
   return out;
 }
 
@@ -296,40 +309,58 @@ function getWordSegmenter(): WordSegmenter | undefined {
   return cachedWordSegmenter ?? undefined;
 }
 
-function splitToolWords(text: string): string[] {
-  const normalized = text.normalize("NFC");
-  const chunks: string[] = [];
-  if (/^[\x00-\x7f]*$/.test(normalized)) {
-    chunks.push(normalized);
+const ASCII_ONLY_RE = /^[\x00-\x7f]*$/;
+const MAX_TOOL_WORD_CACHE_ENTRIES = 2_048;
+const splitToolWordsCache = new Map<string, readonly string[]>();
+const stemToolWordCache = new Map<string, string>();
+
+function splitToolWords(text: string): readonly string[] {
+  const cached = splitToolWordsCache.get(text);
+  if (cached !== undefined) return cached;
+  let words: string[];
+  if (ASCII_ONLY_RE.test(text)) {
+    const spaced = text.replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2").replace(/([a-z0-9])([A-Z])/g, "$1 $2");
+    words = spaced.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
   } else {
-    const segmenter = getWordSegmenter();
-    if (segmenter) {
-      for (const part of segmenter.segment(normalized)) if (part.isWordLike) chunks.push(part.segment);
+    const normalized = text.normalize("NFC");
+    const chunks: string[] = [];
+    if (ASCII_ONLY_RE.test(normalized)) {
+      chunks.push(normalized);
     } else {
-      chunks.push(...normalized.split(/[^\p{L}\p{N}]+/u));
+      const segmenter = getWordSegmenter();
+      if (segmenter) {
+        for (const part of segmenter.segment(normalized)) if (part.isWordLike) chunks.push(part.segment);
+      } else {
+        chunks.push(...normalized.split(/[^\p{L}\p{N}]+/u));
+      }
+    }
+    words = [];
+    for (const chunk of chunks) {
+      const spaced = chunk.replace(/([\p{Lu}]+)([\p{Lu}][\p{Ll}])/gu, "$1 $2").replace(/([\p{Ll}\p{N}])([\p{Lu}])/gu, "$1 $2");
+      for (const word of spaced.toLowerCase().split(/[^\p{L}\p{N}]+/u)) if (word) words.push(word);
     }
   }
-  const words: string[] = [];
-  for (const chunk of chunks) {
-    const spaced = chunk.replace(/([\p{Lu}]+)([\p{Lu}][\p{Ll}])/gu, "$1 $2").replace(/([\p{Ll}\p{N}])([\p{Lu}])/gu, "$1 $2");
-    for (const word of spaced.toLowerCase().split(/[^\p{L}\p{N}]+/u)) if (word) words.push(word);
-  }
-  return words;
+  if (splitToolWordsCache.size >= MAX_TOOL_WORD_CACHE_ENTRIES) splitToolWordsCache.clear();
+  const frozen = Object.freeze(words);
+  splitToolWordsCache.set(text, frozen);
+  return frozen;
 }
 
 function stemToolWord(word: string): string {
+  const cached = stemToolWordCache.get(word);
+  if (cached !== undefined) return cached;
   let stem = word.toLowerCase();
-  if (stem.length > 4 && stem.endsWith("ies")) return `${stem.slice(0, -3)}y`;
-  if (stem.length > 5 && stem.endsWith("ing")) {
+  if (stem.length > 4 && stem.endsWith("ies")) stem = `${stem.slice(0, -3)}y`;
+  else if (stem.length > 5 && stem.endsWith("ing")) {
     const base = stem.slice(0, -3);
-    return base.length > 3 && base[base.length - 1] === base[base.length - 2] ? base.slice(0, -1) : base;
-  }
-  if (stem.length > 4 && stem.endsWith("ed")) {
+    stem = base.length > 3 && base[base.length - 1] === base[base.length - 2] ? base.slice(0, -1) : base;
+  } else if (stem.length > 4 && stem.endsWith("ed")) {
     const base = stem.slice(0, -2);
-    return base.length > 3 && base[base.length - 1] === base[base.length - 2] ? base.slice(0, -1) : base;
-  }
-  if (stem.length > 3 && /(?:ch|sh|ss|x|z)es$/.test(stem)) return stem.slice(0, -2);
-  if (stem.length > 3 && stem.endsWith("s") && !/(?:ss|us|is)$/.test(stem)) return stem.slice(0, -1);
+    stem = base.length > 3 && base[base.length - 1] === base[base.length - 2] ? base.slice(0, -1) : base;
+  } else if (stem.length > 3 && /(?:ch|sh|ss|x|z)es$/.test(stem)) stem = stem.slice(0, -2);
+  else if (stem.length > 3 && stem.endsWith("s") && !/(?:ss|us|is)$/.test(stem)) stem = stem.slice(0, -1);
+  if (stemToolWordCache.size >= MAX_TOOL_WORD_CACHE_ENTRIES) stemToolWordCache.clear();
+  stemToolWordCache.set(word, stem);
   return stem;
 }
 
@@ -1617,11 +1648,11 @@ export class CodeModeHost {
       const pathSegments = hasToolsPrefix ? rawSegments.slice(1) : rawSegments;
       if (hasToolsPrefix && pathSegments.length === 1) {
         for (const entry of indexedCatalog) {
-          if (entry.nameLc === pathSegments[0] && (!toolFilter || entry.nameLc.includes(toolFilter))) return [wantFullSchema ? entry.fullItem : entry.compactItem];
+          if (entry.nameLc === pathSegments[0] && (!toolFilter || entry.nameLc.includes(toolFilter))) return [wantFullSchema ? entry.fullItem : copyCompactSearchItem(entry.compactItem)];
         }
       } else if (pathSegments.length === 2) {
         for (const entry of indexedCatalog) {
-          if (entry.serverLc === pathSegments[0] && entry.nameLc === pathSegments[1] && (!toolFilter || entry.nameLc.includes(toolFilter))) return [wantFullSchema ? entry.fullItem : entry.compactItem];
+          if (entry.serverLc === pathSegments[0] && entry.nameLc === pathSegments[1] && (!toolFilter || entry.nameLc.includes(toolFilter))) return [wantFullSchema ? entry.fullItem : copyCompactSearchItem(entry.compactItem)];
         }
       }
     }
@@ -1658,7 +1689,7 @@ export class CodeModeHost {
         score *= 1 + 0.5 / Math.max(1, entry.tool.name.length);
         if (score <= 0) continue;
       }
-      scored.push({ score, server: entry.server, tool: entry.tool.name, item: wantFullSchema ? entry.fullItem : entry.compactItem });
+      scored.push({ score, server: entry.server, tool: entry.tool.name, item: wantFullSchema ? entry.fullItem : copyCompactSearchItem(entry.compactItem) });
     }
     if (queryFilter) scored.sort((a, b) => b.score - a.score || a.server.localeCompare(b.server) || a.tool.localeCompare(b.tool));
     const results = scored.slice(offset, offset + maxResults).map((e) => e.item);

@@ -292,7 +292,12 @@ function redactMultilineSecrets(rawText) {
   if (!mightContainSecret(replaced)) {
     return replaced.includes("\r") ? replaced.replace(/\r\n/g, "\n") : replaced;
   }
-  return replaced.split(/\r?\n/).map((line) => scrubSecrets(line)).join("\n");
+  const normalized = replaced.includes("\r") ? replaced.replace(/\r\n/g, "\n") : replaced;
+  const scrubbed = scrubSecrets(normalized);
+  const normalizedLineCount = (normalized.match(/\n/g) ?? []).length;
+  const scrubbedLineCount = (scrubbed.match(/\n/g) ?? []).length;
+  if (normalizedLineCount === scrubbedLineCount) return scrubbed;
+  return normalized.split("\n").map((line) => scrubSecrets(line)).join("\n");
 }
 
 function rankFileSuggestionNames(base, names) {
@@ -1406,6 +1411,10 @@ function startCodeModeWorker() {
       if (typeof Runtime.warmup === "function") {
         await Runtime.warmup();
       }
+      await runCodeMode(
+        { code: "await search({ query: 'w' }); return 0;", workspaceRoot, timeoutMs: 2_000, maxOutputBytes: 4_096, maxFileBytes: 4_096 },
+        { search: async () => [], call: async () => null },
+      );
       const scratch = Runtime.make({ typescript: true });
       const compiled = scratch.compile("return 0;");
       if (compiled.ok) await scratch.execute(compiled.value);

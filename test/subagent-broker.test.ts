@@ -1309,6 +1309,274 @@ describe("SubagentBroker node tests", () => {
     }
   });
 
+  test("listActiveRuns retains shutdown-persisted pending runs past the 60-second reload window", async () => {
+    const harness = createHarness();
+    const childSessionID = "shutdown-visible-child";
+    try {
+      await harness.broker.start();
+      (harness.broker as any).pendingReloadRuns.set(childSessionID, {
+        parentSessionID: "p1",
+        sessionID: childSessionID,
+        agent: "explore",
+        description: "shutdown persisted task",
+        savedAt: Date.now() - 120_000,
+      });
+      expect(harness.broker.listActiveRuns("p1")).toEqual([
+        { sessionID: childSessionID, agent: "explore", description: "shutdown persisted task" },
+      ]);
+    } finally {
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("reconcileActiveRuns attaches a running OpenCode child, preserves readOnly, and delivers completion", async () => {
+    const drained: string[] = [];
+    const harness = createHarness({ onParentRunsDrained: (parentSessionID) => drained.push(parentSessionID) });
+    const childSessionID = "reconcile-running-child";
+    const child: ChildState = {
+      id: childSessionID,
+      parentID: "p1",
+      agent: "explore",
+      title: "Reconciled task title",
+      model: { providerID: "openai", id: "gpt-5.4" },
+      location: { directory: process.cwd() },
+      metadata: {
+        opencodeAgyClientSubagent: {
+          runID: "reconciled-run",
+          parentSessionID: "p1",
+          agent: "explore",
+          model: "openai/gpt-5.4",
+          description: "reconciled task",
+          readOnly: true,
+          promptHash: "prompt-hash-1",
+        },
+      },
+      permissions: [],
+      inFlightPrompts: 1,
+      messages: [],
+      waiters: [],
+    } as ChildState;
+    harness.sessions.set(childSessionID, child);
+    const unownedChildID = "reconcile-unowned-child";
+    const unownedChild = {
+      id: unownedChildID,
+      parentID: "p1",
+      agent: "explore",
+      title: "Unowned running child",
+      model: { providerID: "openai", id: "gpt-5.4" },
+      location: { directory: process.cwd() },
+      metadata: {},
+      permissions: [],
+    };
+    const outsideChildID = "reconcile-outside-child";
+    const outsideChild = {
+      id: outsideChildID,
+      parentID: "p1",
+      agent: "explore",
+      title: "Out-of-workspace running child",
+      model: { providerID: "openai", id: "gpt-5.4" },
+      location: { directory: path.resolve(process.cwd(), "..") },
+      metadata: {
+        opencodeAgyClientSubagent: {
+          runID: "reconciled-outside-run",
+          parentSessionID: "p1",
+          agent: "explore",
+          model: "openai/gpt-5.4",
+          description: "outside task",
+        },
+      },
+      permissions: [],
+    };
+    const ctx = (harness.broker as any).ctx;
+    let activeCalls = 0, listCalls = 0;
+    ctx.session.active = async () => ({ [childSessionID]: { type: "running" }, [unownedChildID]: { type: "running" }, [outsideChildID]: { type: "running" }, other: { type: "running" } });
+    ctx.session.list = async (input: any) => {
+      listCalls += 1;
+      expect(input).toEqual({ parentID: "p1", archived: false, limit: 50 });
+      return { data: [child, unownedChild, outsideChild] };
+    };
+    const originalActive = ctx.session.active;
+    ctx.session.active = async () => {
+      activeCalls += 1;
+      return originalActive();
+    };
+    try {
+      await harness.broker.start();
+      const first = harness.broker.reconcileActiveRuns("p1");
+      const second = harness.broker.reconcileActiveRuns("p1");
+      await Promise.all([first, second]);
+      expect(activeCalls).toBe(1);
+      expect(listCalls).toBe(1);
+      expect(harness.broker.hasActiveRuns("p1")).toBe(true);
+      expect(harness.broker.listActiveRuns("p1")).toEqual([
+        { sessionID: childSessionID, agent: "explore", description: "reconciled task" },
+      ]);
+      expect(harness.broker.isChildSession(unownedChildID)).toBe(false);
+      expect(harness.broker.isChildSession(outsideChildID)).toBe(false);
+      expect(harness.broker.isReadOnlyChildSession(childSessionID)).toBe(true);
+      const run = (harness.broker as any).childRuns.get(childSessionID);
+      expect(run.promptDispatched).toBe(true);
+      expect(run.promptHash).toBe("prompt-hash-1");
+      expect(run.readOnly).toBe(true);
+
+      await harness.broker.reconcileActiveRuns("p1");
+      expect(harness.broker.listActiveRuns("p1")).toHaveLength(1);
+
+      child.messages.push({ type: "assistant", finish: "stop", content: [{ type: "text", text: "reconciled done" }] });
+      child.inFlightPrompts = 0;
+      flushWaiters(child);
+      const deadline = Date.now() + 2000;
+      while (harness.broker.hasActiveRuns("p1") && Date.now() < deadline) await yieldTick();
+      expect(harness.broker.hasActiveRuns("p1")).toBe(false);
+      expect(drained).toEqual(["p1"]);
+      expect((harness.broker as any).completedRuns.get(childSessionID)?.status).toBe("completed");
+    } finally {
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("duplicate-launch guard blocks duplicates, allows distinct parallel runs, and allows relaunch after cancel", async () => {
+    {
+      const harness = createHarness();
+      let releaseGate = () => {};
+      let firstRun: Promise<ToolOutcome> | undefined;
+      try {
+        await harness.broker.start();
+        harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+        harness.childPromptGate = new Promise<void>((resolve) => { releaseGate = resolve; });
+        firstRun = callTool(harness, "run", { description: "  Check   Logs  ", prompt: "first prompt", agent: "explore" });
+        await activeChildID(harness);
+        const dup = await callTool(harness, "run", { description: "check logs", prompt: "different prompt", agent: "explore" });
+        expect(dup.ok).toBe(false);
+        expect(dup.errorCode).toBe("DUPLICATE_ACTIVE_RUN");
+        releaseGate();
+        harness.childPromptGate = undefined;
+        expect((await firstRun).ok).toBe(true);
+      } finally {
+        releaseGate();
+        harness.childPromptGate = undefined;
+        await (firstRun ?? Promise.resolve()).catch(() => undefined);
+        await harness.broker.dispose();
+        expect(harness.activeHooks).toBe(0);
+      }
+    }
+    {
+      const harness = createHarness();
+      let releaseGate = () => {};
+      let firstRun: Promise<ToolOutcome> | undefined;
+      try {
+        await harness.broker.start();
+        harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+        harness.childPromptGate = new Promise<void>((resolve) => { releaseGate = resolve; });
+        firstRun = callTool(harness, "run", { description: "task one", prompt: " identical prompt ", agent: "explore" });
+        await activeChildID(harness);
+        const dup = await callTool(harness, "run", { description: "task two", prompt: "identical prompt", agent: "explore" });
+        expect(dup.ok).toBe(false);
+        expect(dup.errorCode).toBe("DUPLICATE_ACTIVE_RUN");
+        releaseGate();
+        harness.childPromptGate = undefined;
+        expect((await firstRun).ok).toBe(true);
+      } finally {
+        releaseGate();
+        harness.childPromptGate = undefined;
+        await (firstRun ?? Promise.resolve()).catch(() => undefined);
+        await harness.broker.dispose();
+        expect(harness.activeHooks).toBe(0);
+      }
+    }
+    {
+      const harness = createHarness();
+      let releaseGate = () => {};
+      let firstRun: Promise<ToolOutcome> | undefined;
+      let secondRun: Promise<ToolOutcome> | undefined;
+      try {
+        await harness.broker.start();
+        harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+        harness.childPromptGate = new Promise<void>((resolve) => { releaseGate = resolve; });
+        const settled: ToolOutcome[] = [];
+        firstRun = callTool(harness, "run", { description: "same tick task", prompt: "same tick prompt", agent: "explore" });
+        secondRun = callTool(harness, "run", { description: "same tick task", prompt: "same tick prompt", agent: "explore" });
+        firstRun.then((outcome) => settled.push(outcome));
+        secondRun.then((outcome) => settled.push(outcome));
+        const deadline = Date.now() + 1000;
+        while (settled.length === 0 && Date.now() < deadline) await yieldTick();
+        expect(settled).toHaveLength(1);
+        expect(settled[0]!.ok).toBe(false);
+        expect(settled[0]!.errorCode).toBe("DUPLICATE_ACTIVE_RUN");
+        releaseGate();
+        harness.childPromptGate = undefined;
+        const outcomes = await Promise.all([firstRun, secondRun]);
+        expect(outcomes.filter((o) => o.ok)).toHaveLength(1);
+        expect(outcomes.filter((o) => !o.ok)[0]!.errorCode).toBe("DUPLICATE_ACTIVE_RUN");
+      } finally {
+        releaseGate();
+        harness.childPromptGate = undefined;
+        await (firstRun ?? Promise.resolve()).catch(() => undefined);
+        await (secondRun ?? Promise.resolve()).catch(() => undefined);
+        await harness.broker.dispose();
+        expect(harness.activeHooks).toBe(0);
+      }
+    }
+    {
+      const harness = createHarness();
+      let releaseGate = () => {};
+      let firstRun: Promise<ToolOutcome> | undefined;
+      let secondRun: Promise<ToolOutcome> | undefined;
+      try {
+        await harness.broker.start();
+        harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+        harness.childPromptGate = new Promise<void>((resolve) => { releaseGate = resolve; });
+        firstRun = callTool(harness, "run", { description: "parallel A", prompt: "prompt A", agent: "explore" });
+        secondRun = callTool(harness, "run", { description: "parallel B", prompt: "prompt B", agent: "explore" });
+        const deadline = Date.now() + 1000;
+        while ((harness.broker as any).childRuns.size < 2 && Date.now() < deadline) await yieldTick();
+        expect((harness.broker as any).childRuns.size).toBe(2);
+        releaseGate();
+        harness.childPromptGate = undefined;
+        const [first, second] = await Promise.all([firstRun, secondRun]);
+        expect(first.ok).toBe(true);
+        expect(second.ok).toBe(true);
+        expect(first.childSessionID).toBeTruthy();
+        expect(second.childSessionID).toBeTruthy();
+        expect(first.childSessionID).not.toBe(second.childSessionID);
+      } finally {
+        releaseGate();
+        harness.childPromptGate = undefined;
+        await (firstRun ?? Promise.resolve()).catch(() => undefined);
+        await (secondRun ?? Promise.resolve()).catch(() => undefined);
+        await harness.broker.dispose();
+        expect(harness.activeHooks).toBe(0);
+      }
+    }
+    {
+      const harness = createHarness();
+      try {
+        await harness.broker.start();
+        harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+        const first = await callTool(harness, "run", { description: "cancel relaunch task", prompt: "relaunch prompt", agent: "explore" });
+        expect(first.ok).toBe(true);
+        const childID = first.childSessionID!;
+        harness.hookRefs["experimental.idle"]?.({
+          sessionID: childID,
+          background: [{ kind: "shell", sessionID: childID, shellID: "sh_relaunch", command: "sleep 30" }],
+        });
+        await delay(25);
+        expect(harness.broker.hasActiveRuns("p1")).toBe(true);
+        const cancelled = await callTool(harness, "cancel", { sessionID: childID });
+        expect(cancelled.ok).toBe(true);
+        const relaunched = await callTool(harness, "run", { description: "cancel relaunch task", prompt: "relaunch prompt", agent: "explore" });
+        expect(relaunched.ok).toBe(true);
+        expect(relaunched.childSessionID).toBeTruthy();
+        expect(relaunched.childSessionID).not.toBe(childID);
+      } finally {
+        await harness.broker.dispose();
+        expect(harness.activeHooks).toBe(0);
+      }
+    }
+  });
+
   test("run treats empty optional model, sessionID, and agent as omitted while cancel stays strict", async () => {
     const harness = createHarness();
     try {
@@ -3574,7 +3842,7 @@ describe("SubagentBroker parent drain notifications", () => {
       harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
       const started: string[] = [];
       for (const label of ["a", "b", "c", "d"]) {
-        const outcome = await callTool(harness, "run", { description: `count sibling ${label}`, prompt: "work", agent: "explore" });
+        const outcome = await callTool(harness, "run", { description: `count sibling ${label}`, prompt: `work ${label}`, agent: "explore" });
         expect(outcome.ok).toBe(true);
         started.push(outcome.childSessionID!);
       }
@@ -3619,7 +3887,7 @@ describe("SubagentBroker parent drain notifications", () => {
       const started: Array<{ readonly sessionID: string; readonly agent: string; readonly description: string }> = [];
       for (const label of ["a", "b", "c", "d"]) {
         const description = `list sibling ${label}`;
-        const outcome = await callTool(harness, "run", { description, prompt: "work", agent: "explore" });
+        const outcome = await callTool(harness, "run", { description, prompt: `work ${label}`, agent: "explore" });
         expect(outcome.ok).toBe(true);
         started.push({ sessionID: outcome.childSessionID!, agent: "explore", description });
       }
@@ -3696,8 +3964,8 @@ describe("SubagentBroker parent drain notifications", () => {
     try {
       await harness.broker.start();
       harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
-      const first = await callTool(harness, "run", { description: "drain sibling one", prompt: "work", agent: "explore" });
-      const second = await callTool(harness, "run", { description: "drain sibling two", prompt: "work", agent: "explore" });
+      const first = await callTool(harness, "run", { description: "drain sibling one", prompt: "work one", agent: "explore" });
+      const second = await callTool(harness, "run", { description: "drain sibling two", prompt: "work two", agent: "explore" });
       expect(first.ok && second.ok).toBe(true);
       const firstID = first.childSessionID!;
       const secondID = second.childSessionID!;
@@ -3715,7 +3983,7 @@ describe("SubagentBroker parent drain notifications", () => {
 
       const setterDrained: string[] = [];
       harness.broker.setOnParentRunsDrained((parentID) => setterDrained.push(parentID));
-      const third = await callTool(harness, "run", { description: "drain sibling three", prompt: "work", agent: "explore" });
+      const third = await callTool(harness, "run", { description: "drain sibling three", prompt: "work three", agent: "explore" });
       expect(third.ok).toBe(true);
       await finishChild(third.childSessionID!);
       await waitUntil(() => setterDrained.length > 0);
@@ -3723,7 +3991,7 @@ describe("SubagentBroker parent drain notifications", () => {
       expect(drained).toEqual(["p1"]);
 
       harness.broker.setOnParentRunsDrained(undefined);
-      const fourth = await callTool(harness, "run", { description: "drain sibling four", prompt: "work", agent: "explore" });
+      const fourth = await callTool(harness, "run", { description: "drain sibling four", prompt: "work four", agent: "explore" });
       expect(fourth.ok).toBe(true);
       await finishChild(fourth.childSessionID!);
       await waitUntil(() => !harness.broker.hasActiveRuns("p1"));

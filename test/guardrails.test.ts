@@ -7009,6 +7009,42 @@ describe("subagent batch idle-drain flush", () => {
     expect(drainedCallback).toBeUndefined();
   });
 
+  test("retries a skipped idle-drain batch flush after the active turn finishes", async () => {
+    const syntheticCalls: any[] = [];
+    const sentPrompts: any[][] = [];
+    const fakeBroker = createFakeBatchBroker(new Set<string>(), new Set<string>(), {
+      hasActiveRuns: () => false,
+    });
+    const bridge = createBatchBridge({
+      projectID: "proj_batch_retry",
+      fakeBroker,
+      syntheticCalls,
+      sentPrompts,
+      batchFlushGraceMs: 10,
+    });
+    try {
+      const sessionID = "ses_parent_retry";
+      markInterruptedTurn(bridge, sessionID);
+      const s = (bridge as any).getOrCreateSession(sessionID);
+      s.bufferedBackgroundResults = ['<background-result kind="subagent" sessionID="ses_retry_child" state="completed">Done</background-result>'];
+      bridge.notifySubagentRunsDrained(sessionID);
+      expect(s.batchFlushTimer).toBeDefined();
+      await delay(30);
+      expect(s.batchFlushTimer).toBeUndefined();
+      expect(syntheticCalls).toHaveLength(0);
+
+      (bridge as any).emitFinishTurn(s, s.activeTurn, "end_turn", "stop", false);
+      expect(s.activeTurn).toBeUndefined();
+      const deadline = Date.now() + 1_000;
+      while (Date.now() < deadline && syntheticCalls.length === 0) await delay(5);
+      expect(syntheticCalls).toHaveLength(1);
+      expect(syntheticCalls[0]).toEqual({ sessionID, text: "[opencode-agy-client:batch-flush]", resume: true });
+      expect(s.pendingBatchFlush).toBe(true);
+    } finally {
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
   test("cancels the idle-drain safety timer when buffered results drain before the grace window", async () => {
     const modes = [
       { name: "last-sibling", drainBlock: '<background-result kind="subagent" sessionID="ses_timer_2" state="completed">Result two</background-result>', marker: "Result two" },
@@ -7988,6 +8024,103 @@ describe("subagent restored context and suppressed background counts", () => {
       expect(r3.rawFinish).toBe("end_turn");
       expect(sentPrompts.length).toBe(1);
       expect(promptText(sentPrompts[0])).not.toContain("[OpenCode active subagents:");
+    } finally {
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("reconciles active subagents and injects them on fresh and restart-resume turns", async () => {
+    const sentPrompts: any[][] = [];
+    const activeByParent = new Map<string, Array<{ sessionID: string; agent: string; description: string }>>();
+    const reconcileCalls: string[] = [];
+    const fakeBroker: any = {
+      ownsChildSession: () => false,
+      hasOtherActiveRuns: () => false,
+      consumeSettledChildIds: () => new Set<string>(),
+      shouldSuppressCancelledNotice: () => false,
+      reconcileActiveRuns: async (parentSessionID: string) => {
+        reconcileCalls.push(parentSessionID);
+        await Promise.resolve();
+        activeByParent.set(parentSessionID, [
+          { sessionID: `ses_child_${parentSessionID}`, agent: "explore", description: `reconciled ${parentSessionID}` },
+        ]);
+      },
+      listActiveRuns: (parentSessionID: string) => activeByParent.get(parentSessionID) ?? [],
+      revokeSession: async () => {},
+    };
+    const directory = process.cwd();
+    const bridge = new AgySessionBridge(
+      {
+        location: { directory, project: { id: "proj_reconcile_active_runs" } },
+        storage: createReloadTestStorage(),
+      } as any,
+      directory,
+      {
+        disableHandover: true,
+        codeMode: { enabled: false },
+        skills: false,
+        worktrees: false,
+        subagentBroker: fakeBroker,
+      },
+    );
+    try {
+      const fakeProc: any = {
+        alive: true,
+        isClosed: false,
+        supportsCloseSession: () => false,
+        stop: async () => {},
+        dispose: async () => {},
+        prompt: async (_acpId: string, blocks: any[]) => {
+          sentPrompts.push(blocks);
+          return { stopReason: "end_turn" };
+        },
+      };
+      let nextSessionState: "live" | "resumed" | "fresh" = "fresh";
+      (bridge as any).ensureAcpSession = async (s: any, modelId: string) => {
+        s.proc = fakeProc;
+        s.acpSessionId = "acp-reconcile-active-1";
+        s.lastModelId = modelId;
+        return { proc: fakeProc, acpSessionId: "acp-reconcile-active-1", sessionState: nextSessionState };
+      };
+      (bridge as any).inspectExternalHistory = async () => ({
+        hasExternalHistory: false,
+        trailingExternalAssistantCount: 0,
+        contextList: [],
+      });
+      const model = bridge.createLanguageModel("gemini-4-neon");
+      const headersFor = (sessionID: string) => ({ "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID });
+      const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
+      const promptText = (blocks: any[]) =>
+        blocks
+          .filter((b: any) => b?.type === "text" && typeof b.text === "string")
+          .map((b: any) => b.text)
+          .join("\n");
+
+      nextSessionState = "fresh";
+      const fresh = await drainStream((await model.doStream({
+        prompt: [userMsg("Start fresh work")],
+        headers: headersFor("ses_fresh_reconcile"),
+      } as any)).stream);
+      expect(fresh.rawFinish).toBe("end_turn");
+      expect(reconcileCalls).toEqual(["ses_fresh_reconcile"]);
+      const freshText = promptText(sentPrompts[0]);
+      expect(freshText).toContain("[OpenCode active subagents: 1 running]");
+      expect(freshText).toContain("ses_child_ses_fresh_reconcile");
+      expect(freshText).toContain("reconciled ses_fresh_reconcile");
+
+      sentPrompts.length = 0;
+      reconcileCalls.length = 0;
+      nextSessionState = "live";
+      const restart = await drainStream((await model.doStream({
+        prompt: [userMsg("The server restarted while you were working. Continue from where you left off without repeating completed work.")],
+        headers: headersFor("ses_restart_reconcile"),
+      } as any)).stream);
+      expect(restart.rawFinish).toBe("end_turn");
+      expect(reconcileCalls).toEqual(["ses_restart_reconcile"]);
+      const restartText = promptText(sentPrompts[0]);
+      expect(restartText).toContain("[OpenCode active subagents: 1 running]");
+      expect(restartText).toContain("ses_child_ses_restart_reconcile");
+      expect(restartText).toContain("reconciled ses_restart_reconcile");
     } finally {
       await bridge.disposeAll({ allowHandover: false });
     }
@@ -9900,6 +10033,219 @@ describe("ACP core bugfix regressions", () => {
       rejectAssert(new Error("Permission denied for edit"));
       await new Promise((resolve) => setTimeout(resolve, 10));
       expect(s.activeTurn.lastPermissionDenial).toBeUndefined();
+    } finally {
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  });
+});
+
+describe("parallel permissions and restart resume safety", () => {
+  const allowRejectOptions = [
+    { optionId: "allow-once", name: "Allow", kind: "allow_once" },
+    { optionId: "reject-once", name: "Deny", kind: "reject_once" },
+  ];
+  const permissionRequest = (toolCall: Record<string, unknown>) => ({
+    sessionId: "acp_parallel_permission",
+    options: allowRejectOptions,
+    toolCall: {
+      toolCallId: "call_parallel",
+      kind: "edit",
+      name: "edit_file",
+      title: "Edit src/app.ts",
+      locations: [{ path: path.join(process.cwd(), "src", "app.ts") }],
+      rawInput: {},
+      ...toolCall,
+    },
+  });
+
+  test("permission timeout rejects only the timed-out acpPermissionId while a sibling prompt stays active", async () => {
+    const directory = process.cwd();
+    const originalSetTimeout = globalThis.setTimeout;
+    const timeoutCallbacks: Array<() => void> = [];
+    (globalThis as any).setTimeout = ((fn: any, ms?: number, ...args: any[]) => {
+      if (ms === 300_000) {
+        timeoutCallbacks.push(() => fn(...args));
+        const timer = originalSetTimeout(() => {}, ms);
+        timer.unref?.();
+        return timer;
+      }
+      return originalSetTimeout(fn as any, ms as any, ...args);
+    }) as typeof setTimeout;
+    const pendingRequests: Array<{ id: string; metadata: Record<string, unknown> }> = [];
+    const assertResolvers = new Map<string, () => void>();
+    const replies: Array<{ sessionID: string; requestID: string; decision: string; message?: string }> = [];
+    let requestSeq = 0;
+    const bridge = new AgySessionBridge(
+      {
+        location: { directory, project: { id: "proj_permission_timeout" } },
+        storage: createReloadTestStorage(),
+        permission: {
+          assert: (req: any) => new Promise<void>((resolve) => {
+            const acpPermissionId = req.metadata.acpPermissionId as string;
+            assertResolvers.set(acpPermissionId, resolve);
+            pendingRequests.push({ id: `req_${++requestSeq}`, metadata: req.metadata });
+          }),
+          list: async () => pendingRequests,
+          reply: async (input: any) => { replies.push(input); },
+        },
+        provider: { reload: async () => {} },
+        session: { get: async () => ({ data: { id: "ses_permission_timeout" } }) },
+      } as any,
+      directory,
+      { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false },
+    );
+    try {
+      const s = (bridge as any).getOrCreateSession("ses_permission_timeout");
+      s.cwd = directory;
+      s.agent = "build";
+      const first = (bridge as any).handlePermissionRequest(s, permissionRequest({ toolCallId: "call_timeout_1", title: "Edit first.ts" }));
+      const second = (bridge as any).handlePermissionRequest(s, permissionRequest({ toolCallId: "call_timeout_2", title: "Edit second.ts" }));
+      await delay(0);
+      expect((bridge as any).pendingPermissions.size).toBe(2);
+      expect(timeoutCallbacks).toHaveLength(2);
+      const firstId = pendingRequests[0]!.metadata.acpPermissionId;
+      const secondId = pendingRequests[1]!.metadata.acpPermissionId;
+      expect(typeof firstId).toBe("string");
+      expect(typeof secondId).toBe("string");
+      expect(firstId).not.toBe(secondId);
+
+      timeoutCallbacks[0]!();
+      await delay(0);
+      expect(await first).toEqual({ outcome: "cancelled" });
+      expect(replies).toHaveLength(1);
+      expect(replies[0]!.requestID).toBe(pendingRequests[0]!.id);
+      expect(replies[0]!.decision).toBe("reject");
+      expect(replies[0]!.message).toBe("Permission request timed out");
+      expect((bridge as any).pendingPermissions.size).toBe(1);
+
+      let secondSettled = false;
+      void second.then(() => { secondSettled = true; });
+      await delay(5);
+      expect(secondSettled).toBe(false);
+
+      assertResolvers.get(secondId as string)?.();
+      expect(await second).toEqual({ outcome: "selected", optionId: "allow-once" });
+      expect(replies).toHaveLength(1);
+      expect((bridge as any).pendingPermissions.size).toBe(0);
+    } finally {
+      (globalThis as any).setTimeout = originalSetTimeout;
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("handleInterrupt settles pending parallel permissions as cancelled without recording a denial", async () => {
+    const directory = process.cwd();
+    const pending: Array<{ id: string; metadata: Record<string, unknown> }> = [];
+    const rejects = new Map<string, (err: unknown) => void>();
+    const replies: any[] = [];
+    let seq = 0;
+    const bridge = new AgySessionBridge(
+      {
+        location: { directory, project: { id: "proj_perm_cancel" } },
+        storage: createReloadTestStorage(),
+        permission: {
+          assert: (req: any) => new Promise<void>((_resolve, reject) => {
+            const id = req.metadata.acpPermissionId as string;
+            rejects.set(id, reject);
+            pending.push({ id: `req_${++seq}`, metadata: req.metadata });
+          }),
+          list: async () => pending,
+          reply: async (input: any) => {
+            replies.push(input);
+            const target = pending.find((p) => p.id === input.requestID);
+            if (target && input.decision === "reject") rejects.get(target.metadata.acpPermissionId as string)?.(new Error("Permission denied"));
+          },
+        },
+        provider: { reload: async () => {} },
+        session: { get: async () => ({ data: { id: "ses_perm_cancel" } }) },
+      } as any,
+      directory,
+      { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false },
+    );
+    try {
+      const sessionID = "ses_perm_cancel";
+      markInterruptedTurn(bridge, sessionID);
+      const s = (bridge as any).getOrCreateSession(sessionID);
+      s.cwd = directory;
+      s.agent = "build";
+      const turn = s.activeTurn;
+      const first = (bridge as any).handlePermissionRequest(s, permissionRequest({ toolCallId: "call_cancel_1", title: "Edit one.ts" }));
+      const second = (bridge as any).handlePermissionRequest(s, permissionRequest({ toolCallId: "call_cancel_2", title: "Edit two.ts" }));
+      await delay(0);
+      expect((bridge as any).pendingPermissions.size).toBe(2);
+      await bridge.handleInterrupt(sessionID, "Interrupted by user");
+      const [r1, r2] = await Promise.all([first, second]);
+      expect(r1).toEqual({ outcome: "cancelled" });
+      expect(r2).toEqual({ outcome: "cancelled" });
+      expect(r1.optionId).toBeUndefined();
+      expect(r2.optionId).toBeUndefined();
+      expect(replies.map((r) => r.decision)).toEqual(["reject", "reject"]);
+      expect(turn.lastPermissionDenial).toBeUndefined();
+      expect(s.activeTurn).toBeUndefined();
+    } finally {
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("parallel blocked denial followed by a concurrent plain decline preserves the blocked denial", async () => {
+    const directory = process.cwd();
+    const pending: Array<{ id: string; metadata: Record<string, unknown> }> = [];
+    const assertSettlers = new Map<string, { resolve: () => void; reject: (err: unknown) => void }>();
+    let seq = 0;
+    const bridge = new AgySessionBridge(
+      {
+        location: { directory, project: { id: "proj_perm_parallel_denial" } },
+        storage: createReloadTestStorage(),
+        permission: {
+          assert: (req: any) => new Promise<void>((resolve, reject) => {
+            const id = req.metadata.acpPermissionId as string;
+            assertSettlers.set(id, { resolve, reject });
+            pending.push({ id: `req_${++seq}`, metadata: req.metadata });
+          }),
+          list: async () => pending,
+          reply: async () => {},
+        },
+        provider: { reload: async () => {} },
+        session: { get: async () => ({ data: { id: "ses_parallel_denial" } }) },
+      } as any,
+      directory,
+      { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false },
+    );
+    try {
+      const sessionID = "ses_parallel_denial";
+      markInterruptedTurn(bridge, sessionID);
+      const s = (bridge as any).getOrCreateSession(sessionID);
+      s.cwd = directory;
+      s.agent = "build";
+      const first = (bridge as any).handlePermissionRequest(s, permissionRequest({
+        toolCallId: "call_blocked",
+        kind: "edit",
+        name: "edit_file",
+        title: "Edit blocked.ts",
+        locations: [{ path: path.join(directory, "src", "blocked.ts") }],
+      }));
+      const second = (bridge as any).handlePermissionRequest(s, permissionRequest({
+        toolCallId: "call_declined",
+        kind: "execute",
+        name: "run_command",
+        title: "Run declined command",
+        locations: [],
+        rawInput: { CommandLine: "git status" },
+      }));
+      await delay(0);
+      const firstId = pending[0]!.metadata.acpPermissionId as string;
+      const secondId = pending[1]!.metadata.acpPermissionId as string;
+      assertSettlers.get(firstId)!.reject({
+        _tag: "Tool.Error",
+        message: "Permission denied: edit",
+        error: { _tag: "Permission.BlockedError", reason: "Policy rejected edit" },
+      });
+      expect(await first).toEqual({ outcome: "selected", optionId: "reject-once" });
+      expect(s.activeTurn.lastPermissionDenial).toEqual(expect.objectContaining({ kind: "blocked", action: "edit", message: "Policy rejected edit" }));
+      assertSettlers.get(secondId)!.reject(new Error("Permission denied by user"));
+      expect(await second).toEqual({ outcome: "selected", optionId: "reject-once" });
+      expect(s.activeTurn.lastPermissionDenial).toEqual(expect.objectContaining({ kind: "blocked", action: "edit", message: "Policy rejected edit" }));
+      expect(s.activeTurn.hasTextAfterLastPermissionDenial).toBe(false);
     } finally {
       await bridge.disposeAll({ allowHandover: false });
     }

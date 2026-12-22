@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import crypto, { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -99,8 +99,8 @@ interface ActiveTurn {
   hasStreamedContent: boolean; hasVisibleOutput?: boolean; trimNextTextLeadingNewlines?: boolean; promptPromise?: Promise<void>;
   heartbeatTimer?: ReturnType<typeof setInterval>; promptInFlight?: boolean;
   cancelled?: boolean; cancelReason?: string; abortedOnApiError?: boolean; steerPivotFired?: boolean;
-  submittedCheckpoints?: readonly HistoryCheckpoint[]; submittedHistory?: PersistedHistoryWindow;
-  historySaved?: boolean; skipHistorySave?: boolean; historySavePromise?: Promise<void>; promptResult?: AcpPromptResult; contextUsed?: number;
+  submittedHistory?: PersistedHistoryWindow;
+  historySaved?: boolean; skipHistorySave?: boolean; promptResult?: AcpPromptResult; contextUsed?: number;
   streamPending?: { readonly kind: "reasoning" | "text"; text: string }; streamFlushQueued?: boolean;
   lastPermissionDenial?: RecordedPermissionDenial; hasTextAfterLastPermissionDenial?: boolean;
 }
@@ -3014,12 +3014,13 @@ export class AgySessionBridge {
     const displayName = normalizeToolDisplayName(unwrapped ? effectiveName : String(params.toolCall?.name ?? ""), typeof params.toolCall?.kind === "string" ? params.toolCall.kind : undefined);
     if (this.disposed) return { outcome: "cancelled" };
     const token = Symbol("acp-permission"), assertedAt = Date.now();
+    const acpPermissionId = crypto.randomUUID();
     const editMeta = mappedAction === "edit" && !wtTool ? extractEditPermissionMetadata(params.toolCall) : undefined;
     const scrubbedInput = codeMode ? undefined : scrubUnknownValueBounded(normalizeToolInput(effectiveInput, displayName));
     const inputMap = scrubbedInput && typeof scrubbedInput === "object" && !Array.isArray(scrubbedInput) ? scrubbedInput : undefined;
     const assertP = this.ctx.permission.assert({
       sessionID: s.sessionID, agent: s.agent, action: mappedAction, resources: resources.map((r) => scrubSecrets(r)), ...(save?.length ? { save } : {}),
-      metadata: { tool: effectiveName, title: scrubSecrets(title), ...(warningText ? { securityWarning: warningText } : {}), ...(codeMode ? { readOnly: true, network: true } : { rawInput: scrubbedInput, ...(inputMap ? { input: inputMap } : {}) }), ...(editMeta ?? {}) },
+      metadata: { tool: effectiveName, title: scrubSecrets(title), acpPermissionId, ...(warningText ? { securityWarning: warningText } : {}), ...(codeMode ? { readOnly: true, network: true } : { rawInput: scrubbedInput, ...(inputMap ? { input: inputMap } : {}) }), ...(editMeta ?? {}) },
     });
     return new Promise<AcpPermissionOutcome>((resolve) => {
       let settled = false, timer: ReturnType<typeof setTimeout> | undefined;
@@ -3032,7 +3033,7 @@ export class AgySessionBridge {
       };
       this.pendingPermissions.set(token, { sessionID: s.sessionID, cancel: () => finish({ outcome: "cancelled" }) });
       timer = setTimeout(() => {
-        void this.rejectPendingPermissions(s.sessionID, "Permission request timed out");
+        void this.rejectPendingPermissions(s.sessionID, "Permission request timed out", acpPermissionId);
         finish({ outcome: "cancelled" });
       }, REVERSE_REQUEST_TIMEOUT_MS);
       timer.unref?.();
@@ -3042,11 +3043,21 @@ export class AgySessionBridge {
           if (settled) return;
           const classified = classifyPermissionAssertError(err);
           if (s.activeTurn) {
-            s.activeTurn.lastPermissionDenial = {
-              kind: classified.kind, action: mappedAction, tool: scrubSecrets(displayName).slice(0, 120),
-              ...(resources[0] ? { resource: scrubSecrets(resources[0]).slice(0, 240) } : {}), ...(s.agent ? { agent: s.agent } : {}), ...(classified.message ? { message: classified.message } : {}),
-            };
-            s.activeTurn.hasTextAfterLastPermissionDenial = false;
+            const existingDenial = s.activeTurn.lastPermissionDenial;
+            const keepExisting = Boolean(
+              existingDenial
+              && (existingDenial.kind === "blocked" || existingDenial.kind === "corrected")
+              && !s.activeTurn.hasTextAfterLastPermissionDenial
+              && classified.kind !== "blocked"
+              && classified.kind !== "corrected",
+            );
+            if (!keepExisting) {
+              s.activeTurn.lastPermissionDenial = {
+                kind: classified.kind, action: mappedAction, tool: scrubSecrets(displayName).slice(0, 120),
+                ...(resources[0] ? { resource: scrubSecrets(resources[0]).slice(0, 240) } : {}), ...(s.agent ? { agent: s.agent } : {}), ...(classified.message ? { message: classified.message } : {}),
+              };
+              s.activeTurn.hasTextAfterLastPermissionDenial = false;
+            }
           }
           finish(denyOpt ? { outcome: "selected", optionId: denyOpt.optionId } : { outcome: "cancelled" });
         },
@@ -3113,10 +3124,10 @@ export class AgySessionBridge {
     if (s.activeTurn) { this.finishControllerWithError(s.activeTurn, new Error(s.lastError)); s.activeTurn = undefined; }
   }
 
-  private async rejectPendingPermissions(sessionID: string, reason: string): Promise<void> {
+  private async rejectPendingPermissions(sessionID: string, reason: string, acpPermissionId?: string): Promise<void> {
     try {
       const pending = await this.ctx.permission.list({ sessionID });
-      for (const req of Array.isArray(pending) ? pending : []) if (req?.id) await this.ctx.permission.reply({ sessionID, requestID: req.id, decision: "reject", message: reason }).catch(() => {});
+      for (const req of Array.isArray(pending) ? pending : []) if (req?.id && (!acpPermissionId || req?.metadata?.acpPermissionId === acpPermissionId)) await this.ctx.permission.reply({ sessionID, requestID: req.id, decision: "reject", message: reason }).catch(() => {});
     } catch {}
   }
 
@@ -3232,16 +3243,16 @@ export class AgySessionBridge {
       if (turn && s) {
         if (turn.promptInFlight && s.proc && !s.proc.isClosed && s.acpSessionId) s.proc.notifyCancel(s.acpSessionId);
         this.detachTurnController(turn);
-        if (s.activeTurn === turn) s.activeTurn = undefined;
+        if (s.activeTurn === turn) { s.activeTurn = undefined; this.retryDrainedBatchFlush(s); }
       }
-      await this.rejectPendingPermissions(sessionID, reason); this.cancelPendingPermissions(sessionID); await this.cancelPendingForms(sessionID);
+      this.cancelPendingPermissions(sessionID); await this.rejectPendingPermissions(sessionID, reason); await this.cancelPendingForms(sessionID);
       return;
     }
     if (isDirectUserStop) this.shutdownInterruptedIds.delete(sessionID);
     const shouldClearPersisted = reason === "Interrupted by user" || reason === "Stream cancelled";
     if (shouldClearPersisted) this.markExplicitlyCancelled(sessionID);
     if (!s?.activeTurn) {
-      await this.rejectPendingPermissions(sessionID, reason); this.cancelPendingPermissions(sessionID); await this.cancelPendingForms(sessionID);
+      this.cancelPendingPermissions(sessionID); await this.rejectPendingPermissions(sessionID, reason); await this.cancelPendingForms(sessionID);
       if (shouldClearPersisted) await this.clearPersistedInterruptedTurn(sessionID).catch(() => {});
       if (s?.cancelWaitLock) await s.cancelWaitLock;
       return;
@@ -3261,7 +3272,7 @@ export class AgySessionBridge {
       if (s.activeTurn === turn) s.activeTurn = undefined;
     };
     const waitPromise = (async () => {
-      await this.rejectPendingPermissions(sessionID, reason); this.cancelPendingPermissions(sessionID); await this.cancelPendingForms(sessionID);
+      this.cancelPendingPermissions(sessionID); await this.rejectPendingPermissions(sessionID, reason); await this.cancelPendingForms(sessionID);
       if (shouldClearPersisted) await this.clearPersistedInterruptedTurn(sessionID).catch(() => {});
       if (!promptPromise) { if (s.activeTurn === turn) finishCancelled(); return; }
       let settled = false, timer: ReturnType<typeof setTimeout> | undefined;
@@ -3397,7 +3408,6 @@ export class AgySessionBridge {
     turn.historySaved = true;
     const raw = this.saveHistoryCheckpoints(s, turn.submittedHistory, { interrupted });
     const tracked = raw.catch(() => {});
-    turn.historySavePromise = tracked;
     s.pendingHistorySave = tracked;
     void tracked.finally(() => { if (s.pendingHistorySave === tracked) s.pendingHistorySave = undefined; });
     return raw;
@@ -4102,7 +4112,16 @@ export class AgySessionBridge {
     const usage = !hasUsage && unified !== "error" ? { inputTokens: { total: 0, noCache: 0, cacheRead: undefined, cacheWrite: undefined }, outputTokens: { total: 0, text: 0, reasoning: undefined } } : rawUsage;
     this.emitPart(t, { type: "finish", finishReason: { unified, raw: rawFinish }, usage, ...meta });
     try { this.detachController(t)?.close(); } catch {}
-    if (s.activeTurn === t) s.activeTurn = undefined;
+    if (s.activeTurn === t) {
+      s.activeTurn = undefined;
+      this.retryDrainedBatchFlush(s);
+    }
+  }
+
+  private retryDrainedBatchFlush(s: BridgeSession): void {
+    if (!this.disposed && !s.deleted && s.bufferedBackgroundResults?.length && !s.pendingBatchFlush && !s.batchFlushTimer && !this.bridgeOptions.subagentBroker?.hasActiveRuns(s.sessionID)) {
+      this.notifySubagentRunsDrained(s.sessionID);
+    }
   }
 
   private handleUpstreamApiError(s: BridgeSession, t: ActiveTurn, errorText: string, proc: AcpProcess | undefined, acpSid: string | undefined, fallbackModelID: string, fromStreamNotice: boolean): void {
@@ -4469,7 +4488,9 @@ export class AgySessionBridge {
       : historyDecision.kind === "catch-up" ? buildPlainTextHandoffBlock(filterFlushed(priorPrompt.slice(historyDecision.deltaStart)), { mode: "delta" })
         : historyDecision.kind === "untracked" && history.hasExternalHistory && history.trailingExternalAssistantCount > 0 ? buildPlainTextHandoffBlock(filterFlushed(sliceDeltaMessages(priorPrompt, history.trailingExternalAssistantCount)), { mode: "delta" }) : undefined;
     if (handoff) blocks = [handoff, ...blocks];
-    if (sessionState === "resumed") {
+    const isRestartResumePrompt = extractTrailingUserMessages(effectivePrompt).some((m) => msgText(m).includes("The server restarted while you were working"));
+    if (sessionState === "resumed" || sessionState === "fresh" || isRestartResumePrompt) {
+      await this.bridgeOptions.subagentBroker?.reconcileActiveRuns?.(sessionID).catch(() => {});
       const activeRuns = this.bridgeOptions.subagentBroker?.listActiveRuns?.(sessionID) ?? [];
       if (activeRuns.length > 0) {
         const list = activeRuns.map((r) => `- ${r.sessionID} (${r.agent}): ${r.description}`).join("\n");
@@ -4840,7 +4861,7 @@ export class AgySessionBridge {
         const turn: ActiveTurn = {
           modelID, partSeq: 0, activeNativeTools: new Map(), emittedStepCallIds: new Set(), pendingStepCallIds: new Set(),
           resolvedQuestionsByCallId: new Map(), resolvedQuestionQueue: [], hasStreamedContent: false,
-          submittedCheckpoints: submittedHistory?.checkpoints, submittedHistory,
+          submittedHistory,
         };
         while (s.activeTurn) await bridge.handleInterrupt(sessionID, "Superseded by new prompt");
         if (bridge.disposed) return handleDisposedDuringPrep();

@@ -39,6 +39,7 @@ interface BackgroundJobEntry { readonly kind: string; readonly label: string; re
 interface SubagentRun {
   readonly runID: string; readonly parentSessionID: string; readonly parentAgent: string; readonly parentCwd: string;
   readonly description: string; readonly agent: string; readonly model: SubagentModel; readonly readOnly: boolean;
+  readonly promptHash?: string;
   readonly autoAllowedByParentAgent: boolean; readonly continueSessionID?: string; readonly controller: AbortController;
   readonly backgroundJobs: Map<string, BackgroundJobEntry>;
   readonly activeJobs: Map<string, BackgroundJobEntry>;
@@ -186,6 +187,8 @@ export function hasSensitiveShellToken(command: string, isAllowedPath?: (candida
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const nonEmpty = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
+function normalizeRunDescription(description: string): string { return description.trim().replace(/\s+/g, " ").toLowerCase(); }
+function hashSubagentPrompt(prompt: string): string { return crypto.createHash("sha256").update(prompt.trim()).digest("hex").slice(0, 24); }
 const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const formatModel = (m: SubagentModel) => `${m.providerID}/${m.id}${m.variant ? `#${m.variant}` : ""}`;
 const agentDriftMessage = (expected: string, actual: string) => `OpenCode subagent child switched from "${expected}" to "${actual || "none"}"`;
@@ -419,7 +422,8 @@ export class SubagentBroker {
   private readonly childRuns = new Map<string, SubagentRun>();
   private readonly settledChildren = new Map<string, number>();
   private readonly reloadCancelledChildren = new Map<string, number>();
-  private readonly pendingReloadRuns = new Map<string, { readonly parentSessionID: string; readonly sessionID: string; readonly agent: string; readonly description: string; readonly savedAt: number }>();
+  private readonly pendingReloadRuns = new Map<string, { readonly parentSessionID: string; readonly sessionID: string; readonly agent: string; readonly description: string; readonly savedAt: number; readonly promptHash?: string }>();
+  private readonly reconcileInFlight = new Map<string, Promise<void>>();
   private readonly completedRuns = new Map<string, { readonly parentSessionID: string; readonly status: "completed" | "failed" | "cancelled"; readonly finishedAt: number }>();
   private readonly agentCatalogCache = new Map<string, { expiresAt: number; data: { subagents: ReadonlyMap<string, SubagentTarget>; primaryAgents: ReadonlyMap<string, PrimaryAgentPolicy>; chatModels: readonly ChatModelInfo[] | undefined } }>();
   private readonly agentCatalogInFlight = new Map<string, Promise<{ subagents: ReadonlyMap<string, SubagentTarget>; primaryAgents: ReadonlyMap<string, PrimaryAgentPolicy>; chatModels: readonly ChatModelInfo[] | undefined }>>();
@@ -617,6 +621,7 @@ export class SubagentBroker {
               agent,
               description: nonEmpty(item.description) || "Resumed subagent task",
               savedAt: now,
+              ...(nonEmpty(item.promptHash) ? { promptHash: nonEmpty(item.promptHash) } : {}),
             });
           }
         }
@@ -653,7 +658,7 @@ export class SubagentBroker {
   }
 
   listActiveRuns(parentSessionID: string): ReadonlyArray<{ readonly sessionID: string; readonly agent: string; readonly description: string }> {
-    this.pruneMapByAge(this.pendingReloadRuns, RELOAD_RESUME_TTL_MS, (r) => r.savedAt);
+    this.pruneMapByAge(this.pendingReloadRuns, SHUTDOWN_RESUME_TTL_MS, (r) => r.savedAt);
     const out: Array<{ readonly sessionID: string; readonly agent: string; readonly description: string }> = [];
     const seen = new Set<string>();
     for (const id of this.parentRuns.get(parentSessionID) ?? []) {
@@ -668,6 +673,72 @@ export class SubagentBroker {
       out.push({ sessionID: p.sessionID, agent: p.agent, description: p.description });
     }
     return out;
+  }
+
+  async reconcileActiveRuns(parentSessionID: string): Promise<void> {
+    if (this.disposed || !parentSessionID) return;
+    const sessionApi = this.ctx.session as any;
+    if (typeof sessionApi.active !== "function" || typeof sessionApi.list !== "function") return;
+    const inflight = this.reconcileInFlight.get(parentSessionID);
+    if (inflight) return inflight;
+    let task: Promise<void>;
+    task = (async () => {
+      const [activeMap, listed] = await Promise.all([
+        this.withTimeout(Promise.resolve(sessionApi.active()), 2_000).catch(() => undefined),
+        this.withTimeout(Promise.resolve(sessionApi.list({ parentID: parentSessionID, archived: false, limit: 50 })), 2_000).catch(() => undefined),
+      ]);
+      if (!isRecord(activeMap)) return;
+      const sessions = Array.isArray((listed as any)?.data) ? (listed as any).data : [];
+      for (const child of sessions) {
+        if (typeof child?.id !== "string" || !child.id || child.parentID !== parentSessionID || child.time?.archived) continue;
+        const activeEntry = activeMap[child.id];
+        if (!isRecord(activeEntry) || activeEntry.type !== "running") continue;
+        if (this.childRuns.has(child.id)) continue;
+        const subMeta = isRecord(child.metadata?.opencodeAgyClientSubagent) ? child.metadata.opencodeAgyClientSubagent : undefined;
+        if (!subMeta || (subMeta.parentSessionID && subMeta.parentSessionID !== parentSessionID)) continue;
+        if (typeof (child as any).location?.directory === "string" && !isPathInsideRoot(this.workspaceRoot, await canonicalizePathAsync((child as any).location.directory))) continue;
+        const agent = nonEmpty(subMeta?.agent) || nonEmpty(child.agent);
+        const model = (typeof subMeta?.model === "string" ? parseSubagentModel(subMeta.model) : undefined) ?? parseModelObject(child.model);
+        const description = nonEmpty(subMeta?.description) || nonEmpty(child.title) || "Resumed subagent task";
+        const promptHash = nonEmpty(subMeta?.promptHash) || undefined;
+        if (!agent || !model || !isAllowedSubagentModel(model)) continue;
+        await this.start();
+        if (this.disposed) return;
+        const parentInfo = await this.withTimeout(Promise.resolve(this.ctx.session.get({ sessionID: parentSessionID })), 2_000).catch(() => undefined);
+        const parentAgent = nonEmpty((parentInfo as any)?.agent) || "build";
+        const parentCwd = nonEmpty((parentInfo as any)?.location?.directory) || this.workspaceRoot;
+        if (this.disposed || this.childRuns.has(child.id)) continue;
+        const run = this.beginRun({ parentSessionID, parentAgent, cwd: parentCwd }, description, { id: agent, model, readOnly: Boolean(subMeta?.readOnly), description: "" }, { runID: nonEmpty(subMeta?.runID) || undefined, continueSessionID: child.id, childSessionID: child.id, detached: true, promptHash });
+        run.promptDispatched = true;
+        this.pendingReloadRuns.delete(child.id);
+        run.completionPromise = this.completeBackgroundRun(run, child.id, 0, "");
+      }
+    })().finally(() => {
+      if (this.reconcileInFlight.get(parentSessionID) === task) this.reconcileInFlight.delete(parentSessionID);
+    });
+    this.reconcileInFlight.set(parentSessionID, task);
+    return task;
+  }
+
+  private findDuplicateActiveRun(parentSessionID: string, agent: string, description: string, promptHash?: string): { readonly sessionID?: string; readonly agent: string; readonly description: string } | undefined {
+    const normDesc = normalizeRunDescription(description);
+    const matches = (entry: { readonly description: string; readonly promptHash?: string }) =>
+      normalizeRunDescription(entry.description) === normDesc || Boolean(promptHash && entry.promptHash && entry.promptHash === promptHash);
+    for (const id of this.parentRuns.get(parentSessionID) ?? []) {
+      const r = this.runs.get(id);
+      if (!r || r.childSettled || r.agent !== agent) continue;
+      if (matches(r)) return { ...(r.childSessionID ? { sessionID: r.childSessionID } : {}), agent: r.agent, description: r.description };
+    }
+    this.pruneMapByAge(this.pendingReloadRuns, SHUTDOWN_RESUME_TTL_MS, (r) => r.savedAt);
+    for (const p of this.pendingReloadRuns.values()) {
+      if (p.parentSessionID !== parentSessionID || p.agent !== agent) continue;
+      if (matches(p)) return { sessionID: p.sessionID, agent: p.agent, description: p.description };
+    }
+    return undefined;
+  }
+
+  private duplicateActiveRunFailure(dup: { readonly sessionID?: string; readonly agent: string; readonly description: string }): SubagentFailure {
+    return new SubagentFailure("DUPLICATE_ACTIVE_RUN", `Duplicate subagent launch blocked: an active ${dup.agent} subagent is already running for this task (sessionID: ${dup.sessionID ?? "starting"}, description: "${dup.description}"). Wait for its <background-result kind="subagent">, or call opencode-subagent cancel with its sessionID before starting a replacement.`);
   }
 
   ownsChildSession(parentSessionID: string, childSessionID: string): boolean {
@@ -971,6 +1042,7 @@ export class SubagentBroker {
       mergedByChild.set(r.childSessionID!, {
         runID: r.runID, parentSessionID: r.parentSessionID, childSessionID: r.childSessionID!,
         parentCwd: r.parentCwd, description: r.description, agent: r.agent, model: r.model, readOnly: r.readOnly,
+        ...(r.promptHash ? { promptHash: r.promptHash } : {}),
         ...(r.awaitingBackground
           ? {
               awaitingBackground: true,
@@ -1022,7 +1094,7 @@ export class SubagentBroker {
       await Promise.allSettled(jobs);
       await this.mcpServer.dispose();
       await this.disposeHooks();
-      for (const m of [this.runs, this.parentRuns, this.childRuns, this.settledChildren, this.completedRuns, this.pendingReloadRuns, this.agentCatalogCache]) m.clear();
+      for (const m of [this.runs, this.parentRuns, this.childRuns, this.settledChildren, this.completedRuns, this.pendingReloadRuns, this.agentCatalogCache, this.reconcileInFlight]) m.clear();
     })();
     return this.disposePromise;
   }
@@ -1073,7 +1145,7 @@ export class SubagentBroker {
         const existingMessages = (await this.ctx.session.context({ sessionID: childSessionID }).catch(() => [])) as any[];
         const assistantMessages = Array.isArray(existingMessages) ? existingMessages.filter((m) => m?.type === "assistant") : [];
         const priorCount = assistantMessages.length;
-        const run = this.beginRun({ parentSessionID, parentAgent: nonEmpty(parent.agent) || "build", cwd: parentCwd }, nonEmpty(item.description) || "Resumed subagent task", { id: agent, model, readOnly: Boolean(item.readOnly), description: "" }, { runID: nonEmpty(item.runID) || undefined, continueSessionID: childSessionID, childSessionID, detached: true, awaitingBackground });
+        const run = this.beginRun({ parentSessionID, parentAgent: nonEmpty(parent.agent) || "build", cwd: parentCwd }, nonEmpty(item.description) || "Resumed subagent task", { id: agent, model, readOnly: Boolean(item.readOnly), description: "" }, { runID: nonEmpty(item.runID) || undefined, continueSessionID: childSessionID, childSessionID, detached: true, awaitingBackground, promptHash: nonEmpty(item.promptHash) || undefined });
         run.promptDispatched = true;
         if (awaitingBackground) {
           const restoredJobs: Array<readonly [string, BackgroundJobEntry]> = [];
@@ -1143,7 +1215,13 @@ export class SubagentBroker {
           const target = await this.resolveSubagentTarget(validated, subagents, capability, chatModels);
           this.assertCapabilityActive(capability);
           const autoAllowed = Boolean(primary && evaluateExplicitPermission(primary.permissions, "subagent", target.id) === "allow");
-          const run = this.beginRun(capability, validated.description, target, { continueSessionID: validated.sessionID, autoAllowedByParentAgent: autoAllowed });
+          const promptHash = validated.sessionID ? undefined : hashSubagentPrompt(validated.prompt);
+          if (!validated.sessionID) {
+            await this.reconcileActiveRuns(capability.parentSessionID).catch(() => {});
+            const dup = this.findDuplicateActiveRun(capability.parentSessionID, target.id, validated.description, promptHash);
+            if (dup) throw this.duplicateActiveRunFailure(dup);
+          }
+          const run = this.beginRun(capability, validated.description, target, { continueSessionID: validated.sessionID, autoAllowedByParentAgent: autoAllowed, promptHash });
           const onDisconnect = () => { if (!run.detached && !run.succeeded && !run.childSettled) void this.cancelRun(run, "SHIM_DISCONNECTED", "Subagent client disconnected").catch(() => {}); };
           abortSignal.addEventListener("abort", onDisconnect, { once: true });
           if (abortSignal.aborted) onDisconnect();
@@ -1195,13 +1273,18 @@ export class SubagentBroker {
     return { action: "run", description, prompt, agent, model: raw.model === undefined || isBlankOptional(raw.model) ? undefined : parseSubagentModel(reqStr("model")), sessionID };
   }
 
-  private beginRun(cap: Pick<Capability, "parentSessionID" | "parentAgent" | "cwd">, description: string, target: ResolvedSubagentTarget, options?: { readonly runID?: string; readonly continueSessionID?: string; readonly childSessionID?: string; readonly autoAllowedByParentAgent?: boolean; readonly detached?: boolean; readonly awaitingBackground?: boolean }): SubagentRun {
+  private beginRun(cap: Pick<Capability, "parentSessionID" | "parentAgent" | "cwd">, description: string, target: ResolvedSubagentTarget, options?: { readonly runID?: string; readonly continueSessionID?: string; readonly childSessionID?: string; readonly autoAllowedByParentAgent?: boolean; readonly detached?: boolean; readonly awaitingBackground?: boolean; readonly promptHash?: string }): SubagentRun {
     if (this.disposed) throw new SubagentFailure("DISPOSED", "Subagent broker has been shut down");
+    if (!options?.continueSessionID && !options?.childSessionID) {
+      const dup = this.findDuplicateActiveRun(cap.parentSessionID, target.id, description, options?.promptHash);
+      if (dup) throw this.duplicateActiveRunFailure(dup);
+    }
     const claimed = options?.childSessionID ?? options?.continueSessionID;
     if (claimed && this.childRuns.has(claimed)) throw new SubagentFailure("BUSY", `OpenCode subagent child session "${claimed}" already has an active run`);
     const run: SubagentRun = {
       runID: options?.runID || crypto.randomUUID(), parentSessionID: cap.parentSessionID, parentAgent: cap.parentAgent, parentCwd: cap.cwd,
-      description, agent: target.id, model: target.model, readOnly: target.readOnly, autoAllowedByParentAgent: options?.autoAllowedByParentAgent ?? false,
+      description, agent: target.id, model: target.model, readOnly: target.readOnly, ...(options?.promptHash ? { promptHash: options.promptHash } : {}),
+      autoAllowedByParentAgent: options?.autoAllowedByParentAgent ?? false,
       continueSessionID: options?.continueSessionID, controller: new AbortController(), ...(options?.childSessionID ? { childSessionID: options.childSessionID } : {}),
       backgroundJobs: new Map(), activeJobs: new Map(), persistentShellIds: new Set(),
       awaitingBackground: options?.awaitingBackground ?? false,
@@ -1252,7 +1335,7 @@ export class SubagentBroker {
         const childPermissions = run.readOnly ? rawPerms : rawPerms.filter((p: any) => !(nonEmpty(p?.effect).toLowerCase() === "deny" && ["edit", "subagent"].includes(nonEmpty(p?.action).toLowerCase())));
         child = await this.ctx.session.create({
           parentID: run.parentSessionID, title: Array.from(run.description).slice(0, 120).join(""), agent: run.agent, model: run.model, permissions: childPermissions,
-          metadata: { ...(isRecord(parent.metadata) ? parent.metadata : {}), opencodeAgyClientSubagent: { runID: run.runID, parentSessionID: run.parentSessionID, agent: run.agent, model: formatModel(run.model), description: run.description } },
+          metadata: { ...(isRecord(parent.metadata) ? parent.metadata : {}), opencodeAgyClientSubagent: { runID: run.runID, parentSessionID: run.parentSessionID, agent: run.agent, model: formatModel(run.model), description: run.description, readOnly: run.readOnly, ...(run.promptHash ? { promptHash: run.promptHash } : {}) } },
         });
         if (this.disposed || run.abortCode === "DISPOSED") {
           if (child?.id) await this.withTimeout(Promise.resolve(this.ctx.session.remove({ sessionID: child.id })), CHILD_SETTLE_MS).catch(() => {});

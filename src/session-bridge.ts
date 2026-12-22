@@ -1046,6 +1046,31 @@ function inspectBackgroundOnlyPrompt(prompt: readonly any[]) {
   return { isBackgroundOnly: !hasOther && rawBlocks.length > 0 && childIds.length > 0, childIds: [...new Set(childIds)], hasNonCompleted, rawBlocks };
 }
 
+function formatSubagentBatchWaitingStatus(
+  finished: number,
+  remainingCount: number,
+  runningTasks: ReadonlyArray<{ readonly sessionID?: string; readonly agent?: string; readonly description?: string }>,
+): string {
+  const header = `> **Background tasks** · \`${finished} done\` · \`${remainingCount} running\``;
+  const items: string[] = [];
+  for (const task of runningTasks) {
+    const rawTitle = typeof task.description === "string" && task.description.trim() ? task.description : task.agent;
+    const collapsed = typeof rawTitle === "string" ? rawTitle.replace(/\s+/g, " ").trim() : "";
+    if (!collapsed) continue;
+    const chars = Array.from(collapsed);
+    const truncated = chars.length > 60 ? `${chars.slice(0, 59).join("")}…` : collapsed;
+    const safeTitle = truncated.replace(/([\\`*_[\]<>#~|!$])/g, "\\$1");
+    const sessionID = task.sessionID;
+    items.push(typeof sessionID === "string" && /^[A-Za-z0-9._-]{1,128}$/.test(sessionID)
+      ? `> - [${safeTitle}](session:${sessionID})`
+      : `> - ${safeTitle}`);
+  }
+  if (items.length === 0) return header;
+  const visible = items.slice(0, 5);
+  if (remainingCount > visible.length) visible.push(`> - + ${remainingCount - visible.length} more`);
+  return [header, ...visible].join("\n");
+}
+
 function filterSettledBackgroundPrompt(
   prompt: readonly any[],
   broker?: SubagentBroker,
@@ -4590,14 +4615,18 @@ export class AgySessionBridge {
         if (!flushBufferedOnly && broker) {
           const bg = inspectBackgroundOnlyPrompt(effectivePrompt);
           if (bg.isBackgroundOnly && !bg.hasNonCompleted && bg.childIds.every((id) => broker.ownsChildSession(sessionID, id))) {
-            const remainingCount = typeof broker.countOtherActiveRuns === "function"
-              ? broker.countOtherActiveRuns(sessionID, bg.childIds)
-              : (broker.hasOtherActiveRuns(sessionID, bg.childIds) ? 1 : 0);
+            const hasList = typeof broker.listOtherActiveRuns === "function";
+            const otherRuns = hasList ? broker.listOtherActiveRuns(sessionID, bg.childIds) : [];
+            const remainingCount = hasList
+              ? otherRuns.length
+              : typeof broker.countOtherActiveRuns === "function"
+                ? broker.countOtherActiveRuns(sessionID, bg.childIds)
+                : (broker.hasOtherActiveRuns(sessionID, bg.childIds) ? 1 : 0);
             if (remainingCount > 0) {
               const buf = (s.bufferedBackgroundResults ??= []), seen = new Set(buf);
               for (const raw of bg.rawBlocks) { const cap = capSubagentBackgroundResults(raw); if (!seen.has(cap)) { seen.add(cap); buf.push(cap); } }
               const finished = buf.length;
-              return { stream: bridge.immediateStream("subagent_batch_waiting", `_${finished} of ${finished + remainingCount} background tasks finished (${remainingCount} still running)..._`, prevCtx) };
+              return { stream: bridge.immediateStream("subagent_batch_waiting", formatSubagentBatchWaitingStatus(finished, remainingCount, otherRuns), prevCtx) };
             }
           }
         }

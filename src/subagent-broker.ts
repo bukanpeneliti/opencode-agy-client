@@ -631,15 +631,21 @@ export class SubagentBroker {
   }
 
   countOtherActiveRuns(parentSessionID: string, completedChildIds: readonly string[]): number {
+    return this.listOtherActiveRuns(parentSessionID, completedChildIds).length;
+  }
+
+  listOtherActiveRuns(parentSessionID: string, completedChildIds: readonly string[]): ReadonlyArray<{ readonly sessionID?: string; readonly agent: string; readonly description: string }> {
     const ids = this.parentRuns.get(parentSessionID);
-    if (!ids?.size) return 0;
+    if (!ids?.size) return [];
     const completed = new Set(completedChildIds);
-    let count = 0;
+    const out: Array<{ readonly sessionID?: string; readonly agent: string; readonly description: string }> = [];
     for (const id of ids) {
       const r = this.runs.get(id);
-      if (r && !r.childSettled && !r.awaitingBackground && (!r.childSessionID || !completed.has(r.childSessionID))) count += 1;
+      if (r && !r.childSettled && !r.awaitingBackground && (!r.childSessionID || !completed.has(r.childSessionID))) {
+        out.push({ ...(r.childSessionID ? { sessionID: r.childSessionID } : {}), agent: r.agent, description: r.description });
+      }
     }
-    return count;
+    return out;
   }
 
   hasOtherActiveRuns(parentSessionID: string, completedChildIds: readonly string[]): boolean {

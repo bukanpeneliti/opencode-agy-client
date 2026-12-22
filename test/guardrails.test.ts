@@ -6660,13 +6660,13 @@ describe("subagent batch suppression deduplication", () => {
       activeChildren.delete("ses_child_1");
       const r1 = await drainStream((await model.doStream({ prompt: [userMsg(bg1)], headers } as any)).stream);
       expect(r1.rawFinish).toBe("subagent_batch_waiting");
-      expect(r1.text).toBe("_1 of 3 background tasks finished (2 still running)..._");
+      expect(r1.text).toBe("> **Background tasks** · `1 done` · `2 running`");
 
       // 2. child_2 completes while child_3 is still active; OpenCode omitted empty assistant message so trailing has [bg1, bg2]
       activeChildren.delete("ses_child_2");
       const r2 = await drainStream((await model.doStream({ prompt: [userMsg(bg1), userMsg(bg2)], headers } as any)).stream);
       expect(r2.rawFinish).toBe("subagent_batch_waiting");
-      expect(r2.text).toBe("_2 of 3 background tasks finished (1 still running)..._");
+      expect(r2.text).toBe("> **Background tasks** · `2 done` · `1 running`");
 
       // 3. child_3 completes (all active runs done); OpenCode omitted empty assistant messages so trailing has [bg1, bg2, bg3]
       activeChildren.delete("ses_child_3");
@@ -6878,7 +6878,13 @@ describe("subagent batch idle-drain flush", () => {
   test("formats multi-sibling progress counts and schedules no mid-batch timer", async () => {
     const activeChildren = new Set(["ses_prog_3", "ses_prog_4", "ses_prog_5"]);
     const ownedChildren = new Set(["ses_prog_1", "ses_prog_2", "ses_prog_3", "ses_prog_4", "ses_prog_5"]);
-    const fakeBroker = createFakeBatchBroker(activeChildren, ownedChildren);
+    const fakeBroker = createFakeBatchBroker(activeChildren, ownedChildren, {
+      listOtherActiveRuns: (_parent: string, exclude: readonly string[]) => [
+        { sessionID: "ses_prog_3", agent: "explore", description: "Trace auth flow" },
+        { sessionID: "ses_prog_4", agent: "explore", description: "Inspect config" },
+        { sessionID: "ses_prog_5", agent: "explore", description: "Check tests" },
+      ].filter((task) => !exclude.includes(task.sessionID)),
+    });
     const syntheticCalls: any[] = [];
     const sentPrompts: any[][] = [];
     const bridge = createBatchBridge({ projectID: "proj_batch_progress", fakeBroker, syntheticCalls, sentPrompts });
@@ -6893,7 +6899,12 @@ describe("subagent batch idle-drain flush", () => {
       } as any)).stream);
       expect(result.rawFinish).toBe("subagent_batch_waiting");
       expect(result.unifiedFinish).toBe("stop");
-      expect(result.text).toBe("_2 of 5 background tasks finished (3 still running)..._");
+      expect(result.text).toBe([
+        "> **Background tasks** · `2 done` · `3 running`",
+        "> - [Trace auth flow](session:ses_prog_3)",
+        "> - [Inspect config](session:ses_prog_4)",
+        "> - [Check tests](session:ses_prog_5)",
+      ].join("\n"));
       const s = (bridge as any).sessions.get(sessionID);
       expect(s.batchFlushTimer).toBeUndefined();
       expect(s.pendingBatchFlush).toBeFalsy();
@@ -6995,7 +7006,7 @@ describe("subagent batch idle-drain flush", () => {
           headers,
         } as any)).stream);
         expect(waiting.rawFinish).toBe("subagent_batch_waiting");
-        expect(waiting.text).toBe("_1 of 2 background tasks finished (1 still running)..._");
+        expect(waiting.text).toBe("> **Background tasks** · `1 done` · `1 running`");
         const s = (bridge as any).sessions.get(sessionID);
         expect(s.bufferedBackgroundResults).toHaveLength(1);
         expect(s.batchFlushTimer).toBeUndefined();
@@ -7057,7 +7068,7 @@ describe("subagent batch idle-drain flush", () => {
           headers,
         } as any)).stream);
         expect(waiting.rawFinish).toBe("subagent_batch_waiting");
-        expect(waiting.text).toBe("_1 of 3 background tasks finished (2 still running)..._");
+        expect(waiting.text).toBe("> **Background tasks** · `1 done` · `2 running`");
         const s = (bridge as any).sessions.get(sessionID);
         expect(s.bufferedBackgroundResults).toHaveLength(1);
         expect(activeChildren.size).toBe(2);
@@ -7079,6 +7090,144 @@ describe("subagent batch idle-drain flush", () => {
         await bridge.disposeAll({ allowHandover: false });
       }
     }
+  });
+});
+
+describe("subagent batch waiting status blockquote", () => {
+  type WaitingTask = { readonly sessionID?: string; readonly agent?: string; readonly description?: string };
+
+  const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
+  const bgBlock = (childID: string) =>
+    `<background-result kind="subagent" sessionID="${childID}" state="completed">Result ${childID}</background-result>`;
+  const headersFor = (sessionID: string) => ({ "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID });
+  const header = (finished: number, running: number) => `> **Background tasks** · \`${finished} done\` · \`${running} running\``;
+
+  const renderWaiting = async (
+    projectID: string,
+    completedIDs: readonly string[],
+    runningTasks: readonly WaitingTask[],
+    options: { readonly includeList?: boolean } = {},
+  ): Promise<{ readonly text: string; readonly rawFinish?: string }> => {
+    const ownedChildren = new Set([...completedIDs, ...runningTasks.flatMap((task) => (task.sessionID ? [task.sessionID] : []))]);
+    const activeTasks = (exclude: readonly string[]) => runningTasks.filter((task) => !task.sessionID || !exclude.includes(task.sessionID));
+    const fakeBroker: any = {
+      ownsChildSession: (_parent: string, childId: string) => ownedChildren.has(childId),
+      hasOtherActiveRuns: (_parent: string, exclude: readonly string[]) => activeTasks(exclude).length > 0,
+      countOtherActiveRuns: (_parent: string, exclude: readonly string[]) => activeTasks(exclude).length,
+      consumeSettledChildIds: () => new Set<string>(),
+      shouldSuppressCancelledNotice: () => false,
+      revokeSession: async () => {},
+      ...(options.includeList === false ? {} : {
+        listOtherActiveRuns: (_parent: string, exclude: readonly string[]) => activeTasks(exclude),
+      }),
+    };
+    const directory = process.cwd();
+    const bridge = new AgySessionBridge(
+      { location: { directory, project: { id: projectID } }, storage: createReloadTestStorage() } as any,
+      directory,
+      { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false, subagentBroker: fakeBroker },
+    );
+    try {
+      const model = bridge.createLanguageModel("gemini-4-neon");
+      const result = await drainStream((await model.doStream({
+        prompt: completedIDs.map((id) => userMsg(bgBlock(id))),
+        headers: headersFor(`ses_parent_${projectID}`),
+      } as any)).stream);
+      return { text: result.text, rawFinish: result.rawFinish };
+    } finally {
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  };
+
+  test("renders a standard multi-sibling waiting blockquote with clickable child session links", async () => {
+    const result = await renderWaiting("waiting_standard", ["ses_done_1", "ses_done_2"], [
+      { sessionID: "ses_wait_3", agent: "explore", description: "Trace auth flow" },
+      { sessionID: "ses_wait_4", agent: "explore", description: "Inspect config" },
+      { sessionID: "ses_wait_5", agent: "general", description: "Check tests" },
+    ]);
+    expect(result.rawFinish).toBe("subagent_batch_waiting");
+    expect(result.text).toBe([
+      header(2, 3),
+      "> - [Trace auth flow](session:ses_wait_3)",
+      "> - [Inspect config](session:ses_wait_4)",
+      "> - [Check tests](session:ses_wait_5)",
+    ].join("\n"));
+  });
+
+  test("collapses whitespace and escapes markdown link characters in waiting titles", async () => {
+    const result = await renderWaiting("waiting_escape", ["ses_done_1"], [
+      { sessionID: "ses_escape", agent: "explore", description: "  Fix\t(parens) [b] *e* _u_ `c` $100 \\ <t> #1 ~a~ | !\n  now   " },
+    ]);
+    expect(result.rawFinish).toBe("subagent_batch_waiting");
+    expect(result.text).toBe([
+      header(1, 1),
+      "> - [Fix (parens) \\[b\\] \\*e\\* \\_u\\_ \\`c\\` \\$100 \\\\ \\<t\\> \\#1 \\~a\\~ \\| \\! now](session:ses_escape)",
+    ].join("\n"));
+  });
+
+  test("truncates waiting titles to 60 code points before escaping", async () => {
+    const result = await renderWaiting("waiting_truncate", ["ses_done_1"], [
+      { sessionID: "ses_trunc_plain", agent: "explore", description: `${"a".repeat(60)}extra` },
+      { sessionID: "ses_trunc_escape", agent: "explore", description: `${"x".repeat(58)}[tail` },
+      { sessionID: "ses_trunc_exact", agent: "explore", description: "b".repeat(60) },
+      { sessionID: "ses_trunc_emoji", agent: "explore", description: "😀".repeat(61) },
+    ]);
+    expect(result.rawFinish).toBe("subagent_batch_waiting");
+    expect(result.text).toBe([
+      header(1, 4),
+      `> - [${"a".repeat(59)}…](session:ses_trunc_plain)`,
+      `> - [${"x".repeat(58)}\\[…](session:ses_trunc_escape)`,
+      `> - [${"b".repeat(60)}](session:ses_trunc_exact)`,
+      `> - [${"😀".repeat(59)}…](session:ses_trunc_emoji)`,
+    ].join("\n"));
+  });
+
+  test("caps visible waiting items at five and reports remaining count", async () => {
+    const tasks: WaitingTask[] = Array.from({ length: 7 }, (_, index) => ({
+      sessionID: `ses_cap_${index + 1}`,
+      agent: "explore",
+      description: `Task ${index + 1}`,
+    }));
+    const result = await renderWaiting("waiting_cap", ["ses_done_1", "ses_done_2"], tasks);
+    expect(result.rawFinish).toBe("subagent_batch_waiting");
+    expect(result.text).toBe([
+      header(2, 7),
+      ...tasks.slice(0, 5).map((task) => `> - [${task.description}](session:${task.sessionID})`),
+      "> - + 2 more",
+    ].join("\n"));
+  });
+
+  test("falls back to plain titles, agent names, and header-only output", async () => {
+    const result = await renderWaiting("waiting_fallbacks", ["ses_done_1"], [
+      { agent: "explore", description: "Missing session id" },
+      { sessionID: "bad id!", agent: "explore", description: "Invalid session id" },
+      { sessionID: `ses_${"a".repeat(130)}`, agent: "explore", description: "Overlong session id" },
+      { sessionID: "ses_agent_fallback", agent: "reviewer", description: "   " },
+      { sessionID: "ses_agent_fallback_2", agent: "general", description: "" },
+    ]);
+    expect(result.rawFinish).toBe("subagent_batch_waiting");
+    expect(result.text).toBe([
+      header(1, 5),
+      "> - Missing session id",
+      "> - Invalid session id",
+      "> - Overlong session id",
+      "> - [reviewer](session:ses_agent_fallback)",
+      "> - [general](session:ses_agent_fallback_2)",
+    ].join("\n"));
+
+    const blankTitles = await renderWaiting("waiting_blank_titles", ["ses_done_1"], [
+      { sessionID: "ses_blank_1", agent: "   ", description: "  \t\n " },
+      { sessionID: "ses_blank_2", agent: "", description: "\t" },
+    ]);
+    expect(blankTitles.rawFinish).toBe("subagent_batch_waiting");
+    expect(blankTitles.text).toBe(header(1, 2));
+
+    const partialMock = await renderWaiting("waiting_partial_mock", ["ses_done_1"], [
+      { sessionID: "ses_partial_1", agent: "explore", description: "Partial one" },
+      { sessionID: "ses_partial_2", agent: "explore", description: "Partial two" },
+    ], { includeList: false });
+    expect(partialMock.rawFinish).toBe("subagent_batch_waiting");
+    expect(partialMock.text).toBe(header(1, 2));
   });
 });
 
@@ -7198,7 +7347,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       const waiting = await drainParts(
         (await model.doStream({ prompt: [userMsg(bgWaiting)], headers: headersFor("ses_v265_waiting") } as any)).stream,
       );
-      assertLocalStatusStop(waiting, "subagent_batch_waiting", "_1 of 2 background tasks finished (1 still running)..._");
+      assertLocalStatusStop(waiting, "subagent_batch_waiting", "> **Background tasks** · `1 done` · `1 running`");
     } finally {
       await bridge.disposeAll({ allowHandover: false });
     }
@@ -7283,7 +7432,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       const t2 = await drainParts((await model.doStream({ prompt: [...history], headers } as any)).stream);
       expect(t2.rawFinish).toBe("subagent_batch_waiting");
       expect(t2.unifiedFinish).toBe("stop");
-      expect(t2.text).toBe("_1 of 3 background tasks finished (2 still running)..._");
+      expect(t2.text).toBe("> **Background tasks** · `1 done` · `2 running`");
       expect(sentPrompts.length).toBe(0);
       history.push(assistantLocal(t2.text));
 
@@ -7292,7 +7441,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       const t3 = await drainParts((await model.doStream({ prompt: [...history], headers } as any)).stream);
       expect(t3.rawFinish).toBe("subagent_batch_waiting");
       expect(t3.unifiedFinish).toBe("stop");
-      expect(t3.text).toBe("_2 of 3 background tasks finished (1 still running)..._");
+      expect(t3.text).toBe("> **Background tasks** · `2 done` · `1 running`");
       expect(sentPrompts.length).toBe(0);
       history.push(assistantLocal(t3.text));
 
@@ -7318,7 +7467,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       const f1 = await drainParts((await model.doStream({ prompt: [userMsg(bg1)], headers: freshHeaders } as any)).stream);
       expect(f1.rawFinish).toBe("subagent_batch_waiting");
       expect(f1.unifiedFinish).toBe("stop");
-      expect(f1.text).toBe("_1 of 2 background tasks finished (1 still running)..._");
+      expect(f1.text).toBe("> **Background tasks** · `1 done` · `1 running`");
       activeChildren.delete("ses_b2");
       sessionState = "fresh";
       const f2 = await drainParts(

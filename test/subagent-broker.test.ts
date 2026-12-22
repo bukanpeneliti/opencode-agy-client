@@ -3610,6 +3610,85 @@ describe("SubagentBroker parent drain notifications", () => {
     }
   });
 
+  test("listOtherActiveRuns lists active siblings matching countOtherActiveRuns including runs without a child session yet", async () => {
+    const harness = createHarness();
+    const { finishChild } = installControllableChildren(harness);
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+      const started: Array<{ readonly sessionID: string; readonly agent: string; readonly description: string }> = [];
+      for (const label of ["a", "b", "c", "d"]) {
+        const description = `list sibling ${label}`;
+        const outcome = await callTool(harness, "run", { description, prompt: "work", agent: "explore" });
+        expect(outcome.ok).toBe(true);
+        started.push({ sessionID: outcome.childSessionID!, agent: "explore", description });
+      }
+      const [a, b, c, d] = started as [
+        { readonly sessionID: string; readonly agent: string; readonly description: string },
+        { readonly sessionID: string; readonly agent: string; readonly description: string },
+        { readonly sessionID: string; readonly agent: string; readonly description: string },
+        { readonly sessionID: string; readonly agent: string; readonly description: string },
+      ];
+      const expectMatchesCount = (
+        completed: readonly string[],
+        expected: ReadonlyArray<{ readonly sessionID?: string; readonly agent: string; readonly description: string }>,
+      ) => {
+        const listed = harness.broker.listOtherActiveRuns("p1", completed);
+        expect(listed).toEqual(expected);
+        expect(listed.length).toBe(harness.broker.countOtherActiveRuns("p1", completed));
+      };
+
+      expectMatchesCount([], [a, b, c, d]);
+      expectMatchesCount([a.sessionID], [b, c, d]);
+      expectMatchesCount([a.sessionID, b.sessionID], [c, d]);
+      expectMatchesCount([a.sessionID, b.sessionID, c.sessionID, d.sessionID], []);
+      expect(harness.broker.listOtherActiveRuns("other-parent", [])).toEqual([]);
+      expect(harness.broker.countOtherActiveRuns("other-parent", [])).toBe(0);
+
+      const runForC = [...((harness.broker as any).runs.values() as Iterable<any>)].find((r) => r.childSessionID === c.sessionID);
+      expect(runForC).toBeDefined();
+      runForC.awaitingBackground = true;
+      expectMatchesCount([], [a, b, d]);
+      expectMatchesCount([a.sessionID, b.sessionID], [d]);
+
+      const runForD = [...((harness.broker as any).runs.values() as Iterable<any>)].find((r) => r.childSessionID === d.sessionID);
+      expect(runForD).toBeDefined();
+      runForD.childSettled = true;
+      expectMatchesCount([], [a, b]);
+      expectMatchesCount([a.sessionID], [b]);
+      expectMatchesCount([a.sessionID, b.sessionID], []);
+
+      const pendingRun = (harness.broker as any).beginRun(
+        { parentSessionID: "p1", parentAgent: "build", cwd: process.cwd() },
+        "pending sibling",
+        { id: "general", model: { providerID: "openai", id: "gpt-5.4" }, readOnly: false, description: "general" },
+      );
+      expect(pendingRun.childSessionID).toBeUndefined();
+      const withPending = harness.broker.listOtherActiveRuns("p1", []);
+      expect(withPending).toEqual([a, b, { agent: "general", description: "pending sibling" }]);
+      expect(withPending.length).toBe(harness.broker.countOtherActiveRuns("p1", []));
+      expect("sessionID" in withPending[2]).toBe(false);
+      (harness.broker as any).finishRun(pendingRun);
+      expectMatchesCount([], [a, b]);
+
+      const runForA = [...((harness.broker as any).runs.values() as Iterable<any>)].find((r) => r.childSessionID === a.sessionID);
+      expect(runForA).toBeDefined();
+      await finishChild(a.sessionID);
+      await waitUntil(() => !(harness.broker as any).runs.has(runForA.runID));
+      expect((harness.broker as any).runs.has(runForA.runID)).toBe(false);
+      expectMatchesCount([], [b]);
+
+      runForC.awaitingBackground = false;
+      for (const id of [b.sessionID, c.sessionID, d.sessionID]) await finishChild(id);
+      await waitUntil(() => !harness.broker.hasActiveRuns("p1"));
+      expect(harness.broker.hasActiveRuns("p1")).toBe(false);
+      expectMatchesCount([], []);
+    } finally {
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
   test("notifies onParentRunsDrained only when the last active run for a parent finishes, including setter replacement", async () => {
     const drained: string[] = [];
     const harness = createHarness({ onParentRunsDrained: (parentID) => drained.push(parentID) });

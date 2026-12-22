@@ -640,6 +640,7 @@ function createRuneHarness(
   options: {
     confirmResult?: boolean;
     pluginList?: any[];
+    pluginListResult?: { ok: boolean; status?: number; json?: any; text?: string; error?: string };
     checkedPluginList?: any[];
     copyThrows?: boolean;
     updateResult?: boolean;
@@ -835,7 +836,7 @@ function createRuneHarness(
             : { ok: true, json: { location } };
         }
         if (method === "GET" && path.startsWith("/api/plugin")) {
-          return { ok: true, json: { location, data: options.pluginList ?? [] } };
+          return options.pluginListResult ?? { ok: true, json: { location, data: options.pluginList ?? [] } };
         }
         throw new Error(`unexpected RequestAsync ${method} ${path}`);
       },
@@ -2384,6 +2385,72 @@ describe("Rune host runtime", () => {
       { directory: "C:\\ws", timeout: 30 },
       { directory: "C:\\ws", timeout: 30 },
     ]);
+  });
+
+  test("the automatic update check defers during cold boot until the server connects", async () => {
+    const harness = createRuneHarness({
+      isLive: false,
+      pluginList: [{ id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client" } }],
+      checkedPluginList: [
+        {
+          id: "opencode-agy-client",
+          source: { type: "package", target: "opencode-agy-client", version: "9.9.9", outdated: true },
+        },
+      ],
+    });
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.boot();
+    await flushMicrotasks();
+
+    const autoCheck = harness.taskHandles.find((handle: any) => typeof handle.run === "function" && handle.seconds === 1.5) as any;
+    expect(autoCheck.seconds).toBe(1.5);
+    autoCheck.run();
+    await flushMicrotasks();
+
+    expect(harness.requestCalls).toHaveLength(0);
+    expect(harness.toasts).toHaveLength(0);
+
+    harness.setServerLive(true);
+    harness.setConnected(true);
+    await flushMicrotasks();
+
+    expect(harness.requestCalls.map((call) => call.path)).toEqual(["/api/plugin", "/api/plugin/check"]);
+    expect(harness.storeValue("update-prefs").lastCheckedAt).toBe(NOW);
+    expect(harness.toastShows).toHaveLength(1);
+    expect(harness.toastShows[0].spec).toMatchObject({
+      title: "Antigravity Update Available",
+      description: "Update available for Antigravity plugin (current: 9.9.9).",
+      variant: "default",
+      duration: 10,
+    });
+  });
+
+  test("background auto-check failures stay silent while manual checks show an error toast", async () => {
+    const errorMessage =
+      "GET /api/plugin: connection failed: No connection could be made because the target machine actively refused it. (os error 10061)";
+    const harness = createRuneHarness({
+      isLive: true,
+      pluginListResult: { ok: false, error: errorMessage },
+    });
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.boot();
+    await flushMicrotasks();
+
+    const autoCheck = harness.taskHandles.find((handle: any) => typeof handle.run === "function" && handle.seconds === 1.5) as any;
+    autoCheck.run();
+    await flushMicrotasks();
+
+    expect(harness.requestCalls).toHaveLength(1);
+    expect(harness.requestCalls[0].path).toBe("/api/plugin");
+    expect(harness.toasts).toHaveLength(0);
+
+    harness.commands.find((command) => command.id === "update.check").run();
+    await flushMicrotasks();
+
+    expect(harness.toasts.at(-1)).toEqual({
+      level: "error",
+      args: ["Antigravity Updates", errorMessage],
+    });
   });
 
   test("Reset all confirms through the dialog and calls resetSettings", async () => {

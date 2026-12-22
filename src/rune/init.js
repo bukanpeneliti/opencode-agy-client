@@ -71,6 +71,7 @@ module.exports = plugin.defineWindow((ctx) => {
             : { kind: "none" };
 
     let disposed = false;
+    let autoUpdatePending = false;
     let windowVisible = true;
     let badgesPublished = false;
     let badgesSignature = "";
@@ -90,6 +91,14 @@ module.exports = plugin.defineWindow((ctx) => {
     const retryHandles = /** @type {Record<string, any>} */ ({ settings: null, quota: null });
     const tasks = /** @type {any[]} */ ([]);
 
+    const isServerLive = () => {
+        try {
+            return typeof Server.IsLive === "function" ? Server.IsLive() : true;
+        } catch {
+            return true;
+        }
+    };
+
     const state = /** @type {any} */ ({
         snapshot: undefined, loading: true, saving: false, settingsError: "", needsRefresh: false,
         updateAvailable: false, updateStatus: "idle",
@@ -98,7 +107,7 @@ module.exports = plugin.defineWindow((ctx) => {
         quotaEntries: Array.isArray(storedQuota.quotaEntries) ? storedQuota.quotaEntries : [],
         quotaUpdatedAt: typeof storedQuota.quotaUpdatedAt === "number" && Number.isFinite(storedQuota.quotaUpdatedAt) ? storedQuota.quotaUpdatedAt : 0,
         quotaLoading: false, quotaRefreshed: false, block: storedBlock,
-        alert: typeof storedQuota.alert === "string" ? storedQuota.alert : "", connected: true,
+        alert: typeof storedQuota.alert === "string" ? storedQuota.alert : "", connected: isServerLive(),
     });
 
     const quotaSeq = helpers.createQuotaSequenceGuard();
@@ -168,13 +177,6 @@ module.exports = plugin.defineWindow((ctx) => {
     const isCommandsEnabled = () => { settingsChanged.Version(); return !state.snapshot || state.snapshot.effective.gui.commands !== false; };
     const getQuotaPillMode = () => helpers.normalizeGuiQuotaPillSetting(state.snapshot?.effective?.gui?.quotaPill);
     const isQuotaPillEnabled = () => { settingsChanged.Version(); return getQuotaPillMode() !== "off"; };
-    const isServerLive = () => {
-        try {
-            return typeof Server.IsLive === "function" ? Server.IsLive() : true;
-        } catch {
-            return true;
-        }
-    };
     const quotaPillDisabled = () => getQuotaPillMode() === "off";
     function publishModelBadges() {
         if (disposed || isOriginServerInactive() || !Models || typeof Models.SetBadges !== "function" || typeof Models.List !== "function") return;
@@ -777,7 +779,6 @@ module.exports = plugin.defineWindow((ctx) => {
                 install.kind === "local" ? helpers.formatLocalInstallMessage(install.path)
                     : install.kind === "other" ? "Antigravity plugin is installed from " + (install.sourceType || "another source") + ". Manage updates from that source."
                     : "Antigravity plugin was not found in the plugin list.",
-            reportAutoCheckErrors: true,
         };
     }
 
@@ -800,8 +801,20 @@ module.exports = plugin.defineWindow((ctx) => {
 
     /** @param {any} manual @returns {Promise<void>} */
     async function runCheckForUpdates(manual) {
+        autoUpdatePending = false;
         if (!disposed) await helpers.runAgyUpdateFlow(updateFlowAdapter(), { manual });
     }
+
+    const shouldRunScheduledAutoUpdateCheck = () => {
+        const prefs = updatePrefs.Get();
+        return helpers.shouldRunAutoUpdateCheck(
+            state.snapshot
+                ? { autoCheck: state.snapshot.effective.updates.autoCheck !== false, lastCheckedAt: prefs ? prefs.lastCheckedAt : 0 }
+                : prefs,
+            System.Now(),
+            helpers.UPDATE_CHECK_INTERVAL_MS,
+        );
+    };
 
     async function toggleAutoUpdateCheck() {
         const prefs = updatePrefs.Get();
@@ -1306,6 +1319,10 @@ module.exports = plugin.defineWindow((ctx) => {
             void loadSettings();
             if (!helpers.isBlockActive(state.block, System.Now())) void refreshQuota(false);
         }
+        if (state.connected && autoUpdatePending && !disposed && isServerLive()) {
+            autoUpdatePending = false;
+            if (shouldRunScheduledAutoUpdateCheck()) void runCheckForUpdates(false);
+        }
     });
 
     const stopRoutedChanged = Sessions.RoutedChanged.Connect(() => {
@@ -1413,11 +1430,15 @@ module.exports = plugin.defineWindow((ctx) => {
 
     const cancelAutoUpdateCheck = helpers.scheduleAutoUpdateCheck(
         {
-            shouldCheck: () => {
-                const prefs = updatePrefs.Get();
-                return helpers.shouldRunAutoUpdateCheck(state.snapshot ? { autoCheck: state.snapshot.effective.updates.autoCheck !== false, lastCheckedAt: prefs ? prefs.lastCheckedAt : 0 } : prefs, System.Now(), helpers.UPDATE_CHECK_INTERVAL_MS);
+            shouldCheck: shouldRunScheduledAutoUpdateCheck,
+            run: () => {
+                if (!state.connected || !isServerLive()) {
+                    autoUpdatePending = true;
+                    return;
+                }
+                autoUpdatePending = false;
+                void runCheckForUpdates(false);
             },
-            run: () => { void runCheckForUpdates(false); },
             isDisposed: () => disposed,
         },
         {
@@ -1439,6 +1460,7 @@ module.exports = plugin.defineWindow((ctx) => {
         cancelRetry("quota");
         clearQuotaRefreshed();
         cancelAutoUpdateCheck();
+        autoUpdatePending = false;
         stopRpcEvents();
         if (stopRpcEventConn && typeof stopRpcEventConn.Disconnect === "function") stopRpcEventConn.Disconnect();
         if (stopServerConnected && typeof stopServerConnected.Disconnect === "function") stopServerConnected.Disconnect();

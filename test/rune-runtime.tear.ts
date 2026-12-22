@@ -505,6 +505,7 @@ interface RuneApp {
   backgroundQuotaId: number | null;
   quotaInvalidations: number;
   connectedState: boolean;
+  deferredAutoUpdate: boolean;
   updateOutcome: "valid" | "invalid";
   resetOutcome: "valid" | "invalid";
   queue: Promise<void>;
@@ -578,6 +579,7 @@ interface RuneReply {
   readonly retryFired?: number;
   readonly stale?: boolean;
   readonly beforeConnected?: boolean;
+  readonly deferredAutoUpdate?: boolean;
   readonly value?: boolean;
   readonly portInvalidVisible?: boolean;
   readonly editorValue?: string;
@@ -727,6 +729,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
       backgroundQuotaId: null,
       quotaInvalidations: 0,
       connectedState: true,
+      deferredAutoUpdate: false,
       updateOutcome: "valid",
       resetOutcome: "valid",
       queue: Promise.resolve(),
@@ -883,6 +886,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
 
       if (action.op === "serverConnected") {
         const beforeConnected = app.connectedState;
+        const deferredAutoUpdate = app.deferredAutoUpdate;
         const prevQuotaId = app.nextQuotaRequestId;
         app.connectedState = action.value;
         if (!action.value) {
@@ -891,12 +895,15 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
         } else if (!beforeConnected) {
           app.backgroundQuotaId = null;
         }
+        if (action.value === true && app.deferredAutoUpdate) {
+          app.deferredAutoUpdate = false;
+        }
         app.h.setConnected(action.value);
         await flushMicrotasks(140);
         if (!beforeConnected && action.value && app.nextQuotaRequestId > prevQuotaId) {
           app.backgroundQuotaId = app.nextQuotaRequestId;
         }
-        return { op, before, after: snap(app), beforeConnected, value: action.value };
+        return { op, before, after: snap(app), beforeConnected, deferredAutoUpdate, value: action.value };
       }
 
       if (action.op === "routedChanged") {
@@ -994,11 +1001,20 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
 
       // autoUpdateTick
       const autoHandle = app.h.taskHandles.find((handle) => handle.kind === "delay" && handle.auto === true);
+      const beforeConnected = app.connectedState;
       let autoFired = false;
       if (autoHandle && !autoHandle.cancelled && !autoHandle.fired) {
         autoHandle.fired = true;
         autoFired = true;
         autoHandle.run?.();
+      }
+      if (
+        autoFired &&
+        !beforeConnected &&
+        before.prefsAutoCheck &&
+        !(before.lastCheckedAt > 0 && NOW - before.lastCheckedAt < UPDATE_CHECK_INTERVAL_MS)
+      ) {
+        app.deferredAutoUpdate = true;
       }
       let retryFired = 0;
       const prevQuotaId = app.nextQuotaRequestId;
@@ -1014,7 +1030,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
       if (retryFired > 0 && app.nextQuotaRequestId > prevQuotaId) {
         app.backgroundQuotaId = app.nextQuotaRequestId;
       }
-      return { op, before, after: snap(app), autoFired, retryFired };
+      return { op, before, after: snap(app), autoFired, retryFired, beforeConnected };
     });
   },
   observe(app): RuneSnap {
@@ -1226,6 +1242,24 @@ export default test<Act, Record<string, never>, { rune: typeof runeHost }>({
     }
 
     if (action.op === "serverConnected") {
+      if (action.value === true && reply.deferredAutoUpdate === true) {
+        const expectedAttempt = before.prefsAutoCheck === true && !(before.lastCheckedAt > 0 && NOW - before.lastCheckedAt < UPDATE_CHECK_INTERVAL_MS);
+        assert(
+          after.pluginRequestCalls - before.pluginRequestCalls === (expectedAttempt ? 2 : 0),
+          "server-reconnect-flushes-deferred-auto-check",
+          "plugin request delta " + String(after.pluginRequestCalls - before.pluginRequestCalls) + " expectedAttempt=" + String(expectedAttempt),
+        );
+        if (expectedAttempt) {
+          assert(after.lastCheckedAt === NOW, "server-reconnect-records-last-checked", "lastCheckedAt=" + String(after.lastCheckedAt));
+          assert(after.toastShows === before.toastShows + 1, "server-reconnect-outdated-toast", "toastShows delta " + String(after.toastShows - before.toastShows));
+        }
+      } else {
+        assert(
+          after.pluginRequestCalls === before.pluginRequestCalls,
+          "server-reconnect-skips-unscheduled-auto-check",
+          "plugin request delta " + String(after.pluginRequestCalls - before.pluginRequestCalls),
+        );
+      }
       const wasDisconnected = reply.beforeConnected === false;
       const reconnecting = wasDisconnected && action.value === true;
       if (reconnecting) {
@@ -1318,10 +1352,15 @@ export default test<Act, Record<string, never>, { rune: typeof runeHost }>({
       if (reply.autoFired) {
         const expectedAttempt = before.prefsAutoCheck === true && !(before.lastCheckedAt > 0 && NOW - before.lastCheckedAt < UPDATE_CHECK_INTERVAL_MS);
         const requestDelta = after.pluginRequestCalls - before.pluginRequestCalls;
-        assert(requestDelta === (expectedAttempt ? 2 : 0), "auto-check-24h-throttle", "auto check request delta " + String(requestDelta) + " expectedAttempt=" + String(expectedAttempt));
-        if (expectedAttempt) {
-          assert(after.lastCheckedAt === NOW, "auto-check-records-last-checked", "lastCheckedAt=" + String(after.lastCheckedAt));
-          assert(after.toastShows === before.toastShows + 1, "auto-check-outdated-toast", "toastShows delta " + String(after.toastShows - before.toastShows));
+        if (reply.beforeConnected === false) {
+          assert(requestDelta === 0, "auto-check-deferred-while-offline", "auto check request delta " + String(requestDelta) + " while offline");
+          assert(after.errorToasts === before.errorToasts, "auto-check-offline-no-error-toast", "offline auto check toasted an error");
+        } else {
+          assert(requestDelta === (expectedAttempt ? 2 : 0), "auto-check-24h-throttle", "auto check request delta " + String(requestDelta) + " expectedAttempt=" + String(expectedAttempt));
+          if (expectedAttempt) {
+            assert(after.lastCheckedAt === NOW, "auto-check-records-last-checked", "lastCheckedAt=" + String(after.lastCheckedAt));
+            assert(after.toastShows === before.toastShows + 1, "auto-check-outdated-toast", "toastShows delta " + String(after.toastShows - before.toastShows));
+          }
         }
       }
       const retryFired = reply.retryFired ?? 0;

@@ -51,6 +51,7 @@ jobs:
           node --check src/rune/init.js
           node --check src/rune/helpers.js
           node --check src/code-mode-mcp.mjs
+          node --check src/security.mjs
 
       - name: Run unit tests
         run: bun test

@@ -249,7 +249,7 @@ function fakeCreateProc(app: LifecycleApp) {
       async resumeSession(sessionId: string): Promise<any> {
         await yieldTick();
         if (proc.isClosed) throw new Error("proc closed");
-        return { sessionId: `acp-${id}`, models: { currentModelId: "gemini-4-neon" }, resumedFrom: sessionId };
+        return { sessionId: `acp-${id}`, models: { currentModelId: "gemini-4-neon" } };
       },
       async forkSession(sessionId: string): Promise<any> {
         app.activeForkCount += 1;
@@ -257,7 +257,7 @@ function fakeCreateProc(app: LifecycleApp) {
         try {
           await yieldTick();
           if (proc.isClosed) throw new Error("proc closed");
-          return { sessionId: `acp-fork-${id}`, models: { currentModelId: "gemini-4-neon" }, forkedFrom: sessionId };
+          return { sessionId: `acp-fork-${id}`, models: { currentModelId: "gemini-4-neon" } };
         } finally {
           app.activeForkCount -= 1;
         }

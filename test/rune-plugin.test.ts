@@ -40,7 +40,6 @@ function settingsSearchEntries(manifest: string) {
 }
 
 describe("Rune plugin manifest", () => {
-  const manifest = readFileSync(path.join(runeDir, "plugin.toml"), "utf8");
 
 
 

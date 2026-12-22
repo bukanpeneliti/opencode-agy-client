@@ -2523,7 +2523,7 @@ test("RPC schemas and settings-store enum contracts stay aligned", () => {
     ["port_env_locked", patch({ quotaBridge: { port: 43123 } }, undefined, 43124)], ["invalid_port", patch({ quotaBridge: { port: 70000 } })],
     ["invalid_auth_method", patch({ authMethod: "bogus" })], ["invalid_input", patch({ tui: "bad" })],
   ];
-  expect(errors.map(([code, result]) => (result.ok ? "ok" : result.code))).toEqual(errors.map(([code]) => code));
+  expect(errors.map(([, result]) => (result.ok ? "ok" : result.code))).toEqual(errors.map(([code]) => code));
   const min = QUOTA_BRIDGE_TOKEN_MIN_LENGTH, below = patch({ quotaBridge: { token: "a".repeat(min - 1) } });
   expect([min, isValidQuotaBridgeToken("a".repeat(min)), isValidQuotaBridgeToken("a".repeat(min - 1)), patch({ quotaBridge: { token: "a".repeat(min) } }).ok]).toEqual([32, true, false, true]);
   expect(!below.ok && below.code === "invalid_token" && below.message.includes(String(min))).toBe(true);

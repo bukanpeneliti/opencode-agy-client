@@ -1439,7 +1439,7 @@ export default test<Action, Record<string, never>, { plugin: typeof pluginHost }
   act(w, action) {
     w.hosts.plugin.send(action);
   },
-  reply(w, sent, reply) {
+  reply(_w, sent, reply) {
     const r = reply as Reply;
     const action = sent.action as Action;
     assert(r.op === action.op, "reply-op-matches-action", "reply op " + String(r.op) + " did not match " + action.op);

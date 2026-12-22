@@ -1,6 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
-import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -66,9 +65,7 @@ import {
   type AgyQuotaBucket,
 } from "../src/binary.js";
 import { QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV, startAgyQuotaBridge, toQuotaV1Payload, type AgyQuotaBridgeHandle } from "../src/quota-bridge.js";
-import { AgyRpc } from "../src/rpc.js";
 import { SETTINGS_MIGRATED_STORAGE_KEY, SETTINGS_STORAGE_KEY } from "../src/settings-store.js";
-import plugin from "../src/index.js";
 
 /**
  * Fills the OpenCode v2 plugin services a partial test context omits, so `plugin.setup`
@@ -96,7 +93,7 @@ const privateIpv4 = gen.oneOf(
   ipv4.map(([, b, c, d]) => `127.${b}.${c}.${d}`),
   ipv4.map(([, b, c, d]) => `10.${b}.${c}.${d}`),
   ipv4.map(([, b, c, d]) => `172.${16 + (b % 16)}.${c}.${d}`),
-  ipv4.map(([a, b, c]) => `192.168.${a}.${b}`),
+  ipv4.map(([a, b]) => `192.168.${a}.${b}`),
   ipv4.map(([a, b]) => `169.254.${a}.${b}`),
   ipv4.map(([, b, c, d]) => `100.${64 + (b % 64)}.${c}.${d}`),
   ipv4.map(([a, b, c]) => `0.${a}.${b}.${c}`),
@@ -2637,8 +2634,6 @@ describe("Code Mode tool result wire format", () => {
       skills: false,
       worktrees: false,
       isTodoToolEnabled: () => false,
-      refreshTodoToolEnabled: async () => false,
-      needsTodoToolRefresh: () => false,
     });
   }
 

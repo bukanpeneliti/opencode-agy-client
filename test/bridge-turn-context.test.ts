@@ -212,9 +212,6 @@ const createBridgeHarness = (directory: string, options: HarnessOptions = {}) =>
       dispose: async () => {
         cancelCallback = undefined;
       },
-      onCancel: (fn: () => void) => {
-        cancelCallback = fn;
-      },
     };
   };
 
@@ -830,12 +827,12 @@ function createLifecycleHarness(directory: string) {
       resumeSession: async (sessionId: string) => {
         await yieldTick();
         if (proc.isClosed) throw new Error("proc closed");
-        return { sessionId: `acp-${id}`, models: { currentModelId: "gemini-4-neon" }, resumedFrom: sessionId };
+        return { sessionId: `acp-${id}`, models: { currentModelId: "gemini-4-neon" } };
       },
       forkSession: async (sessionId: string) => {
         await yieldTick();
         if (proc.isClosed) throw new Error("proc closed");
-        return { sessionId: `acp-fork-${id}`, models: { currentModelId: "gemini-4-neon" }, forkedFrom: sessionId };
+        return { sessionId: `acp-fork-${id}`, models: { currentModelId: "gemini-4-neon" } };
       },
       setConfigOption: async () => {
         await yieldTick();
@@ -3213,7 +3210,7 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
         let newSessionMcpSnapshot: ReadonlyArray<any> | undefined;
         let disposedCount = 0;
 
-        const makeBridge = (failPrep: boolean) => new AgySessionBridge(
+        const makeBridge = () => new AgySessionBridge(
           {
             location: { directory, project: { id: "proj_perf" } },
             storage: createStorage(),
@@ -3285,7 +3282,7 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
           },
         );
 
-        const bridge = makeBridge(false);
+        const bridge = makeBridge();
         (bridge as any).worktreesEnabled = true;
         (bridge as any).worktreeBridgeHost = {
           isEnabled: true,
@@ -3320,7 +3317,7 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
 
         // Verify speculative proc is disposed when prep fails.
         disposedCount = 0;
-        const failingBridge = makeBridge(true);
+        const failingBridge = makeBridge();
         (failingBridge as any).buildMcpServers = async () => {
           throw new Error("prep boom");
         };
@@ -4821,8 +4818,6 @@ describe("OpenCode todowrite mapping", () => {
       skills: false,
       worktrees: false,
       isTodoToolEnabled: () => todoToolEnabled,
-      refreshTodoToolEnabled: async () => todoToolEnabled,
-      needsTodoToolRefresh: () => false,
     });
   }
 

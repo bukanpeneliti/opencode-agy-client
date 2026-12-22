@@ -235,9 +235,9 @@ if (inserted) {
 console.log("");
 console.log("Next steps:");
 console.log("  1. If not done yet, write the CHANGELOG.md release notes in the split-area format (### Highlights, optional ### Upgrade notes, then ### Provider / ### Code Mode / ### Subagents / ### Commands with #### Improvements / #### Bug fixes) under \"## " + newVersion + " - YYYY-MM-DD\".");
-console.log("  2. Run: bun test && node scripts/release-check.mjs --online");
+console.log("  2. Run: bun test && node scripts/release-check.mjs --online --skip-git");
 console.log("  3. Live smoke test in a prompted session: /agy-status and /agy-quota.");
-console.log("  4. Commit the release changes.");
+console.log("  4. Commit the release changes, then run: node scripts/release-check.mjs --online");
 console.log(`  5. Tag with the plain version (never v-prefixed): git tag -a ${newVersion} -m "opencode-agy-client ${newVersion}"`);
 console.log(`  6. After npm approval, create the GitHub Release: node scripts/extract-release-notes.mjs ${newVersion} --out release-notes.md`);
 console.log(`     gh release create ${newVersion} --title ${newVersion} --notes-file release-notes.md`);

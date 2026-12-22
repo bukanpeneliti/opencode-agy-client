@@ -7,7 +7,19 @@
 #### Bug fixes
 
 - Canonicalized parent directories when tracking missing rule files across symlinked paths. ([`b721570`](https://github.com/bukanpeneliti/opencode-agy-client/commit/b721570))
-- Clarified suppressed and waiting background subagent status notices to explain plugin reloads, active runs, and duplicate updates directly. ([`3644342`](https://github.com/bukanpeneliti/opencode-agy-client/commit/3644342))
+- Clarified suppressed background subagent status notices to explain plugin reloads, active runs, and duplicate updates directly. ([`3644342`](https://github.com/bukanpeneliti/opencode-agy-client/commit/3644342))
+
+### Code Mode
+
+#### Improvements
+
+- Tracked idle warm-worker termination asynchronously during `revokeSession` so session resets return immediately while `dispose()` still drains process cleanup. ([`9984fd4`](https://github.com/bukanpeneliti/opencode-agy-client/commit/9984fd4))
+
+### Subagents
+
+#### Improvements
+
+- Hid the internal batch-flush timeline card, replaced the 120-second mid-batch flush timer with an idle-drain grace hook when the last active sibling finishes, and updated the waiting notice to report exact finished and running task counts. ([`c3bd29f`](https://github.com/bukanpeneliti/opencode-agy-client/commit/c3bd29f))
 
 ## 0.11.0 - 2026-12-21
 

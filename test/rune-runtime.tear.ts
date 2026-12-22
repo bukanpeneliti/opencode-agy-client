@@ -88,7 +88,6 @@ function createRuneHarness(options: { pluginList?: any[]; checkedPluginList?: an
   const dialogOpens: { id: string; data: any }[] = [];
   const confirmCalls: any[] = [];
   const copied: string[] = [];
-  const eventHandlers = new Map<string, Set<(event: any) => void>>();
   const disconnected: string[] = [];
   const settingsPages: any[] = [];
   const composerPills: any[] = [];
@@ -1202,7 +1201,6 @@ export default test<Act, Record<string, never>, { rune: typeof runeHost }>({
     if (action.op === "sseStateChanged") {
       assert(after.pillBlocked === action.blockKind, "state-change-updates-block", "pillBlocked=" + after.pillBlocked + " expected " + action.blockKind);
       const wasBlocked = before.pillBlocked !== "none";
-      const isBlocked = action.blockKind !== "none";
       if (action.blockKind === "none") {
         if (wasBlocked) {
           assert(after.toasts === before.toasts + 1, "state-clear-toasts-resume", "expected 1 resume toast, delta " + String(after.toasts - before.toasts));

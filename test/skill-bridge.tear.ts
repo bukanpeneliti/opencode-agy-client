@@ -488,7 +488,7 @@ async function rawToolCall(
   }
 }
 
-async function checkOldTokenStatus(app: App, target: { url: string; token: string }): Promise<number | "err"> {
+async function checkOldTokenStatus(target: { url: string; token: string }): Promise<number | "err"> {
   try {
     const response = await fetch(target.url, {
       method: "POST",
@@ -562,7 +562,7 @@ async function runAction(app: App, action: Action): Promise<Reply> {
     const reused = Boolean(previous && previous.token === token);
     let oldTokenStatus: number | "err" | null = null;
     if (previous && !reused) {
-      oldTokenStatus = await checkOldTokenStatus(app, previous);
+      oldTokenStatus = await checkOldTokenStatus(previous);
     }
     const cap = (app.host as any).httpServer.capabilities.get(action.sid);
     app.lastServer.set(action.sid, { url: server.url, token, tokenHash: cap?.tokenHash ?? Buffer.alloc(0) });

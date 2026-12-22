@@ -59,7 +59,9 @@ class SubagentFailure extends Error {
 const MAX_REQUEST_BYTES = 256 * 1024, MAX_PROMPT_BYTES = 128 * 1024, SUBAGENT_MAX_OUTPUT_BYTES = 32_768, MAX_ERROR_CHARS = 2_000;
 const CHILD_INTERRUPT_MS = 2_000, CHILD_SETTLE_MS = 5_000, SETTLED_NOTICE_TTL_MS = 5 * 60_000, COMPLETED_RUN_TTL_MS = 10 * 60_000;
 const INTERRUPTED_SUBAGENT_RUNS_STORAGE_KEY = "opencode-agy-client:interrupted-subagents";
+const RELOAD_CANCELLED_CHILDREN_STORAGE_KEY = "opencodeAgyClientReloadCancelledSubagents";
 const RELOAD_RESUME_TTL_MS = 60_000, SHUTDOWN_RESUME_TTL_MS = 10 * 60_000, MAX_TRACKED_RECORDS = 100, CATALOG_CACHE_TTL_MS = 30_000;
+const RECENT_UNDELIVERED_RESULT_WINDOW_MS = 60_000;
 const AGENT_ID_PATTERN = /^[A-Za-z0-9._-]+$/, SESSION_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 const ACP_BRAIN_ID_PATTERN = /^[A-Za-z0-9_-]{8,128}$/;
 
@@ -567,7 +569,7 @@ export class SubagentBroker {
   }
 
   cancelledNoticeSuppressionReason(childSessionID: string): "reload" | "active" | undefined {
-    this.pruneMapByAge(this.reloadCancelledChildren, RELOAD_RESUME_TTL_MS);
+    this.pruneMapByAge(this.reloadCancelledChildren, SHUTDOWN_RESUME_TTL_MS);
     if (this.reloadCancelledChildren.has(childSessionID)) return "reload";
     if (this.childRuns.has(childSessionID)) return "active";
     return undefined;
@@ -579,6 +581,16 @@ export class SubagentBroker {
 
   private interruptedRunsStorageKey = () =>
     `${INTERRUPTED_SUBAGENT_RUNS_STORAGE_KEY}:${crypto.createHash("sha256").update(normalizePathKey(this.workspaceRoot)).digest("hex").slice(0, 16)}`;
+
+  private reloadCancelledStorageKey = () => `${RELOAD_CANCELLED_CHILDREN_STORAGE_KEY}:${crypto.createHash("sha256").update(normalizePathKey(this.workspaceRoot)).digest("hex").slice(0, 16)}`;
+
+  private async persistReloadCancelledChildren(): Promise<void> {
+    this.pruneMapByAge(this.reloadCancelledChildren, SHUTDOWN_RESUME_TTL_MS);
+    if (!this.ctx.storage) return;
+    const entries = [...this.reloadCancelledChildren.entries()].sort((a, b) => b[1] - a[1]).slice(0, 128) as Array<[string, number]>;
+    if (entries.length === 0) await this.ctx.storage.remove(this.reloadCancelledStorageKey()).catch(() => {});
+    else await this.ctx.storage.set(this.reloadCancelledStorageKey(), { savedAt: Date.now(), entries }).catch(() => {});
+  }
 
   private runMatchesWorkspace = (item: unknown) => {
     const dir = isRecord(item) ? nonEmpty(item.parentCwd) : "";
@@ -611,6 +623,20 @@ export class SubagentBroker {
   }
 
   async hydrateReloadCancelledChildren(): Promise<void> {
+    if (this.ctx.storage && !this.disposed) {
+      try {
+        const raw: unknown = await this.ctx.storage.get(this.reloadCancelledStorageKey());
+        if (isRecord(raw) && Array.isArray(raw.entries)) {
+          const now = Date.now();
+          for (const entry of raw.entries) {
+            if (!Array.isArray(entry) || entry.length < 2 || typeof entry[0] !== "string" || !entry[0] || typeof entry[1] !== "number" || !Number.isFinite(entry[1])) continue;
+            if (now - entry[1] > SHUTDOWN_RESUME_TTL_MS) continue;
+            const existing = this.reloadCancelledChildren.get(entry[0]);
+            if (existing === undefined || entry[1] > existing) this.reloadCancelledChildren.set(entry[0], entry[1]);
+          }
+        }
+      } catch {}
+    }
     await this.scanInterruptedRunSources(async (key, wsOnly) => {
       const rec = await this.readStoredInterruptedRuns(key);
       if (rec.status !== "ok") return;
@@ -636,6 +662,7 @@ export class SubagentBroker {
         }
       }
     });
+    if (this.reloadCancelledChildren.size > 0) await this.persistReloadCancelledChildren();
   }
 
   hasActiveRuns = (parentSessionID: string) => (this.parentRuns.get(parentSessionID)?.size ?? 0) > 0;
@@ -727,6 +754,86 @@ export class SubagentBroker {
     });
     this.reconcileInFlight.set(parentSessionID, task);
     return task;
+  }
+
+  async findPendingParentSubagentWork(
+    parentSessionID: string,
+    options?: { readonly prompt?: readonly any[]; readonly sinceMs?: number },
+  ): Promise<ReadonlyArray<{ readonly sessionID: string; readonly agent: string; readonly description: string }>> {
+    if (this.disposed || !parentSessionID) return [];
+    await this.reconcileActiveRuns(parentSessionID).catch(() => {});
+    const out: Array<{ readonly sessionID: string; readonly agent: string; readonly description: string }> = [...this.listActiveRuns(parentSessionID)];
+    const seen = new Set(out.map((r) => r.sessionID));
+    const sessionApi = this.ctx.session as any;
+    if (typeof sessionApi.list !== "function") return out;
+    const [listedRaw, contextRaw] = await Promise.all([
+      this.withTimeout(Promise.resolve(sessionApi.list({ parentID: parentSessionID, archived: false, limit: 50 })), 2_000).catch(() => undefined),
+      typeof sessionApi.context === "function"
+        ? this.withTimeout(Promise.resolve(sessionApi.context({ sessionID: parentSessionID })), 2_000).catch(() => undefined)
+        : Promise.resolve(undefined),
+    ]);
+    const sessions: any[] = Array.isArray(listedRaw) ? listedRaw : Array.isArray((listedRaw as any)?.data) ? (listedRaw as any).data : [];
+    const contextMsgs: any[] = Array.isArray(contextRaw) ? contextRaw : Array.isArray((contextRaw as any)?.data) ? (contextRaw as any).data : [];
+    const isLocalStatusMsg = (m: any) => m?.native?.[ACP_PROVIDER_ID]?.localStatus === true || m?.native?.localStatus === true || m?.providerMetadata?.[ACP_PROVIDER_ID]?.localStatus === true;
+    const extractText = (m: any): string => {
+      if (typeof m?.text === "string") return m.text;
+      if (typeof m?.content === "string") return m.content;
+      if (Array.isArray(m?.content)) return m.content.flatMap((p: any) => (p?.type === "text" && typeof p.text === "string" ? [p.text] : [])).join("\n");
+      return "";
+    };
+    let lastAssistantIdx = -1;
+    for (let i = contextMsgs.length - 1; i >= 0; i--) {
+      const m = contextMsgs[i];
+      if (m?.type === "assistant" && !isLocalStatusMsg(m)) { lastAssistantIdx = i; break; }
+    }
+    const lastMsg = lastAssistantIdx >= 0 ? contextMsgs[lastAssistantIdx] : undefined;
+    const lastAssistantTs = [lastMsg?.time?.created, lastMsg?.time?.completed, lastMsg?.time?.updated, lastMsg?.createdAt]
+      .find((v): v is number => typeof v === "number" && Number.isFinite(v));
+    const deliveredAfterLastAssistant = new Set<string>();
+    const scanText = (text: string) => {
+      if (!text || !text.includes("<background-result")) return;
+      const tagRe = /<background-result\b([^>]*)>/g;
+      let tagMatch: RegExpExecArray | null;
+      while ((tagMatch = tagRe.exec(text)) !== null) {
+        let kind = "", sid = "";
+        const attrRe = /\b([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+        let attrMatch: RegExpExecArray | null;
+        while ((attrMatch = attrRe.exec(tagMatch[1] ?? "")) !== null) {
+          if (attrMatch[1] === "kind") kind = (attrMatch[2] ?? attrMatch[3] ?? "").trim();
+          else if (attrMatch[1] === "sessionID") sid = (attrMatch[2] ?? attrMatch[3] ?? "").trim();
+        }
+        if (kind === "subagent" && sid) deliveredAfterLastAssistant.add(sid);
+      }
+    };
+    if (lastAssistantIdx >= 0) {
+      for (let i = lastAssistantIdx + 1; i < contextMsgs.length; i++) scanText(extractText(contextMsgs[i]));
+    }
+    if (Array.isArray(options?.prompt)) {
+      for (let i = options.prompt.length - 1; i >= 0; i--) {
+        const promptMsg: any = options.prompt[i];
+        if (promptMsg?.role !== "user" && promptMsg?.type !== "user") break;
+        scanText(extractText(promptMsg));
+      }
+    }
+    const sinceMs = typeof options?.sinceMs === "number" && Number.isFinite(options.sinceMs) ? options.sinceMs : undefined;
+    const cutoffMs = lastAssistantTs !== undefined && sinceMs !== undefined ? Math.min(lastAssistantTs, sinceMs) : (lastAssistantTs ?? sinceMs);
+    const now = Date.now();
+    for (const child of sessions) {
+      if (typeof child?.id !== "string" || !child.id || child.parentID !== parentSessionID || child.time?.archived || seen.has(child.id)) continue;
+      const subMeta = isRecord(child.metadata?.opencodeAgyClientSubagent) ? child.metadata.opencodeAgyClientSubagent : undefined;
+      if (!subMeta || (subMeta.parentSessionID && subMeta.parentSessionID !== parentSessionID)) continue;
+      if (typeof child.location?.directory === "string" && !isPathInsideRoot(this.workspaceRoot, await canonicalizePathAsync(child.location.directory))) continue;
+      const childFinishedAt = typeof child.time?.idle === "number" && Number.isFinite(child.time.idle) ? child.time.idle : (typeof child.time?.updated === "number" && Number.isFinite(child.time.updated) ? child.time.updated : undefined);
+      if (childFinishedAt === undefined) continue;
+      if (now - childFinishedAt > RECENT_UNDELIVERED_RESULT_WINDOW_MS) continue;
+      if (childFinishedAt < (cutoffMs ?? (now - RECENT_UNDELIVERED_RESULT_WINDOW_MS))) continue;
+      if (deliveredAfterLastAssistant.has(child.id)) continue;
+      const agent = nonEmpty(subMeta.agent) || nonEmpty(child.agent) || "subagent";
+      const description = nonEmpty(subMeta.description) || nonEmpty(child.title) || "Background task";
+      out.push({ sessionID: child.id, agent, description });
+      seen.add(child.id);
+    }
+    return out;
   }
 
   private findDuplicateActiveRun(parentSessionID: string, agent: string, description: string, promptHash?: string): { readonly sessionID?: string; readonly agent: string; readonly description: string } | undefined {
@@ -1088,6 +1195,10 @@ export class SubagentBroker {
     this.disposePromise = (async () => {
       if (this.startPromise) await this.startPromise.catch(() => {});
       await this.persistInterruptedRuns(options);
+      for (const r of this.runs.values()) {
+        if (r.childSessionID && !r.awaitingBackground && !r.childSettled && !this.settledChildren.has(r.childSessionID)) this.reloadCancelledChildren.set(r.childSessionID, Date.now());
+      }
+      await this.persistReloadCancelledChildren();
       const jobs: Promise<unknown>[] = [];
       for (const r of this.runs.values()) {
         if (r.awaitingBackground) {
@@ -1189,11 +1300,12 @@ export class SubagentBroker {
           continue;
         }
         this.reloadCancelledChildren.set(childSessionID, Date.now());
+        await this.persistReloadCancelledChildren();
         const resumeText = "[OpenCode plugin reloaded; continue your subagent task from where you left off.]";
         try {
           if (typeof this.ctx.session.synthetic === "function") await this.ctx.session.synthetic({ sessionID: childSessionID, text: resumeText, description: "opencode-agy-client subagent reload resume", delivery: "queue", resume: true });
           else await this.ctx.session.prompt({ sessionID: childSessionID, text: resumeText, delivery: "steer" });
-        } catch { this.reloadCancelledChildren.delete(childSessionID); this.finishRun(run); await dropItem(item); continue; }
+        } catch { this.reloadCancelledChildren.delete(childSessionID); this.finishRun(run); await this.persistReloadCancelledChildren(); await dropItem(item); continue; }
         await dropItem(item);
         run.completionPromise = this.completeBackgroundRun(run, childSessionID, priorCount, "");
       }
@@ -1290,6 +1402,10 @@ export class SubagentBroker {
     }
     const claimed = options?.childSessionID ?? options?.continueSessionID;
     if (claimed && this.childRuns.has(claimed)) throw new SubagentFailure("BUSY", `OpenCode subagent child session "${claimed}" already has an active run`);
+    if (!options?.detached) {
+      const reuseId = options?.continueSessionID ?? options?.childSessionID;
+      if (reuseId && this.reloadCancelledChildren.delete(reuseId)) void this.persistReloadCancelledChildren();
+    }
     const run: SubagentRun = {
       runID: options?.runID || crypto.randomUUID(), parentSessionID: cap.parentSessionID, parentAgent: cap.parentAgent, parentCwd: cap.cwd,
       description, agent: target.id, model: target.model, readOnly: target.readOnly, ...(options?.promptHash ? { promptHash: options.promptHash } : {}),
@@ -1781,7 +1897,6 @@ export class SubagentBroker {
         parentDrained = true;
       }
     }
-    if (run.childSessionID && run.succeeded) this.reloadCancelledChildren.delete(run.childSessionID);
     const claimedChildID = run.childSessionID ?? run.continueSessionID;
     if (claimedChildID && this.childRuns.get(claimedChildID) === run) this.childRuns.delete(claimedChildID);
     if (parentDrained && !this.disposed) {

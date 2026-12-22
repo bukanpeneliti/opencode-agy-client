@@ -2109,11 +2109,15 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
     ...overrides,
   });
 
-  test("safe-boundary steer fires once on queue-to-steer promotion during streaming, preserves the live ACP session, and ignores queue and non-user items", async () => {
+  test("mid-text queue-to-steer promotion does not cancel turn 1, preserves the live ACP session, and ignores queue and non-user items", async () => {
     await withTempDir("agy-steer-streaming-", async (directory) => {
       let markPromptStarted: () => void = () => {};
       const promptStarted = new Promise<void>((resolve) => {
         markPromptStarted = resolve;
+      });
+      let releaseFirstPrompt: () => void = () => {};
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirstPrompt = resolve;
       });
       const harness = createBridgeHarness(directory, {
         onPrompt: async ({ callIndex, sessionId, handlers, registerCancel }) => {
@@ -2122,10 +2126,10 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
               sessionUpdate: "agent_message_chunk",
               content: { type: "text", text: "working" },
             });
+            registerCancel(() => {});
             markPromptStarted();
-            return await new Promise((resolve) => {
-              registerCancel(() => resolve({ stopReason: "cancelled" }));
-            });
+            await firstGate;
+            return { stopReason: "end_turn" };
           }
           if (callIndex === 3) {
             handlers.onUpdate?.(sessionId, { sessionUpdate: "usage_update", used: 24_100, size: 200_000 });
@@ -2165,19 +2169,23 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         bridge.handleInboxEvent(deliveryChanged(sid, "inbox-q1", "steer"));
         await settleMs();
         expect(harness.interruptCalls).toEqual([]);
-        expect(turn1?.steerPivotFired).toBe(true);
-        expect(turn1?.cancelled).toBe(true);
-        expect(turn1?.cancelReason).toBe("Steered by user");
+        expect(harness.order).not.toContain("notifyCancel");
+        expect(turn1?.steerPivotFired).toBeUndefined();
+        expect(turn1?.cancelled).toBeUndefined();
+        expect(turn1?.cancelReason).toBeUndefined();
         expect(s.pendingSteerInboxIds?.has("inbox-q1")).toBe(true);
         expect(s.queuedPromptInboxIds?.has("inbox-q1") ?? false).toBe(false);
 
         bridge.handleInboxEvent(deliveryChanged(sid, "inbox-q1", "steer"));
         await settleMs(5);
         expect(harness.interruptCalls).toHaveLength(0);
+        expect(harness.order).not.toContain("notifyCancel");
+        expect(turn1?.cancelled).toBeUndefined();
 
+        releaseFirstPrompt();
         const parts1 = await drainFirst;
         const finish1 = parts1.find((part) => part.type === "finish");
-        expect(finish1?.finishReason).toEqual({ unified: "stop", raw: "cancelled" });
+        expect(finish1?.finishReason).toEqual({ unified: "stop", raw: "end_turn" });
         expect(parts1.filter((part) => part.type === "error")).toEqual([]);
         expect(finish1?.usage?.inputTokens?.total).toBe(0);
         expect(finish1?.usage?.inputTokens?.noCache).toBe(0);
@@ -2223,7 +2231,7 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
     });
   });
 
-  test("steer with item type prompt fires at an idle text boundary on a fake in-flight turn", async () => {
+  test("steer with item type prompt does not cancel mid-text generation on a fake in-flight turn", async () => {
     await withTempDir("agy-steer-prompt-type-", async (directory) => {
       const harness = createBridgeHarness(directory);
       const { bridge } = harness;
@@ -2235,10 +2243,12 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         bridge.handleInboxEvent(enqueued(sid, "inbox-p1", "prompt", "steer"));
         await settleMs(5);
         expect(harness.interruptCalls).toEqual([]);
-        expect(turn.steerPivotFired).toBe(true);
-        expect(turn.cancelled).toBe(true);
-        expect(turn.cancelReason).toBe("Steered by user");
-        expect(s.activeTurn).toBeUndefined();
+        expect(harness.order).not.toContain("notifyCancel");
+        expect(turn.steerPivotFired).toBeUndefined();
+        expect(turn.cancelled).toBeUndefined();
+        expect(turn.cancelReason).toBeUndefined();
+        expect(s.pendingSteerInboxIds?.has("inbox-p1")).toBe(true);
+        expect(s.activeTurn).toBe(turn);
       } finally {
         await bridge.disposeAll({ allowHandover: false });
       }
@@ -2340,17 +2350,41 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
       const secondStarted = new Promise<void>((resolve) => {
         markSecondStarted = resolve;
       });
+      let releaseFirstTool: () => void = () => {};
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirstTool = resolve;
+      });
+      let releaseSecondTool: () => void = () => {};
+      const secondGate = new Promise<void>((resolve) => {
+        releaseSecondTool = resolve;
+      });
       const harness = createBridgeHarness(directory, {
         onPrompt: async ({ callIndex, sessionId, handlers, registerCancel }) => {
           handlers.onUpdate?.(sessionId, {
             sessionUpdate: "agent_message_chunk",
             content: { type: "text", text: callIndex === 1 ? "working" : "working second" },
           });
-          if (callIndex === 1) markFirstStarted();
-          if (callIndex === 2) markSecondStarted();
-          return await new Promise((resolve) => {
+          const toolCallId = `tc_pivot_${callIndex}`;
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "tool_call",
+            toolCallId,
+            name: "read",
+            title: "Read README.md",
+            rawInput: { path: "README.md" },
+          });
+          const cancelled = new Promise<any>((resolve) => {
             registerCancel(() => resolve({ stopReason: "cancelled" }));
           });
+          if (callIndex === 1) markFirstStarted();
+          if (callIndex === 2) markSecondStarted();
+          await (callIndex === 1 ? firstGate : secondGate);
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "tool_call_update",
+            toolCallId,
+            status: "completed",
+            rawOutput: `tool ${callIndex} done`,
+          });
+          return await cancelled;
         },
       });
       const { bridge } = harness;
@@ -2365,6 +2399,11 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         bridge.handleInboxEvent(enqueued(sid, "M1", "user", "steer"));
         await settleMs(5);
         expect(harness.interruptCalls).toEqual([]);
+        expect(harness.order).not.toContain("notifyCancel");
+        expect(turn1?.steerPivotFired).toBeUndefined();
+        expect(turn1?.cancelled).toBeUndefined();
+        releaseFirstTool();
+        await settleMs(10);
         expect(turn1?.steerPivotFired).toBe(true);
         expect(turn1?.cancelled).toBe(true);
         expect(turn1?.cancelReason).toBe("Steered by user");
@@ -2388,9 +2427,15 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(s.pendingSteerInboxIds?.size ?? 0).toBe(0);
         expect(s.ignoredInboxIds?.has("M1")).toBe(true);
         const turn2 = s.activeTurn;
+        const notifyCountBeforeM3 = harness.order.filter((entry) => entry === "notifyCancel").length;
         bridge.handleInboxEvent(enqueued(sid, "M3", "user", "steer"));
         await settleMs(5);
         expect(harness.interruptCalls).toEqual([]);
+        expect(harness.order.filter((entry) => entry === "notifyCancel")).toHaveLength(notifyCountBeforeM3);
+        expect(turn2?.steerPivotFired).toBeUndefined();
+        expect(turn2?.cancelled).toBeUndefined();
+        releaseSecondTool();
+        await settleMs(10);
         expect(turn2?.steerPivotFired).toBe(true);
         expect(turn2?.cancelled).toBe(true);
         expect(turn2?.cancelReason).toBe("Steered by user");
@@ -2403,11 +2448,15 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
     });
   });
 
-  test("mid-turn prompt admission with steer delivery pivots immediately and delayed enqueued for the same ID is idempotent", async () => {
+  test("mid-turn prompt admission with steer delivery does not cancel mid-text and delayed enqueued for the same ID is idempotent", async () => {
     await withTempDir("agy-steer-admitted-midturn-", async (directory) => {
       let markPromptStarted: () => void = () => {};
       const promptStarted = new Promise<void>((resolve) => {
         markPromptStarted = resolve;
+      });
+      let releasePrompt: () => void = () => {};
+      const promptGate = new Promise<void>((resolve) => {
+        releasePrompt = resolve;
       });
       const harness = createBridgeHarness(directory, {
         onPrompt: async ({ sessionId, handlers, registerCancel }) => {
@@ -2415,10 +2464,10 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
             sessionUpdate: "agent_message_chunk",
             content: { type: "text", text: "working" },
           });
+          registerCancel(() => {});
           markPromptStarted();
-          return await new Promise((resolve) => {
-            registerCancel(() => resolve({ stopReason: "cancelled" }));
-          });
+          await promptGate;
+          return { stopReason: "end_turn" };
         },
       });
       const { bridge } = harness;
@@ -2434,17 +2483,21 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         bridge.handlePromptAdmitted({ sessionID: sid, messageID: "M-hook", delivery: "steer" });
         await settleMs(5);
         expect(harness.interruptCalls).toEqual([]);
-        expect(turn?.steerPivotFired).toBe(true);
-        expect(turn?.cancelled).toBe(true);
-        expect(turn?.cancelReason).toBe("Steered by user");
+        expect(harness.order).not.toContain("notifyCancel");
+        expect(turn?.steerPivotFired).toBeUndefined();
+        expect(turn?.cancelled).toBeUndefined();
+        expect(turn?.cancelReason).toBeUndefined();
         expect(s.pendingSteerInboxIds?.has("M-hook")).toBe(true);
         expect(s.ignoredInboxIds?.has("M-hook") ?? false).toBe(false);
         bridge.handleInboxEvent(enqueued(sid, "M-hook", "user", "steer"));
         await settleMs(5);
         expect(harness.interruptCalls).toHaveLength(0);
+        expect(harness.order).not.toContain("notifyCancel");
+        expect(turn?.cancelled).toBeUndefined();
         expect(s.pendingSteerInboxIds?.has("M-hook")).toBe(true);
+        releasePrompt();
         const parts = await drainFirst;
-        expect(parts.find((part) => part.type === "finish")?.finishReason).toEqual({ unified: "stop", raw: "cancelled" });
+        expect(parts.find((part) => part.type === "finish")?.finishReason).toEqual({ unified: "stop", raw: "end_turn" });
         expect(parts.filter((part) => part.type === "error")).toEqual([]);
       } finally {
         await bridge.disposeAll({ allowHandover: false });
@@ -2568,7 +2621,7 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
     });
   });
 
-  test("pending steer fires after a pending permission settles at an idle boundary", async () => {
+  test("pending steer does not fire after a pending permission settles without a completed tool batch", async () => {
     await withTempDir("agy-steer-permission-settle-", async (directory) => {
       const harness = createBridgeHarness(directory);
       const { bridge } = harness;
@@ -2603,17 +2656,20 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(outcome.outcome).toBe("selected");
         await settleMs(5);
         expect(harness.interruptCalls).toEqual([]);
-        expect(turn.steerPivotFired).toBe(true);
-        expect(turn.cancelled).toBe(true);
-        expect(turn.cancelReason).toBe("Steered by user");
-        expect(s.activeTurn).toBeUndefined();
+        expect(harness.order).not.toContain("notifyCancel");
+        expect(turn.steerPivotFired).toBeUndefined();
+        expect(turn.cancelled).toBeUndefined();
+        expect(turn.cancelReason).toBeUndefined();
+        expect(turn.steerPivotPendingAfterGate).toBeFalsy();
+        expect(s.pendingSteerInboxIds?.has("inbox-perm-steer")).toBe(true);
+        expect(s.activeTurn).toBe(turn);
       } finally {
         await bridge.disposeAll({ allowHandover: false });
       }
     });
   });
 
-  test("pending steer fires after a pending form settles at an idle boundary", async () => {
+  test("pending steer does not fire after a pending form settles without a completed tool batch", async () => {
     await withTempDir("agy-steer-form-settle-", async (directory) => {
       const harness = createBridgeHarness(directory);
       const { bridge } = harness;
@@ -2645,6 +2701,381 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(outcome.action).toBe("accept");
         await settleMs(5);
         expect(harness.interruptCalls).toEqual([]);
+        expect(harness.order).not.toContain("notifyCancel");
+        expect(turn.steerPivotFired).toBeUndefined();
+        expect(turn.cancelled).toBeUndefined();
+        expect(turn.cancelReason).toBeUndefined();
+        expect(turn.steerPivotPendingAfterGate).toBeFalsy();
+        expect(s.pendingSteerInboxIds?.has("inbox-form-steer")).toBe(true);
+        expect(s.activeTurn).toBe(turn);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("queue-to-steer promotion during parallel tools pivots once only after every active tool completes", async () => {
+    await withTempDir("agy-steer-parallel-", async (directory) => {
+      let markToolsStarted: () => void = () => {};
+      const toolsStarted = new Promise<void>((resolve) => {
+        markToolsStarted = resolve;
+      });
+      let markFirstDone: () => void = () => {};
+      const firstDone = new Promise<void>((resolve) => {
+        markFirstDone = resolve;
+      });
+      let releaseFirst: () => void = () => {};
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      let releaseSecond: () => void = () => {};
+      const secondGate = new Promise<void>((resolve) => {
+        releaseSecond = resolve;
+      });
+      const harness = createBridgeHarness(directory, {
+        onPrompt: async ({ sessionId, handlers, registerCancel }) => {
+          const cancelled = new Promise<any>((resolve) => {
+            registerCancel(() => resolve({ stopReason: "cancelled" }));
+          });
+          for (const toolCallId of ["tc_par_1", "tc_par_2"]) {
+            handlers.onUpdate?.(sessionId, {
+              sessionUpdate: "tool_call",
+              toolCallId,
+              name: "read",
+              title: "Read README.md",
+              rawInput: { path: "README.md" },
+            });
+          }
+          markToolsStarted();
+          await firstGate;
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc_par_1",
+            status: "completed",
+            rawOutput: "one done",
+          });
+          markFirstDone();
+          await secondGate;
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc_par_2",
+            status: "completed",
+            rawOutput: "two done",
+          });
+          return await cancelled;
+        },
+      });
+      const { bridge } = harness;
+      const sid = "ses_steer_parallel";
+      try {
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
+        const drainFirst = drainStream(first.stream);
+        await toolsStarted;
+        const s = (bridge as any).getOrCreateSession(sid);
+        const turn = s.activeTurn;
+        expect(turn?.activeNativeTools.size).toBe(2);
+        bridge.handleInboxEvent(enqueued(sid, "inbox-par", "user", "queue"));
+        bridge.handleInboxEvent(deliveryChanged(sid, "inbox-par", "steer"));
+        await settleMs(5);
+        expect(s.pendingSteerInboxIds?.has("inbox-par")).toBe(true);
+        expect(turn?.steerPivotFired).toBeUndefined();
+        expect(turn?.cancelled).toBeUndefined();
+        releaseFirst();
+        await firstDone;
+        await settleMs(5);
+        expect(turn?.activeNativeTools.has("tc_par_1")).toBe(false);
+        expect(turn?.activeNativeTools.has("tc_par_2")).toBe(true);
+        expect(turn?.steerPivotFired).toBeUndefined();
+        expect(turn?.cancelled).toBeUndefined();
+        expect(harness.order).not.toContain("notifyCancel");
+        releaseSecond();
+        await settleMs(10);
+        expect(turn?.steerPivotFired).toBe(true);
+        expect(turn?.cancelled).toBe(true);
+        expect(turn?.cancelReason).toBe("Steered by user");
+        expect(harness.order.filter((entry) => entry === "notifyCancel")).toHaveLength(1);
+        expect(harness.newSessionCalls).toHaveLength(1);
+        const parts = await drainFirst;
+        expect(parts.some((part) => part.type === "tool-result" && part.toolCallId === "tc_par_1")).toBe(true);
+        expect(parts.some((part) => part.type === "tool-result" && part.toolCallId === "tc_par_2")).toBe(true);
+        expect(JSON.stringify(parts)).toContain("one done");
+        expect(JSON.stringify(parts)).toContain("two done");
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("steer arriving during final synthesis after a completed tool batch finishes naturally with end_turn", async () => {
+    await withTempDir("agy-steer-final-synthesis-", async (directory) => {
+      let markFinalText: () => void = () => {};
+      const finalText = new Promise<void>((resolve) => {
+        markFinalText = resolve;
+      });
+      let releaseFinal: () => void = () => {};
+      const finalGate = new Promise<void>((resolve) => {
+        releaseFinal = resolve;
+      });
+      const harness = createBridgeHarness(directory, {
+        onPrompt: async ({ sessionId, handlers, registerCancel }) => {
+          registerCancel(() => {});
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_final_1",
+            name: "read",
+            title: "Read README.md",
+            rawInput: { path: "README.md" },
+          });
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc_final_1",
+            status: "completed",
+            rawOutput: "final tool done",
+          });
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "final synthesis" },
+          });
+          markFinalText();
+          await finalGate;
+          return { stopReason: "end_turn" };
+        },
+      });
+      const { bridge } = harness;
+      const sid = "ses_steer_final_synthesis";
+      try {
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
+        const drainFirst = drainStream(first.stream);
+        await finalText;
+        const s = (bridge as any).getOrCreateSession(sid);
+        const turn = s.activeTurn;
+        expect(turn?.activeNativeTools.size).toBe(0);
+        bridge.handleInboxEvent(enqueued(sid, "inbox-final", "user", "steer"));
+        await settleMs(5);
+        expect(harness.order).not.toContain("notifyCancel");
+        expect(turn?.steerPivotFired).toBeUndefined();
+        expect(turn?.cancelled).toBeUndefined();
+        releaseFinal();
+        const parts = await drainFirst;
+        expect(parts.some((part) => part.type === "tool-result" && part.toolCallId === "tc_final_1")).toBe(true);
+        expect(parts.find((part) => part.type === "finish")?.finishReason).toEqual({ unified: "stop", raw: "end_turn" });
+        expect(parts.filter((part) => part.type === "error")).toEqual([]);
+        expect(turn?.cancelled).toBeUndefined();
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("steer arriving during final synthesis pivots after a second tool batch completes", async () => {
+    await withTempDir("agy-steer-final-second-tool-", async (directory) => {
+      let markFinalText: () => void = () => {};
+      const finalText = new Promise<void>((resolve) => {
+        markFinalText = resolve;
+      });
+      let markSecondStarted: () => void = () => {};
+      const secondStarted = new Promise<void>((resolve) => {
+        markSecondStarted = resolve;
+      });
+      let releaseSecondStart: () => void = () => {};
+      const secondStartGate = new Promise<void>((resolve) => {
+        releaseSecondStart = resolve;
+      });
+      let releaseSecondDone: () => void = () => {};
+      const secondDoneGate = new Promise<void>((resolve) => {
+        releaseSecondDone = resolve;
+      });
+      const harness = createBridgeHarness(directory, {
+        onPrompt: async ({ sessionId, handlers, registerCancel }) => {
+          const cancelled = new Promise<any>((resolve) => {
+            registerCancel(() => resolve({ stopReason: "cancelled" }));
+          });
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_synth_1",
+            name: "read",
+            title: "Read README.md",
+            rawInput: { path: "README.md" },
+          });
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc_synth_1",
+            status: "completed",
+            rawOutput: "first tool done",
+          });
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "final synthesis" },
+          });
+          markFinalText();
+          await secondStartGate;
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_synth_2",
+            name: "read",
+            title: "Read second.md",
+            rawInput: { path: "second.md" },
+          });
+          markSecondStarted();
+          await secondDoneGate;
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc_synth_2",
+            status: "completed",
+            rawOutput: "second tool done",
+          });
+          return await cancelled;
+        },
+      });
+      const { bridge } = harness;
+      const sid = "ses_steer_final_second_tool";
+      try {
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
+        const drainFirst = drainStream(first.stream);
+        await finalText;
+        const s = (bridge as any).getOrCreateSession(sid);
+        const turn = s.activeTurn;
+        bridge.handleInboxEvent(enqueued(sid, "inbox-synth", "user", "steer"));
+        await settleMs(5);
+        expect(harness.order).not.toContain("notifyCancel");
+        expect(turn?.steerPivotFired).toBeUndefined();
+        expect(turn?.cancelled).toBeUndefined();
+        releaseSecondStart();
+        await secondStarted;
+        await settleMs(5);
+        expect(turn?.activeNativeTools.has("tc_synth_2")).toBe(true);
+        expect(turn?.steerPivotPendingAfterGate).toBeFalsy();
+        expect(turn?.steerPivotFired).toBeUndefined();
+        expect(turn?.cancelled).toBeUndefined();
+        releaseSecondDone();
+        await settleMs(10);
+        expect(turn?.steerPivotFired).toBe(true);
+        expect(turn?.cancelled).toBe(true);
+        expect(turn?.cancelReason).toBe("Steered by user");
+        const parts = await drainFirst;
+        expect(parts.some((part) => part.type === "tool-result" && part.toolCallId === "tc_synth_1")).toBe(true);
+        expect(parts.some((part) => part.type === "tool-result" && part.toolCallId === "tc_synth_2")).toBe(true);
+        expect(JSON.stringify(parts)).toContain("second tool done");
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("steer pivots after a tool batch completes behind a pending permission and the permission settles", async () => {
+    await withTempDir("agy-steer-perm-tool-gate-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge } = harness;
+      const sid = "ses_steer_perm_tool_gate";
+      try {
+        let releaseAssert: () => void = () => {};
+        harness.permissionControl.assertImpl = () =>
+          new Promise<void>((resolve) => {
+            releaseAssert = resolve;
+          });
+        const s = (bridge as any).getOrCreateSession(sid);
+        s.cwd = directory;
+        s.agent = "build";
+        const turn = fakeTurn({ promptInFlight: true });
+        s.activeTurn = turn;
+        const pending = (bridge as any).handlePermissionRequest(s, {
+          sessionId: "acp_perm_tool_gate",
+          options: [
+            { optionId: "allow-once", name: "Allow", kind: "allow_once" },
+            { optionId: "reject-once", name: "Deny", kind: "reject_once" },
+          ],
+          toolCall: { toolCallId: "tc_perm_gate", kind: "edit", name: "edit", title: "Edit src/app.ts", rawInput: {} },
+        });
+        await settleMs(5);
+        expect((bridge as any).pendingPermissions.size).toBe(1);
+        bridge.handleInboxEvent(enqueued(sid, "inbox-perm-gate", "user", "steer"));
+        await settleMs(5);
+        expect(turn.cancelled).toBeUndefined();
+        (bridge as any).handleAcpUpdate(s, {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc_gate_perm",
+          name: "read",
+          title: "Read README.md",
+          rawInput: { path: "README.md" },
+        });
+        (bridge as any).handleAcpUpdate(s, {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc_gate_perm",
+          status: "completed",
+          rawOutput: "gate tool done",
+        });
+        await settleMs(5);
+        expect(turn.activeNativeTools.size).toBe(0);
+        expect(turn.steerPivotPendingAfterGate).toBe(true);
+        expect(turn.steerPivotFired).toBeUndefined();
+        expect(turn.cancelled).toBeUndefined();
+        expect(s.activeTurn).toBe(turn);
+        releaseAssert();
+        const outcome = await pending;
+        expect(outcome.outcome).toBe("selected");
+        await settleMs(5);
+        expect(turn.steerPivotFired).toBe(true);
+        expect(turn.cancelled).toBe(true);
+        expect(turn.cancelReason).toBe("Steered by user");
+        expect(s.activeTurn).toBeUndefined();
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("steer pivots after a tool batch completes behind a pending form and the form settles", async () => {
+    await withTempDir("agy-steer-form-tool-gate-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge } = harness;
+      const sid = "ses_steer_form_tool_gate";
+      try {
+        const s = (bridge as any).getOrCreateSession(sid);
+        const turn = fakeTurn({ promptInFlight: true });
+        s.activeTurn = turn;
+        const pending = (bridge as any).handleElicitationRequest(s, {
+          sessionId: "acp_form_tool_gate",
+          mode: "form",
+          message: "Pick one",
+          requestedSchema: {
+            type: "object",
+            required: ["choice"],
+            properties: { choice: { type: "string", title: "Choice", oneOf: [{ const: "a", title: "A" }] } },
+          },
+        });
+        await settleMs(10);
+        expect((bridge as any).pendingForms.size).toBe(1);
+        const formID = harness.createdForms[0];
+        expect(formID).toBeTruthy();
+        bridge.handleInboxEvent(enqueued(sid, "inbox-form-gate", "user", "steer"));
+        await settleMs(5);
+        expect(turn.cancelled).toBeUndefined();
+        (bridge as any).handleAcpUpdate(s, {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc_gate_form",
+          name: "read",
+          title: "Read README.md",
+          rawInput: { path: "README.md" },
+        });
+        (bridge as any).handleAcpUpdate(s, {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc_gate_form",
+          status: "completed",
+          rawOutput: "gate tool done",
+        });
+        await settleMs(5);
+        expect(turn.activeNativeTools.size).toBe(0);
+        expect(turn.steerPivotPendingAfterGate).toBe(true);
+        expect(turn.steerPivotFired).toBeUndefined();
+        expect(turn.cancelled).toBeUndefined();
+        expect(s.activeTurn).toBe(turn);
+        bridge.handleFormEvent({ type: "form.replied", data: { id: formID, answer: { choice: "a" } } });
+        const outcome = await pending;
+        expect(outcome.action).toBe("accept");
+        await settleMs(5);
         expect(turn.steerPivotFired).toBe(true);
         expect(turn.cancelled).toBe(true);
         expect(turn.cancelReason).toBe("Steered by user");

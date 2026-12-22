@@ -3833,7 +3833,7 @@ describe("SubagentBroker regression: dispose race, settled cancel, and reload re
     });
   });
 
-  test("finishRun clears reload cancellation suppression once a restored child run succeeds", async () => {
+  test("finishRun keeps reload cancellation suppression once a restored child run succeeds", async () => {
     await withTempDir("agy-subagent-restore-success-", async (root) => {
       const storage = createReloadTestStorage();
       const parentID = "p1";
@@ -3892,9 +3892,184 @@ describe("SubagentBroker regression: dispose race, settled cancel, and reload re
         await waitUntil(() => !broker.hasActiveRuns(parentID));
         expect(syntheticDelivered).toBe(true);
         expect(broker.hasActiveRuns(parentID)).toBe(false);
+        expect(broker.cancelledNoticeSuppressionReason(childID)).toBe("reload");
+        expect(broker.shouldSuppressCancelledNotice(childID)).toBe(true);
+      } finally {
+        await broker.dispose();
+      }
+    });
+  });
+
+  test("reload cancellation suppression survives past 60s and a second reload via persisted storage after interrupted runs are removed", async () => {
+    await withTempDir("agy-subagent-reload-persist-", async (root) => {
+      const storage = createReloadTestStorage();
+      const parentID = "p1";
+      const childID = "child-reload-persist";
+      const model = { providerID: "openai", id: "gpt-5.4" };
+      const sessions = new Map<string, any>([
+        [parentID, { id: parentID, agent: "build", model: { providerID: "agy-client", id: "gemini-3-pro" }, location: { directory: root }, permissions: [] }],
+        [
+          childID,
+          {
+            id: childID,
+            parentID,
+            agent: "reviewer",
+            model,
+            location: { directory: root },
+            metadata: { opencodeAgyClientSubagent: { parentSessionID: parentID, agent: "reviewer", model: "openai/gpt-5.4" } },
+          },
+        ],
+      ]);
+      storage.data.set("opencode-agy-client:interrupted-subagents", {
+        savedAt: Date.now(),
+        runs: [
+          {
+            runID: "run-reload-persist",
+            parentSessionID: parentID,
+            childSessionID: childID,
+            parentCwd: root,
+            description: "Restored task",
+            agent: "reviewer",
+            model,
+            readOnly: false,
+          },
+        ],
+      });
+      let syntheticDelivered = false;
+      const ctx = createBrokerContext({
+        root,
+        storage,
+        sessions,
+        nextChildID: () => "unused-child",
+        wait: async () => {},
+        context: async () =>
+          syntheticDelivered
+            ? [{ type: "assistant", finish: "stop", content: [{ type: "text", text: "restored done" }] }]
+            : [],
+        synthetic: async () => {
+          syntheticDelivered = true;
+        },
+      });
+      const broker = new SubagentBroker(ctx, root);
+      let reloaded: SubagentBroker | undefined;
+      try {
+        await broker.hydrateReloadCancelledChildren();
+        expect(broker.cancelledNoticeSuppressionReason(childID)).toBe("reload");
+        await broker.restoreInterruptedRuns();
+        await waitUntil(() => !broker.hasActiveRuns(parentID));
+        expect(syntheticDelivered).toBe(true);
+        expect(broker.cancelledNoticeSuppressionReason(childID)).toBe("reload");
+        expect(storage.data.has("opencode-agy-client:interrupted-subagents")).toBe(false);
+        (broker as any).reloadCancelledChildren.set(childID, Date.now() - 120_000);
+        await (broker as any).persistReloadCancelledChildren();
+        expect(broker.cancelledNoticeSuppressionReason(childID)).toBe("reload");
+        expect(broker.shouldSuppressCancelledNotice(childID)).toBe(true);
+        await broker.dispose();
+
+        reloaded = new SubagentBroker(ctx, root);
+        await reloaded.hydrateReloadCancelledChildren();
+        expect(reloaded.cancelledNoticeSuppressionReason(childID)).toBe("reload");
+        expect(reloaded.shouldSuppressCancelledNotice(childID)).toBe(true);
+      } finally {
+        await broker.dispose().catch(() => {});
+        await reloaded?.dispose().catch(() => {});
+      }
+    });
+  });
+
+  test("starting a brand-new follow-up run clears stale reload suppression for that child", async () => {
+    await withTempDir("agy-subagent-reload-followup-", async (root) => {
+      const storage = createReloadTestStorage();
+      const parentID = "p1";
+      const childID = "child-reload-followup";
+      const model = { providerID: "openai", id: "gpt-5.4" };
+      const sessions = new Map<string, any>([
+        [parentID, { id: parentID, agent: "build", model: { providerID: "agy-client", id: "gemini-3-pro" }, location: { directory: root }, permissions: [] }],
+        [
+          childID,
+          {
+            id: childID,
+            parentID,
+            agent: "reviewer",
+            model,
+            location: { directory: root },
+            metadata: { opencodeAgyClientSubagent: { parentSessionID: parentID, agent: "reviewer", model: "openai/gpt-5.4" } },
+          },
+        ],
+      ]);
+      storage.data.set("opencode-agy-client:interrupted-subagents", {
+        savedAt: Date.now(),
+        runs: [
+          {
+            runID: "run-reload-followup",
+            parentSessionID: parentID,
+            childSessionID: childID,
+            parentCwd: root,
+            description: "Restored task",
+            agent: "reviewer",
+            model,
+            readOnly: false,
+          },
+        ],
+      });
+      let syntheticDelivered = false;
+      let followupPrompted = false;
+      let phase: "restore" | "followup" = "restore";
+      let releaseWait: (() => void) | undefined;
+      const waitGate = new Promise<void>((resolve) => {
+        releaseWait = resolve;
+      });
+      const ctx = createBrokerContext({
+        root,
+        storage,
+        sessions,
+        nextChildID: () => "unused-child",
+        wait: async ({ sessionID }) => {
+          if (sessionID === childID && phase === "followup") await waitGate;
+        },
+        context: async () => {
+          if (!syntheticDelivered) return [];
+          if (followupPrompted) {
+            return [
+              { type: "assistant", finish: "stop", content: [{ type: "text", text: "restored done" }] },
+              { type: "assistant", finish: "stop", content: [{ type: "text", text: "followup done" }] },
+            ];
+          }
+          return [{ type: "assistant", finish: "stop", content: [{ type: "text", text: "restored done" }] }];
+        },
+        synthetic: async () => {
+          syntheticDelivered = true;
+        },
+      });
+      ctx.session.prompt = async () => {
+        followupPrompted = true;
+      };
+      const broker = new SubagentBroker(ctx, root);
+      try {
+        await broker.hydrateReloadCancelledChildren();
+        await broker.restoreInterruptedRuns();
+        await waitUntil(() => !broker.hasActiveRuns(parentID));
+        expect(broker.cancelledNoticeSuppressionReason(childID)).toBe("reload");
+
+        phase = "followup";
+        const server = await broker.buildMcpServer(parentID, root, "build");
+        expect(server).toBeDefined();
+        const runRes = await callBrokerMcp(server!, "tools/call", {
+          name: "run",
+          arguments: { description: "Follow-up task", prompt: "Continue round two", agent: "reviewer", sessionID: childID },
+        });
+        expect(runRes.body.result.isError).toBe(false);
+        await waitUntil(() => broker.hasActiveRuns(parentID));
+        expect(broker.hasActiveRuns(parentID)).toBe(true);
+        expect((broker as any).reloadCancelledChildren.has(childID)).toBe(false);
+        expect(broker.cancelledNoticeSuppressionReason(childID)).toBe("active");
+        releaseWait?.();
+        await waitUntil(() => !broker.hasActiveRuns(parentID));
+        expect(broker.hasActiveRuns(parentID)).toBe(false);
         expect(broker.cancelledNoticeSuppressionReason(childID)).toBeUndefined();
         expect(broker.shouldSuppressCancelledNotice(childID)).toBe(false);
       } finally {
+        releaseWait?.();
         await broker.dispose();
       }
     });
@@ -3939,6 +4114,144 @@ describe("SubagentBroker regression: dispose race, settled cancel, and reload re
         expect(broker.shouldSuppressCancelledNotice(childID)).toBe(false);
       } finally {
         releaseWait?.();
+        await broker.dispose();
+      }
+    });
+  });
+
+  test("findPendingParentSubagentWork returns actively running children via reconcile and listActiveRuns", async () => {
+    await withTempDir("agy-subagent-pending-active-", async (root) => {
+      const storage = createReloadTestStorage();
+      const parentID = "p1";
+      const childID = "child-pending-active";
+      const sessions = new Map<string, any>([
+        [parentID, { id: parentID, agent: "build", model: { providerID: "agy-client", id: "gemini-3-pro" }, location: { directory: root }, permissions: [] }],
+      ]);
+      let releaseWait: (() => void) | undefined;
+      const waitGate = new Promise<void>((resolve) => {
+        releaseWait = resolve;
+      });
+      const ctx = createBrokerContext({
+        root,
+        storage,
+        sessions,
+        nextChildID: () => childID,
+        wait: async ({ sessionID }) => {
+          if (sessionID === childID) await waitGate;
+        },
+        context: async () => [{ type: "assistant", finish: "stop", content: [{ type: "text", text: "done" }] }],
+      });
+      const broker = new SubagentBroker(ctx, root);
+      try {
+        const server = await broker.buildMcpServer(parentID, root, "build");
+        const runRes = await callBrokerMcp(server!, "tools/call", {
+          name: "run",
+          arguments: { description: "Active pending task", prompt: "Inspect module", agent: "reviewer" },
+        });
+        expect(runRes.body.result.isError).toBe(false);
+        expect(broker.hasActiveRuns(parentID)).toBe(true);
+        ctx.session.list = async () => ({ data: [sessions.get(childID)] });
+        ctx.session.active = async () => ({ [childID]: { type: "running" } });
+        const pending = await broker.findPendingParentSubagentWork(parentID);
+        expect(pending).toEqual([{ sessionID: childID, agent: "reviewer", description: "Active pending task" }]);
+        releaseWait?.();
+        await waitUntil(() => !broker.hasActiveRuns(parentID));
+      } finally {
+        releaseWait?.();
+        await broker.dispose();
+      }
+    });
+  });
+
+  test("findPendingParentSubagentWork returns a recently idle owned child with an undelivered background result", async () => {
+    await withTempDir("agy-subagent-pending-idle-", async (root) => {
+      const storage = createReloadTestStorage();
+      const parentID = "p1";
+      const childID = "child-pending-idle";
+      const now = Date.now();
+      const parentMsgs = [{ type: "assistant", time: { created: now - 5_000 }, content: [{ type: "text", text: "working" }] }];
+      const sessions = new Map<string, any>([
+        [parentID, { id: parentID, agent: "build", model: { providerID: "agy-client", id: "gemini-3-pro" }, location: { directory: root }, permissions: [] }],
+        [
+          childID,
+          {
+            id: childID,
+            parentID,
+            agent: "reviewer",
+            title: "Recent child title",
+            model: { providerID: "openai", id: "gpt-5.4" },
+            location: { directory: root },
+            metadata: { opencodeAgyClientSubagent: { parentSessionID: parentID, agent: "reviewer", description: "Recent task", model: "openai/gpt-5.4" } },
+            time: { idle: now - 1_000, updated: now - 1_000 },
+          },
+        ],
+      ]);
+      const ctx = createBrokerContext({
+        root,
+        storage,
+        sessions,
+        nextChildID: () => "unused-child",
+        wait: async () => {},
+        context: async ({ sessionID }) => (sessionID === parentID ? parentMsgs : []),
+      });
+      ctx.session.list = async () => ({ data: [sessions.get(childID)] });
+      ctx.session.active = async () => ({});
+      const broker = new SubagentBroker(ctx, root);
+      try {
+        const pending = await broker.findPendingParentSubagentWork(parentID);
+        expect(pending).toEqual([{ sessionID: childID, agent: "reviewer", description: "Recent task" }]);
+      } finally {
+        await broker.dispose();
+      }
+    });
+  });
+
+  test("findPendingParentSubagentWork excludes delivered, stale, and pre-last-assistant children", async () => {
+    await withTempDir("agy-subagent-pending-excluded-", async (root) => {
+      const storage = createReloadTestStorage();
+      const parentID = "p1";
+      const now = Date.now();
+      const deliveredID = "child-pending-delivered";
+      const staleID = "child-pending-stale";
+      const earlyID = "child-pending-early";
+      const makeChild = (id: string, idle: number) => ({
+        id,
+        parentID,
+        agent: "reviewer",
+        title: `Title ${id}`,
+        model: { providerID: "openai", id: "gpt-5.4" },
+        location: { directory: root },
+        metadata: { opencodeAgyClientSubagent: { parentSessionID: parentID, agent: "reviewer", description: `Task ${id}`, model: "openai/gpt-5.4" } },
+        time: { idle, updated: idle },
+      });
+      const children = [makeChild(deliveredID, now - 1_000), makeChild(staleID, now - 120_000), makeChild(earlyID, now - 8_000)];
+      const sessions = new Map<string, any>([
+        [parentID, { id: parentID, agent: "build", model: { providerID: "agy-client", id: "gemini-3-pro" }, location: { directory: root }, permissions: [] }],
+        ...children.map((child) => [child.id, child] as const),
+      ]);
+      let parentMsgs: any[] = [
+        { type: "assistant", time: { created: now - 5_000 }, content: [{ type: "text", text: "working" }] },
+        { type: "user", text: `<background-result kind="subagent" sessionID="${deliveredID}" state="completed">done</background-result>` },
+      ];
+      const ctx = createBrokerContext({
+        root,
+        storage,
+        sessions,
+        nextChildID: () => "unused-child",
+        wait: async () => {},
+        context: async ({ sessionID }) => (sessionID === parentID ? parentMsgs : []),
+      });
+      ctx.session.list = async () => ({ data: children });
+      ctx.session.active = async () => ({});
+      const broker = new SubagentBroker(ctx, root);
+      try {
+        expect(await broker.findPendingParentSubagentWork(parentID)).toEqual([]);
+        parentMsgs = [{ type: "assistant", time: { created: now - 5_000 }, content: [{ type: "text", text: "working" }] }];
+        const promptDelivered = await broker.findPendingParentSubagentWork(parentID, {
+          prompt: [{ role: "user", content: [{ type: "text", text: `<background-result kind="subagent" sessionID="${deliveredID}" state="completed">done</background-result>` }] }],
+        });
+        expect(promptDelivered).toEqual([]);
+      } finally {
         await broker.dispose();
       }
     });

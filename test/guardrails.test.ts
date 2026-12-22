@@ -841,7 +841,22 @@ describe("AgySessionBridge reload auto-resume", () => {
 
       const ownerSteered = createReloadTestBridge({ directory, storage, session });
       markInterruptedTurn(ownerSteered, "ses_steered_pivot");
-      const steeredTurn = (ownerSteered as any).getOrCreateSession("ses_steered_pivot").activeTurn;
+      const steeredSession = (ownerSteered as any).getOrCreateSession("ses_steered_pivot");
+      const steeredTurn = steeredSession.activeTurn;
+      (ownerSteered as any).handleAcpUpdate(steeredSession, {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc_reload_steer",
+        name: "read",
+        title: "Read README.md",
+        rawInput: { path: "README.md" },
+      });
+      (ownerSteered as any).handleAcpUpdate(steeredSession, {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tc_reload_steer",
+        status: "completed",
+        rawOutput: "reload steer tool done",
+      });
+      expect(steeredTurn.activeNativeTools.size).toBe(0);
       steeredTurn.cancelled = true;
       steeredTurn.steerPivotFired = true;
       steeredTurn.controller = {
@@ -925,7 +940,7 @@ describe("AgySessionBridge reload auto-resume", () => {
     });
   });
 
-  test("handleShutdownInterrupt detaches the turn controller without finish=stop on shutdown or reload disposal", async () => {
+  test("handleShutdownInterrupt aborts the turn controller with AbortError without finish=stop on shutdown or reload disposal", async () => {
     await withTempDir("agy-shutdown-detach-", async (root) => {
       for (const reason of ["shutdown", "reload"] as const) {
         const directory = path.join(root, reason);
@@ -947,9 +962,13 @@ describe("AgySessionBridge reload auto-resume", () => {
         const enqueued: any[] = [];
         let closed = false;
         let cleanupCalls = 0;
+        let errored: unknown;
         turn.controller = {
           enqueue(chunk: any) {
             enqueued.push(chunk);
+          },
+          error(err: unknown) {
+            errored = err;
           },
           close() {
             closed = true;
@@ -964,16 +983,21 @@ describe("AgySessionBridge reload auto-resume", () => {
         expect((storage.data.get(key) as any).sessions).toEqual([sid]);
         await owner.disposeAll({ allowHandover: false, reason });
         expect(enqueued).toHaveLength(0);
+        expect(enqueued.filter((c) => c?.type === "finish" && c?.finishReason?.unified === "stop")).toHaveLength(0);
+        expect((errored as Error)?.name).toBe("AbortError");
         expect(closed).toBe(false);
         expect(cleanupCalls).toBe(1);
         expect(turn.controller).toBeUndefined();
         expect(turn.controllerCleanup).toBeUndefined();
         await delay(80);
         expect(enqueued).toHaveLength(0);
+        expect(enqueued.filter((c) => c?.type === "finish" && c?.finishReason?.unified === "stop")).toHaveLength(0);
+        expect((errored as Error)?.name).toBe("AbortError");
         expect(closed).toBe(false);
 
         const replacement = createReloadTestBridge({ directory, storage, session, deferredShutdownCloseMs: 40 });
         expect(enqueued).toHaveLength(0);
+        expect((errored as Error)?.name).toBe("AbortError");
         expect(closed).toBe(false);
         await replacement.disposeAll({ allowHandover: false });
         expect(enqueued).toHaveLength(0);
@@ -984,7 +1008,7 @@ describe("AgySessionBridge reload auto-resume", () => {
     });
   });
 
-  test("handleInterrupt Aborted after a shutdown interrupt detaches without finish=stop and preserves the persisted entry", async () => {
+  test("handleInterrupt Aborted after a shutdown interrupt aborts with AbortError without finish=stop and preserves the persisted entry", async () => {
     await withTempDir("agy-shutdown-aborted-", async (root) => {
       const directory = path.join(root, "loc");
       fs.mkdirSync(directory);
@@ -997,9 +1021,13 @@ describe("AgySessionBridge reload auto-resume", () => {
         const enqueued: any[] = [];
         let closed = false;
         let cleanupCalls = 0;
+        let errored: unknown;
         turn.controller = {
           enqueue(chunk: any) {
             enqueued.push(chunk);
+          },
+          error(err: unknown) {
+            errored = err;
           },
           close() {
             closed = true;
@@ -1013,6 +1041,8 @@ describe("AgySessionBridge reload auto-resume", () => {
         expect((storage.data.get(key) as any).reason).toBe("shutdown");
         await bridge.handleInterrupt("ses_shutdown_aborted", "Aborted");
         expect(enqueued).toHaveLength(0);
+        expect(enqueued.filter((c) => c?.type === "finish" && c?.finishReason?.unified === "stop")).toHaveLength(0);
+        expect((errored as Error)?.name).toBe("AbortError");
         expect(closed).toBe(false);
         expect(cleanupCalls).toBe(1);
         expect(turn.controller).toBeUndefined();
@@ -1022,6 +1052,66 @@ describe("AgySessionBridge reload auto-resume", () => {
         expect((storage.data.get(key) as any).sessions).toEqual(["ses_shutdown_aborted"]);
       } finally {
         await bridge.disposeAll({ allowHandover: false, reason: "shutdown" });
+      }
+    });
+  });
+
+  test("disposeAll shutdown without a prior shutdown interrupt keeps the deferred controller when the ACP prompt rejects and settles on replacement boot", async () => {
+    await withTempDir("agy-shutdown-deferred-reject-", async (root) => {
+      const directory = path.join(root, "loc");
+      fs.mkdirSync(directory);
+      const storage = createReloadTestStorage();
+      const bridge = createReloadTestBridge({ directory, storage, session: {}, deferredShutdownCloseMs: 60_000 });
+      let promptCalled = false;
+      let rejectPrompt: ((err: Error) => void) | undefined;
+      const fakeProc: any = {
+        isClosed: false,
+        supportsCloseSession: () => false,
+        notifyCancel: () => { rejectPrompt?.(new Error("ACP process disposed")); },
+        dispose: async () => { rejectPrompt?.(new Error("ACP process disposed")); },
+        stop: async () => {},
+        prompt: () => {
+          promptCalled = true;
+          return new Promise((_resolve: any, reject: (err: Error) => void) => { rejectPrompt = reject; });
+        },
+      };
+      (bridge as any).ensureAcpSession = async (s: any, modelId: string) => {
+        s.proc = fakeProc;
+        s.acpSessionId = "acp-deferred-reject";
+        s.lastModelId = modelId;
+        return { proc: fakeProc, acpSessionId: "acp-deferred-reject", sessionState: "live" as const };
+      };
+      (bridge as any).inspectExternalHistory = async () => ({ hasExternalHistory: false, trailingExternalAssistantCount: 0, contextList: [] });
+      const sessionID = "ses_deferred_reject";
+      const model = bridge.createLanguageModel("gemini-4-neon");
+      const { stream } = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Hello deferred" }] }],
+        headers: { "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID },
+      } as any);
+      let settled = false;
+      const resultPromise = drainStream(stream).then((r) => { settled = true; return r; });
+      for (let i = 0; i < 200 && !promptCalled; i += 1) await delay(10);
+      expect(promptCalled).toBe(true);
+      const sess = (bridge as any).getOrCreateSession(sessionID);
+      const turn = sess.activeTurn;
+      expect(turn).toBeDefined();
+      expect(turn.controller).toBeDefined();
+      await bridge.disposeAll({ allowHandover: false, reason: "shutdown" });
+      await delay(40);
+      expect(turn.deferredShutdownCloser).toBe(true);
+      expect(turn.controller).toBeDefined();
+      expect(settled).toBe(false);
+      const replacement = createReloadTestBridge({ directory, storage, session: {}, deferredShutdownCloseMs: 60_000 });
+      try {
+        const result = await Promise.race([resultPromise, delay(2_000).then(() => null)]);
+        expect(result).not.toBeNull();
+        expect(result?.rawFinish).toBe("plugin_unloaded");
+        expect(result?.unifiedFinish).toBe("stop");
+        expect(turn.deferredShutdownCloser).toBe(false);
+        expect(turn.controller).toBeUndefined();
+      } finally {
+        await replacement.disposeAll({ allowHandover: false });
+        clearDeferredShutdownTurns(directory);
       }
     });
   });
@@ -1217,7 +1307,22 @@ describe("AgySessionBridge reload auto-resume", () => {
       try {
         const bridge1 = createReloadTestBridge({ directory, storage, session });
         markInterruptedTurn(bridge1, "ses_steer_then_stop");
-        const steerTurn = (bridge1 as any).getOrCreateSession("ses_steer_then_stop").activeTurn;
+        const steerSession = (bridge1 as any).getOrCreateSession("ses_steer_then_stop");
+        const steerTurn = steerSession.activeTurn;
+        (bridge1 as any).handleAcpUpdate(steerSession, {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc_stop_steer",
+          name: "read",
+          title: "Read README.md",
+          rawInput: { path: "README.md" },
+        });
+        (bridge1 as any).handleAcpUpdate(steerSession, {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc_stop_steer",
+          status: "completed",
+          rawOutput: "stop steer tool done",
+        });
+        expect(steerTurn.activeNativeTools.size).toBe(0);
         steerTurn.cancelled = true;
         steerTurn.steerPivotFired = true;
         await bridge1.handleInterrupt("ses_steer_then_stop", "Interrupted by user");
@@ -3399,7 +3504,7 @@ describe("synchronous session fork hook", () => {
     });
   });
 
-  test("inbox events route to the bridge and mid-turn steer cancels ACP directly without broker or OpenCode interrupt while manual interrupts still cancel broker runs", async () => {
+  test("inbox events route to the bridge and mid-text steer waits for a tool boundary before cancelling ACP directly without broker or OpenCode interrupt while manual interrupts still cancel broker runs", async () => {
     await withTempDir("agy-steer-index-routing-", async (root) => {
       const storage = createReloadTestStorage();
       const eventQueue = createMockEventQueue();
@@ -3464,6 +3569,25 @@ describe("synchronous session fork hook", () => {
         await new Promise((r) => setTimeout(r, 25));
         expect(s.pendingSteerInboxIds?.has("inbox-idx-1")).toBe(true);
         expect(brokerEvents).toEqual([]);
+        expect(turn1.steerPivotFired).toBeUndefined();
+        expect(turn1.cancelled).toBeUndefined();
+        expect(turn1.cancelReason).toBeUndefined();
+        expect(interruptCalls).toEqual([]);
+        expect(notifyCalls).toEqual([]);
+        (bridge as any).handleAcpUpdate(s, {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc_index_steer",
+          name: "read",
+          title: "Read README.md",
+          rawInput: { path: "README.md" },
+        });
+        (bridge as any).handleAcpUpdate(s, {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc_index_steer",
+          status: "completed",
+          rawOutput: "index steer tool done",
+        });
+        await new Promise((r) => setTimeout(r, 25));
         expect(turn1.steerPivotFired).toBe(true);
         expect(turn1.cancelled).toBe(true);
         expect(turn1.cancelReason).toBe("Steered by user");
@@ -3488,7 +3612,7 @@ describe("synchronous session fork hook", () => {
     });
   });
 
-  test("session.hook('prompt') admits idle prompts as ignored and mid-turn steers as pivots without mutating input", async () => {
+  test("session.hook('prompt') admits idle prompts as ignored and mid-turn steers wait for a tool boundary without mutating input", async () => {
     await withTempDir("agy-prompt-hook-guard-", async (root) => {
       const storage = createReloadTestStorage();
       const eventQueue = createMockEventQueue();
@@ -3538,9 +3662,13 @@ describe("synchronous session fork hook", () => {
           promptInFlight: true,
           promptPromise: turnPromptPromise,
         } as any;
+        const promptHookNotifyCalls: string[] = [];
         s.proc = {
           isClosed: false,
-          notifyCancel: () => resolveTurnPrompt({ stopReason: "cancelled" }),
+          notifyCancel: () => {
+            promptHookNotifyCalls.push("notifyCancel");
+            resolveTurnPrompt({ stopReason: "cancelled" });
+          },
         };
         s.acpSessionId = "acp_prompt_hook_guard";
         s.activeTurn = turn;
@@ -3559,11 +3687,30 @@ describe("synchronous session fork hook", () => {
         expect(midInput).toEqual(midSnapshot);
         await new Promise((r) => setTimeout(r, 25));
         expect(interruptCalls).toEqual([]);
+        expect(promptHookNotifyCalls).toEqual([]);
+        expect(turn.steerPivotFired).toBeUndefined();
+        expect(turn.cancelled).toBeUndefined();
+        expect(turn.cancelReason).toBeUndefined();
+        expect(s.pendingSteerInboxIds?.has("M3")).toBe(true);
+        expect(s.ignoredInboxIds?.has("M3") ?? false).toBe(false);
+        (bridge as any).handleAcpUpdate(s, {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc_prompt_hook_steer",
+          name: "read",
+          title: "Read README.md",
+          rawInput: { path: "README.md" },
+        });
+        (bridge as any).handleAcpUpdate(s, {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc_prompt_hook_steer",
+          status: "completed",
+          rawOutput: "prompt hook steer tool done",
+        });
+        await new Promise((r) => setTimeout(r, 25));
         expect(turn.steerPivotFired).toBe(true);
         expect(turn.cancelled).toBe(true);
         expect(turn.cancelReason).toBe("Steered by user");
-        expect(s.pendingSteerInboxIds?.has("M3")).toBe(true);
-        expect(s.ignoredInboxIds?.has("M3") ?? false).toBe(false);
+        expect(promptHookNotifyCalls.length).toBeGreaterThanOrEqual(1);
 
         eventQueue.push({
           type: "session.inbox.enqueued",
@@ -7609,6 +7756,78 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
     }
   });
 
+  test("strips same-prompt cancelled blocks superseded by a later completed block even without a broker, and keeps a cancelled block after completion", async () => {
+    const storage = createReloadTestStorage();
+    const directory = process.cwd();
+    const bridge = new AgySessionBridge(
+      { location: { directory, project: { id: "proj_superseded_cancelled" } }, storage } as any,
+      directory,
+      { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false },
+    );
+    try {
+      const sentPrompts: any[][] = [];
+      const fakeProc: any = {
+        isClosed: false,
+        supportsCloseSession: () => false,
+        notifyCancel: () => {},
+        dispose: async () => {},
+        stop: async () => {},
+        prompt: async (_acpId: string, blocks: any[]) => {
+          sentPrompts.push(blocks);
+          return { stopReason: "end_turn" };
+        },
+      };
+      (bridge as any).ensureAcpSession = async (s: any, modelId: string) => {
+        s.proc = fakeProc;
+        s.acpSessionId = "acp-superseded-1";
+        s.lastModelId = modelId;
+        return { proc: fakeProc, acpSessionId: "acp-superseded-1", sessionState: "live" as const };
+      };
+      (bridge as any).inspectExternalHistory = async () => ({ hasExternalHistory: false, trailingExternalAssistantCount: 0, contextList: [] });
+      const model = bridge.createLanguageModel("gemini-4-neon");
+      const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
+      const promptText = (blocks: any[]) => blocks.filter((b: any) => b?.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("\n");
+      const bg = (sessionID: string, state: string, text: string) => `<background-result kind="subagent" sessionID="${sessionID}" state="${state}">${text}</background-result>`;
+
+      const session1 = "ses_superseded_completed";
+      const key1 = `opencode-agy-client:suppressed-bg:${session1}`;
+      let result = await drainParts((await model.doStream({
+        prompt: [
+          userMsg(bg("ses_child_super", "cancelled", "Stale cancelled one")),
+          userMsg(bg("ses_child_super", "cancelled", "Stale cancelled two")),
+          userMsg(bg("ses_child_super", "completed", "Completing result superseded")),
+        ],
+        headers: { "x-opencode-request-kind": "primary", "x-opencode-session-id": session1 },
+      } as any)).stream);
+      expect(result.rawFinish).toBe("end_turn");
+      expect(sentPrompts.length).toBe(1);
+      let sentText = promptText(sentPrompts[0]);
+      expect(sentText).toContain("Completing result superseded");
+      expect(sentText).not.toContain("Stale cancelled one");
+      expect(sentText).not.toContain("Stale cancelled two");
+      expect(storage.data.get(key1)).toEqual({ "ses_child_super:cancelled": 2 });
+
+      sentPrompts.length = 0;
+      const session2 = "ses_cancelled_after_completed";
+      const key2 = `opencode-agy-client:suppressed-bg:${session2}`;
+      result = await drainParts((await model.doStream({
+        prompt: [
+          userMsg(bg("ses_child_super2", "completed", "Completing result first")),
+          userMsg(bg("ses_child_super2", "cancelled", "Later genuine cancellation")),
+        ],
+        headers: { "x-opencode-request-kind": "primary", "x-opencode-session-id": session2 },
+      } as any)).stream);
+      expect(result.rawFinish).toBe("end_turn");
+      expect(sentPrompts.length).toBe(1);
+      sentText = promptText(sentPrompts[0]);
+      expect(sentText).toContain("Completing result first");
+      expect(sentText).toContain("Later genuine cancellation");
+      expect((storage.data.get(key2) as any)?.["ses_child_super2:cancelled"]).toBeUndefined();
+    } finally {
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
   test("delivers batched background results once without duplicate delta handoff when LOCAL_META replies stay in priorPrompt", async () => {
     const sentPrompts: any[][] = [];
     const activeChildren = new Set(["ses_b1", "ses_b2", "ses_b3"]);
@@ -8224,12 +8443,267 @@ describe("subagent restored context and suppressed background counts", () => {
         prompt: [userMsg("The server restarted while you were working. Continue from where you left off without repeating completed work.")],
         headers: headersFor("ses_restart_reconcile"),
       } as any)).stream);
-      expect(restart.rawFinish).toBe("end_turn");
+      expect(restart.rawFinish).toBe("subagent_restart_waiting");
+      expect(restart.unifiedFinish).toBe("stop");
+      expect(sentPrompts.length).toBe(0);
       expect(reconcileCalls).toEqual(["ses_restart_reconcile"]);
-      const restartText = promptText(sentPrompts[0]);
-      expect(restartText).toContain("[OpenCode active subagents: 1 running]");
-      expect(restartText).toContain("ses_child_ses_restart_reconcile");
-      expect(restartText).toContain("reconciled ses_restart_reconcile");
+      expect(restart.text).toContain("> **Background task** · `1 running`");
+      expect(restart.text).toContain("reconciled ses\\_restart\\_reconcile");
+    } finally {
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  const setupRestartGateBridge = (args: {
+    readonly projectID: string;
+    readonly childID: string;
+    readonly description: string;
+    readonly graceMs?: number;
+  }) => {
+    const state = { active: false, pending: false, findCalls: 0, ensureCalls: 0 };
+    const sentPrompts: any[][] = [];
+    const syntheticCalls: any[] = [];
+    const task = { sessionID: args.childID, agent: "explore", description: args.description };
+    const fakeBroker: any = {
+      ownsChildSession: (_parent: string, id: string) => id === args.childID,
+      hasOtherActiveRuns: () => state.active,
+      listOtherActiveRuns: () => (state.active ? [task] : []),
+      countOtherActiveRuns: () => (state.active ? 1 : 0),
+      consumeSettledChildIds: () => new Set<string>(),
+      shouldSuppressCancelledNotice: () => false,
+      reconcileActiveRuns: async () => {},
+      listActiveRuns: () => (state.active ? [task] : []),
+      hasActiveRuns: () => state.active,
+      findPendingParentSubagentWork: async () => {
+        state.findCalls += 1;
+        return state.pending ? [task] : [];
+      },
+      revokeSession: async () => {},
+    };
+    const directory = process.cwd();
+    const bridge = new AgySessionBridge(
+      {
+        location: { directory, project: { id: args.projectID } },
+        storage: createReloadTestStorage(),
+        session: {
+          synthetic: async (input: any) => {
+            syntheticCalls.push(input);
+          },
+        },
+      } as any,
+      directory,
+      {
+        disableHandover: true,
+        codeMode: { enabled: false },
+        skills: false,
+        worktrees: false,
+        subagentBroker: fakeBroker,
+        ...(args.graceMs !== undefined ? { batchFlushGraceMs: args.graceMs } : {}),
+      },
+    );
+    const fakeProc: any = {
+      alive: true,
+      isClosed: false,
+      supportsCloseSession: () => false,
+      stop: async () => {},
+      dispose: async () => {},
+      prompt: async (_acpId: string, blocks: any[]) => {
+        sentPrompts.push(blocks);
+        return { stopReason: "end_turn" };
+      },
+    };
+    (bridge as any).ensureAcpSession = async (s: any, modelId: string) => {
+      state.ensureCalls += 1;
+      s.proc = fakeProc;
+      s.acpSessionId = "acp-restart-gate-1";
+      s.lastModelId = modelId;
+      return { proc: fakeProc, acpSessionId: "acp-restart-gate-1", sessionState: "live" };
+    };
+    (bridge as any).inspectExternalHistory = async () => ({
+      hasExternalHistory: false,
+      trailingExternalAssistantCount: 0,
+      contextList: [],
+    });
+    const model = bridge.createLanguageModel("gemini-4-neon");
+    const headersFor = (sessionID: string) => ({ "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID });
+    const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
+    const promptText = (blocks: any[]) => blocks.filter((b: any) => b?.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("\n");
+    return { bridge, model, state, sentPrompts, syntheticCalls, headersFor, userMsg, promptText };
+  };
+
+  test("restart-resume prompt while a subagent is running waits with zero LLM calls, then background-result clears the deferred wait and runs once", async () => {
+    const childID = "ses_d6454e598ffe37QvTqLesuvW99";
+    const { bridge, model, state, sentPrompts, headersFor, userMsg, promptText } = setupRestartGateBridge({ projectID: "proj_restart_gate_active", childID, description: "Trace auth flow" });
+    try {
+      state.active = true;
+      state.pending = true;
+      const parentID = "ses_restart_gate_active";
+      const firstStream = (await model.doStream({
+        prompt: [userMsg("The server restarted while you were working. Continue from where you left off without repeating completed work.")],
+        headers: headersFor(parentID),
+      } as any)).stream;
+      const reader = firstStream.getReader();
+      const chunks: any[] = [];
+      while (true) {
+        const next = await reader.read();
+        if (next.done) break;
+        chunks.push(next.value);
+      }
+      const firstText = chunks.filter((c: any) => c?.type === "text-delta").map((c: any) => c.delta).join("");
+      const finish = chunks.find((c: any) => c?.type === "finish");
+      expect(finish?.finishReason?.raw).toBe("subagent_restart_waiting");
+      expect(finish?.finishReason?.unified).toBe("stop");
+      expect(finish?.usage?.totalTokens ?? 0).toBe(0);
+      expect(firstText).toContain("> **Background task** · `1 running`");
+      expect(firstText).toContain(`\`${childID}\``);
+      expect(state.ensureCalls).toBe(0);
+      expect(sentPrompts.length).toBe(0);
+      const liveSession = (bridge as any).sessions.get(parentID);
+      expect(liveSession?.deferredRestartWaiting).toBe(true);
+      expect(liveSession?.deferredRestartTimer).toBeUndefined();
+
+      state.active = false;
+      state.pending = false;
+      const bgBlock = `<background-result kind="subagent" sessionID="${childID}" state="completed">Result ${childID}</background-result>`;
+      const second = await drainStream((await model.doStream({
+        prompt: [userMsg(bgBlock)],
+        headers: headersFor(parentID),
+      } as any)).stream);
+      expect(second.rawFinish).toBe("end_turn");
+      expect(state.ensureCalls).toBe(1);
+      expect(sentPrompts.length).toBe(1);
+      expect(promptText(sentPrompts[0])).toContain(bgBlock);
+      expect(liveSession?.deferredRestartWaiting).toBe(false);
+      expect(liveSession?.deferredRestartTimer).toBeUndefined();
+    } finally {
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("restart fallback fires once without description when no background-result arrives within the grace window, then the bypassed turn proceeds without looping", async () => {
+    const childID = "ses_d6454e598ffe37QvTqLesuvW98";
+    const { bridge, model, state, sentPrompts, syntheticCalls, headersFor, userMsg } = setupRestartGateBridge({ projectID: "proj_restart_gate_fallback", childID, description: "Recently finished task", graceMs: 20 });
+    try {
+      state.active = false;
+      state.pending = true;
+      const parentID = "ses_restart_gate_fallback";
+      const waiting = await drainStream((await model.doStream({
+        prompt: [userMsg("The server restarted while you were working. Continue from where you left off without repeating completed work.")],
+        headers: headersFor(parentID),
+      } as any)).stream);
+      expect(waiting.rawFinish).toBe("subagent_restart_waiting");
+      expect(waiting.text).toContain("> **Background task** · `1 running`");
+      expect(state.ensureCalls).toBe(0);
+      const liveSession = (bridge as any).sessions.get(parentID);
+      expect(liveSession?.deferredRestartWaiting).toBe(true);
+      expect(liveSession?.deferredRestartTimer).toBeDefined();
+
+      await delay(80);
+      expect(syntheticCalls.length).toBe(1);
+      expect(syntheticCalls[0]?.sessionID).toBe(parentID);
+      expect(syntheticCalls[0]?.text).toBe("The server restarted while you were working. Continue from where you left off without repeating completed work.");
+      expect(syntheticCalls[0]?.description).toBeUndefined();
+      expect(syntheticCalls[0]?.delivery).toBe("queue");
+      expect(syntheticCalls[0]?.resume).toBe(true);
+      expect(liveSession?.deferredRestartWaiting).toBe(false);
+      expect(liveSession?.bypassNextRestartSubagentWait).toBe(true);
+
+      const proceed = await drainStream((await model.doStream({
+        prompt: [userMsg("The server restarted while you were working. Continue from where you left off without repeating completed work.")],
+        headers: headersFor(parentID),
+      } as any)).stream);
+      expect(proceed.rawFinish).toBe("end_turn");
+      expect(state.ensureCalls).toBe(1);
+      expect(sentPrompts.length).toBe(1);
+      expect(liveSession?.bypassNextRestartSubagentWait).toBe(false);
+      expect(state.findCalls).toBe(1);
+      await delay(40);
+      expect(syntheticCalls.length).toBe(1);
+    } finally {
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("real user prompt while a subagent is running is not blocked by the restart wait gate", async () => {
+    const childID = "ses_d6454e598ffe37QvTqLesuvW97";
+    const { bridge, model, state, sentPrompts, headersFor, userMsg } = setupRestartGateBridge({ projectID: "proj_restart_gate_user", childID, description: "Running task" });
+    try {
+      state.active = true;
+      state.pending = true;
+      const result = await drainStream((await model.doStream({
+        prompt: [userMsg("Please fix the failing test now")],
+        headers: headersFor("ses_restart_gate_user"),
+      } as any)).stream);
+      expect(result.rawFinish).toBe("end_turn");
+      expect(state.ensureCalls).toBe(1);
+      expect(sentPrompts.length).toBe(1);
+      expect(state.findCalls).toBe(0);
+    } finally {
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("resumeInterruptedTurns skips the premature synthetic while subagents are active, arms the deferred wait, and falls back cleanly on drain without a background-result", async () => {
+    const storage = createReloadTestStorage();
+    const syntheticCalls: any[] = [];
+    const parentID = "ses_resume_gate";
+    const state = { active: true, reconcileCalls: 0 };
+    const fakeBroker: any = {
+      ownsChildSession: () => false,
+      hasOtherActiveRuns: () => state.active,
+      consumeSettledChildIds: () => new Set<string>(),
+      shouldSuppressCancelledNotice: () => false,
+      reconcileActiveRuns: async (id: string) => {
+        if (id === parentID) state.reconcileCalls += 1;
+      },
+      listActiveRuns: (id: string) => (id === parentID && state.active ? [{ sessionID: "ses_child_resume_gate", agent: "explore", description: "Gated task" }] : []),
+      hasActiveRuns: (id: string) => id === parentID && state.active,
+      revokeSession: async () => {},
+    };
+    const directory = process.cwd();
+    const bridge = new AgySessionBridge(
+      {
+        location: { directory, project: { id: "proj_resume_gate" } },
+        storage,
+        session: {
+          get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
+          wait: async () => {},
+          context: async () => [],
+          synthetic: async (input: any) => {
+            syntheticCalls.push(input);
+          },
+        },
+      } as any,
+      directory,
+      {
+        disableHandover: true,
+        codeMode: { enabled: false },
+        skills: false,
+        worktrees: false,
+        subagentBroker: fakeBroker,
+        batchFlushGraceMs: 20,
+      },
+    );
+    try {
+      const storageKey = (bridge as any).interruptedTurnsStorageKey() as string;
+      storage.data.set(storageKey, { savedAt: Date.now(), reason: "shutdown", sessions: [parentID] });
+      await bridge.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0, settleTimeoutMs: 10 });
+      expect(state.reconcileCalls).toBeGreaterThan(0);
+      expect(syntheticCalls.length).toBe(0);
+      expect(storage.data.has(storageKey)).toBe(false);
+      const liveSession = (bridge as any).sessions.get(parentID);
+      expect(liveSession?.deferredRestartWaiting).toBe(true);
+      expect(liveSession?.deferredRestartNoticeText).toBe("The server restarted while you were working. Continue from where you left off without repeating completed work.");
+
+      state.active = false;
+      bridge.notifySubagentRunsDrained(parentID);
+      await delay(80);
+      expect(syntheticCalls.length).toBe(1);
+      expect(syntheticCalls[0]?.sessionID).toBe(parentID);
+      expect(syntheticCalls[0]?.text).toBe("The server restarted while you were working. Continue from where you left off without repeating completed work.");
+      expect(syntheticCalls[0]?.description).toBeUndefined();
+      expect(liveSession?.deferredRestartWaiting).toBe(false);
+      expect(liveSession?.bypassNextRestartSubagentWait).toBe(true);
     } finally {
       await bridge.disposeAll({ allowHandover: false });
     }

@@ -98,11 +98,12 @@ interface ActiveTurn {
   readonly resolvedQuestionQueue: Array<{ readonly callId?: string; readonly resolved: ResolvedQuestionResult }>;
   hasStreamedContent: boolean; hasVisibleOutput?: boolean; trimNextTextLeadingNewlines?: boolean; promptPromise?: Promise<void>;
   heartbeatTimer?: ReturnType<typeof setInterval>; promptInFlight?: boolean;
-  cancelled?: boolean; cancelReason?: string; abortedOnApiError?: boolean; steerPivotFired?: boolean;
+  cancelled?: boolean; cancelReason?: string; abortedOnApiError?: boolean; steerPivotFired?: boolean; steerPivotPendingAfterGate?: boolean;
   submittedHistory?: PersistedHistoryWindow;
   historySaved?: boolean; skipHistorySave?: boolean; promptResult?: AcpPromptResult; contextUsed?: number;
   streamPending?: { readonly kind: "reasoning" | "text"; text: string }; streamFlushQueued?: boolean;
   lastPermissionDenial?: RecordedPermissionDenial; hasTextAfterLastPermissionDenial?: boolean;
+  deferredShutdownCloser?: boolean;
 }
 interface BridgeSession {
   readonly sessionID: string; cwd: string; agent: string; agentExplicit?: boolean; lastActivityAt: number;
@@ -114,6 +115,7 @@ interface BridgeSession {
   openCodeInstructions?: string; openCodeSkills?: readonly OpenCodeSkillEntry[]; openCodeSkillsSignature?: string; resolvedOpenCodeSkills?: readonly ResolvedOpenCodeSkill[]; resolvedOpenCodeSkillsGeneration?: number;
   injectedOpenCodeInstructionsHash?: string; injectedBaseInstructionsHash?: string; injectedBridgeInstructionsHash?: string; injectedBaseChunkHashes?: readonly string[]; systemPromptAppendedHash?: string; openCodeDate?: string; lastOpenCodeDate?: string;
   bufferedBackgroundResults?: string[]; batchFlushTimer?: ReturnType<typeof setTimeout>; pendingBatchFlush?: boolean;
+  deferredRestartWaiting?: boolean; deferredRestartNoticeText?: string; deferredRestartTimer?: ReturnType<typeof setTimeout>; bypassNextRestartSubagentWait?: boolean;
   availableCommands?: ReadonlySet<string>; supportsEmbeddedContext?: boolean; supportsImage?: boolean;
   supportsAudio?: boolean; supportsSystemPromptAppend?: boolean;
   lastError: string | null; lastTitleSent?: string; lastAcpTitle?: string; pendingTitleUpdate?: string;
@@ -1085,6 +1087,33 @@ function formatSubagentBatchWaitingStatus(
   return bullets.length > 0 ? [header, ">", ...bullets].join("\n") : header;
 }
 
+const RESTART_RESUME_NOTICE_PREFIX = "The server restarted while you were working";
+const RELOAD_RESUME_NOTICE_TEXT = "[OpenCode plugin reloaded; continue from where you left off.]";
+
+export function isRestartOrReloadResumePrompt(prompt: readonly any[]): boolean {
+  const trailing = extractTrailingUserMessages(prompt);
+  if (trailing.length === 0) return false;
+  let found = false;
+  for (const m of trailing) {
+    if (Array.isArray(m?.content) && m.content.some((p: any) => p?.type !== "text")) return false;
+    const raw = msgText(m);
+    if (raw.includes("<background-result")) return false;
+    const stripped = stripSystemUpdateBlocks(raw).trim();
+    if (!stripped) continue;
+    if (stripped.startsWith(RESTART_RESUME_NOTICE_PREFIX) || stripped === RELOAD_RESUME_NOTICE_TEXT) found = true;
+    else return false;
+  }
+  return found;
+}
+
+export function formatSubagentRestartWaitingStatus(
+  tasks: ReadonlyArray<{ readonly sessionID?: string; readonly description?: string }>,
+): string {
+  const header = `> **${tasks.length === 1 ? "Background task" : "Background tasks"}** · \`${tasks.length} running\``;
+  const bullets = formatTaskLinkBullets(tasks, tasks.length);
+  return bullets.length > 0 ? `${header}\n>\n${bullets.join("\n")}` : header;
+}
+
 function formatSuppressedBackgroundStatus(
   reason: "reload" | "active" | "cancelled" | "duplicate" | undefined,
   suppressedTasks: ReadonlyArray<{ readonly sessionID?: string; readonly agent?: string; readonly description?: string }> = [],
@@ -1122,23 +1151,36 @@ function filterSettledBackgroundPrompt(
   const trailingSet = new Set<any>(trailing);
   const ids: string[] = [];
   const cancelledIds = new Set<string>();
-  if (broker) {
-    for (const m of trailing) {
-      const scan = (text: string) => {
-        SUBAGENT_BG_RESULT_RE.lastIndex = 0;
-        for (const match of text.matchAll(SUBAGENT_BG_RESULT_RE)) {
-          const a = parseBgAttrs(match[1] ?? "");
-          if (a.kind !== "subagent" || !a.sessionID) continue;
-          ids.push(a.sessionID);
-          if (a.state === "cancelled") cancelledIds.add(a.sessionID);
+  const lastTerminalIdx = new Map<string, number>();
+  const cancelledIndices = new Map<string, number[]>();
+  let scanIdx = 0;
+  for (const m of trailing) {
+    const scan = (text: string) => {
+      SUBAGENT_BG_RESULT_RE.lastIndex = 0;
+      for (const match of text.matchAll(SUBAGENT_BG_RESULT_RE)) {
+        const a = parseBgAttrs(match[1] ?? "");
+        if (a.kind !== "subagent" || !a.sessionID) continue;
+        ids.push(a.sessionID);
+        if (a.state === "cancelled") {
+          cancelledIds.add(a.sessionID);
+          const arr = cancelledIndices.get(a.sessionID) ?? [];
+          arr.push(scanIdx);
+          cancelledIndices.set(a.sessionID, arr);
+        } else if (a.state === "completed" || a.state === "error") {
+          lastTerminalIdx.set(a.sessionID, scanIdx);
         }
-      };
-      if (typeof m?.content === "string") scan(m.content);
-      else if (Array.isArray(m?.content)) for (const p of m.content) if (p?.type === "text" && typeof p.text === "string" && p.text) scan(p.text);
-    }
+        scanIdx += 1;
+      }
+    };
+    if (typeof m?.content === "string") scan(m.content);
+    else if (Array.isArray(m?.content)) for (const p of m.content) if (p?.type === "text" && typeof p.text === "string" && p.text) scan(p.text);
+  }
+  let hasSupersededCancelled = false;
+  for (const [sid, termIdx] of lastTerminalIdx) {
+    if ((cancelledIndices.get(sid) ?? []).some((idx) => idx < termIdx)) { hasSupersededCancelled = true; break; }
   }
   const hasPrior = Boolean(priorSuppressed && priorSuppressed.size > 0);
-  if (ids.length === 0 && !hasPrior) return { suppressTurn: false, prompt, nextSuppressedCounts: new Map(), suppressedTasks: [] };
+  if (ids.length === 0 && !hasPrior && !hasSupersededCancelled) return { suppressTurn: false, prompt, nextSuppressedCounts: new Map(), suppressedTasks: [] };
   const settled = broker && ids.length > 0 ? broker.consumeSettledChildIds([...new Set(ids)]) : new Set<string>();
   const suppressedCancelled = new Set<string>();
   const suppressedCancelledReasons = new Map<string, "reload" | "active" | "cancelled">();
@@ -1157,7 +1199,7 @@ function filterSettledBackgroundPrompt(
       }
     }
   }
-  if (settled.size === 0 && suppressedCancelled.size === 0 && !hasPrior) return { suppressTurn: false, prompt, nextSuppressedCounts: new Map(), suppressedTasks: [] };
+  if (settled.size === 0 && suppressedCancelled.size === 0 && !hasPrior && !hasSupersededCancelled) return { suppressTurn: false, prompt, nextSuppressedCounts: new Map(), suppressedTasks: [] };
 
   const remainingQuota = new Map(priorSuppressed ?? []);
   const nextCounts = new Map<string, number>();
@@ -1173,11 +1215,13 @@ function filterSettledBackgroundPrompt(
   let sawReload = false;
   let sawActive = false;
   let sawCancelled = false;
+  let replaceIdx = 0;
   const replaceBlocks = (text: string, isTrailing: boolean): string => {
     SUBAGENT_BG_RESULT_RE.lastIndex = 0;
     return text.replace(SUBAGENT_BG_RESULT_RE, (full: string, attrText: string) => {
       const a = parseBgAttrs(attrText ?? "");
       if (a.kind !== "subagent" || !a.sessionID) return full;
+      const currentReplaceIdx = isTrailing ? replaceIdx++ : -1;
       const k = `${a.sessionID}:${a.state ?? ""}`;
       const q = remainingQuota.get(k) ?? 0;
       if (q > 0) {
@@ -1187,6 +1231,13 @@ function filterSettledBackgroundPrompt(
           strippedInTrailing = true;
           recordSuppressedTask(a.sessionID, a.description);
         }
+        return "";
+      }
+      if (isTrailing && a.state === "cancelled" && (lastTerminalIdx.get(a.sessionID) ?? -1) > currentReplaceIdx) {
+        nextCounts.set(k, (nextCounts.get(k) ?? 0) + 1);
+        strippedInTrailing = true;
+        recordSuppressedTask(a.sessionID, a.description);
+        sawCancelled = true;
         return "";
       }
       if (isTrailing && (settled.has(a.sessionID) || (a.state === "cancelled" && suppressedCancelled.has(a.sessionID)))) {
@@ -3155,7 +3206,6 @@ export class AgySessionBridge {
       (s.pendingSteerInboxIds ??= new Set()).add(input.messageID);
       s.queuedPromptInboxIds?.delete(input.messageID);
       s.ignoredInboxIds?.delete(input.messageID);
-      this.maybeTriggerSteerPivot(input.sessionID);
     } else if (input.delivery === "queue") {
       (s.queuedPromptInboxIds ??= new Set()).add(input.messageID);
       s.pendingSteerInboxIds?.delete(input.messageID);
@@ -3177,7 +3227,6 @@ export class AgySessionBridge {
       if (delivery === "steer") {
         (s.pendingSteerInboxIds ??= new Set()).add(inboxID);
         s.queuedPromptInboxIds?.delete(inboxID);
-        this.maybeTriggerSteerPivot(sid);
       } else if (delivery === "queue") {
         (s.queuedPromptInboxIds ??= new Set()).add(inboxID);
         s.pendingSteerInboxIds?.delete(inboxID);
@@ -3190,10 +3239,10 @@ export class AgySessionBridge {
       if (delivery === "steer" && (s.queuedPromptInboxIds?.has(inboxID) || s.pendingSteerInboxIds?.has(inboxID))) {
         (s.pendingSteerInboxIds ??= new Set()).add(inboxID);
         s.queuedPromptInboxIds?.delete(inboxID);
-        this.maybeTriggerSteerPivot(sid);
       } else if (delivery === "queue" && s.pendingSteerInboxIds?.has(inboxID)) {
         (s.queuedPromptInboxIds ??= new Set()).add(inboxID);
         s.pendingSteerInboxIds?.delete(inboxID);
+        if ((s.pendingSteerInboxIds?.size ?? 0) === 0 && s.activeTurn) s.activeTurn.steerPivotPendingAfterGate = false;
       }
       return;
     }
@@ -3202,26 +3251,39 @@ export class AgySessionBridge {
       s.pendingSteerInboxIds?.delete(inboxID);
       s.queuedPromptInboxIds?.delete(inboxID);
       this.rememberIgnoredInboxId(s, inboxID);
+      if ((s.pendingSteerInboxIds?.size ?? 0) === 0 && s.activeTurn) s.activeTurn.steerPivotPendingAfterGate = false;
     }
   }
 
-  private maybeTriggerSteerPivot(sessionID: string): void {
+  private maybeTriggerSteerPivot(sessionID: string, options?: { readonly atToolBoundary?: boolean }): void {
     if (this.disposed) return;
     const s = this.sessions.get(sessionID), turn = s?.activeTurn;
     if (!s || !turn) return;
     if (turn.promptInFlight !== true || turn.cancelled || turn.abortedOnApiError || turn.steerPivotFired) return;
-    if ((s.pendingSteerInboxIds?.size ?? 0) === 0) return;
+    if ((s.pendingSteerInboxIds?.size ?? 0) === 0) {
+      turn.steerPivotPendingAfterGate = false;
+      return;
+    }
     if (turn.activeNativeTools.size !== 0) return;
-    for (const e of this.pendingPermissions.values()) if (e.sessionID === sessionID) return;
-    for (const e of this.pendingForms.values()) if (e.sessionID === sessionID) return;
+    const atBoundary = options?.atToolBoundary === true || turn.steerPivotPendingAfterGate === true;
+    if (!atBoundary) return;
+    for (const e of this.pendingPermissions.values()) if (e.sessionID === sessionID) { turn.steerPivotPendingAfterGate = true; return; }
+    for (const e of this.pendingForms.values()) if (e.sessionID === sessionID) { turn.steerPivotPendingAfterGate = true; return; }
+    turn.steerPivotPendingAfterGate = false;
     turn.steerPivotFired = true;
     void Promise.resolve().then(() => this.handleInterrupt(sessionID, "Steered by user", { onlyTurn: turn })).catch(() => {});
   }
 
-  private detachTurnController(turn: ActiveTurn): void {
+  private abortTurnController(turn: ActiveTurn, reason?: unknown): void {
     turn.controllerCleanup?.();
     turn.controllerCleanup = undefined;
+    const controller = turn.controller;
     turn.controller = undefined;
+    if (!controller) return;
+    const err = reason instanceof Error && reason.name === "AbortError"
+      ? reason
+      : Object.assign(new Error(typeof reason === "string" && reason ? reason : "Step interrupted"), { name: "AbortError" });
+    try { controller.error(err); } catch {}
   }
 
   async handleShutdownInterrupt(sessionID: string): Promise<void> {
@@ -3242,7 +3304,7 @@ export class AgySessionBridge {
       const turn = s?.activeTurn;
       if (turn && s) {
         if (turn.promptInFlight && s.proc && !s.proc.isClosed && s.acpSessionId) s.proc.notifyCancel(s.acpSessionId);
-        this.detachTurnController(turn);
+        this.abortTurnController(turn, "Step interrupted");
         if (s.activeTurn === turn) { s.activeTurn = undefined; this.retryDrainedBatchFlush(s); }
       }
       this.cancelPendingPermissions(sessionID); await this.rejectPendingPermissions(sessionID, reason); await this.cancelPendingForms(sessionID);
@@ -3430,6 +3492,7 @@ export class AgySessionBridge {
     const s = this.sessions.get(sessionID);
     if (s) {
       this.clearBatchBuffer(s);
+      this.clearDeferredRestartWaiting(s);
       if (options?.cwd) s.cwd = options.cwd;
       const oldProc = s.proc, oldAcpId = s.acpSessionId;
       if (options?.overlapTeardown && oldProc) {
@@ -3685,22 +3748,48 @@ export class AgySessionBridge {
     s.bufferedBackgroundResults = undefined;
     return drained;
   }
+  private clearDeferredRestartWaiting(s: BridgeSession): void {
+    s.deferredRestartWaiting = false;
+    s.deferredRestartNoticeText = undefined;
+    if (s.deferredRestartTimer) { clearTimeout(s.deferredRestartTimer); s.deferredRestartTimer = undefined; }
+  }
+
+  private scheduleDeferredRestartFallback(s: BridgeSession): void {
+    if (this.disposed || !s.deferredRestartWaiting || s.deferredRestartTimer) return;
+    const delayMs = Math.max(0, this.bridgeOptions.batchFlushGraceMs ?? BATCH_IDLE_FLUSH_GRACE_MS);
+    s.deferredRestartTimer = setTimeout(() => {
+      s.deferredRestartTimer = undefined;
+      if (this.disposed || !s.deferredRestartWaiting || s.activeTurn || this.bridgeOptions.subagentBroker?.hasActiveRuns?.(s.sessionID)) return;
+      const noticeText = s.deferredRestartNoticeText || "The server restarted while you were working. Continue from where you left off without repeating completed work.";
+      s.deferredRestartWaiting = false;
+      s.deferredRestartNoticeText = undefined;
+      s.bypassNextRestartSubagentWait = true;
+      void this.ctx.session.synthetic({ sessionID: s.sessionID, text: noticeText, delivery: "queue", resume: true }, { signal: this.disposeAbort.signal }).catch(() => {});
+    }, delayMs);
+    s.deferredRestartTimer.unref?.();
+  }
+
   notifySubagentRunsDrained(parentSessionID: string): void {
     if (this.disposed) return;
     const s = this.sessions.get(parentSessionID);
-    if (!s || s.deleted || !s.bufferedBackgroundResults?.length || s.pendingBatchFlush || s.batchFlushTimer) return;
-    if (this.bridgeOptions.subagentBroker?.hasActiveRuns(parentSessionID)) return;
-    const graceMs = Math.max(0, this.bridgeOptions.batchFlushGraceMs ?? BATCH_IDLE_FLUSH_GRACE_MS);
-    const trigger = () => {
-      s.batchFlushTimer = undefined;
-      if (this.disposed || s.deleted || !s.bufferedBackgroundResults?.length || s.pendingBatchFlush || s.activeTurn) return;
-      if (this.bridgeOptions.subagentBroker?.hasActiveRuns(parentSessionID)) return;
-      s.pendingBatchFlush = true;
-      void this.ctx.session.synthetic({ sessionID: s.sessionID, text: BATCH_FLUSH_MARKER, resume: true }, { signal: this.disposeAbort.signal }).catch(() => { s.pendingBatchFlush = false; });
-    };
-    if (graceMs === 0) { trigger(); return; }
-    s.batchFlushTimer = setTimeout(trigger, graceMs);
-    s.batchFlushTimer.unref?.();
+    if (!s || s.deleted) return;
+    if (s.bufferedBackgroundResults?.length) {
+      if (s.pendingBatchFlush || s.batchFlushTimer) return;
+      if (this.bridgeOptions.subagentBroker?.hasActiveRuns?.(parentSessionID)) return;
+      const graceMs = Math.max(0, this.bridgeOptions.batchFlushGraceMs ?? BATCH_IDLE_FLUSH_GRACE_MS);
+      const trigger = () => {
+        s.batchFlushTimer = undefined;
+        if (this.disposed || s.deleted || !s.bufferedBackgroundResults?.length || s.pendingBatchFlush || s.activeTurn) return;
+        if (this.bridgeOptions.subagentBroker?.hasActiveRuns?.(parentSessionID)) return;
+        s.pendingBatchFlush = true;
+        void this.ctx.session.synthetic({ sessionID: s.sessionID, text: BATCH_FLUSH_MARKER, resume: true }, { signal: this.disposeAbort.signal }).catch(() => { s.pendingBatchFlush = false; });
+      };
+      if (graceMs === 0) { trigger(); return; }
+      s.batchFlushTimer = setTimeout(trigger, graceMs);
+      s.batchFlushTimer.unref?.();
+      return;
+    }
+    if (s.deferredRestartWaiting) this.scheduleDeferredRestartFallback(s);
   }
 
   async deleteSession(sessionID: string): Promise<void> {
@@ -3709,7 +3798,7 @@ export class AgySessionBridge {
     this.deletedSessionIds.delete(sessionID); this.deletedSessionIds.add(sessionID);
     while (this.deletedSessionIds.size > 512) this.deletedSessionIds.delete(this.deletedSessionIds.values().next().value!);
     const s = this.sessions.get(sessionID);
-    if (s) { s.deleted = true; s.pendingSteerInboxIds = undefined; s.queuedPromptInboxIds = undefined; s.ignoredInboxIds = undefined; }
+    if (s) { s.deleted = true; s.pendingSteerInboxIds = undefined; s.queuedPromptInboxIds = undefined; s.ignoredInboxIds = undefined; this.clearDeferredRestartWaiting(s); }
     await this.pendingForks.get(sessionID)?.catch(() => {});
     await this.resetSession(sessionID, { reason: "Session deleted", clearTitle: true });
     await this.pendingForks.get(sessionID)?.catch(() => {});
@@ -3819,6 +3908,7 @@ export class AgySessionBridge {
       for (const s of this.sessions.values()) {
         await this.flushPendingHistorySave(s);
         this.clearBatchBuffer(s);
+        this.clearDeferredRestartWaiting(s);
         const turn = s.activeTurn;
         if (turn) {
           this.clearToolHeartbeatTimer(turn);
@@ -3830,7 +3920,7 @@ export class AgySessionBridge {
             : PLUGIN_RELOADING_NOTICE;
           if (this.shutdownInterruptedIds.has(s.sessionID)) {
             if (s.activeTurn === turn) s.activeTurn = undefined;
-            this.detachTurnController(turn);
+            this.abortTurnController(turn, "Step interrupted");
           } else if (isShutdown) {
             if (s.activeTurn === turn) s.activeTurn = undefined;
             const { deferredShutdownClosers } = getReloadCoordinator();
@@ -3838,6 +3928,7 @@ export class AgySessionBridge {
             if (!set) { set = new Set(); deferredShutdownClosers.set(this.locationKey, set); }
             let settled = false;
             let timer: ReturnType<typeof setTimeout> | undefined;
+            turn.deferredShutdownCloser = true;
             const entry: DeferredShutdownCloser = {
               close: () => {
                 if (settled) return;
@@ -3845,6 +3936,7 @@ export class AgySessionBridge {
                 clearTimeout(timer);
                 set?.delete(entry);
                 if (set && set.size === 0) deferredShutdownClosers.delete(this.locationKey);
+                turn.deferredShutdownCloser = false;
                 this.emitFinishTurn(s, turn, "plugin_unloaded", "stop", true, notice);
               },
               cancel: () => {
@@ -3853,9 +3945,8 @@ export class AgySessionBridge {
                 clearTimeout(timer);
                 set?.delete(entry);
                 if (set && set.size === 0) deferredShutdownClosers.delete(this.locationKey);
-                turn.controllerCleanup?.();
-                turn.controllerCleanup = undefined;
-                turn.controller = undefined;
+                turn.deferredShutdownCloser = false;
+                this.abortTurnController(turn, "Step interrupted");
               },
             };
             set.add(entry);
@@ -3976,6 +4067,18 @@ export class AgySessionBridge {
       if (typeof this.ctx.session.context === "function") {
         const ctxMsgs = await Promise.resolve(this.ctx.session.context({ sessionID }, { signal: this.disposeAbort.signal })).catch(() => undefined);
         if (Array.isArray(ctxMsgs) && ctxMsgs.some((m) => isPostSaveTurnActivity(m, savedAt))) {
+          remaining.delete(sessionID); await persist(); continue;
+        }
+      }
+      if (this.bridgeOptions.subagentBroker) {
+        await this.bridgeOptions.subagentBroker.reconcileActiveRuns?.(sessionID).catch(() => {});
+        if ((this.bridgeOptions.subagentBroker.listActiveRuns?.(sessionID)?.length ?? 0) > 0) {
+          const liveSess = this.getOrCreateSession(sessionID);
+          this.clearDeferredRestartWaiting(liveSess);
+          liveSess.deferredRestartWaiting = true;
+          liveSess.deferredRestartNoticeText = reason === "shutdown"
+            ? "The server restarted while you were working. Continue from where you left off without repeating completed work."
+            : "[OpenCode plugin reloaded; continue from where you left off.]";
           remaining.delete(sessionID); await persist(); continue;
         }
       }
@@ -4245,7 +4348,7 @@ export class AgySessionBridge {
       const effectiveUpdate = unwrapped ? { ...update, name: effectiveName, rawInput: effectiveInput, args: undefined, ...(typeof update.title === "string" && GENERIC_CALL_MCP_TITLE_RE.test(update.title.trim()) ? { title: undefined } : {}) } : update;
       const title = deriveToolTitle(effectiveUpdate, displayName, isCodeMode), rawQuestions = displayName === QUESTION_TOOL_DISPLAY_NAME ? extractRawQuestionTexts(effectiveInput) : undefined;
       toolState = { displayName, isCodeMode, title, ...(rawQuestions ? { rawQuestions } : {}), chunks: [], chunkChars: 0, tailChunks: [], tailHeadIndex: 0, tailChars: 0, droppedChunkChars: 0, startedAt: Date.now() };
-      turn.activeNativeTools.set(callId, toolState); this.ensureToolHeartbeatTimer(s, turn);
+      turn.activeNativeTools.set(callId, toolState); turn.steerPivotPendingAfterGate = false; this.ensureToolHeartbeatTimer(s, turn);
       this.emitToolCall(turn, callId, displayName, serializeCappedToolInput(normalizeToolInput(effectiveInput ?? {}, displayName), { scrub: true, maxChars: DEFAULT_TOOL_INPUT_MAX_CHARS }), title);
     } else {
       if (typeof update.title === "string" && update.title.trim()) {
@@ -4311,7 +4414,7 @@ export class AgySessionBridge {
         const shifted = turn.resolvedQuestionQueue.shift();
         if (shifted) { resolved = shifted.resolved; if (shifted.callId) turn.resolvedQuestionsByCallId.delete(shifted.callId); }
       }
-      if (resolved?.action === "cancel" || status === "cancelled") { this.emitToolResult(turn, callId, toolState.displayName, "The user dismissed this question", true); if (turn.activeNativeTools.size === 0) this.maybeTriggerSteerPivot(s.sessionID); return; }
+      if (resolved?.action === "cancel" || status === "cancelled") { this.emitToolResult(turn, callId, toolState.displayName, "The user dismissed this question", true); if (turn.activeNativeTools.size === 0) this.maybeTriggerSteerPivot(s.sessionID, { atToolBoundary: true }); return; }
       if (resolved?.action === "accept" && resolved.items.length > 0) {
         const mergedItems: ResolvedQuestionItem[] = resolved.items.map((item, idx) => ({
           question: toolState.rawQuestions && toolState.rawQuestions.length === resolved.items.length && toolState.rawQuestions[idx] ? toolState.rawQuestions[idx] : item.question,
@@ -4320,7 +4423,7 @@ export class AgySessionBridge {
         this.emitToolResult(turn, callId, toolState.displayName, formatQuestionToolOutput(mergedItems), false);
         const qaMd = formatQuestionAnswersMarkdown(mergedItems);
         if (qaMd) { this.closeOpenBlocks(turn); this.emitTextBlock(turn, qaMd); turn.trimNextTextLeadingNewlines = true; }
-        if (turn.activeNativeTools.size === 0) this.maybeTriggerSteerPivot(s.sessionID);
+        if (turn.activeNativeTools.size === 0) this.maybeTriggerSteerPivot(s.sessionID, { atToolBoundary: true });
         return;
       }
     }
@@ -4350,7 +4453,7 @@ export class AgySessionBridge {
       }
     }
     this.emitToolResult(turn, callId, toolState.displayName, resultPayload, isErr);
-    if (turn.activeNativeTools.size === 0) this.maybeTriggerSteerPivot(s.sessionID);
+    if (turn.activeNativeTools.size === 0) this.maybeTriggerSteerPivot(s.sessionID, { atToolBoundary: true });
   }
 
   private immediateStream(rawFinish: string, text?: string): ReadableStream<any> {
@@ -4699,6 +4802,23 @@ export class AgySessionBridge {
             }
           }
         }
+        const isRestartOnly = isRestartOrReloadResumePrompt(effectivePrompt);
+        const bypassRestartWait = s.bypassNextRestartSubagentWait === true;
+        if (bypassRestartWait) s.bypassNextRestartSubagentWait = false;
+        if (!flushBufferedOnly && broker && isRestartOnly && !bypassRestartWait) {
+          const pendingSubagents: ReadonlyArray<{ readonly sessionID: string; readonly agent: string; readonly description: string }> = typeof broker.findPendingParentSubagentWork === "function"
+            ? await broker.findPendingParentSubagentWork(sessionID, { prompt: effectivePrompt, sinceMs: s.lastActivityAt || undefined }).catch(() => [])
+            : (await broker.reconcileActiveRuns?.(sessionID).catch(() => {}), broker.listActiveRuns?.(sessionID) ?? []);
+          if (pendingSubagents.length > 0) {
+            bridge.clearDeferredRestartWaiting(s);
+            s.deferredRestartWaiting = true;
+            s.deferredRestartNoticeText = lastTrailingText;
+            if (!broker.hasActiveRuns?.(sessionID)) bridge.scheduleDeferredRestartFallback(s);
+            return { stream: bridge.immediateStream("subagent_restart_waiting", formatSubagentRestartWaitingStatus(pendingSubagents)) };
+          }
+          bridge.clearDeferredRestartWaiting(s);
+        }
+        if (!isRestartOnly) bridge.clearDeferredRestartWaiting(s);
         const permissionContinueTurn = lastTrailingText.startsWith(PERMISSION_CONTINUE_PREFIX);
         if (!permissionContinueTurn && lastTrailingText !== BATCH_FLUSH_MARKER) s.permissionAutoContinuesInUserTurn = 0;
 
@@ -4895,7 +5015,12 @@ export class AgySessionBridge {
                 }
               };
               const finishInterruptedTurn = () => {
-                if (bridge.shutdownInterruptedIds.has(sessionID) || (bridge.disposed && bridge.disposedForShutdown)) { bridge.detachTurnController(turn); return; }
+                if (bridge.shutdownInterruptedIds.has(sessionID)) { bridge.abortTurnController(turn, "Step interrupted"); return; }
+                if (bridge.disposed && bridge.disposedForShutdown) {
+                  if (turn.deferredShutdownCloser) return;
+                  bridge.abortTurnController(turn, "Step interrupted");
+                  return;
+                }
                 if (!turn.controller) return;
                 if (bridge.disposed) {
                   if (!turn.hasVisibleOutput && !abortSignal?.aborted) {
@@ -4931,7 +5056,6 @@ export class AgySessionBridge {
                 }
                 turn.promptInFlight = true;
                 const promptCall = liveProc.prompt(liveAcpSid, promptBlocks);
-                bridge.maybeTriggerSteerPivot(sessionID);
                 const res = await promptCall, cancelled = turn.cancelled === true || res?.stopReason === "cancelled";
                 if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) { finishInterruptedTurn(); return; }
                 void bridge.persistTurnHistoryCheckpoints(s, turn, cancelled);

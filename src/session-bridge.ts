@@ -999,7 +999,7 @@ const SUBAGENT_BG_RESULT_RE = /<background-result\b([^>]*)>[\s\S]*?<\/background
 const BG_ATTR_RE = /\b([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
 const isDefaultSessionTitle = (t: string) => /^(?:\(?untitled\)?|(?:new|child)\s+session(?:\s*-\s*\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)?)$/i.test(t.trim());
 
-function parseBgAttrs(attrText: string): { kind?: string; sessionID?: string; state?: string } {
+function parseBgAttrs(attrText: string): { kind?: string; sessionID?: string; state?: string; description?: string } {
   const out: Record<string, string> = {};
   BG_ATTR_RE.lastIndex = 0;
   for (const m of attrText.matchAll(BG_ATTR_RE)) out[m[1]] = (m[2] ?? m[3] ?? "").trim();
@@ -1046,14 +1046,12 @@ function inspectBackgroundOnlyPrompt(prompt: readonly any[]) {
   return { isBackgroundOnly: !hasOther && rawBlocks.length > 0 && childIds.length > 0, childIds: [...new Set(childIds)], hasNonCompleted, rawBlocks };
 }
 
-function formatSubagentBatchWaitingStatus(
-  finished: number,
-  remainingCount: number,
-  runningTasks: ReadonlyArray<{ readonly sessionID?: string; readonly agent?: string; readonly description?: string }>,
-): string {
-  const header = `> **Background tasks** · \`${finished} done\` · \`${remainingCount} running\``;
+function formatTaskLinkBullets(
+  tasks: ReadonlyArray<{ readonly sessionID?: string; readonly agent?: string; readonly description?: string }>,
+  totalCount: number,
+): string[] {
   const items: string[] = [];
-  for (const task of runningTasks) {
+  for (const task of tasks) {
     const rawTitle = typeof task.description === "string" && task.description.trim() ? task.description : task.agent;
     const collapsed = typeof rawTitle === "string" ? rawTitle.replace(/\s+/g, " ").trim() : "";
     if (!collapsed) continue;
@@ -1065,10 +1063,39 @@ function formatSubagentBatchWaitingStatus(
       ? `> - [${safeTitle}](session:${sessionID})`
       : `> - ${safeTitle}`);
   }
-  if (items.length === 0) return header;
+  if (items.length === 0) return [];
   const visible = items.slice(0, 5);
-  if (remainingCount > visible.length) visible.push(`> - + ${remainingCount - visible.length} more`);
-  return [header, ...visible].join("\n");
+  if (totalCount > visible.length) visible.push(`> - + ${totalCount - visible.length} more`);
+  return visible;
+}
+
+function formatSubagentBatchWaitingStatus(
+  finished: number,
+  remainingCount: number,
+  runningTasks: ReadonlyArray<{ readonly sessionID?: string; readonly agent?: string; readonly description?: string }>,
+): string {
+  const header = `> **Background tasks** · \`${finished} done\` · \`${remainingCount} running\``;
+  return [header, ...formatTaskLinkBullets(runningTasks, remainingCount)].join("\n");
+}
+
+function formatSuppressedBackgroundStatus(
+  reason: "reload" | "active" | "cancelled" | "duplicate" | undefined,
+  suppressedTasks: ReadonlyArray<{ readonly sessionID?: string; readonly agent?: string; readonly description?: string }> = [],
+): string {
+  const label = suppressedTasks.length > 1 ? "Background tasks" : "Background task";
+  const badge = reason === "reload" ? "resuming" : reason === "active" ? "running" : reason === "cancelled" ? "cancelled" : "already shown";
+  const detail = reason === "reload"
+    ? "Interrupted by a plugin reload or server restart; resuming automatically."
+    : reason === "active"
+      ? "Still running in the background."
+      : reason === "cancelled"
+        ? "Cancelled earlier."
+        : "Update was already shown above.";
+  return [
+    `> **${label}** · \`${badge}\``,
+    `> ${detail}`,
+    ...formatTaskLinkBullets(suppressedTasks, suppressedTasks.length),
+  ].join("\n");
 }
 
 function filterSettledBackgroundPrompt(
@@ -1080,6 +1107,7 @@ function filterSettledBackgroundPrompt(
   readonly suppressedReason?: "reload" | "active" | "cancelled" | "duplicate";
   readonly prompt: readonly any[];
   readonly nextSuppressedCounts: ReadonlyMap<string, number>;
+  readonly suppressedTasks: ReadonlyArray<{ readonly sessionID: string; readonly description?: string }>;
 } {
   const isPromptArray = Array.isArray(prompt);
   const trailing = isPromptArray ? extractTrailingUserMessages(prompt) : [];
@@ -1102,7 +1130,7 @@ function filterSettledBackgroundPrompt(
     }
   }
   const hasPrior = Boolean(priorSuppressed && priorSuppressed.size > 0);
-  if (ids.length === 0 && !hasPrior) return { suppressTurn: false, prompt, nextSuppressedCounts: new Map() };
+  if (ids.length === 0 && !hasPrior) return { suppressTurn: false, prompt, nextSuppressedCounts: new Map(), suppressedTasks: [] };
   const settled = broker && ids.length > 0 ? broker.consumeSettledChildIds([...new Set(ids)]) : new Set<string>();
   const suppressedCancelled = new Set<string>();
   const suppressedCancelledReasons = new Map<string, "reload" | "active" | "cancelled">();
@@ -1121,10 +1149,17 @@ function filterSettledBackgroundPrompt(
       }
     }
   }
-  if (settled.size === 0 && suppressedCancelled.size === 0 && !hasPrior) return { suppressTurn: false, prompt, nextSuppressedCounts: new Map() };
+  if (settled.size === 0 && suppressedCancelled.size === 0 && !hasPrior) return { suppressTurn: false, prompt, nextSuppressedCounts: new Map(), suppressedTasks: [] };
 
   const remainingQuota = new Map(priorSuppressed ?? []);
   const nextCounts = new Map<string, number>();
+  const suppressedTasks: Array<{ readonly sessionID: string; readonly description?: string }> = [];
+  const suppressedTaskIds = new Set<string>();
+  const recordSuppressedTask = (sessionID: string, description?: string) => {
+    if (suppressedTaskIds.has(sessionID)) return;
+    suppressedTaskIds.add(sessionID);
+    suppressedTasks.push({ sessionID, ...(description ? { description } : {}) });
+  };
   let strippedInTrailing = false;
   let hasRemainingTrailing = false;
   let sawReload = false;
@@ -1140,7 +1175,10 @@ function filterSettledBackgroundPrompt(
       if (q > 0) {
         remainingQuota.set(k, q - 1);
         nextCounts.set(k, (nextCounts.get(k) ?? 0) + 1);
-        if (isTrailing) strippedInTrailing = true;
+        if (isTrailing) {
+          strippedInTrailing = true;
+          recordSuppressedTask(a.sessionID, a.description);
+        }
         return "";
       }
       if (isTrailing && (settled.has(a.sessionID) || (a.state === "cancelled" && suppressedCancelled.has(a.sessionID)))) {
@@ -1152,6 +1190,7 @@ function filterSettledBackgroundPrompt(
         }
         nextCounts.set(k, (nextCounts.get(k) ?? 0) + 1);
         strippedInTrailing = true;
+        recordSuppressedTask(a.sessionID, a.description);
         return "";
       }
       return full;
@@ -1200,6 +1239,7 @@ function filterSettledBackgroundPrompt(
     ...(suppressedReason ? { suppressedReason } : {}),
     prompt: suppressTurn ? prompt : filtered,
     nextSuppressedCounts: nextCounts,
+    suppressedTasks,
   };
 }
 
@@ -1283,7 +1323,12 @@ const isSessionNotFoundError = (err: unknown): boolean => {
   const msg = err instanceof Error ? err.message : typeof rec.message === "string" ? rec.message : String(err ?? "");
   return SESSION_NOT_FOUND_RE.test(msg);
 };
+const PLUGIN_RELOADING_NOTICE = "> **Antigravity** · `reloading`\n> Plugin is reloading; this session will resume automatically.";
+const PLUGIN_RELOADED_NOTICE = "> **Antigravity** · `reloaded`\n> Plugin reloaded. Send a new message to continue.";
+const PLUGIN_UNLOADED_NOTICE = "> **Antigravity** · `stopped`\n> Plugin unloaded; this session stopped.";
 const RELOAD_NOTICE_TEXTS = new Set([
+  PLUGIN_RELOADING_NOTICE,
+  PLUGIN_RELOADED_NOTICE,
   "Plugin reloading; Antigravity session will resume automatically.",
   "Antigravity plugin reloaded. Send a new message to continue.",
 ]);
@@ -3761,8 +3806,8 @@ export class AgySessionBridge {
             turn.historySaved = true; jobs.push(this.saveHistoryCheckpoints(s, turn.submittedHistory, { interrupted: true }));
           }
           const notice = turn.abortedOnApiError || (turn.cancelled && !turn.steerPivotFired)
-            ? "Plugin unloaded; Antigravity session stopped."
-            : "Plugin reloading; Antigravity session will resume automatically.";
+            ? PLUGIN_UNLOADED_NOTICE
+            : PLUGIN_RELOADING_NOTICE;
           if (this.shutdownInterruptedIds.has(s.sessionID)) {
             if (s.activeTurn === turn) s.activeTurn = undefined;
             this.detachTurnController(turn);
@@ -4572,9 +4617,9 @@ export class AgySessionBridge {
           if (kind === "primary" && sessionID && !abortSignal?.aborted && !bridge.bridgeOptions.subagentBroker?.isChildSession?.(sessionID)) {
             await bridge.persistInterruptedTurns({ reason: bridge.persistedInterruptedReason, extraSessionIds: [sessionID], onlyExtra: true }).catch(() => {});
             notifyLiveBridgesForLocation(bridge.locationKey);
-            return { stream: bridge.immediateStream("plugin_disposed", "Plugin reloading; Antigravity session will resume automatically.") };
+            return { stream: bridge.immediateStream("plugin_disposed", PLUGIN_RELOADING_NOTICE) };
           }
-          return { stream: bridge.immediateStream("plugin_disposed", "Antigravity plugin reloaded. Send a new message to continue.") };
+          return { stream: bridge.immediateStream("plugin_disposed", PLUGIN_RELOADED_NOTICE) };
         }
         if (kind !== "primary") return { stream: bridge.immediateStream("auxiliary_refused", `Blocked background request (${kind || "unspecified"}): Antigravity runs user messages only.`) };
         if (!sessionID) return { stream: bridge.immediateStream("session_required", "Refused request: missing x-opencode-session-id header.") };
@@ -4597,20 +4642,13 @@ export class AgySessionBridge {
         if (bgFilter.suppressTurn) {
           if (s.bufferedBackgroundResults?.length && !broker?.hasOtherActiveRuns(sessionID, [])) flushBufferedOnly = true;
           else {
-            const suppressedText = bgFilter.suppressedReason === "reload"
-              ? "_Background task was interrupted by a plugin reload or server restart and is resuming automatically._"
-              : bgFilter.suppressedReason === "active"
-                ? "_Background task is still running._"
-                : bgFilter.suppressedReason === "cancelled"
-                  ? "_Background task was cancelled earlier._"
-                  : "_Background task update was already shown above._";
-            return { stream: bridge.immediateStream("subagent_background_suppressed", suppressedText, prevCtx) };
+            return { stream: bridge.immediateStream("subagent_background_suppressed", formatSuppressedBackgroundStatus(bgFilter.suppressedReason, bgFilter.suppressedTasks), prevCtx) };
           }
         }
         const effectivePrompt = bgFilter.prompt, lastTrailingText = msgText(extractTrailingUserMessages(effectivePrompt).at(-1));
         if (!flushBufferedOnly && s.pendingBatchFlush && lastTrailingText === BATCH_FLUSH_MARKER) {
           if (s.bufferedBackgroundResults?.length) flushBufferedOnly = true;
-          else { s.pendingBatchFlush = false; return { stream: bridge.immediateStream("subagent_batch_flushed", "_Background task update was already shown above._", prevCtx) }; }
+          else { s.pendingBatchFlush = false; return { stream: bridge.immediateStream("subagent_batch_flushed", formatSuppressedBackgroundStatus("duplicate"), prevCtx) }; }
         }
         if (!flushBufferedOnly && broker) {
           const bg = inspectBackgroundOnlyPrompt(effectivePrompt);
@@ -4716,10 +4754,10 @@ export class AgySessionBridge {
           if (!wasUserCancelled && !bridge.bridgeOptions.subagentBroker?.isChildSession?.(sessionID)) {
             await bridge.persistInterruptedTurns({ reason: bridge.persistedInterruptedReason, extraSessionIds: [sessionID], onlyExtra: true }).catch(() => {});
             notifyLiveBridgesForLocation(bridge.locationKey);
-            return { stream: bridge.immediateStream("plugin_disposed", "Plugin reloading; Antigravity session will resume automatically.", prevCtx) };
+            return { stream: bridge.immediateStream("plugin_disposed", PLUGIN_RELOADING_NOTICE, prevCtx) };
           }
           if (wasUserCancelled || abortSignal?.aborted) return { stream: errorStream(new Error("Aborted")) };
-          return { stream: bridge.immediateStream("plugin_disposed", "Antigravity plugin reloaded. Send a new message to continue.", prevCtx) };
+          return { stream: bridge.immediateStream("plugin_disposed", PLUGIN_RELOADED_NOTICE, prevCtx) };
         };
         if (s.activeTurn) { await bridge.handleInterrupt(sessionID, "Superseded by new prompt"); historyDecision = evalDecision(savedHistory = await bridge.loadHistoryCheckpoints(s)); }
         let historyRebuilt = false;
@@ -4830,7 +4868,7 @@ export class AgySessionBridge {
                 if (!turn.controller) return;
                 if (bridge.disposed) {
                   if (!turn.hasVisibleOutput && !abortSignal?.aborted) {
-                    bridge.emitFinishTurn(s, turn, "plugin_disposed", "stop", true, "Plugin reloading; Antigravity session will resume automatically.");
+                    bridge.emitFinishTurn(s, turn, "plugin_disposed", "stop", true, PLUGIN_RELOADING_NOTICE);
                   } else {
                     bridge.emitFinishTurn(s, turn, "plugin_disposed", "stop", false);
                   }

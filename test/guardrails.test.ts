@@ -831,7 +831,7 @@ describe("AgySessionBridge reload auto-resume", () => {
       expect(storage.data.size).toBe(0);
       await ownerStopped.disposeAll({ allowHandover: false, reason: "reload" });
       expect(storage.data.size).toBe(0);
-      expect(enqueuedStopped.some((c) => c?.type === "text-delta" && c.delta === "Plugin unloaded; Antigravity session stopped.")).toBe(true);
+      expect(enqueuedStopped.some((c) => c?.type === "text-delta" && c.delta === "> **Antigravity** · `stopped`\n> Plugin unloaded; this session stopped.")).toBe(true);
       expect(enqueuedStopped.some((c) => c?.type === "text-delta" && String(c.delta).includes("will resume automatically"))).toBe(false);
 
       const reloadedStopped = createReloadTestBridge({ directory, storage, session });
@@ -851,7 +851,7 @@ describe("AgySessionBridge reload auto-resume", () => {
         close() {},
       };
       await ownerSteered.disposeAll({ allowHandover: false, reason: "reload" });
-      expect(enqueuedSteered.some((c) => c?.type === "text-delta" && c.delta === "Plugin reloading; Antigravity session will resume automatically.")).toBe(true);
+      expect(enqueuedSteered.some((c) => c?.type === "text-delta" && c.delta === "> **Antigravity** · `reloading`\n> Plugin is reloading; this session will resume automatically.")).toBe(true);
 
       const reloadedSteered = createReloadTestBridge({ directory, storage, session });
       await reloadedSteered.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
@@ -1151,7 +1151,7 @@ describe("AgySessionBridge reload auto-resume", () => {
       rejectEnsure(new Error("opencode-agy-client plugin was disposed"));
       const prepResult = await prepCall;
       const prepChunks = await readAllChunks(prepResult.stream);
-      expect(prepChunks.some((c) => c?.type === "text-delta" && c.delta === "Plugin reloading; Antigravity session will resume automatically.")).toBe(true);
+      expect(prepChunks.some((c) => c?.type === "text-delta" && c.delta === "> **Antigravity** · `reloading`\n> Plugin is reloading; this session will resume automatically.")).toBe(true);
 
       const replacement = createReloadTestBridge({ directory, storage, session });
       await replacement.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
@@ -1162,7 +1162,7 @@ describe("AgySessionBridge reload auto-resume", () => {
         headers: { "x-opencode-request-kind": "primary", "x-opencode-session-id": "ses_late_disposed" },
       } as any);
       const lateChunks = await readAllChunks(lateResult.stream);
-      expect(lateChunks.some((c) => c?.type === "text-delta" && c.delta === "Plugin reloading; Antigravity session will resume automatically.")).toBe(true);
+      expect(lateChunks.some((c) => c?.type === "text-delta" && c.delta === "> **Antigravity** · `reloading`\n> Plugin is reloading; this session will resume automatically.")).toBe(true);
 
       await delay(50);
       expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_prestream", "ses_late_disposed"]);
@@ -1262,7 +1262,28 @@ describe("AgySessionBridge reload auto-resume", () => {
           {
             type: "assistant",
             time: { created: savedAt + 50 },
+            content: [{ type: "text", text: "> **Antigravity** · `reloading`\n> Plugin is reloading; this session will resume automatically." }],
+          },
+        ],
+        ses_reloaded_notice_only: [
+          {
+            type: "assistant",
+            time: { created: savedAt + 50 },
+            content: [{ type: "text", text: "> **Antigravity** · `reloaded`\n> Plugin reloaded. Send a new message to continue." }],
+          },
+        ],
+        ses_legacy_reloading_notice_only: [
+          {
+            type: "assistant",
+            time: { created: savedAt + 50 },
             content: [{ type: "text", text: "Plugin reloading; Antigravity session will resume automatically." }],
+          },
+        ],
+        ses_legacy_reloaded_notice_only: [
+          {
+            type: "assistant",
+            time: { created: savedAt + 50 },
+            content: [{ type: "text", text: "Antigravity plugin reloaded. Send a new message to continue." }],
           },
         ],
         ses_real_assistant: [
@@ -1293,10 +1314,22 @@ describe("AgySessionBridge reload auto-resume", () => {
       storage.data.set((bridge as any).interruptedTurnsStorageKey(), {
         savedAt,
         reason: "reload",
-        sessions: ["ses_notice_only", "ses_real_assistant", "ses_real_user"],
+        sessions: [
+          "ses_notice_only",
+          "ses_reloaded_notice_only",
+          "ses_legacy_reloading_notice_only",
+          "ses_legacy_reloaded_notice_only",
+          "ses_real_assistant",
+          "ses_real_user",
+        ],
       });
       await bridge.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
-      expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_notice_only"]);
+      expect(synthetic.map((input) => input.sessionID)).toEqual([
+        "ses_notice_only",
+        "ses_reloaded_notice_only",
+        "ses_legacy_reloading_notice_only",
+        "ses_legacy_reloaded_notice_only",
+      ]);
       await bridge.disposeAll({ allowHandover: false });
     });
   });
@@ -7306,7 +7339,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       const suppressed = await drainParts(
         (await model.doStream({ prompt: [userMsg(bgCancelled)], headers: headersFor("ses_v265_suppressed") } as any)).stream,
       );
-      assertLocalStatusStop(suppressed, "subagent_background_suppressed", "_Background task was cancelled earlier._");
+      assertLocalStatusStop(suppressed, "subagent_background_suppressed", "> **Background task** · `cancelled`\n> Cancelled earlier.");
 
       fakeBroker.cancelledNoticeSuppressionReason = (childId: string) => suppressionReasons.get(childId);
 
@@ -7318,7 +7351,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       assertLocalStatusStop(
         suppressedReload,
         "subagent_background_suppressed",
-        "_Background task was interrupted by a plugin reload or server restart and is resuming automatically._",
+        "> **Background task** · `resuming`\n> Interrupted by a plugin reload or server restart; resuming automatically.",
       );
 
       suppressionReasons.set("ses_child_active", "active");
@@ -7326,14 +7359,14 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       const suppressedActive = await drainParts(
         (await model.doStream({ prompt: [userMsg(bgActive)], headers: headersFor("ses_v265_suppressed_active") } as any)).stream,
       );
-      assertLocalStatusStop(suppressedActive, "subagent_background_suppressed", "_Background task is still running._");
+      assertLocalStatusStop(suppressedActive, "subagent_background_suppressed", "> **Background task** · `running`\n> Still running in the background.");
 
       settledChildren.add("ses_child_duplicate");
       const bgDuplicate = '<background-result kind="subagent" sessionID="ses_child_duplicate" state="completed">Done</background-result>';
       const suppressedDuplicate = await drainParts(
         (await model.doStream({ prompt: [userMsg(bgDuplicate)], headers: headersFor("ses_v265_suppressed_duplicate") } as any)).stream,
       );
-      assertLocalStatusStop(suppressedDuplicate, "subagent_background_suppressed", "_Background task update was already shown above._");
+      assertLocalStatusStop(suppressedDuplicate, "subagent_background_suppressed", "> **Background task** · `already shown`\n> Update was already shown above.");
 
       const flushSession = "ses_v265_flushed";
       const s = (bridge as any).getOrCreateSession(flushSession);
@@ -7341,13 +7374,128 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       const flushed = await drainParts(
         (await model.doStream({ prompt: [userMsg("[opencode-agy-client:batch-flush]")], headers: headersFor(flushSession) } as any)).stream,
       );
-      assertLocalStatusStop(flushed, "subagent_batch_flushed", "_Background task update was already shown above._");
+      assertLocalStatusStop(flushed, "subagent_batch_flushed", "> **Background task** · `already shown`\n> Update was already shown above.");
 
       const bgWaiting = '<background-result kind="subagent" sessionID="ses_child_wait_1" state="completed">Wait result</background-result>';
       const waiting = await drainParts(
         (await model.doStream({ prompt: [userMsg(bgWaiting)], headers: headersFor("ses_v265_waiting") } as any)).stream,
       );
       assertLocalStatusStop(waiting, "subagent_batch_waiting", "> **Background tasks** · `1 done` · `1 running`");
+    } finally {
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("formats suppressed background status blockquotes with task links, escaping, pluralization, and plain fallbacks", async () => {
+    const suppressedReasons = new Map<string, "reload" | "active" | "cancelled">();
+    const settledChildren = new Set<string>();
+    const fakeBroker: any = {
+      ownsChildSession: () => false,
+      hasOtherActiveRuns: () => false,
+      consumeSettledChildIds: (ids: readonly string[]) => {
+        const hit = new Set<string>();
+        for (const id of ids) {
+          if (settledChildren.delete(id)) hit.add(id);
+        }
+        return hit;
+      },
+      cancelledNoticeSuppressionReason: (childId: string) => suppressedReasons.get(childId),
+      revokeSession: async () => {},
+    };
+    const directory = process.cwd();
+    const bridge = new AgySessionBridge(
+      { location: { directory, project: { id: "proj_v265_suppressed_blockquotes" } }, storage: createReloadTestStorage() } as any,
+      directory,
+      { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false, subagentBroker: fakeBroker },
+    );
+    try {
+      const model = bridge.createLanguageModel("gemini-4-neon");
+      const headersFor = (sessionID: string) => ({ "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID });
+      const bgBlock = (attrs: string) => `<background-result kind="subagent" ${attrs}>Done</background-result>`;
+      const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
+      const run = async (sessionID: string, prompt: any[]) => drainParts(
+        (await model.doStream({ prompt, headers: headersFor(sessionID) } as any)).stream,
+      );
+
+      suppressedReasons.set("ses_desc_reload", "reload");
+      const reload = await run("ses_q_reload_with_desc", [
+        userMsg(bgBlock('sessionID="ses_desc_reload" state="cancelled" description="Fix (parens) [b] *e* _u_ `c` $100 \\ <t #1 ~a~ | !"')),
+      ]);
+      expect(reload.rawFinish).toBe("subagent_background_suppressed");
+      expect(reload.text).toBe([
+        "> **Background task** · `resuming`",
+        "> Interrupted by a plugin reload or server restart; resuming automatically.",
+        "> - [Fix (parens) \\[b\\] \\*e\\* \\_u\\_ \\`c\\` \\$100 \\\\ \\<t \\#1 \\~a\\~ \\| \\!](session:ses_desc_reload)",
+      ].join("\n"));
+
+      suppressedReasons.set("ses_desc_active", "active");
+      const active = await run("ses_q_active_with_desc", [
+        userMsg(bgBlock('sessionID="ses_desc_active" state="cancelled" description="Inspect config"')),
+      ]);
+      expect(active.rawFinish).toBe("subagent_background_suppressed");
+      expect(active.text).toBe([
+        "> **Background task** · `running`",
+        "> Still running in the background.",
+        "> - [Inspect config](session:ses_desc_active)",
+      ].join("\n"));
+
+      suppressedReasons.set("ses_desc_cancelled_1", "cancelled");
+      suppressedReasons.set("ses_desc_cancelled_2", "cancelled");
+      const cancelled = await run("ses_q_cancelled_with_desc", [
+        userMsg(bgBlock('sessionID="ses_desc_cancelled_1" state="cancelled" description="Trace auth flow"')),
+        userMsg(bgBlock('sessionID="ses_desc_cancelled_2" state="cancelled" description="Fix (parens) [b]"')),
+      ]);
+      expect(cancelled.rawFinish).toBe("subagent_background_suppressed");
+      expect(cancelled.text).toBe([
+        "> **Background tasks** · `cancelled`",
+        "> Cancelled earlier.",
+        "> - [Trace auth flow](session:ses_desc_cancelled_1)",
+        "> - [Fix (parens) \\[b\\]](session:ses_desc_cancelled_2)",
+      ].join("\n"));
+
+      suppressedReasons.set("ses_desc_dedupe", "cancelled");
+      const deduped = await run("ses_q_cancelled_dedupe", [
+        userMsg(bgBlock('sessionID="ses_desc_dedupe" state="cancelled" description="Only once"')),
+        userMsg(bgBlock('sessionID="ses_desc_dedupe" state="cancelled" description="Second ignored"')),
+      ]);
+      expect(deduped.rawFinish).toBe("subagent_background_suppressed");
+      expect(deduped.text).toBe([
+        "> **Background task** · `cancelled`",
+        "> Cancelled earlier.",
+        "> - [Only once](session:ses_desc_dedupe)",
+      ].join("\n"));
+
+      settledChildren.add("ses_desc_duplicate");
+      const duplicate = await run("ses_q_duplicate_with_desc", [
+        userMsg(bgBlock('sessionID="ses_desc_duplicate" state="completed" description="Already done"')),
+      ]);
+      expect(duplicate.rawFinish).toBe("subagent_background_suppressed");
+      expect(duplicate.text).toBe([
+        "> **Background task** · `already shown`",
+        "> Update was already shown above.",
+        "> - [Already done](session:ses_desc_duplicate)",
+      ].join("\n"));
+
+      suppressedReasons.set("ses_no_desc", "active");
+      const withoutDescription = await run("ses_q_without_description", [
+        userMsg(bgBlock('sessionID="ses_no_desc" state="cancelled"')),
+      ]);
+      expect(withoutDescription.rawFinish).toBe("subagent_background_suppressed");
+      expect(withoutDescription.text).toBe([
+        "> **Background task** · `running`",
+        "> Still running in the background.",
+      ].join("\n"));
+      expect(withoutDescription.text).not.toContain("> - ");
+
+      const flushSession = "ses_q_batch_flushed_blockquote";
+      const s = (bridge as any).getOrCreateSession(flushSession);
+      s.pendingBatchFlush = true;
+      const flushed = await run(flushSession, [userMsg("[opencode-agy-client:batch-flush]")]);
+      expect(flushed.rawFinish).toBe("subagent_batch_flushed");
+      expect(flushed.text).toBe([
+        "> **Background task** · `already shown`",
+        "> Update was already shown above.",
+      ].join("\n"));
     } finally {
       await bridge.disposeAll({ allowHandover: false });
     }
@@ -7640,7 +7788,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       }
     };
 
-    const notice = "Plugin reloading; Antigravity session will resume automatically.";
+    const notice = "> **Antigravity** · `reloading`\n> Plugin is reloading; this session will resume automatically.";
 
     const emptyResolved = await runCase({});
     expect(emptyResolved.rawFinish).toBe("plugin_disposed");

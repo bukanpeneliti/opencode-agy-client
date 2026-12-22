@@ -1049,22 +1049,25 @@ function inspectBackgroundOnlyPrompt(prompt: readonly any[]) {
   return { isBackgroundOnly: !hasOther && rawBlocks.length > 0 && childIds.length > 0, childIds: [...new Set(childIds)], hasNonCompleted, rawBlocks };
 }
 
+const OPENCODE_SESSION_ID_RE = /^ses_[A-Za-z0-9]{20,32}$/;
+
 function formatTaskLinkBullets(
   tasks: ReadonlyArray<{ readonly sessionID?: string; readonly agent?: string; readonly description?: string }>,
   totalCount: number,
 ): string[] {
   const items: string[] = [];
   for (const task of tasks) {
+    if (typeof task.sessionID === "string" && OPENCODE_SESSION_ID_RE.test(task.sessionID)) {
+      items.push(`> - \`${task.sessionID}\``);
+      continue;
+    }
     const rawTitle = typeof task.description === "string" && task.description.trim() ? task.description : task.agent;
     const collapsed = typeof rawTitle === "string" ? rawTitle.replace(/\s+/g, " ").trim() : "";
     if (!collapsed) continue;
     const chars = Array.from(collapsed);
     const truncated = chars.length > 60 ? `${chars.slice(0, 59).join("")}…` : collapsed;
     const safeTitle = truncated.replace(/([\\`*_[\]<>#~|!$])/g, "\\$1");
-    const sessionID = task.sessionID;
-    items.push(typeof sessionID === "string" && /^[A-Za-z0-9._-]{1,128}$/.test(sessionID)
-      ? `> - [${safeTitle}](session:${sessionID})`
-      : `> - ${safeTitle}`);
+    items.push(`> - ${safeTitle}`);
   }
   if (items.length === 0) return [];
   const visible = items.slice(0, 5);
@@ -1078,7 +1081,8 @@ function formatSubagentBatchWaitingStatus(
   runningTasks: ReadonlyArray<{ readonly sessionID?: string; readonly agent?: string; readonly description?: string }>,
 ): string {
   const header = `> **Background tasks** · \`${finished} done\` · \`${remainingCount} running\``;
-  return [header, ...formatTaskLinkBullets(runningTasks, remainingCount)].join("\n");
+  const bullets = formatTaskLinkBullets(runningTasks, remainingCount);
+  return bullets.length > 0 ? [header, ">", ...bullets].join("\n") : header;
 }
 
 function formatSuppressedBackgroundStatus(
@@ -1094,10 +1098,11 @@ function formatSuppressedBackgroundStatus(
       : reason === "cancelled"
         ? "Cancelled earlier."
         : "Update was already shown above.";
+  const bullets = formatTaskLinkBullets(suppressedTasks, suppressedTasks.length);
   return [
     `> **${label}** · \`${badge}\``,
     `> ${detail}`,
-    ...formatTaskLinkBullets(suppressedTasks, suppressedTasks.length),
+    ...(bullets.length > 0 ? [">", ...bullets] : []),
   ].join("\n");
 }
 

@@ -6909,13 +6909,18 @@ describe("subagent batch idle-drain flush", () => {
       .join("\n");
 
   test("formats multi-sibling progress counts and schedules no mid-batch timer", async () => {
-    const activeChildren = new Set(["ses_prog_3", "ses_prog_4", "ses_prog_5"]);
-    const ownedChildren = new Set(["ses_prog_1", "ses_prog_2", "ses_prog_3", "ses_prog_4", "ses_prog_5"]);
+    const done1 = "ses_d6454e598ffe37QvTqLesuvDP1";
+    const done2 = "ses_d6454e598ffe37QvTqLesuvDP2";
+    const task3 = "ses_d6454e598ffe37QvTqLesuvDP3";
+    const task4 = "ses_d6454e598ffe37QvTqLesuvDP4";
+    const task5 = "ses_d6454e598ffe37QvTqLesuvDP5";
+    const activeChildren = new Set([task3, task4, task5]);
+    const ownedChildren = new Set([done1, done2, task3, task4, task5]);
     const fakeBroker = createFakeBatchBroker(activeChildren, ownedChildren, {
       listOtherActiveRuns: (_parent: string, exclude: readonly string[]) => [
-        { sessionID: "ses_prog_3", agent: "explore", description: "Trace auth flow" },
-        { sessionID: "ses_prog_4", agent: "explore", description: "Inspect config" },
-        { sessionID: "ses_prog_5", agent: "explore", description: "Check tests" },
+        { sessionID: task3, agent: "explore", description: "Trace auth flow" },
+        { sessionID: task4, agent: "explore", description: "Inspect config" },
+        { sessionID: task5, agent: "explore", description: "Check tests" },
       ].filter((task) => !exclude.includes(task.sessionID)),
     });
     const syntheticCalls: any[] = [];
@@ -6924,8 +6929,8 @@ describe("subagent batch idle-drain flush", () => {
     try {
       const model = bridge.createLanguageModel("gemini-4-neon");
       const sessionID = "ses_parent_progress";
-      const bg1 = '<background-result kind="subagent" sessionID="ses_prog_1" state="completed">Result one</background-result>';
-      const bg2 = '<background-result kind="subagent" sessionID="ses_prog_2" state="completed">Result two</background-result>';
+      const bg1 = `<background-result kind="subagent" sessionID="${done1}" state="completed">Result one</background-result>`;
+      const bg2 = `<background-result kind="subagent" sessionID="${done2}" state="completed">Result two</background-result>`;
       const result = await drainStream((await model.doStream({
         prompt: [userMsg(bg1), userMsg(bg2)],
         headers: headersFor(sessionID),
@@ -6934,9 +6939,10 @@ describe("subagent batch idle-drain flush", () => {
       expect(result.unifiedFinish).toBe("stop");
       expect(result.text).toBe([
         "> **Background tasks** · `2 done` · `3 running`",
-        "> - [Trace auth flow](session:ses_prog_3)",
-        "> - [Inspect config](session:ses_prog_4)",
-        "> - [Check tests](session:ses_prog_5)",
+        ">",
+        `> - \`${task3}\``,
+        `> - \`${task4}\``,
+        `> - \`${task5}\``,
       ].join("\n"));
       const s = (bridge as any).sessions.get(sessionID);
       expect(s.batchFlushTimer).toBeUndefined();
@@ -7172,33 +7178,49 @@ describe("subagent batch waiting status blockquote", () => {
     }
   };
 
-  test("renders a standard multi-sibling waiting blockquote with clickable child session links", async () => {
+  test("renders a standard multi-sibling waiting blockquote with native clickable session chips", async () => {
     const result = await renderWaiting("waiting_standard", ["ses_done_1", "ses_done_2"], [
-      { sessionID: "ses_wait_3", agent: "explore", description: "Trace auth flow" },
-      { sessionID: "ses_wait_4", agent: "explore", description: "Inspect config" },
-      { sessionID: "ses_wait_5", agent: "general", description: "Check tests" },
+      { sessionID: "ses_d6454e598ffe37QvTqLesuvW01", agent: "explore", description: "Trace auth flow" },
+      { sessionID: "ses_d6454e598ffe37QvTqLesuvW02", agent: "explore", description: "Inspect config" },
+      { sessionID: "ses_d6454e598ffe37QvTqLesuvW03", agent: "general", description: "Check tests" },
     ]);
     expect(result.rawFinish).toBe("subagent_batch_waiting");
     expect(result.text).toBe([
       header(2, 3),
-      "> - [Trace auth flow](session:ses_wait_3)",
-      "> - [Inspect config](session:ses_wait_4)",
-      "> - [Check tests](session:ses_wait_5)",
+      ">",
+      "> - `ses_d6454e598ffe37QvTqLesuvW01`",
+      "> - `ses_d6454e598ffe37QvTqLesuvW02`",
+      "> - `ses_d6454e598ffe37QvTqLesuvW03`",
     ].join("\n"));
   });
 
-  test("collapses whitespace and escapes markdown link characters in waiting titles", async () => {
+  test("renders native session chips even when description and agent are absent", async () => {
+    const result = await renderWaiting("waiting_native_no_metadata", ["ses_done_1"], [
+      { sessionID: "ses_d6454e598ffe37QvTqLesuvN01" },
+      { sessionID: "ses_d6454e598ffe37QvTqLesuvN02", agent: "   ", description: " \t\n " },
+    ]);
+    expect(result.rawFinish).toBe("subagent_batch_waiting");
+    expect(result.text).toBe([
+      header(1, 2),
+      ">",
+      "> - `ses_d6454e598ffe37QvTqLesuvN01`",
+      "> - `ses_d6454e598ffe37QvTqLesuvN02`",
+    ].join("\n"));
+  });
+
+  test("collapses whitespace and escapes markdown characters in plain waiting titles", async () => {
     const result = await renderWaiting("waiting_escape", ["ses_done_1"], [
       { sessionID: "ses_escape", agent: "explore", description: "  Fix\t(parens) [b] *e* _u_ `c` $100 \\ <t> #1 ~a~ | !\n  now   " },
     ]);
     expect(result.rawFinish).toBe("subagent_batch_waiting");
     expect(result.text).toBe([
       header(1, 1),
-      "> - [Fix (parens) \\[b\\] \\*e\\* \\_u\\_ \\`c\\` \\$100 \\\\ \\<t\\> \\#1 \\~a\\~ \\| \\! now](session:ses_escape)",
+      ">",
+      "> - Fix (parens) \\[b\\] \\*e\\* \\_u\\_ \\`c\\` \\$100 \\\\ \\<t\\> \\#1 \\~a\\~ \\| \\! now",
     ].join("\n"));
   });
 
-  test("truncates waiting titles to 60 code points before escaping", async () => {
+  test("truncates plain waiting titles to 60 code points before escaping", async () => {
     const result = await renderWaiting("waiting_truncate", ["ses_done_1"], [
       { sessionID: "ses_trunc_plain", agent: "explore", description: `${"a".repeat(60)}extra` },
       { sessionID: "ses_trunc_escape", agent: "explore", description: `${"x".repeat(58)}[tail` },
@@ -7208,16 +7230,17 @@ describe("subagent batch waiting status blockquote", () => {
     expect(result.rawFinish).toBe("subagent_batch_waiting");
     expect(result.text).toBe([
       header(1, 4),
-      `> - [${"a".repeat(59)}…](session:ses_trunc_plain)`,
-      `> - [${"x".repeat(58)}\\[…](session:ses_trunc_escape)`,
-      `> - [${"b".repeat(60)}](session:ses_trunc_exact)`,
-      `> - [${"😀".repeat(59)}…](session:ses_trunc_emoji)`,
+      ">",
+      `> - ${"a".repeat(59)}…`,
+      `> - ${"x".repeat(58)}\\[…`,
+      `> - ${"b".repeat(60)}`,
+      `> - ${"😀".repeat(59)}…`,
     ].join("\n"));
   });
 
   test("caps visible waiting items at five and reports remaining count", async () => {
     const tasks: WaitingTask[] = Array.from({ length: 7 }, (_, index) => ({
-      sessionID: `ses_cap_${index + 1}`,
+      sessionID: `ses_d6454e598ffe37QvTqLesuvCap${index + 1}`,
       agent: "explore",
       description: `Task ${index + 1}`,
     }));
@@ -7225,32 +7248,46 @@ describe("subagent batch waiting status blockquote", () => {
     expect(result.rawFinish).toBe("subagent_batch_waiting");
     expect(result.text).toBe([
       header(2, 7),
-      ...tasks.slice(0, 5).map((task) => `> - [${task.description}](session:${task.sessionID})`),
+      ">",
+      ...tasks.slice(0, 5).map((task) => `> - \`${task.sessionID}\``),
       "> - + 2 more",
     ].join("\n"));
   });
 
   test("falls back to plain titles, agent names, and header-only output", async () => {
-    const result = await renderWaiting("waiting_fallbacks", ["ses_done_1"], [
+    const invalidSessionIDs = await renderWaiting("waiting_invalid_ids", ["ses_done_1"], [
       { agent: "explore", description: "Missing session id" },
-      { sessionID: "bad id!", agent: "explore", description: "Invalid session id" },
+      { sessionID: "ses_short", agent: "explore", description: "Short session id" },
+      { sessionID: "ses_abcdefghij_klmnopqrstu", agent: "explore", description: "Underscore session id" },
       { sessionID: `ses_${"a".repeat(130)}`, agent: "explore", description: "Overlong session id" },
+      { sessionID: "bad id!", agent: "explore", description: "Invalid session id" },
+    ]);
+    expect(invalidSessionIDs.rawFinish).toBe("subagent_batch_waiting");
+    expect(invalidSessionIDs.text).toBe([
+      header(1, 5),
+      ">",
+      "> - Missing session id",
+      "> - Short session id",
+      "> - Underscore session id",
+      "> - Overlong session id",
+      "> - Invalid session id",
+    ].join("\n"));
+
+    const agentFallbacks = await renderWaiting("waiting_agent_fallbacks", ["ses_done_1"], [
       { sessionID: "ses_agent_fallback", agent: "reviewer", description: "   " },
       { sessionID: "ses_agent_fallback_2", agent: "general", description: "" },
     ]);
-    expect(result.rawFinish).toBe("subagent_batch_waiting");
-    expect(result.text).toBe([
-      header(1, 5),
-      "> - Missing session id",
-      "> - Invalid session id",
-      "> - Overlong session id",
-      "> - [reviewer](session:ses_agent_fallback)",
-      "> - [general](session:ses_agent_fallback_2)",
+    expect(agentFallbacks.rawFinish).toBe("subagent_batch_waiting");
+    expect(agentFallbacks.text).toBe([
+      header(1, 2),
+      ">",
+      "> - reviewer",
+      "> - general",
     ].join("\n"));
 
     const blankTitles = await renderWaiting("waiting_blank_titles", ["ses_done_1"], [
       { sessionID: "ses_blank_1", agent: "   ", description: "  \t\n " },
-      { sessionID: "ses_blank_2", agent: "", description: "\t" },
+      { agent: "", description: "\t" },
     ]);
     expect(blankTitles.rawFinish).toBe("subagent_batch_waiting");
     expect(blankTitles.text).toBe(header(1, 2));
@@ -7386,7 +7423,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
     }
   });
 
-  test("formats suppressed background status blockquotes with task links, escaping, pluralization, and plain fallbacks", async () => {
+  test("formats suppressed background status blockquotes with native session chips, escaping, pluralization, and plain fallbacks", async () => {
     const suppressedReasons = new Map<string, "reload" | "active" | "cancelled">();
     const settledChildren = new Set<string>();
     const fakeBroker: any = {
@@ -7417,75 +7454,104 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
         (await model.doStream({ prompt, headers: headersFor(sessionID) } as any)).stream,
       );
 
-      suppressedReasons.set("ses_desc_reload", "reload");
+      suppressedReasons.set("ses_d6454e598ffe37QvTqLesuvS01", "reload");
       const reload = await run("ses_q_reload_with_desc", [
-        userMsg(bgBlock('sessionID="ses_desc_reload" state="cancelled" description="Fix (parens) [b] *e* _u_ `c` $100 \\ <t #1 ~a~ | !"')),
+        userMsg(bgBlock('sessionID="ses_d6454e598ffe37QvTqLesuvS01" state="cancelled" description="Fix (parens) [b] *e* _u_ `c` $100 \\ <t #1 ~a~ | !"')),
       ]);
       expect(reload.rawFinish).toBe("subagent_background_suppressed");
       expect(reload.text).toBe([
         "> **Background task** · `resuming`",
         "> Interrupted by a plugin reload or server restart; resuming automatically.",
-        "> - [Fix (parens) \\[b\\] \\*e\\* \\_u\\_ \\`c\\` \\$100 \\\\ \\<t \\#1 \\~a\\~ \\| \\!](session:ses_desc_reload)",
+        ">",
+        "> - `ses_d6454e598ffe37QvTqLesuvS01`",
       ].join("\n"));
 
-      suppressedReasons.set("ses_desc_active", "active");
+      suppressedReasons.set("ses_d6454e598ffe37QvTqLesuvS02", "active");
       const active = await run("ses_q_active_with_desc", [
-        userMsg(bgBlock('sessionID="ses_desc_active" state="cancelled" description="Inspect config"')),
+        userMsg(bgBlock('sessionID="ses_d6454e598ffe37QvTqLesuvS02" state="cancelled" description="Inspect config"')),
       ]);
       expect(active.rawFinish).toBe("subagent_background_suppressed");
       expect(active.text).toBe([
         "> **Background task** · `running`",
         "> Still running in the background.",
-        "> - [Inspect config](session:ses_desc_active)",
+        ">",
+        "> - `ses_d6454e598ffe37QvTqLesuvS02`",
       ].join("\n"));
 
-      suppressedReasons.set("ses_desc_cancelled_1", "cancelled");
-      suppressedReasons.set("ses_desc_cancelled_2", "cancelled");
+      suppressedReasons.set("ses_d6454e598ffe37QvTqLesuvS03", "cancelled");
+      suppressedReasons.set("ses_d6454e598ffe37QvTqLesuvS04", "cancelled");
       const cancelled = await run("ses_q_cancelled_with_desc", [
-        userMsg(bgBlock('sessionID="ses_desc_cancelled_1" state="cancelled" description="Trace auth flow"')),
-        userMsg(bgBlock('sessionID="ses_desc_cancelled_2" state="cancelled" description="Fix (parens) [b]"')),
+        userMsg(bgBlock('sessionID="ses_d6454e598ffe37QvTqLesuvS03" state="cancelled" description="Trace auth flow"')),
+        userMsg(bgBlock('sessionID="ses_d6454e598ffe37QvTqLesuvS04" state="cancelled" description="Fix (parens) [b]"')),
       ]);
       expect(cancelled.rawFinish).toBe("subagent_background_suppressed");
       expect(cancelled.text).toBe([
         "> **Background tasks** · `cancelled`",
         "> Cancelled earlier.",
-        "> - [Trace auth flow](session:ses_desc_cancelled_1)",
-        "> - [Fix (parens) \\[b\\]](session:ses_desc_cancelled_2)",
+        ">",
+        "> - `ses_d6454e598ffe37QvTqLesuvS03`",
+        "> - `ses_d6454e598ffe37QvTqLesuvS04`",
       ].join("\n"));
 
-      suppressedReasons.set("ses_desc_dedupe", "cancelled");
+      suppressedReasons.set("ses_d6454e598ffe37QvTqLesuvS05", "cancelled");
       const deduped = await run("ses_q_cancelled_dedupe", [
-        userMsg(bgBlock('sessionID="ses_desc_dedupe" state="cancelled" description="Only once"')),
-        userMsg(bgBlock('sessionID="ses_desc_dedupe" state="cancelled" description="Second ignored"')),
+        userMsg(bgBlock('sessionID="ses_d6454e598ffe37QvTqLesuvS05" state="cancelled" description="Only once"')),
+        userMsg(bgBlock('sessionID="ses_d6454e598ffe37QvTqLesuvS05" state="cancelled" description="Second ignored"')),
       ]);
       expect(deduped.rawFinish).toBe("subagent_background_suppressed");
       expect(deduped.text).toBe([
         "> **Background task** · `cancelled`",
         "> Cancelled earlier.",
-        "> - [Only once](session:ses_desc_dedupe)",
+        ">",
+        "> - `ses_d6454e598ffe37QvTqLesuvS05`",
       ].join("\n"));
 
-      settledChildren.add("ses_desc_duplicate");
+      settledChildren.add("ses_d6454e598ffe37QvTqLesuvS06");
       const duplicate = await run("ses_q_duplicate_with_desc", [
-        userMsg(bgBlock('sessionID="ses_desc_duplicate" state="completed" description="Already done"')),
+        userMsg(bgBlock('sessionID="ses_d6454e598ffe37QvTqLesuvS06" state="completed" description="Already done"')),
       ]);
       expect(duplicate.rawFinish).toBe("subagent_background_suppressed");
       expect(duplicate.text).toBe([
         "> **Background task** · `already shown`",
         "> Update was already shown above.",
-        "> - [Already done](session:ses_desc_duplicate)",
+        ">",
+        "> - `ses_d6454e598ffe37QvTqLesuvS06`",
       ].join("\n"));
 
-      suppressedReasons.set("ses_no_desc", "active");
+      suppressedReasons.set("ses_d6454e598ffe37QvTqLesuvS07", "active");
       const withoutDescription = await run("ses_q_without_description", [
-        userMsg(bgBlock('sessionID="ses_no_desc" state="cancelled"')),
+        userMsg(bgBlock('sessionID="ses_d6454e598ffe37QvTqLesuvS07" state="cancelled"')),
       ]);
       expect(withoutDescription.rawFinish).toBe("subagent_background_suppressed");
       expect(withoutDescription.text).toBe([
         "> **Background task** · `running`",
         "> Still running in the background.",
+        ">",
+        "> - `ses_d6454e598ffe37QvTqLesuvS07`",
       ].join("\n"));
-      expect(withoutDescription.text).not.toContain("> - ");
+
+      suppressedReasons.set("ses_plain_reload", "reload");
+      const plainFallback = await run("ses_q_plain_fallback", [
+        userMsg(bgBlock('sessionID="ses_plain_reload" state="cancelled" description="Fix (parens) [b] *e* _u_ `c` $100 \\ <t #1 ~a~ | !"')),
+      ]);
+      expect(plainFallback.rawFinish).toBe("subagent_background_suppressed");
+      expect(plainFallback.text).toBe([
+        "> **Background task** · `resuming`",
+        "> Interrupted by a plugin reload or server restart; resuming automatically.",
+        ">",
+        "> - Fix (parens) \\[b\\] \\*e\\* \\_u\\_ \\`c\\` \\$100 \\\\ \\<t \\#1 \\~a\\~ \\| \\!",
+      ].join("\n"));
+
+      suppressedReasons.set("ses_plain_no_desc", "active");
+      const plainWithoutDescription = await run("ses_q_plain_without_description", [
+        userMsg(bgBlock('sessionID="ses_plain_no_desc" state="cancelled"')),
+      ]);
+      expect(plainWithoutDescription.rawFinish).toBe("subagent_background_suppressed");
+      expect(plainWithoutDescription.text).toBe([
+        "> **Background task** · `running`",
+        "> Still running in the background.",
+      ].join("\n"));
+      expect(plainWithoutDescription.text).not.toContain("> - ");
 
       const flushSession = "ses_q_batch_flushed_blockquote";
       const s = (bridge as any).getOrCreateSession(flushSession);

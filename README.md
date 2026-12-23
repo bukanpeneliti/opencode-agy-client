@@ -154,24 +154,22 @@ To change settings, open **Settings → Antigravity** in Desktop or Web, or run 
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| **Fallback sign-in method** | `Auto (default)` | Sign-in method when no OpenCode connection is set (defaults to your cached `agy` login): `oauth-personal`, `oauth-business`, `gemini-api-key`, or `agent-platform`. |
+| **Fallback sign-in method** | `Automatic` | Sign-in method when no OpenCode connection is set (uses `ANTIGRAVITY_ACP_AUTH_METHOD` if set, or your saved `agy` login): `oauth-personal`, `oauth-business`, `gemini-api-key`, or `agent-platform`. |
 | **Code Mode** | on | Enables the Code Mode runner. |
-| **Code Mode: Allowed MCP servers** | `All connected` | Empty follows connected OpenCode MCP servers (minus denied ones), or choose specific servers. Shown as per-server pickers in Desktop. |
-| **Code Mode: Denied MCP servers** | none | OpenCode MCP servers blocked from Code Mode. |
-| **MCP forwarding** | on | Enables passing allowed OpenCode MCP servers directly to Antigravity sessions. |
-| **MCP forwarding: Allowed servers** | none | OpenCode MCP servers connected directly to Antigravity's built-in tool loop. Shown as per-server pickers in Desktop. |
-| **MCP forwarding: Denied servers** | none | OpenCode MCP servers blocked from forwarding. |
+| **Code Mode MCP servers** | `All connected` | Turn individual OpenCode MCP servers on or off for Code Mode (shown as per-server switches in Desktop and a toggle picker in TUI). |
+| **MCP forwarding** | on | Enables passing selected OpenCode MCP servers directly to Antigravity sessions. |
+| **MCP forwarding servers** | `None` | Choose OpenCode MCP servers to connect directly to Antigravity's built-in tool loop (shown as per-server switches in Desktop and a toggle picker in TUI). |
 | **OpenCode skills** | on | Makes OpenCode skills available to Antigravity. |
 | **Git worktrees** | on | Enables OpenCode Git worktree tools in Antigravity. |
 | **TUI command palette** | on | Shows Antigravity actions in the TUI command palette (**Antigravity: Settings** stays available). |
-| **TUI quota badge** | `Auto` | Footer quota badge: `Auto` (hides when `opencode-quota` is active), `Always show`, or `Hidden`. |
+| **TUI quota badge** | `Auto` | Footer quota badge: `Auto` (hides when `opencode-quota` is active), `Always`, or `Off`. |
 | **TUI sidebar quota panel** | on | Shows the sidebar quota and alert panel in the TUI. |
 | **Desktop command palette** | on | Shows Antigravity actions in the Desktop command palette. |
 | **Desktop quota pill** | `Auto` | Composer quota pill in Desktop: `Auto` (Antigravity models only), `Always`, or `Off`. |
 | **Automatic update checks** | on | Checks npm for plugin updates every 24 hours. |
 | **Quota bridge** | on | Serves local quota data on `127.0.0.1` at `/quota`. |
-| **Quota bridge port** | `0` (`Auto`) | Fixed port (`1` to `65535`) or `0` for an automatic port. |
-| **Quota bridge token** | `Auto (temporary)` | Temporary generated token per run, or enter 32+ characters to save a fixed Bearer token (masked after saving). |
+| **Quota bridge port** | `Automatic` | Leave empty for an automatic localhost port, or enter a fixed port (`1` to `65535`). |
+| **Quota bridge token** | `Temporary` | Temporary session token per run, or enter 32+ characters to save a fixed Bearer token (masked after saving). |
 
 </details>
 

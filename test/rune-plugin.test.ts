@@ -166,21 +166,29 @@ describe("Rune helper units", () => {
         "codeMode",
       ),
     ).toEqual([
-      { name: "fs", mode: "allow", available: true, eligible: true, description: "local · connected" },
-      { name: "ghost", mode: "allow", available: false, eligible: false, description: "In allow list (not in OpenCode MCP config)" },
+      { name: "fs", enabled: true, available: true, eligible: true, description: "local · connected" },
+      { name: "ghost", enabled: false, available: false, eligible: false, description: "Not in OpenCode MCP settings" },
     ]);
-    expect(helpers.applyMcpServerMode(["a", "b"], ["c"], "b", "deny")).toEqual({ allow: ["a"], deny: ["c", "b"] });
+    expect(helpers.toggleMcpServerAccess(["a", "b"], ["c"], "b", false, "codeMode")).toEqual({ allow: ["a"], deny: ["c", "b"] });
+    expect(helpers.toggleMcpServerAccess(["a"], ["c"], "b", true, "codeMode")).toEqual({ allow: ["a", "b"], deny: ["c"] });
+    expect(helpers.toggleMcpServerAccess([], ["c"], "b", true, "codeMode")).toEqual({ allow: [], deny: ["c"] });
+    expect(helpers.toggleMcpServerAccess([], [], "b", true, "mcpForward")).toEqual({ allow: ["b"], deny: [] });
+    expect(helpers.toggleMcpServerAccess(["b"], [], "b", false, "mcpForward")).toEqual({ allow: [], deny: [] });
+    expect(helpers.removeMcpServerFromLists(["a", "b"], ["b", "c"], "b")).toEqual({ allow: ["a"], deny: ["c"] });
+    expect(helpers.describeAgyControlValue(helpers.AGY_SETTINGS_CONTROL_ROWS.find((row: any) => row.rowId === "gui.quotaPill"), snapshot.effective)).toBe(
+      "Hide the quota pill.",
+    );
     const token = "k".repeat(32);
     expect(helpers.validateQuotaBridgeToken(token)).toEqual({ ok: true, token });
     expect(helpers.validateQuotaBridgeToken("short")).toEqual({ ok: false, message: "Quota bridge token must be at least 32 characters." });
     expect(helpers.validateQuotaBridgeToken(" " + token).message).toBe("Remove spaces at the start or end of the token.");
     expect(helpers.validateQuotaBridgePortInput("")).toEqual({ ok: true, port: null });
-    expect(helpers.validateQuotaBridgePortInput("70000")).toEqual({ ok: false, message: "Enter a whole number from 1 to 65535, or 0 for Auto." });
+    expect(helpers.validateQuotaBridgePortInput("70000")).toEqual({ ok: false, message: "Enter a whole number from 1 to 65535, or leave empty for automatic." });
     expect(helpers.describeQuotaBridgeToken({ configured: false, source: "none", readOnly: false })).toBe(
       "Using a temporary session token. Enter 32+ characters to set a fixed token.",
     );
     expect(helpers.describeQuotaBridgePort({ port: 0, source: "default", readOnly: false })).toBe(
-      "Automatic localhost port. Enter 1 to 65535 to set a fixed port, or 0 for Auto.",
+      "Using an automatic localhost port. Enter 1 to 65535 to set a fixed port.",
     );
     expect(helpers.isBlockActive(undefined, NOW)).toBe(false);
     expect(helpers.isBlockActive({ kind: "tos_disabled" }, NOW)).toBe(true);
@@ -1269,10 +1277,9 @@ const SECTION_TITLES = [
   "Desktop & TUI",
   "Updates",
   "Integrations & Sign-in",
-  "Code Mode MCP Access",
+  "Code Mode",
   "MCP Forwarding",
   "Quota Bridge",
-  "Reset",
 ];
 
 async function bootWithSettings(settings: Record<string, any> = {}) {
@@ -1288,7 +1295,7 @@ function lastInput(harness: RuneHarness, method: string) {
 }
 
 describe("Rune host runtime", () => {
-  test("registers the Antigravity SettingsPage with all seven sections", async () => {
+  test("registers the Antigravity SettingsPage with all six sections", async () => {
     const harness = await bootWithSettings();
 
     expect(harness.rpcCalls[0]).toEqual({
@@ -1325,27 +1332,134 @@ describe("Rune host runtime", () => {
       .filter((node) => node.type === "settingsRow" && typeof node.props.id === "string")
       .map((node) => node.props.id)
       .sort();
-    expect(renderedIds).toEqual([...manifestIds, "agy-mcp-forward-empty"].sort());
+    expect(renderedIds).toEqual([...manifestIds, "agy-codemode-mcp-empty", "agy-mcp-forward-empty"].sort());
   });
 
   test("settings MCP rows render through ui.each for both scopes", async () => {
-    const harness = await bootWithSettings({
-      availableMcpServers: [
-        {
-          name: "fs",
-          type: "local",
-          status: "connected",
-          codeModeEligible: true,
-          forwardEligible: true,
-          disabled: false,
-          codemode: true,
-        },
-      ],
-    });
-    const rows = collectNodes(harness.settingsPages[0].render(harness.view)).filter(
+    const fsServer = {
+      name: "fs",
+      type: "local",
+      status: "connected",
+      codeModeEligible: true,
+      forwardEligible: true,
+      disabled: false,
+      codemode: true,
+    };
+    const harness = await bootWithSettings({ availableMcpServers: [fsServer] });
+    harness.rpcHandlers.set("updateSettings", async () => rpcOutput(settingsPayload({ availableMcpServers: [fsServer] })));
+    const page = harness.settingsPages[0];
+    const tree = page.render(harness.view);
+    const rows = collectNodes(tree).filter(
       (node) => node.type === "settingsRow" && typeof node.props.key === "string" && node.props.key.startsWith("agy-mcp-"),
     );
     expect(rows.map((node) => node.props.key)).toEqual(["agy-mcp-codeMode-fs", "agy-mcp-mcpForward-fs"]);
+
+    const nodes = collectNodes(tree);
+    const codeModeSwitch = findByKey(tree, "agy-mcp-codeMode-fs-switch");
+    expect(codeModeSwitch.type).toBe("switch");
+    expect(codeModeSwitch.props).toMatchObject({ checked: true, disabled: false });
+    const forwardSwitch = findByKey(tree, "agy-mcp-mcpForward-fs-switch");
+    expect(forwardSwitch.type).toBe("switch");
+    expect(forwardSwitch.props).toMatchObject({ checked: false, disabled: false });
+    // No Default/Allow/Deny select remains for MCP servers.
+    expect(nodes.filter((node) => node.type === "select" && typeof node.props.key === "string" && node.props.key.startsWith("agy-mcp-"))).toEqual([]);
+    expect(collectNodes(tree).some((node) => node.type === "select" && JSON.stringify(node.props.options ?? []).includes('"Default"'))).toBe(false);
+
+    codeModeSwitch.props.onChange({ checked: false });
+    await flushMicrotasks();
+    expect(lastInput(harness, "updateSettings")).toEqual({ codeMode: { mcpAllow: [], mcpDeny: ["fs"] } });
+
+    findByKey(page.render(harness.view), "agy-mcp-mcpForward-fs-switch").props.onChange({ checked: true });
+    await flushMicrotasks();
+    expect(lastInput(harness, "updateSettings")).toEqual({ mcpForward: { allow: ["fs"], deny: [] } });
+  });
+
+  test("settings MCP switches remove stale servers, show the custom-list banner, and allow all servers", async () => {
+    const fsServer = {
+      name: "fs",
+      type: "local",
+      status: "connected",
+      codeModeEligible: true,
+      forwardEligible: true,
+      disabled: false,
+      codemode: true,
+    };
+    const custom = {
+      availableMcpServers: [fsServer],
+      effective: { codeMode: { enabled: true, mcpAllow: ["fs", "ghost"], mcpDeny: ["blocked-ghost"] } },
+    };
+
+    const bannerHarness = await bootWithSettings(custom);
+    bannerHarness.rpcHandlers.set("updateSettings", async () => rpcOutput(settingsPayload()));
+    const bannerPage = bannerHarness.settingsPages[0];
+    const bannerTree = bannerPage.render(bannerHarness.view);
+    const bannerRow = collectNodes(bannerTree).find((node) => node.type === "settingsRow" && node.props.id === "agy-codemode-allowlist");
+    expect(bannerRow?.props).toMatchObject({ title: "Custom server list active" });
+    const allowAll = findByKey(bannerTree, "agy-codemode-allow-all");
+    expect(allowAll.props).toMatchObject({ text: "Allow all servers" });
+    allowAll.props.onPress();
+    await flushMicrotasks();
+    expect(lastInput(bannerHarness, "updateSettings")).toEqual({ codeMode: { mcpAllow: [] } });
+
+    const staleHarness = await bootWithSettings(custom);
+    staleHarness.rpcHandlers.set("updateSettings", async () => rpcOutput(settingsPayload()));
+    const staleTree = staleHarness.settingsPages[0].render(staleHarness.view);
+    expect(findByKey(staleTree, "agy-mcp-codeMode-ghost-remove").props).toMatchObject({ text: "Remove" });
+    expect(findByKey(staleTree, "agy-mcp-codeMode-blocked-ghost-remove")).toBeDefined();
+    findByKey(staleTree, "agy-mcp-codeMode-ghost-remove").props.onPress();
+    await flushMicrotasks();
+    expect(lastInput(staleHarness, "updateSettings")).toEqual({ codeMode: { mcpAllow: ["fs"], mcpDeny: ["blocked-ghost"] } });
+
+    const toggleHarness = await bootWithSettings(custom);
+    toggleHarness.rpcHandlers.set("updateSettings", async () => rpcOutput(settingsPayload()));
+    findByKey(toggleHarness.settingsPages[0].render(toggleHarness.view), "agy-mcp-codeMode-fs-switch").props.onChange({ checked: false });
+    await flushMicrotasks();
+    expect(lastInput(toggleHarness, "updateSettings")).toEqual({ codeMode: { mcpAllow: ["ghost"], mcpDeny: ["blocked-ghost", "fs"] } });
+
+    // Without an explicit allowlist there is no banner row.
+    const normalHarness = await bootWithSettings({ availableMcpServers: [fsServer] });
+    const normalNodes = collectNodes(normalHarness.settingsPages[0].render(normalHarness.view));
+    expect(normalNodes.some((node) => node.props?.id === "agy-codemode-allowlist")).toBe(false);
+    expect(normalNodes.some((node) => node.props?.key === "agy-codemode-allow-all")).toBe(false);
+  });
+
+  test("settings select rows show dynamic descriptions for the effective value", async () => {
+    const harness = await bootWithSettings({
+      effective: {
+        gui: { quotaPill: "always" },
+        tui: { quotaIndicator: true },
+        authMethod: "oauth-personal",
+      },
+    });
+    const page = harness.settingsPages[0];
+    const descriptionFor = (tree: any, id: string) =>
+      collectNodes(tree).find((node) => node.type === "settingsRow" && node.props.id === id)?.props.description;
+
+    let tree = page.render(harness.view);
+    expect(descriptionFor(tree, "agy-gui-quota-pill")).toBe("Show the quota pill for all models.");
+    expect(descriptionFor(tree, "agy-tui-quota-indicator")).toBe("Show the quota badge in the footer even when opencode-quota is active.");
+    expect(descriptionFor(tree, "agy-bridge-auth-method")).toBe(
+      "Sign in with a personal Google account when no account is connected in OpenCode.",
+    );
+
+    harness.emit(
+      "rpc.agy-client.settings_changed",
+      settingsPayload({
+        effective: {
+          gui: { quotaPill: "off" },
+          tui: { quotaIndicator: false },
+          authMethod: "agent-platform",
+        },
+      }),
+    );
+    await flushMicrotasks();
+
+    tree = page.render(harness.view);
+    expect(descriptionFor(tree, "agy-gui-quota-pill")).toBe("Hide the quota pill.");
+    expect(descriptionFor(tree, "agy-tui-quota-indicator")).toBe("Hide the quota badge in the footer.");
+    expect(descriptionFor(tree, "agy-bridge-auth-method")).toBe(
+      "Sign in with Google Cloud Vertex AI / Agent Platform when no account is connected in OpenCode.",
+    );
   });
 
   test("settings switches mutate through updateSettings", async () => {
@@ -1400,7 +1514,7 @@ describe("Rune host runtime", () => {
     await flushMicrotasks();
     expect(harness.toasts.at(-1)).toEqual({
       level: "error",
-      args: ["Antigravity", "Enter a whole number from 1 to 65535, or 0 for Auto."],
+      args: ["Antigravity", "Enter a whole number from 1 to 65535, or leave empty for automatic."],
     });
     expect(harness.rpcCalls.filter((call) => call.method === "updateSettings")).toHaveLength(0);
 
@@ -1414,7 +1528,7 @@ describe("Rune host runtime", () => {
     findByKey(page.render(harness.view), "agy-quota-bridge-port-save").props.onPress();
     await flushMicrotasks();
     expect(lastInput(harness, "updateSettings")).toEqual({ quotaBridge: { port: null } });
-    expect(harness.toasts.at(-1)).toEqual({ level: "success", args: ["Antigravity", "Quota bridge port set to Auto."] });
+    expect(harness.toasts.at(-1)).toEqual({ level: "success", args: ["Antigravity", "Quota bridge port set to automatic."] });
 
     const tokenField = findByKey(page.render(harness.view), "agy-quota-bridge-token-field");
     tokenField.props.editor.SetText("short");
@@ -1439,6 +1553,42 @@ describe("Rune host runtime", () => {
     expect(harness.toasts.at(-1)).toEqual({ level: "success", args: ["Antigravity", "Quota bridge token cleared."] });
   });
 
+  test("quota bridge port is empty with Automatic placeholder and Save disabled when automatic, enabled when clearing a saved port", async () => {
+    const automatic = await bootWithSettings();
+    const automaticPage = automatic.settingsPages[0];
+    const automaticField = findByKey(automaticPage.render(automatic.view), "agy-quota-bridge-port-field");
+    expect(automaticField.props.editor.Text()).toBe("");
+    expect(automaticField.props.placeholder).toBe("Automatic");
+    expect(findByKey(automaticPage.render(automatic.view), "agy-quota-bridge-port-save").props.disabled).toBe(true);
+
+    automaticField.props.editor.SetText("8080");
+    expect(findByKey(automaticPage.render(automatic.view), "agy-quota-bridge-port-save").props.disabled).toBe(false);
+
+    automaticField.props.editor.SetText("");
+    expect(findByKey(automaticPage.render(automatic.view), "agy-quota-bridge-port-save").props.disabled).toBe(true);
+    findByKey(automaticPage.render(automatic.view), "agy-quota-bridge-port-save").props.onPress();
+    await flushMicrotasks();
+    expect(automatic.rpcCalls.filter((call) => call.method === "updateSettings")).toHaveLength(0);
+
+    const saved = await bootWithSettings({
+      quotaBridgePort: { port: 8123, source: "storage", readOnly: false },
+    });
+    saved.rpcHandlers.set("updateSettings", async () =>
+      rpcOutput(settingsPayload({ quotaBridgePort: { port: 0, source: "default", readOnly: false } })),
+    );
+    const savedPage = saved.settingsPages[0];
+    const savedField = findByKey(savedPage.render(saved.view), "agy-quota-bridge-port-field");
+    expect(savedField.props.editor.Text()).toBe("8123");
+    expect(findByKey(savedPage.render(saved.view), "agy-quota-bridge-port-save").props.disabled).toBe(false);
+
+    savedField.props.editor.SetText("");
+    expect(findByKey(savedPage.render(saved.view), "agy-quota-bridge-port-save").props.disabled).toBe(false);
+    findByKey(savedPage.render(saved.view), "agy-quota-bridge-port-save").props.onPress();
+    await flushMicrotasks();
+    expect(lastInput(saved, "updateSettings")).toEqual({ quotaBridge: { port: null } });
+    expect(saved.toasts.at(-1)).toEqual({ level: "success", args: ["Antigravity", "Quota bridge port set to automatic."] });
+  });
+
   test("Quota Bridge inputs show inline validation text while their value is invalid", async () => {
     const harness = await bootWithSettings({
       quotaBridgeToken: { configured: true, source: "storage", readOnly: false, masked: "abcd\u2026wxyz" },
@@ -1449,7 +1599,7 @@ describe("Rune host runtime", () => {
       collectNodes(tree)
         .filter((node) => node.type === "text")
         .map((node) => node.props.text);
-    const portMessage = "Enter a whole number from 1 to 65535, or 0 for Auto.";
+    const portMessage = "Enter a whole number from 1 to 65535, or leave empty for automatic.";
     const tokenShortMessage = "Quota bridge token must be at least 32 characters.";
     const tokenWhitespaceMessage = "Remove spaces at the start or end of the token.";
 
@@ -2459,9 +2609,17 @@ describe("Rune host runtime", () => {
     const page = harness.settingsPages[0];
 
     const actionButtons = collectNodes(page.renderActions(harness.view)).filter((node) => node.type === "button");
-    expect(actionButtons.map((node) => node.props.key)).toEqual(["agy-settings-refresh"]);
+    expect(actionButtons.map((node) => node.props.key)).toEqual(["agy-settings-reset-button", "agy-settings-refresh"]);
 
-    const resetAll = findByKey(page.render(harness.view), "agy-settings-reset-button");
+    // Header Reset is disabled with no overrides and absent from the page body.
+    const noOverride = await bootWithSettings();
+    expect(findByKey(noOverride.settingsPages[0].renderActions(noOverride.view), "agy-settings-reset-button").props.disabled).toBe(true);
+    const bodyNodes = collectNodes(page.render(harness.view));
+    expect(bodyNodes.some((node) => node.props?.key === "agy-section-reset" || node.props?.id === "agy-section-reset")).toBe(false);
+    expect(bodyNodes.filter((node) => node.type === "settingsList").map((node) => node.props.title)).toEqual(SECTION_TITLES);
+    expect(bodyNodes.some((node) => node.props?.key === "agy-settings-reset-button")).toBe(false);
+
+    const resetAll = findByKey(page.renderActions(harness.view), "agy-settings-reset-button");
     expect(resetAll.props.disabled).toBe(false);
     resetAll.props.onPress();
     await flushMicrotasks();
@@ -2480,7 +2638,7 @@ describe("Rune host runtime", () => {
     declined.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload({ overrides: { gui: { quotaPill: false } } })));
     declined.boot();
     await flushMicrotasks();
-    findByKey(declined.settingsPages[0].render(declined.view), "agy-settings-reset-button").props.onPress();
+    findByKey(declined.settingsPages[0].renderActions(declined.view), "agy-settings-reset-button").props.onPress();
     await flushMicrotasks();
     expect(declined.confirmCalls).toHaveLength(1);
     expect(declined.rpcCalls.some((call) => call.method === "resetSettings")).toBe(false);
@@ -4285,7 +4443,7 @@ describe("Rune host runtime", () => {
     expect(afterPort.forward).toBe(before.forward);
     expect(afterPort.bridge).not.toBe(before.bridge);
     expect(findByKey(treeAfterPort, "agy-quota-bridge-port-field").props.invalid).toBe(true);
-    expect(texts(treeAfterPort)).toContain("Enter a whole number from 1 to 65535, or 0 for Auto.");
+    expect(texts(treeAfterPort)).toContain("Enter a whole number from 1 to 65535, or leave empty for automatic.");
     expect(collectNodes(treeAfterPort).filter((node) => node.type === "settingsList").map((node) => node.props.title)).toEqual(SECTION_TITLES);
 
     const tokenField = findByKey(page.render(harness.view), "agy-quota-bridge-token-field");

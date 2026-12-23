@@ -9,6 +9,8 @@ import {
   formatQuotaBridgePortDescription,
   formatQuotaBridgeTokenDescription,
   normalizeGuiQuotaPillSetting,
+  removeMcpServerFromLists,
+  toggleMcpServerAccess,
   type IconName,
 } from "../src/gui-helpers.js";
 import {
@@ -496,46 +498,76 @@ describe("GUI pure helpers", () => {
     expect(codeRows).toEqual([
       {
         name: "docs",
-        mode: "allow",
+        enabled: true,
         available: true,
         eligible: true,
         description: "local · connected",
       },
       {
         name: "remote-api",
-        mode: "default",
+        enabled: false,
         available: true,
         eligible: false,
-        description: "remote · connected · not available in Code Mode",
+        description: "remote · connected · cannot run in Code Mode",
       },
       {
         name: "excluded",
-        mode: "deny",
+        enabled: false,
         available: true,
         eligible: false,
-        description: "local · disabled · disabled in config · disabled by codemode: false",
+        description: "local · disabled · disabled in OpenCode config · turned off for Code Mode in OpenCode settings",
       },
       {
         name: "stale-server",
-        mode: "allow",
+        enabled: false,
         available: false,
         eligible: false,
-        description: "In allow list (not in OpenCode MCP config)",
+        description: "Not in OpenCode MCP settings",
       },
     ]);
+    expect(codeRows.every((row) => !("mode" in row))).toBe(true);
 
     const fwdRows = buildMcpServerRows(available, ["remote-api"], ["old-deny"], "mcpForward");
     expect(fwdRows.find((r) => r.name === "remote-api")).toMatchObject({
-      mode: "allow",
+      enabled: true,
       available: true,
       eligible: true,
     });
     expect(fwdRows.find((r) => r.name === "old-deny")).toMatchObject({
-      mode: "deny",
+      enabled: false,
       available: false,
       eligible: false,
     });
 
+    // Deny wins over allow, and normal Code Mode (empty allow) enables every eligible server.
+    expect(buildMcpServerRows(available, ["docs"], ["docs"], "codeMode").find((r) => r.name === "docs")?.enabled).toBe(false);
+    expect(buildMcpServerRows(available, [], [], "codeMode").find((r) => r.name === "docs")?.enabled).toBe(true);
+    expect(buildMcpServerRows(available, [], [], "codeMode").find((r) => r.name === "remote-api")?.enabled).toBe(false);
+    expect(buildMcpServerRows(available, [], [], "mcpForward").find((r) => r.name === "docs")?.enabled).toBe(false);
+    expect(buildMcpServerRows(available, ["docs"], [], "codeMode").find((r) => r.name === "remote-api")?.description).toBe(
+      "remote · connected · cannot run in Code Mode",
+    );
+  });
+
+  test("toggleMcpServerAccess and removeMcpServerFromLists cover normal, explicit, opt-in, deny-wins, and stale cases", () => {
+    // Code Mode normal mode (empty allow): turning on stays implicit, turning off writes a deny.
+    expect(toggleMcpServerAccess([], [], "docs", true, "codeMode")).toEqual({ allow: [], deny: [] });
+    expect(toggleMcpServerAccess([], [], "docs", false, "codeMode")).toEqual({ allow: [], deny: ["docs"] });
+    expect(toggleMcpServerAccess([], ["docs"], "docs", true, "codeMode")).toEqual({ allow: [], deny: [] });
+    // Code Mode explicit allowlist mode: turning on writes an allow and clears any deny.
+    expect(toggleMcpServerAccess(["docs"], ["remote-api"], "remote-api", true, "codeMode")).toEqual({ allow: ["docs", "remote-api"], deny: [] });
+    expect(toggleMcpServerAccess(["docs"], [], "docs", false, "codeMode")).toEqual({ allow: [], deny: ["docs"] });
+    // MCP Forwarding opt-in mode: turning on writes an allow, turning off only removes it.
+    expect(toggleMcpServerAccess([], [], "docs", true, "mcpForward")).toEqual({ allow: ["docs"], deny: [] });
+    expect(toggleMcpServerAccess(["docs"], [], "docs", false, "mcpForward")).toEqual({ allow: [], deny: [] });
+    expect(toggleMcpServerAccess([], ["other"], "docs", true, "mcpForward")).toEqual({ allow: ["docs"], deny: ["other"] });
+    // Deny wins while both lists contain the server; toggling off resolves to deny only.
+    expect(toggleMcpServerAccess(["docs"], ["docs"], "docs", false, "codeMode")).toEqual({ allow: [], deny: ["docs"] });
+    expect(toggleMcpServerAccess(["docs"], ["docs"], "docs", true, "mcpForward")).toEqual({ allow: ["docs"], deny: [] });
+    // Stale removal drops the name from both lists and trims/dedupes the remainder.
+    expect(removeMcpServerFromLists(["docs", "stale-server"], ["stale-server", "blocked"], "stale-server")).toEqual({ allow: ["docs"], deny: ["blocked"] });
+    expect(removeMcpServerFromLists([" a ", "a", "b"], ["b"], "b")).toEqual({ allow: ["a"], deny: [] });
+    expect(toggleMcpServerAccess([" a ", "a"], [], "  ", true, "mcpForward")).toEqual({ allow: ["a"], deny: [] });
   });
 
   test("GUI quota bridge descriptions render each source state exactly", () => {
@@ -546,7 +578,7 @@ describe("GUI pure helpers", () => {
         readOnly: true,
         masked: "env1\u20269999",
       }),
-    ).toBe("Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN (env1\u20269999). Remove that variable to edit the token here.");
+    ).toBe("Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN (env1\u20269999). Remove that variable to edit it here.");
     expect(
       formatQuotaBridgeTokenDescription({
         configured: true,
@@ -554,7 +586,7 @@ describe("GUI pure helpers", () => {
         readOnly: false,
         masked: "abcd\u2026wxyz",
       }),
-    ).toBe("Saved token (abcd\u2026wxyz). Enter 32+ characters to replace it, or click Clear.");
+    ).toBe("Using a saved token (abcd\u2026wxyz). Enter 32+ characters to replace it, or click Clear.");
     expect(
       formatQuotaBridgeTokenDescription({
         configured: false,
@@ -563,13 +595,13 @@ describe("GUI pure helpers", () => {
       }),
     ).toBe("Using a temporary session token. Enter 32+ characters to set a fixed token.");
     expect(formatQuotaBridgePortDescription({ port: 0, source: "default", readOnly: false })).toBe(
-      "Automatic localhost port. Enter 1 to 65535 to set a fixed port, or 0 for Auto.",
+      "Using an automatic localhost port. Enter 1 to 65535 to set a fixed port.",
     );
     expect(formatQuotaBridgePortDescription({ port: 47921, source: "storage", readOnly: false })).toBe(
-      "Fixed localhost port 47921. Enter 1 to 65535, or 0 for Auto.",
+      "Using fixed localhost port 47921. Enter 1 to 65535 to change it, or save an empty box for an automatic port.",
     );
     expect(formatQuotaBridgePortDescription({ port: 47922, source: "env", readOnly: true })).toBe(
-      "Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_PORT (47922). Remove that variable to edit the port here.",
+      "Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_PORT (47922). Remove that variable to edit it here.",
     );
   });
 

@@ -24,7 +24,7 @@ keywords = "antigravity agy acp plugin settings"
 id = "agy-gui-quota-pill"
 page = "antigravity"
 title = "Desktop quota pill"
-description = "Show the Antigravity quota pill above the input box in OpenCode Desktop"
+description = "Show the Antigravity quota pill above the chat input box in OpenCode Desktop."
 keywords = "antigravity agy gui desktop quota pill composer badge auto always off"
 
 [[settings_search]]
@@ -38,7 +38,7 @@ keywords = "antigravity agy gui desktop commands palette"
 id = "agy-tui-quota-indicator"
 page = "antigravity"
 title = "TUI quota badge"
-description = "Show or hide the Antigravity quota badge in the TUI footer"
+description = "Show the Antigravity quota badge in the TUI footer."
 keywords = "antigravity agy tui quota indicator footer badge auto"
 
 [[settings_search]]
@@ -74,7 +74,7 @@ id = "agy-bridge-code-mode"
 page = "antigravity"
 title = "Code Mode"
 description = "Allow Antigravity to run read-only Code Mode scripts"
-keywords = "antigravity agy bridge codemode code mode mcp"
+keywords = "antigravity agy bridge codemode code mode mcp servers allow deny"
 
 [[settings_search]]
 id = "agy-bridge-skills"
@@ -94,15 +94,8 @@ keywords = "antigravity agy bridge worktrees git opencode-worktree mcp"
 id = "agy-bridge-auth-method"
 page = "antigravity"
 title = "Fallback sign-in method"
-description = "Sign-in method to use when no account is connected in OpenCode"
+description = "Choose how Antigravity signs in when no account is connected in OpenCode."
 keywords = "antigravity agy auth authentication oauth gemini-api-key agent-platform"
-
-[[settings_search]]
-id = "agy-codemode-mcp"
-page = "antigravity"
-title = "Code Mode MCP servers"
-description = "Choose which OpenCode MCP servers are allowed or denied in Code Mode"
-keywords = "antigravity agy codemode mcpAllow mcpDeny allowlist denylist mcp servers"
 
 [[settings_search]]
 id = "agy-mcp-forward-enabled"
@@ -129,12 +122,6 @@ keywords = "antigravity agy quotaBridge token secret bearer auth"
 id = "agy-quota-bridge-port"
 page = "antigravity"
 title = "Quota bridge port"
-description = "Use a fixed localhost port (1 to 65535) for the quota bridge, or Auto"
+description = "Use a fixed localhost port (1 to 65535) for the quota bridge, or leave empty for automatic."
 keywords = "antigravity agy quotaBridge port localhost http fixed auto"
 
-[[settings_search]]
-id = "agy-settings-reset"
-page = "antigravity"
-title = "Reset Antigravity settings"
-description = "Clear saved settings and restore defaults"
-keywords = "antigravity agy reset defaults saved clear"

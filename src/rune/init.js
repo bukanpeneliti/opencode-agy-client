@@ -16,8 +16,8 @@ const RPC_RETRY_MAX_ATTEMPTS = 2;
 const RPC_TIMEOUT_SECONDS = 30;
 const PLUGIN_REQUEST_TIMEOUT_SECONDS = 30;
 const PLUGIN_UPDATE_TIMEOUT_SECONDS = 120;
-const CODE_MODE_FOOTER = "Connected OpenCode MCP servers are available in Code Mode unless denied. Applies immediately.";
-const FORWARD_FOOTER = "Allowed MCP servers connect directly to Antigravity. Applies to new sessions.";
+const CODE_MODE_FOOTER = "Turn on the MCP servers Antigravity can use in Code Mode. Changes apply right away.";
+const FORWARD_FOOTER = "Turn on the MCP servers to connect directly to Antigravity. Changes apply to new sessions.";
 
 module.exports = plugin.defineWindow((ctx) => {
     const Sessions = ctx.GetService("Sessions");
@@ -422,7 +422,7 @@ module.exports = plugin.defineWindow((ctx) => {
         const portInfo = result.quotaBridgePort;
         if (portInfo && !portInfo.readOnly && portInfo.port !== lastLoadedPort && !portEditor.Focused()) {
             lastLoadedPort = portInfo.port;
-            portEditor.SetText(portInfo.port > 0 ? String(portInfo.port) : "0");
+            portEditor.SetText(portInfo.source === "storage" && portInfo.port > 0 ? String(portInfo.port) : "");
         }
         publishModelBadges();
         if (
@@ -506,7 +506,14 @@ module.exports = plugin.defineWindow((ctx) => {
         if (kind === "port") {
             const check = helpers.validateQuotaBridgePortInput(portEditor.Text());
             if (!check.ok) { getToast().Error("Antigravity", check.message); return; }
-            await mutateSettings({ quotaBridge: { port: check.port } }, check.port === null ? "Quota bridge port set to Auto." : "Quota bridge port saved.");
+            if (check.port === null) {
+                const snap = state.snapshot;
+                const portInfo = snap ? snap.quotaBridgePort : undefined;
+                const overrides = snap ? snap.overrides : undefined;
+                const canClearPort = (overrides && overrides.quotaBridge && overrides.quotaBridge.port !== undefined) || (portInfo && portInfo.source === "storage" && portInfo.port > 0);
+                if (!canClearPort) return;
+            }
+            await mutateSettings({ quotaBridge: { port: check.port } }, check.port === null ? "Quota bridge port set to automatic." : "Quota bridge port saved.");
         } else {
             const check = helpers.validateQuotaBridgeToken(tokenEditor.Text());
             if (!check.ok) { getToast().Error("Antigravity", check.message); return; }
@@ -834,13 +841,14 @@ module.exports = plugin.defineWindow((ctx) => {
      */
     function renderControlRows(section, effective) {
         return /** @type {any[]} */ (helpers.AGY_SETTINGS_CONTROL_ROWS).filter((spec) => spec.section === section).map((spec) => {
+            const description = helpers.describeAgyControlValue(spec, effective);
             const control = spec.kind === "select"
-                ? ui.select({ key: spec.id + "-select", label: spec.title, options: spec.options, value: spec.readSelect(effective), disabled: state.saving, onChange: (e) => { void mutateSettings(spec.patchSelect(e.value)); } })
+                ? ui.select({ key: spec.id + "-select", label: spec.title, options: spec.options.map((/** @type {any} */ o) => ({ value: o.value, label: o.label })), value: spec.readSelect(effective), disabled: state.saving, onChange: (e) => { void mutateSettings(spec.patchSelect(e.value)); } })
                 : ui.switch({
                     key: spec.id + "-switch", label: spec.title, checked: spec.read(effective), disabled: state.saving,
                     onChange: (e) => { const next = e.checked === true; void mutateSettings(spec.patch(next), spec.toastMessage ? spec.toastMessage(next) : undefined); },
                 });
-            return ui.settingsRow({ id: spec.id, title: spec.title, description: spec.description }, control);
+            return ui.settingsRow({ id: spec.id, title: spec.title, description }, control);
         });
     }
 
@@ -870,18 +878,22 @@ module.exports = plugin.defineWindow((ctx) => {
                 ...ui.each(
                     serverRows,
                     (row) => "agy-mcp-" + opts.scope + "-" + row.name,
-                    (row) => [row.name, row.mode, row.description, row.available, row.eligible, state.saving].join("|"),
+                    (row) => [row.name, String(row.enabled), row.description, String(row.available), String(row.eligible), String(state.saving)].join("|"),
                     (row) => {
                         const rowKey = "agy-mcp-" + opts.scope + "-" + row.name;
-                        /** @param {any} mode */
-                        const onMode = (mode) => { void mutateSettings(opts.patch(helpers.applyMcpServerMode(lists.allow, lists.deny, row.name, mode))); };
                         return ui.settingsRow(
                             { id: rowKey, key: rowKey, title: row.name, description: row.description },
                             !row.available
-                                ? ui.button({ key: rowKey + "-remove", text: "Remove", icon: "trash", variant: "ghost", size: "small", disabled: state.saving, onPress: () => onMode("default") })
-                                : ui.select({
-                                    key: rowKey + "-mode", label: row.name + " (" + scopeLabel + ")", options: helpers.MCP_ACCESS_SELECT_OPTIONS,
-                                    value: row.mode, disabled: state.saving || (!row.eligible && row.mode === "default"), onChange: (e) => onMode(e.value),
+                                ? ui.button({ key: rowKey + "-remove", text: "Remove", icon: "trash", variant: "ghost", size: "small", disabled: state.saving, onPress: () => { void mutateSettings(opts.patch(helpers.removeMcpServerFromLists(lists.allow, lists.deny, row.name))); } })
+                                : ui.switch({
+                                    key: rowKey + "-switch",
+                                    label: row.name + " (" + scopeLabel + ")",
+                                    checked: row.enabled === true,
+                                    disabled: state.saving || !row.eligible,
+                                    onChange: (e) => {
+                                        const next = e.checked === true;
+                                        void mutateSettings(opts.patch(helpers.toggleMcpServerAccess(lists.allow, lists.deny, row.name, next, opts.scope)));
+                                    },
                                 }),
                         );
                     },
@@ -900,7 +912,7 @@ module.exports = plugin.defineWindow((ctx) => {
         const invalid = opts.editor.Text().trim() !== "" && !check.ok;
         const controls = [
             ui.field({ key: opts.keyPrefix + "-field", editor: opts.editor, label: opts.label, ...(opts.secure ? { secure: true } : {}), invalid, disabled: state.saving, placeholder: opts.placeholder, onSubmit: opts.onSave }),
-            ui.button({ key: opts.keyPrefix + "-save", text: "Save", variant: "contrast", size: "small", disabled: state.saving || !check.ok, onPress: opts.onSave }),
+            ui.button({ key: opts.keyPrefix + "-save", text: "Save", variant: "contrast", size: "small", disabled: state.saving || !check.ok || opts.saveDisabled === true, onPress: opts.onSave }),
             ...(opts.onClear ? [ui.button({ key: opts.keyPrefix + "-clear", text: "Clear", variant: "neutral", size: "small", disabled: state.saving, onPress: opts.onClear })] : []),
         ];
         const row = ui.row({ key: opts.keyPrefix + "-controls-row", gap: 8, align: "center" }, controls);
@@ -953,13 +965,20 @@ module.exports = plugin.defineWindow((ctx) => {
         );
         const codeModeSection = view.Memo("agy-settings-code-mode-section", settingsVersion, () =>
             renderMcpSection({
-                key: "agy-section-code-mode", title: "Code Mode MCP Access", footer: CODE_MODE_FOOTER, scope: "codeMode",
+                key: "agy-section-code-mode", title: "Code Mode", footer: CODE_MODE_FOOTER, scope: "codeMode",
                 /** @param {any} e @returns {any} */
                 lists: (e) => ({ allow: e.codeMode.mcpAllow, deny: e.codeMode.mcpDeny }),
                 /** @param {any} u @returns {any} */
                 patch: (u) => ({ codeMode: { mcpAllow: u.allow, mcpDeny: u.deny } }),
-                /** @param {any} serverRows @returns {any} */
-                leadingRows: (serverRows) => [ui.settingsRow({ id: "agy-codemode-mcp", title: serverRows.length === 0 ? "No MCP servers found" : "Code Mode MCP servers", description: serverRows.length === 0 ? "Add MCP servers in opencode.json(c) to allow or deny them here." : "Choose Allow, Deny, or Default for each MCP server." })],
+                /** @returns {any} */
+                leadingRows: () => {
+                    const rows = [...renderControlRows("code-mode", effective)];
+                    if (effective.codeMode.mcpAllow.length > 0) {
+                        rows.push(ui.settingsRow({ id: "agy-codemode-allowlist", key: "agy-codemode-allowlist", title: "Custom server list active", description: "Only selected servers are turned on. New servers start off until you turn them on." }, ui.button({ key: "agy-codemode-allow-all", text: "Allow all servers", variant: "neutral", size: "small", disabled: state.saving, onPress: () => { void mutateSettings({ codeMode: { mcpAllow: [] } }, "Code Mode now follows all connected MCP servers."); } })));
+                    }
+                    return rows;
+                },
+                emptyRow: () => ui.settingsRow({ id: "agy-codemode-mcp-empty", key: "agy-codemode-mcp-empty", title: "No MCP servers found", description: "Add MCP servers in opencode.json(c) to manage them here." }),
             }),
         );
         const forwardSection = view.Memo("agy-settings-forward-section", settingsVersion, () =>
@@ -970,49 +989,43 @@ module.exports = plugin.defineWindow((ctx) => {
                 /** @param {any} u @returns {any} */
                 patch: (u) => ({ mcpForward: { allow: u.allow, deny: u.deny } }),
                 leadingRows: () => renderControlRows("mcp-forward", effective),
-                emptyRow: () => ui.settingsRow({ id: "agy-mcp-forward-empty", key: "agy-mcp-forward-empty", title: "No MCP servers found", description: "Add MCP servers in opencode.json(c) to allow or deny forwarding." }),
+                emptyRow: () => ui.settingsRow({ id: "agy-mcp-forward-empty", key: "agy-mcp-forward-empty", title: "No MCP servers found", description: "Add MCP servers in opencode.json(c) to manage forwarding here." }),
             }),
         );
         const quotaBridgeSection = view.Memo("agy-settings-quota-bridge-section", [settingsVersion, String(portEditor.Version()), String(tokenEditor.Version())].join("|"), () => {
+            const canClearPort = (overrides.quotaBridge && overrides.quotaBridge.port !== undefined) || (portInfo.source === "storage" && portInfo.port > 0);
             const canClearToken = (overrides.quotaBridge && overrides.quotaBridge.hasTokenOverride === true) || tokenInfo.source === "storage";
             return renderSection("agy-section-quota-bridge", "Quota Bridge", [
                 ...renderControlRows("quota-bridge", effective),
                 ui.settingsRow({ id: "agy-quota-bridge-port", title: "Quota bridge port", description: helpers.describeQuotaBridgePort(portInfo) }, renderBridgeFieldControl({
                     keyPrefix: "agy-quota-bridge-port", editor: portEditor, label: "Quota bridge port", readOnly: portInfo.readOnly,
                     readOnlyPlaceholder: portInfo.port > 0 ? String(portInfo.port) : "Set by OPENCODE_AGY_QUOTA_BRIDGE_PORT",
-                    placeholder: portInfo.port > 0 ? String(portInfo.port) + " (saved)" : "0 = Auto",
+                    placeholder: portInfo.port > 0 ? String(portInfo.port) + " (saved)" : "Automatic",
+                    saveDisabled: !canClearPort && portEditor.Text().trim() === "",
                     validate: helpers.validateQuotaBridgePortInput, onSave: () => { void saveQuotaBridgeField("port"); },
                 })),
                 ui.settingsRow({ id: "agy-quota-bridge-token", title: "Quota bridge token", description: helpers.describeQuotaBridgeToken(tokenInfo) }, renderBridgeFieldControl({
                     keyPrefix: "agy-quota-bridge-token", editor: tokenEditor, label: "Quota bridge token", secure: true, readOnly: tokenInfo.readOnly,
                     readOnlyPlaceholder: tokenInfo.masked ? tokenInfo.masked : "Set by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN",
-                    placeholder: "Enter new token (32+ chars)", validate: helpers.validateQuotaBridgeToken,
+                    placeholder: canClearToken ? "Enter new token (32+ chars)" : "Temporary session token", validate: helpers.validateQuotaBridgeToken,
                     onSave: () => { void saveQuotaBridgeField("token"); }, onClear: canClearToken ? () => { void clearQuotaBridgeToken(); } : undefined,
                 })),
             ], "Quota bridge changes apply immediately.");
         });
-        const resetSection = view.Memo("agy-settings-reset-section", settingsVersion, () => {
-            const overrideCount = helpers.countSettingsOverrides(overrides);
-            return renderSection("agy-section-reset", "Reset", [
-                ui.settingsRow(
-                    { id: "agy-settings-reset", title: "Reset Antigravity settings", description: overrideCount > 0 ? "Clear " + overrideCount + " saved setting" + (overrideCount === 1 ? "" : "s") + " and restore defaults." : "Using default settings." },
-                    ui.button({ key: "agy-settings-reset-button", text: "Reset all settings", icon: "reset", variant: "danger", size: "small", disabled: state.saving || overrideCount === 0, onPress: () => { void resetAllSettings(); } }),
-                ),
-            ]);
-        });
-
-        return ui.col({ key: "agy-settings-sections", w: "full", gap: 22, pb: 24 }, [noticeSection, desktopSection, updatesSection, bridgesSection, codeModeSection, forwardSection, quotaBridgeSection, resetSection].filter((section) => section !== null && section !== undefined));
+        return ui.col({ key: "agy-settings-sections", w: "full", gap: 22, pb: 24 }, [noticeSection, desktopSection, updatesSection, bridgesSection, codeModeSection, forwardSection, quotaBridgeSection].filter((section) => section !== null && section !== undefined));
     }
 
     ctx.AddSettingsPage({
         id: "antigravity", title: "Antigravity", description: "Antigravity display, integrations, MCP access, and quota bridge", icon: "antigravity",
         render: renderSettingsPage,
         renderActions: (view) =>
-            view.Memo("agy-settings-actions", String(settingsChanged.Version()), () =>
-                ui.row({ key: "agy-settings-actions-row", gap: 8, align: "center" }, [
+            view.Memo("agy-settings-actions", String(settingsChanged.Version()), () => {
+                const overrideCount = state.snapshot ? helpers.countSettingsOverrides(state.snapshot.overrides) : 0;
+                return ui.row({ key: "agy-settings-actions-row", gap: 8, align: "center" }, [
+                    ui.button({ key: "agy-settings-reset-button", text: "Reset", icon: "reset", variant: "ghost", size: "small", disabled: state.saving || overrideCount === 0, onPress: () => { void resetAllSettings(); } }),
                     ui.button({ key: "agy-settings-refresh", text: "Refresh", icon: "refresh", variant: "neutral", size: "small", disabled: state.saving, onPress: () => { void loadSettings(); } }),
-                ]),
-            ),
+                ]);
+            }),
     });
 
     /** @param {any} t @returns {string} */

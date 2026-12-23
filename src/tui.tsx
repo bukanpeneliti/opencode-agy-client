@@ -9,7 +9,7 @@ import {
   formatRpcError, formatSettingsError, formatUpdateAvailableMessage, getAgyControlByRowId, hasAnySettingsOverride, hasOpencodeQuotaPlugin,
   isBlockActive, isRecord, isSettingsCommandReachable, nextBlockAlertState, parseQuotaResponse, parseSettingsChangedEvent,
   parseSettingsSnapshot, parseStatusResponse, resolveTuiOptions, runAgyUpdateFlow, scheduleAutoUpdateCheck,
-  shouldRunAutoUpdateCheck, shouldShowQuotaIndicator, subscribeAgyRpcEvents, subscribePluginUpdated, subscribeServerReconnect, toggleMcpServerInList,
+  removeMcpServerFromLists, shouldRunAutoUpdateCheck, shouldShowQuotaIndicator, subscribeAgyRpcEvents, subscribePluginUpdated, subscribeServerReconnect, toggleMcpServerAccess,
   validateQuotaBridgePortInput, validateQuotaBridgeTokenInput,
   type AgyCommandId, type AgyMcpListKind, type AgyTuiOptions, type ComposerTopBannerView, type PluginUpdateStatus, type QuotaBadgeLevel, type QuotaBadgeView,
   type QuotaEntryLike, type QuotaSidebarAlert, type QuotaSidebarRow, type QuotaSidebarView, type SettingsRowId,
@@ -18,15 +18,9 @@ import {
 const PROVIDER_ID = "agy-client";
 const RECONNECT_DEBOUNCE_MS = 2_000;
 
-type McpListMeta =
-  | { readonly section: "codeMode"; readonly key: "mcpAllow" | "mcpDeny"; readonly title: string }
-  | { readonly section: "mcpForward"; readonly key: "allow" | "deny"; readonly title: string };
-
-const MCP_LIST_META: Record<AgyMcpListKind, McpListMeta> = {
-  codeModeAllow: { title: "Code Mode: Allowed MCP servers", section: "codeMode", key: "mcpAllow" },
-  codeModeDeny: { title: "Code Mode: Denied MCP servers", section: "codeMode", key: "mcpDeny" },
-  mcpForwardAllow: { title: "MCP forwarding: Allowed servers", section: "mcpForward", key: "allow" },
-  mcpForwardDeny: { title: "MCP forwarding: Denied servers", section: "mcpForward", key: "deny" },
+const MCP_LIST_META: Record<AgyMcpListKind, { readonly title: string }> = {
+  codeMode: { title: "Code Mode MCP servers" },
+  mcpForward: { title: "MCP forwarding servers" },
 };
 
 interface ScrollBoxLike {
@@ -77,7 +71,7 @@ function settingsContentSignature(snapshot: AgySettingsSnapshot): string {
 }
 
 const SUBMENU_KINDS: Partial<Record<SettingsRowId, AgyMcpListKind>> = {
-  "codeMode.mcpAllow": "codeModeAllow", "codeMode.mcpDeny": "codeModeDeny", "mcpForward.allow": "mcpForwardAllow", "mcpForward.deny": "mcpForwardDeny",
+  "codeMode.mcpServers": "codeMode", "mcpForward.servers": "mcpForward",
 };
 
 interface MarkdownSyntaxStyleEntry {
@@ -612,27 +606,43 @@ export default Plugin.define({
       }
     }
 
-    async function openMcpPicker(kind: AgyMcpListKind): Promise<void> {
-      const meta = MCP_LIST_META[kind];
+    async function openMcpPicker(scope: AgyMcpListKind): Promise<void> {
+      const meta = MCP_LIST_META[scope];
+      const listsFor = (snap: AgySettingsSnapshot) => scope === "codeMode"
+        ? { allow: snap.effective.codeMode.mcpAllow, deny: snap.effective.codeMode.mcpDeny }
+        : { allow: snap.effective.mcpForward.allow, deny: snap.effective.mcpForward.deny };
       let currentName: string | undefined;
       while (!disposed) {
         const snap = settingsSnapshot();
         if (!snap) return;
-        const list = meta.section === "codeMode" ? snap.effective.codeMode[meta.key] : snap.effective.mcpForward[meta.key];
-        const items = buildMcpServerPickerItems(snap.availableMcpServers, list, meta.section);
+        const { allow, deny } = listsFor(snap);
+        const items = buildMcpServerPickerItems(snap.availableMcpServers, allow, deny, scope);
         if (items.length === 0) { toast(meta.title, "No OpenCode MCP servers found.", "info"); return; }
         const picking = context.ui.dialog.select<string>({
           title: meta.title, placeholder: "Filter MCP servers...", current: currentName, search: filterSelectOptions,
-          options: items.map((item) => ({ value: item.name, title: `${item.selected ? "[x] " : "[ ] "}${item.name}`, footer: item.selected ? "Selected" : "Off", description: item.detail })),
+          options: items.map((item) => ({ value: item.name, title: `${item.enabled ? "[x] " : "[ ] "}${item.name}`, footer: item.stale ? "Remove" : item.enabled ? "On" : "Off", description: item.detail })),
         });
         context.ui.dialog.set({ size: "large" });
         const picked = await picking;
         if (!picked || disposed) return;
         const latestSnap = settingsSnapshot();
         if (!latestSnap) return;
-        const latestList = meta.section === "codeMode" ? latestSnap.effective.codeMode[meta.key] : latestSnap.effective.mcpForward[meta.key];
+        const latestLists = listsFor(latestSnap);
+        const latestItems = buildMcpServerPickerItems(latestSnap.availableMcpServers, latestLists.allow, latestLists.deny, scope);
+        const item = latestItems.find((x) => x.name === picked);
         currentName = picked;
-        await commitSettingsPatch({ [meta.section]: { [meta.key]: toggleMcpServerInList(latestList, picked) } });
+        if (!item) continue;
+        if (item.stale) {
+          const next = removeMcpServerFromLists(latestLists.allow, latestLists.deny, picked);
+          await commitSettingsPatch(scope === "codeMode" ? { codeMode: { mcpAllow: next.allow, mcpDeny: next.deny } } : { mcpForward: { allow: next.allow, deny: next.deny } });
+          continue;
+        }
+        if (!item.eligible) {
+          toast(meta.title, scope === "codeMode" ? `${item.name} cannot run in Code Mode.` : `${item.name} cannot be forwarded.`, "info");
+          continue;
+        }
+        const next = toggleMcpServerAccess(latestLists.allow, latestLists.deny, picked, !item.enabled, scope);
+        await commitSettingsPatch(scope === "codeMode" ? { codeMode: { mcpAllow: next.allow, mcpDeny: next.deny } } : { mcpForward: { allow: next.allow, deny: next.deny } });
       }
     }
 
@@ -654,11 +664,11 @@ export default Plugin.define({
     async function editQuotaBridgePrompt(snap: AgySettingsSnapshot, field: "port" | "token"): Promise<void> {
       if (field === "port") {
         if (snap.quotaBridgePort.readOnly) { toast("Quota bridge port", "Read-only while OPENCODE_AGY_QUOTA_BRIDGE_PORT is set.", "info"); return; }
-        const raw = await context.ui.dialog.prompt({ title: "Quota bridge port", description: "Enter a port from 1 to 65535, or 0 for Auto.", value: snap.quotaBridgePort.port > 0 ? String(snap.quotaBridgePort.port) : "0" });
+        const raw = await context.ui.dialog.prompt({ title: "Quota bridge port", description: "Enter a port from 1 to 65535, or leave empty for an automatic port.", value: snap.quotaBridgePort.source === "storage" && snap.quotaBridgePort.port > 0 ? String(snap.quotaBridgePort.port) : "", placeholder: "Automatic" });
         if (raw === undefined || disposed) return;
         const parsed = validateQuotaBridgePortInput(raw);
         if (parsed.ok === false) { toast("Quota bridge port", parsed.message, "error"); return; }
-        await commitSettingsPatch({ quotaBridge: { port: parsed.port } }, parsed.port === null ? "Quota bridge port set to Auto." : `Quota bridge port set to ${parsed.port}.`);
+        await commitSettingsPatch({ quotaBridge: { port: parsed.port } }, parsed.port === null ? "Quota bridge port set to automatic." : `Quota bridge port set to ${parsed.port}.`);
         return;
       }
       if (snap.quotaBridgeToken.readOnly) { toast("Quota bridge token", "Read-only while OPENCODE_AGY_QUOTA_BRIDGE_TOKEN is set.", "info"); return; }
@@ -689,14 +699,13 @@ export default Plugin.define({
         const snap = settingsSnapshot();
         if (!snap) return;
 
-        let category: string | undefined;
-        const options: Array<{ value: DialogChoice; title: string; footer?: string; description?: string; category?: string }> = [];
+        const options: Array<{ value: DialogChoice; title: string; footer?: string; description?: string }> = [];
         if (requiresRefresh() && currentSessionID()) {
-          options.push({ value: "refresh.now", category: "Pending refresh", title: "Apply changes to this session", footer: "Run /agy-refresh", description: "Refresh this session to apply the new settings now." });
+          options.push({ value: "refresh.now", title: "Apply changes to this session", footer: "Run /agy-refresh", description: "Refresh this session to apply the new settings now." });
         }
         for (const item of buildSettingsMenuRows(snap)) {
-          if (item.kind === "section") { category = item.title; continue; }
-          options.push({ value: item.id, title: `${item.label}${item.overridden ? " *" : ""}`, footer: item.value, description: item.description, ...(category ? { category } : {}) });
+          if (item.kind === "section") continue;
+          options.push({ value: item.id, title: item.label, footer: item.value, description: item.description });
         }
 
         let triggerResetAll = false;
@@ -715,7 +724,6 @@ export default Plugin.define({
 
         if (selected === "refresh.now") { await runRefresh(); currentRow = undefined; continue; }
         if (selected === "updates.checkNow") { await runCheckForUpdates({ manual: true }); return; }
-        if (selected === "reset.all") { await confirmAndResetAll(); continue; }
         if (selected === "quotaBridge.token.clear") { await commitSettingsPatch({ quotaBridge: { token: null } }, "Quota bridge token cleared."); continue; }
         if (selected === "quotaBridge.port" || selected === "quotaBridge.token") {
           await editQuotaBridgePrompt(latestSnap, selected === "quotaBridge.port" ? "port" : "token");
@@ -732,7 +740,7 @@ export default Plugin.define({
         } else if (ctrl.options && ctrl.readSelect && ctrl.patchSelect) {
           const pickingOption = context.ui.dialog.select<string>({
             title: ctrl.tuiLabel, placeholder: "Choose option...", current: ctrl.readSelect(latestSnap.effective), search: filterSelectOptions,
-            options: ctrl.options.map((o) => ({ value: o.value, title: o.label })),
+            options: ctrl.options.map((o) => ({ value: o.value, title: o.label, ...(o.description ? { description: o.description } : {}) })),
           });
           context.ui.dialog.set({ size: "large" });
           const picked = await pickingOption;

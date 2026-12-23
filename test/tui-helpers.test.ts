@@ -14,6 +14,7 @@ import {
   buildSettingsMenuRows,
   classifyQuotaModel,
   createQuotaSequenceGuard,
+  describeAgyControlValue,
   describeQuotaPace,
   extractBlockStateFromRpcError,
   extractSettingsErrorCode,
@@ -1030,18 +1031,19 @@ describe("TUI settings helpers", () => {
 
   test("formats quotaIndicator and authMethod labels", () => {
     expect(formatQuotaIndicatorLabel("auto")).toBe("Auto");
-    expect(formatQuotaIndicatorLabel(true)).toBe("On");
+    expect(formatQuotaIndicatorLabel(true)).toBe("Always");
     expect(formatQuotaIndicatorLabel(false)).toBe("Off");
-    expect(formatAuthMethodLabel("")).toBe("Auto (default)");
+    expect(formatAuthMethodLabel("")).toBe("Automatic");
     expect(formatAuthMethodLabel("oauth-personal")).toBe("Google login (personal)");
   });
 
   test("MCP server picker includes discovered servers, eligibility notes, and stale configured entries", () => {
     const snap = makeSettingsSnapshot();
-    const codeModeItems = buildMcpServerPickerItems(snap.availableMcpServers, ["docs", "legacy-mcp"], "codeMode");
+    const codeModeItems = buildMcpServerPickerItems(snap.availableMcpServers, ["docs", "legacy-mcp"], [], "codeMode");
     expect(codeModeItems).toEqual([
       {
         name: "docs",
+        enabled: true,
         selected: true,
         stale: false,
         eligible: true,
@@ -1051,28 +1053,37 @@ describe("TUI settings helpers", () => {
       },
       {
         name: "remote-api",
+        enabled: false,
         selected: false,
         stale: false,
         eligible: false,
         type: "remote",
         status: "connected",
-        detail: "remote · connected · not available in Code Mode",
+        detail: "remote · connected · cannot run in Code Mode",
       },
       {
         name: "legacy-mcp",
-        selected: true,
+        enabled: false,
+        selected: false,
         stale: true,
         eligible: false,
         type: "unknown",
         status: "unknown",
-        detail: "not in config (select to remove)",
+        detail: "not in OpenCode MCP settings (select to remove)",
       },
     ]);
 
-    const forwardItems = buildMcpServerPickerItems(snap.availableMcpServers, ["remote-api"], "mcpForward");
+    const forwardItems = buildMcpServerPickerItems(snap.availableMcpServers, ["remote-api"], [], "mcpForward");
     expect(forwardItems[1]!.eligible).toBe(true);
+    expect(forwardItems[1]!.enabled).toBe(true);
     expect(forwardItems[1]!.selected).toBe(true);
     expect(forwardItems[1]!.detail).toBe("remote · connected");
+
+    // Normal Code Mode enables eligible servers implicitly; deny wins over allow.
+    const normalItems = buildMcpServerPickerItems(snap.availableMcpServers, [], [], "codeMode");
+    expect(normalItems.find((item) => item.name === "docs")?.enabled).toBe(true);
+    expect(buildMcpServerPickerItems(snap.availableMcpServers, ["docs"], ["docs"], "codeMode").find((item) => item.name === "docs")?.enabled).toBe(false);
+    expect(buildMcpServerPickerItems(snap.availableMcpServers, [], [], "mcpForward").find((item) => item.name === "docs")?.enabled).toBe(false);
 
     expect(toggleMcpServerInList(["docs", "legacy-mcp"], "legacy-mcp")).toEqual(["docs"]);
     expect(toggleMcpServerInList(["docs"], "remote-api")).toEqual(["docs", "remote-api"]);
@@ -1113,17 +1124,17 @@ describe("TUI settings helpers", () => {
     });
     expect(none.canEdit).toBe(true);
     expect(none.canClear).toBe(false);
-    expect(none.valueText).toBe("Auto (temporary)");
+    expect(none.valueText).toBe("Temporary");
 
     const autoPort = formatQuotaBridgePortStatus({ port: 0, source: "default", readOnly: false });
     expect(autoPort.canEdit).toBe(true);
-    expect(autoPort.valueText).toBe("Auto");
+    expect(autoPort.valueText).toBe("Automatic");
     expect(autoPort.description).toContain("automatic localhost port");
 
     const storedPort = formatQuotaBridgePortStatus({ port: 47921, source: "storage", readOnly: false });
     expect(storedPort.canEdit).toBe(true);
     expect(storedPort.valueText).toBe("47921 (saved)");
-    expect(storedPort.description).toContain("Saved port");
+    expect(storedPort.description).toContain("Using a saved port");
 
     const envPort = formatQuotaBridgePortStatus({ port: 47922, source: "env", readOnly: true });
     expect(envPort.canEdit).toBe(false);
@@ -1140,7 +1151,7 @@ describe("TUI settings helpers", () => {
     for (const nonDecimalPort of ["0x10", "1e3", "+80"]) {
       expect(validateQuotaBridgePortInput(nonDecimalPort)).toEqual({
         ok: false,
-        message: "Enter a whole number from 1 to 65535, or 0 for Auto.",
+        message: "Enter a whole number from 1 to 65535, or leave empty for automatic.",
       });
     }
 
@@ -1360,20 +1371,46 @@ describe("TUI settings helpers", () => {
       "gui.commands",
       "updates.autoCheck",
       "updates.checkNow",
-      "codeMode.enabled",
       "skills",
       "worktrees",
       "authMethod",
       "quotaBridge.enabled",
       "quotaBridge.port",
       "quotaBridge.token",
-      "codeMode.mcpAllow",
-      "codeMode.mcpDeny",
+      "codeMode.enabled",
+      "codeMode.mcpServers",
       "mcpForward.enabled",
-      "mcpForward.allow",
-      "mcpForward.deny",
-      "reset.all",
+      "mcpForward.servers",
     ]);
+    expect(rowIds).not.toContain("reset.all");
+
+    const rowFor = (id: string, snap: AgySettingsSnapshot = snapWithoutOverride) =>
+      buildSettingsMenuRows(snap).find((item) => item.kind === "row" && item.id === id);
+    expect(rowFor("codeMode.mcpServers")).toMatchObject({ label: "Code Mode MCP servers" });
+    expect(rowFor("mcpForward.servers")).toMatchObject({ label: "MCP forwarding servers" });
+    // Select rows carry the dynamic description for the effective value.
+    expect(rowFor("gui.quotaPill")).toMatchObject({ description: "Show the quota pill only when using an Antigravity model." });
+    expect(rowFor("tui.quotaIndicator")).toMatchObject({
+      description: "Show the quota badge in the footer, and hide it when opencode-quota is active.",
+    });
+    expect(rowFor("authMethod")).toMatchObject({
+      description: "Use your saved Antigravity sign-in automatically when no account is connected in OpenCode.",
+    });
+    const changedSnap = makeSettingsSnapshot({
+      effective: {
+        ...snapWithoutOverride.effective,
+        gui: { quotaPill: "always", commands: true },
+        tui: { quotaIndicator: true, sidebar: true, commands: true },
+        authMethod: "gemini-api-key",
+      },
+    });
+    expect(rowFor("gui.quotaPill", changedSnap)).toMatchObject({ description: "Show the quota pill for all models." });
+    expect(rowFor("tui.quotaIndicator", changedSnap)).toMatchObject({
+      description: "Show the quota badge in the footer even when opencode-quota is active.",
+    });
+    expect(rowFor("authMethod", changedSnap)).toMatchObject({
+      description: "Sign in with a Gemini API key when no account is connected in OpenCode.",
+    });
 
     // When a stored token override exists, clear row is shown and overrides flag is true
     const snapWithTokenOverride = makeSettingsSnapshot({
@@ -1889,9 +1926,9 @@ describe("filterSelectOptions", () => {
     expect(getAgyControlByRowId("gui.quotaPill")?.id).toBe("agy-gui-quota-pill");
     expect(getAgyControlByRowId("gui.quotaPill")?.kind).toBe("select");
     expect(getAgyControlByRowId("gui.quotaPill")?.options).toEqual([
-      { value: "auto", label: "Auto" },
-      { value: "always", label: "Always" },
-      { value: "off", label: "Off" },
+      { value: "auto", label: "Auto", description: "Show the quota pill only when using an Antigravity model." },
+      { value: "always", label: "Always", description: "Show the quota pill for all models." },
+      { value: "off", label: "Off", description: "Hide the quota pill." },
     ]);
     expect(getAgyControlByRowId("gui.quotaPill")?.formatTuiValue?.({
       ...makeSettingsSnapshot().effective,
@@ -1906,7 +1943,63 @@ describe("filterSelectOptions", () => {
       gui: { quotaPill: "auto", commands: true },
     })).toBe("Auto");
     expect(getAgyControlByRowId("tui.quotaIndicator")?.kind).toBe("select");
-    expect(getAgyControlByRowId("reset.all")).toBeUndefined();
+    expect(getAgyControlByRowId("reset.all" as never)).toBeUndefined();
+  });
+
+  test("describeAgyControlValue returns the plain-English description for every select option", () => {
+    const base = makeSettingsSnapshot().effective;
+    const describe = (rowId: Parameters<typeof getAgyControlByRowId>[0], effective: typeof base) =>
+      describeAgyControlValue(getAgyControlByRowId(rowId)!, effective);
+
+    expect(describe("gui.quotaPill", { ...base, gui: { quotaPill: "auto", commands: true } })).toBe(
+      "Show the quota pill only when using an Antigravity model.",
+    );
+    expect(describe("gui.quotaPill", { ...base, gui: { quotaPill: "always", commands: true } })).toBe("Show the quota pill for all models.");
+    expect(describe("gui.quotaPill", { ...base, gui: { quotaPill: "off", commands: true } })).toBe("Hide the quota pill.");
+
+    expect(describe("tui.quotaIndicator", { ...base, tui: { quotaIndicator: "auto", sidebar: true, commands: true } })).toBe(
+      "Show the quota badge in the footer, and hide it when opencode-quota is active.",
+    );
+    expect(describe("tui.quotaIndicator", { ...base, tui: { quotaIndicator: true, sidebar: true, commands: true } })).toBe(
+      "Show the quota badge in the footer even when opencode-quota is active.",
+    );
+    expect(describe("tui.quotaIndicator", { ...base, tui: { quotaIndicator: false, sidebar: true, commands: true } })).toBe(
+      "Hide the quota badge in the footer.",
+    );
+
+    expect(describe("authMethod", { ...base, authMethod: "" })).toBe(
+      "Use your saved Antigravity sign-in automatically when no account is connected in OpenCode.",
+    );
+    expect(describe("authMethod", { ...base, authMethod: "oauth-personal" })).toBe(
+      "Sign in with a personal Google account when no account is connected in OpenCode.",
+    );
+    expect(describe("authMethod", { ...base, authMethod: "oauth-business" })).toBe(
+      "Sign in with a Google Work or Enterprise account when no account is connected in OpenCode.",
+    );
+    expect(describe("authMethod", { ...base, authMethod: "gemini-api-key" })).toBe(
+      "Sign in with a Gemini API key when no account is connected in OpenCode.",
+    );
+    expect(describe("authMethod", { ...base, authMethod: "agent-platform" })).toBe(
+      "Sign in with Google Cloud Vertex AI / Agent Platform when no account is connected in OpenCode.",
+    );
+
+    for (const rowId of ["gui.quotaPill", "tui.quotaIndicator", "authMethod"] as const) {
+      const options = getAgyControlByRowId(rowId)?.options ?? [];
+      expect(options.length).toBeGreaterThan(0);
+      for (const option of options) {
+        expect(typeof option.description).toBe("string");
+        expect(option.description!.trim().length).toBeGreaterThan(0);
+        expect(option.description).not.toBe(option.label);
+      }
+    }
+    expect(getAgyControlByRowId("authMethod")?.options?.map((option) => option.label)).toEqual([
+      "Automatic",
+      "Google login (personal)",
+      "Google login (Work or Enterprise)",
+      "Gemini API key",
+      "Vertex AI / Agent Platform",
+    ]);
+    expect(formatAuthMethodLabel("gemini-api-key")).toBe("Gemini API key");
   });
 });
 
@@ -2302,7 +2395,7 @@ propTest(
     } else if (/^\d+$/.test(trimmed) && Number.isInteger(Number(trimmed)) && Number(trimmed) >= 1 && Number(trimmed) <= 65_535) {
       expect(result).toEqual({ ok: true, port: Number(trimmed) });
     } else {
-      expect(result).toEqual({ ok: false, message: "Enter a whole number from 1 to 65535, or 0 for Auto." });
+      expect(result).toEqual({ ok: false, message: "Enter a whole number from 1 to 65535, or leave empty for automatic." });
     }
   }).example(["0"]).example(["007"]).example(["65536"]).example([" 42 "]),
 );

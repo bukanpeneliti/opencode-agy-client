@@ -612,12 +612,12 @@ export function scheduleAutoUpdateCheck(
   return () => clearTimeout(timer);
 }
 
-export type AgyMcpListKind = "codeModeAllow" | "codeModeDeny" | "mcpForwardAllow" | "mcpForwardDeny";
+export type AgyMcpListKind = "codeMode" | "mcpForward";
 export type SettingsRowId =
   | "tui.quotaIndicator" | "tui.sidebar" | "tui.commands" | "gui.quotaPill" | "gui.commands"
   | "updates.autoCheck" | "updates.checkNow" | "codeMode.enabled" | "skills" | "worktrees"
   | "quotaBridge.enabled" | "quotaBridge.port" | "authMethod" | "quotaBridge.token" | "quotaBridge.token.clear"
-  | "codeMode.mcpAllow" | "codeMode.mcpDeny" | "mcpForward.enabled" | "mcpForward.allow" | "mcpForward.deny" | "reset.all";
+  | "codeMode.mcpServers" | "mcpForward.enabled" | "mcpForward.servers";
 type SettingsMenuItem =
   | { readonly kind: "section"; readonly title: string }
   | { readonly kind: "row"; readonly id: SettingsRowId; readonly label: string; readonly value: string; readonly description: string; readonly overridden?: boolean };
@@ -715,7 +715,7 @@ export const applySettingsToTuiOptions = (cur: AgyTuiOptions, tui: AgyTuiSetting
   return cur.enabled === next.enabled && cur.commands === next.commands && cur.quotaIndicator === next.quotaIndicator && cur.sidebar === next.sidebar ? cur : next;
 };
 
-export const formatQuotaIndicatorLabel = (v: AgyQuotaIndicatorSetting) => (v === "auto" ? "Auto" : v ? "On" : "Off");
+export const formatQuotaIndicatorLabel = (v: AgyQuotaIndicatorSetting) => (v === "auto" ? "Auto" : v ? "Always" : "Off");
 const formatGuiQuotaPillLabel = (v: AgyGuiQuotaPillSetting | boolean) => {
   const mode = normalizeGuiQuotaPillSetting(v);
   return mode === "always" ? "Always" : mode === "off" ? "Off" : "Auto";
@@ -724,6 +724,34 @@ export const formatAuthMethodLabel = (v: AgyAuthMethodSetting) => AUTH_METHOD_SE
 const formatBooleanLabel = (v: boolean) => (v ? "On" : "Off");
 export const formatMcpListSummary = (names: readonly string[], emptyLabel = "None"): string =>
   names.length === 0 ? emptyLabel : names.length <= 2 ? names.join(", ") : `${names.length} selected (${names.slice(0, 2).join(", ")}, …)`;
+
+export function isMcpServerEnabled(allow: readonly string[], deny: readonly string[], serverName: string, scope: "codeMode" | "mcpForward"): boolean {
+  if (deny.includes(serverName)) return false;
+  if (allow.includes(serverName)) return true;
+  return scope === "codeMode" ? !allow.some((x) => x.trim().length > 0) : false;
+}
+
+export function toggleMcpServerAccess(allow: readonly string[], deny: readonly string[], serverName: string, enabled: boolean, scope: "codeMode" | "mcpForward"): { readonly allow: string[]; readonly deny: string[] } {
+  const target = serverName.trim();
+  const dedupe = (arr: readonly string[]) => [...new Set(arr.map((x) => x.trim()).filter(Boolean))].filter((x) => x !== target);
+  const nextAllow = dedupe(allow), nextDeny = dedupe(deny);
+  const hadExplicitAllow = allow.some((x) => x.trim().length > 0);
+  if (target) {
+    if (scope === "codeMode") {
+      if (enabled) { if (hadExplicitAllow) nextAllow.push(target); }
+      else nextDeny.push(target);
+    } else if (enabled) {
+      nextAllow.push(target);
+    }
+  }
+  return { allow: nextAllow, deny: nextDeny };
+}
+
+export function removeMcpServerFromLists(allow: readonly string[], deny: readonly string[], serverName: string): { readonly allow: string[]; readonly deny: string[] } {
+  const target = serverName.trim();
+  const clean = (arr: readonly string[]) => [...new Set(arr.map((x) => x.trim()).filter(Boolean))].filter((x) => x !== target);
+  return { allow: clean(allow), deny: clean(deny) };
+}
 
 export function buildMcpServerRowEntries(availableServers: readonly AgyAvailableMcpServer[], allow: readonly string[], deny: readonly string[], scope: "codeMode" | "mcpForward") {
   const allowSet = new Set(allow), denySet = new Set(deny), seen = new Set<string>();
@@ -742,12 +770,16 @@ export function buildMcpServerRowEntries(availableServers: readonly AgyAvailable
   return entries;
 }
 
-export function buildMcpServerPickerItems(availableServers: readonly AgyAvailableMcpServer[], configuredNames: readonly string[], mode: "codeMode" | "mcpForward") {
-  return buildMcpServerRowEntries(availableServers, configuredNames, [], mode).map((e) =>
-    !e.available || !e.server
-      ? { name: e.name, selected: true, stale: true, eligible: false, type: "unknown", status: "unknown", detail: "not in config (select to remove)" }
-      : { name: e.name, selected: e.allow, stale: false, eligible: e.eligible, type: e.server.type, status: e.server.status, detail: [e.server.type, e.server.status, ...(e.eligible ? [] : [mode === "codeMode" ? "not available in Code Mode" : "not available for forwarding"])].join(" · ") },
-  );
+export function buildMcpServerPickerItems(availableServers: readonly AgyAvailableMcpServer[], allow: readonly string[], deny: readonly string[], scope: "codeMode" | "mcpForward") {
+  return buildMcpServerRowEntries(availableServers, allow, deny, scope).map((e) => {
+    if (!e.available || !e.server) return { name: e.name, enabled: false, selected: false, stale: true, eligible: false, type: "unknown", status: "unknown", detail: "not in OpenCode MCP settings (select to remove)" };
+    const enabled = e.eligible && isMcpServerEnabled(allow, deny, e.name, scope);
+    const extra = scope === "codeMode"
+      ? (e.server.codemode === false ? "turned off for Code Mode in OpenCode settings" : !e.eligible ? "cannot run in Code Mode" : allow.length > 0 && !e.allow && !e.deny ? "not included in your custom server list" : undefined)
+      : (!e.eligible ? "cannot be forwarded" : undefined);
+    const detail = [e.server.type, e.server.status, ...(e.server.disabled === true ? ["disabled in OpenCode config"] : []), ...(extra ? [extra] : [])].join(" · ");
+    return { name: e.name, enabled, selected: enabled, stale: false, eligible: e.eligible, type: e.server.type, status: e.server.status, detail };
+  });
 }
 
 export function toggleMcpServerInList(currentList: readonly string[], serverName: string): string[] {
@@ -773,13 +805,13 @@ export function formatQuotaBridgeStatusDescription(
     const masked = gui && detail.masked ? ` (${detail.masked})` : "";
     if (state === "env") {
       return gui
-        ? `Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN${masked}. Remove that variable to edit the token here.`
-        : "Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN. Remove that variable to edit the token here.";
+        ? `Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN${masked}. Remove that variable to edit it here.`
+        : "Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN. Remove that variable to edit it here.";
     }
     if (state === "stored" && (!gui || detail.configured === true)) {
       return gui
-        ? `Saved token${masked}. Enter ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters to replace it, or click Clear.`
-        : `Saved token. Press Enter to replace it (${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters) or clear it below.`;
+        ? `Using a saved token${masked}. Enter ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters to replace it, or click Clear.`
+        : `Using a saved token. Press Enter to replace it (${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters) or clear it below.`;
     }
     return gui
       ? `Using a temporary session token. Enter ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters to set a fixed token.`
@@ -788,16 +820,16 @@ export function formatQuotaBridgeStatusDescription(
   const shownPort = typeof detail.port === "number" && detail.port > 0 ? String(detail.port) : "Auto";
   if (state === "env") {
     return gui
-      ? `Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_PORT (${shownPort}). Remove that variable to edit the port here.`
-      : "Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_PORT. Remove that variable to edit the port here.";
+      ? `Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_PORT (${shownPort}). Remove that variable to edit it here.`
+      : "Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_PORT. Remove that variable to edit it here.";
   }
   if (state === "stored") {
     return gui
-      ? `Fixed localhost port ${shownPort}. Enter 1 to 65535, or 0 for Auto.`
-      : "Saved port. Press Enter to change it (1 to 65535) or enter 0 for Auto.";
+      ? `Using fixed localhost port ${shownPort}. Enter 1 to 65535 to change it, or save an empty box for an automatic port.`
+      : "Using a saved port. Press Enter to change it (1 to 65535), or submit empty for an automatic port.";
   }
   return gui
-    ? "Automatic localhost port. Enter 1 to 65535 to set a fixed port, or 0 for Auto."
+    ? "Using an automatic localhost port. Enter 1 to 65535 to set a fixed port."
     : "Using an automatic localhost port. Press Enter to set a fixed port (1 to 65535).";
 }
 
@@ -807,7 +839,7 @@ export function formatQuotaBridgeTokenStatus(info: AgyQuotaBridgeTokenInfo) {
   if (st.kind === "env") return { valueText: `${st.masked} (read-only)`, description, canEdit: false, canClear: false };
   return st.kind === "stored"
     ? { valueText: `${st.masked} (saved)`, description, canEdit: true, canClear: true }
-    : { valueText: "Auto (temporary)", description, canEdit: true, canClear: false };
+    : { valueText: "Temporary", description, canEdit: true, canClear: false };
 }
 
 export function formatQuotaBridgePortStatus(info: AgyQuotaBridgePortInfo) {
@@ -816,15 +848,15 @@ export function formatQuotaBridgePortStatus(info: AgyQuotaBridgePortInfo) {
   if (st === "env") return { valueText: `${info.port} (read-only)`, description, canEdit: false };
   return st === "stored"
     ? { valueText: `${info.port} (saved)`, description, canEdit: true }
-    : { valueText: "Auto", description, canEdit: true };
+    : { valueText: "Automatic", description, canEdit: true };
 }
 
 export function validateQuotaBridgePortInput(raw: string): { readonly ok: true; readonly port: number | null } | { readonly ok: false; readonly message: string } {
   const trimmed = raw.trim();
   if (trimmed === "" || trimmed === "0") return { ok: true, port: null };
-  if (!/^\d+$/.test(trimmed)) return { ok: false, message: "Enter a whole number from 1 to 65535, or 0 for Auto." };
+  if (!/^\d+$/.test(trimmed)) return { ok: false, message: "Enter a whole number from 1 to 65535, or leave empty for automatic." };
   const parsed = Number(trimmed);
-  return Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535 ? { ok: true, port: parsed } : { ok: false, message: "Enter a whole number from 1 to 65535, or 0 for Auto." };
+  return Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535 ? { ok: true, port: parsed } : { ok: false, message: "Enter a whole number from 1 to 65535, or leave empty for automatic." };
 }
 
 export function validateQuotaBridgeTokenInput(raw: string): { readonly ok: true; readonly token: string } | { readonly ok: false; readonly message: string } {
@@ -842,7 +874,7 @@ const SETTINGS_ERROR_FALLBACKS: Record<AgySettingsErrorCode, string> = {
   token_env_locked: "Quota bridge token is read-only (set by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN).",
   invalid_token: `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.`,
   port_env_locked: "Quota bridge port is read-only (set by OPENCODE_AGY_QUOTA_BRIDGE_PORT).",
-  invalid_port: "Enter a whole number from 1 to 65535, or 0 for Auto.",
+  invalid_port: "Enter a whole number from 1 to 65535, or leave empty for automatic.",
   invalid_auth_method: "Invalid sign-in method.",
   invalid_input: "Invalid setting value.",
   storage_failed: "Failed to save Antigravity settings.",
@@ -874,34 +906,41 @@ export const hasAnySettingsOverride = (overrides: AgySettingsOverrides | undefin
 
 // --- Shared Declarative Settings Table (TUI + Rune) ---
 
-type GuiSectionKey = "desktop-tui" | "updates" | "bridges" | "mcp-forward" | "quota-bridge";
+type GuiSectionKey = "desktop-tui" | "updates" | "bridges" | "code-mode" | "mcp-forward" | "quota-bridge";
 type TuiQuotaIndicatorSelectValue = "auto" | "true" | "false";
 const quotaIndicatorToSelectValue = (v: AgyQuotaIndicatorSetting): TuiQuotaIndicatorSelectValue => (v === true ? "true" : v === false ? "false" : "auto");
 const selectValueToQuotaIndicator = (v: string): AgyQuotaIndicatorSetting => (v === "true" ? true : v === "false" ? false : "auto");
 
-const GUI_QUOTA_PILL_SELECT_OPTIONS: ReadonlyArray<{ readonly value: AgyGuiQuotaPillSetting; readonly label: string }> = [
-  { value: "auto", label: "Auto" },
-  { value: "always", label: "Always" },
-  { value: "off", label: "Off" },
+const GUI_QUOTA_PILL_SELECT_OPTIONS: ReadonlyArray<{ readonly value: AgyGuiQuotaPillSetting; readonly label: string; readonly description: string }> = [
+  { value: "auto", label: "Auto", description: "Show the quota pill only when using an Antigravity model." },
+  { value: "always", label: "Always", description: "Show the quota pill for all models." },
+  { value: "off", label: "Off", description: "Hide the quota pill." },
 ];
-const TUI_QUOTA_INDICATOR_SELECT_OPTIONS: ReadonlyArray<{ readonly value: TuiQuotaIndicatorSelectValue; readonly label: string }> = [
-  { value: "auto", label: "Auto (hide when opencode-quota is active)" },
-  { value: "true", label: "Always show" },
-  { value: "false", label: "Hidden" },
+const TUI_QUOTA_INDICATOR_SELECT_OPTIONS: ReadonlyArray<{ readonly value: TuiQuotaIndicatorSelectValue; readonly label: string; readonly description: string }> = [
+  { value: "auto", label: "Auto", description: "Show the quota badge in the footer, and hide it when opencode-quota is active." },
+  { value: "true", label: "Always", description: "Show the quota badge in the footer even when opencode-quota is active." },
+  { value: "false", label: "Off", description: "Hide the quota badge in the footer." },
 ];
-const AUTH_METHOD_SELECT_OPTIONS: ReadonlyArray<{ readonly value: AgyAuthMethodSetting; readonly label: string }> = [
-  { value: "", label: "Auto (default)" }, { value: "oauth-personal", label: "Google login (personal)" },
-  { value: "oauth-business", label: "Google login (Work or Enterprise)" }, { value: "gemini-api-key", label: "Gemini API key" },
-  { value: "agent-platform", label: "Vertex AI / Agent Platform" },
+const AUTH_METHOD_SELECT_OPTIONS: ReadonlyArray<{ readonly value: AgyAuthMethodSetting; readonly label: string; readonly description: string }> = [
+  { value: "", label: "Automatic", description: "Use your saved Antigravity sign-in automatically when no account is connected in OpenCode." },
+  { value: "oauth-personal", label: "Google login (personal)", description: "Sign in with a personal Google account when no account is connected in OpenCode." },
+  { value: "oauth-business", label: "Google login (Work or Enterprise)", description: "Sign in with a Google Work or Enterprise account when no account is connected in OpenCode." },
+  { value: "gemini-api-key", label: "Gemini API key", description: "Sign in with a Gemini API key when no account is connected in OpenCode." },
+  { value: "agent-platform", label: "Vertex AI / Agent Platform", description: "Sign in with Google Cloud Vertex AI / Agent Platform when no account is connected in OpenCode." },
 ];
 
 interface AgySettingsControlSpec {
   readonly section: GuiSectionKey; readonly rowId: SettingsRowId; readonly id: string; readonly title: string; readonly tuiLabel: string;
   readonly description: string; readonly tuiDesc?: string; readonly searchDesc?: string; readonly keywords: string;
-  readonly kind: "switch" | "select"; readonly options?: ReadonlyArray<{ readonly value: string; readonly label: string }>;
+  readonly kind: "switch" | "select"; readonly options?: ReadonlyArray<{ readonly value: string; readonly label: string; readonly description?: string }>;
   readonly read: (e: AgyEffectiveSettings) => any; readonly readSelect?: (e: AgyEffectiveSettings) => string;
   readonly overridden: (o: AgySettingsOverrides) => boolean; readonly patch: (next: any) => AgyUpdateSettingsInput;
   readonly patchSelect?: (value: string) => AgyUpdateSettingsInput; readonly formatTuiValue?: (e: AgyEffectiveSettings) => string; readonly toastMessage?: (next: boolean) => string;
+  readonly describeValue?: (e: AgyEffectiveSettings) => string;
+}
+
+export function describeAgyControlValue(spec: AgySettingsControlSpec, effective: AgyEffectiveSettings): string {
+  return spec.describeValue ? spec.describeValue(effective) : (spec.kind === "select" && spec.options && spec.readSelect ? spec.options.find((o) => o.value === spec.readSelect!(effective))?.description ?? spec.description : spec.description);
 }
 
 const getRowValue = (obj: Record<string, any>, rowId: SettingsRowId): unknown => {
@@ -923,8 +962,8 @@ const sw = (
 export const AGY_SETTINGS_CONTROL_ROWS: readonly AgySettingsControlSpec[] = [
   {
     section: "desktop-tui", rowId: "gui.quotaPill", id: "agy-gui-quota-pill", title: "Desktop quota pill", tuiLabel: "Desktop quota pill",
-    description: "Show the Antigravity quota pill above the input box in OpenCode Desktop. Auto shows it only for Antigravity models.",
-    searchDesc: "Show the Antigravity quota pill above the input box in OpenCode Desktop", keywords: "antigravity agy gui desktop quota pill composer badge auto always off",
+    description: "Show the Antigravity quota pill above the chat input box in OpenCode Desktop.",
+    searchDesc: "Show the Antigravity quota pill above the chat input box in OpenCode Desktop.", keywords: "antigravity agy gui desktop quota pill composer badge auto always off",
     kind: "select", options: GUI_QUOTA_PILL_SELECT_OPTIONS, read: (e) => e.gui.quotaPill,
     readSelect: (e) => normalizeGuiQuotaPillSetting(e.gui.quotaPill), overridden: (o) => o.gui?.quotaPill !== undefined,
     patch: (next) => ({ gui: { quotaPill: normalizeGuiQuotaPillSetting(next) } }), patchSelect: (v) => ({ gui: { quotaPill: normalizeGuiQuotaPillSetting(v) } }),
@@ -933,8 +972,8 @@ export const AGY_SETTINGS_CONTROL_ROWS: readonly AgySettingsControlSpec[] = [
   sw("desktop-tui", "gui.commands", "agy-gui-commands", "Desktop command palette", "Desktop command palette", "Show Antigravity commands in the OpenCode Desktop command palette.", "antigravity agy gui desktop commands palette"),
   {
     section: "desktop-tui", rowId: "tui.quotaIndicator", id: "agy-tui-quota-indicator", title: "TUI quota badge", tuiLabel: "TUI quota badge",
-    description: "Show the Antigravity quota badge in the TUI footer. Auto hides it when opencode-quota is active.",
-    searchDesc: "Show or hide the Antigravity quota badge in the TUI footer", keywords: "antigravity agy tui quota indicator footer badge auto",
+    description: "Show the Antigravity quota badge in the TUI footer.",
+    searchDesc: "Show the Antigravity quota badge in the TUI footer.", keywords: "antigravity agy tui quota indicator footer badge auto",
     kind: "select", options: TUI_QUOTA_INDICATOR_SELECT_OPTIONS, read: (e) => e.tui.quotaIndicator,
     readSelect: (e) => quotaIndicatorToSelectValue(e.tui.quotaIndicator), overridden: (o) => o.tui?.quotaIndicator !== undefined,
     patch: (next) => ({ tui: { quotaIndicator: next } }), patchSelect: (v) => ({ tui: { quotaIndicator: selectValueToQuotaIndicator(v) } }),
@@ -943,12 +982,12 @@ export const AGY_SETTINGS_CONTROL_ROWS: readonly AgySettingsControlSpec[] = [
   sw("desktop-tui", "tui.sidebar", "agy-tui-sidebar", "TUI sidebar quota panel", "TUI sidebar quota panel", "Show Antigravity quota and alerts in the TUI sidebar.", "antigravity agy tui sidebar quota panel"),
   sw("desktop-tui", "tui.commands", "agy-tui-commands", "TUI command palette", "TUI command palette", "Show status, quota, refresh, and update commands in the TUI palette. Settings stays available.", "antigravity agy tui commands palette"),
   sw("updates", "updates.autoCheck", "agy-updates-auto-check", "Automatic update checks", "Automatic update checks", "Check npm for Antigravity plugin updates every 24 hours.", "antigravity agy updates auto check 24h npm"),
-  sw("bridges", "codeMode.enabled", "agy-bridge-code-mode", "Code Mode", "Code Mode", "Allow Antigravity to run read-only workspace and web scripts with Code Mode.", "antigravity agy bridge codemode code mode mcp", { searchDesc: "Allow Antigravity to run read-only Code Mode scripts" }),
+  sw("code-mode", "codeMode.enabled", "agy-bridge-code-mode", "Code Mode", "Code Mode", "Allow Antigravity to run read-only workspace and web scripts with Code Mode.", "antigravity agy bridge codemode code mode mcp servers allow deny", { searchDesc: "Allow Antigravity to run read-only Code Mode scripts" }),
   sw("bridges", "skills", "agy-bridge-skills", "OpenCode skills", "OpenCode skills", "Allow Antigravity to list and load your OpenCode skills.", "antigravity agy bridge skills opencode-skill mcp"),
   sw("bridges", "worktrees", "agy-bridge-worktrees", "Git worktrees", "Git worktrees", "Allow Antigravity to list, create, remove, and switch Git worktrees.", "antigravity agy bridge worktrees git opencode-worktree mcp"),
   {
     section: "bridges", rowId: "authMethod", id: "agy-bridge-auth-method", title: "Fallback sign-in method", tuiLabel: "Fallback sign-in method",
-    description: "Sign-in method to use when no account is connected in OpenCode.",
+    description: "Choose how Antigravity signs in when no account is connected in OpenCode.",
     keywords: "antigravity agy auth authentication oauth gemini-api-key agent-platform",
     kind: "select", options: AUTH_METHOD_SELECT_OPTIONS, read: (e) => e.authMethod, readSelect: (e) => e.authMethod,
     overridden: (o) => o.authMethod !== undefined, patch: (next) => ({ authMethod: next }), patchSelect: (v) => ({ authMethod: v as AgyAuthMethodSetting }),
@@ -965,40 +1004,50 @@ export function getAgyControlByRowId(id: SettingsRowId): AgySettingsControlSpec 
   return cachedControlByRowId.get(id);
 }
 
-const MCP_PICKER_META: ReadonlyArray<readonly [SettingsRowId, string, string, (e: AgyEffectiveSettings) => readonly string[], (o: AgySettingsOverrides) => unknown]> = [
-  ["codeMode.mcpAllow", "Code Mode: Allowed MCP servers", "Leave empty to follow OpenCode, or choose specific MCP servers for Code Mode.", (e) => e.codeMode.mcpAllow, (o) => o.codeMode?.mcpAllow],
-  ["codeMode.mcpDeny", "Code Mode: Denied MCP servers", "Block specific MCP servers from Code Mode.", (e) => e.codeMode.mcpDeny, (o) => o.codeMode?.mcpDeny],
-  ["mcpForward.allow", "MCP forwarding: Allowed servers", "Choose MCP servers to connect directly to Antigravity.", (e) => e.mcpForward.allow, (o) => o.mcpForward?.allow],
-  ["mcpForward.deny", "MCP forwarding: Denied servers", "Block specific MCP servers from Antigravity.", (e) => e.mcpForward.deny, (o) => o.mcpForward?.deny],
-];
+export function formatCodeModeMcpSummary(snapshot: AgySettingsSnapshot): string {
+  const eff = snapshot.effective;
+  const items = buildMcpServerPickerItems(snapshot.availableMcpServers, eff.codeMode.mcpAllow, eff.codeMode.mcpDeny, "codeMode");
+  const eligible = items.filter((x) => !x.stale && x.eligible);
+  const enabledNames = eligible.filter((x) => x.enabled).map((x) => x.name);
+  if (eligible.length === 0) {
+    const fallback = eff.codeMode.mcpAllow.length > 0 ? formatMcpListSummary(eff.codeMode.mcpAllow) : eff.codeMode.mcpDeny.length > 0 ? `${eff.codeMode.mcpDeny.length} blocked` : "All connected";
+    return fallback + " ▸";
+  }
+  if (eff.codeMode.mcpAllow.length === 0 && enabledNames.length === eligible.length) return "All connected ▸";
+  return `${formatMcpListSummary(enabledNames, "None")} ▸`;
+}
+
+export function formatMcpForwardSummary(snapshot: AgySettingsSnapshot): string {
+  const eff = snapshot.effective;
+  if (snapshot.availableMcpServers.length === 0) return formatMcpListSummary(eff.mcpForward.allow, "None") + " ▸";
+  const items = buildMcpServerPickerItems(snapshot.availableMcpServers, eff.mcpForward.allow, eff.mcpForward.deny, "mcpForward");
+  const eligibleEnabledNames = items.filter((x) => !x.stale && x.eligible && x.enabled).map((x) => x.name);
+  return `${formatMcpListSummary(eligibleEnabledNames, "None")} ▸`;
+}
 
 export function buildSettingsMenuRows(snapshot: AgySettingsSnapshot): SettingsMenuItem[] {
   const { effective: eff, overrides } = snapshot;
   const tokenView = formatQuotaBridgeTokenStatus(snapshot.quotaBridgeToken), portView = formatQuotaBridgePortStatus(snapshot.quotaBridgePort);
-  const hasOverrides = hasAnySettingsOverride(overrides);
   const ctrl = (id: SettingsRowId): SettingsMenuItem => {
     const s = getAgyControlByRowId(id)!;
-    return { kind: "row", id, label: s.tuiLabel, value: s.formatTuiValue ? s.formatTuiValue(eff) : formatBooleanLabel(Boolean(s.read(eff))), description: s.tuiDesc ?? s.description, overridden: s.overridden(overrides) };
+    return { kind: "row", id, label: s.tuiLabel, value: s.formatTuiValue ? s.formatTuiValue(eff) : formatBooleanLabel(Boolean(s.read(eff))), description: s.tuiDesc ?? describeAgyControlValue(s, eff), overridden: s.overridden(overrides) };
   };
   const row = (id: SettingsRowId, label: string, value: string, description: string, extra: Partial<Extract<SettingsMenuItem, { kind: "row" }>> = {}): SettingsMenuItem =>
     ({ kind: "row", id, label, value, description, ...extra });
-  const mcpRow = (i: number) => {
-    const [id, label, desc, list, ov] = MCP_PICKER_META[i]!;
-    return row(id, label, `${formatMcpListSummary(list(eff), id === "codeMode.mcpAllow" ? "All connected" : "None")} ▸`, desc, { overridden: ov(overrides) !== undefined });
-  };
   return [
     { kind: "section", title: "TUI" }, ctrl("tui.quotaIndicator"), ctrl("tui.sidebar"), ctrl("tui.commands"),
     { kind: "section", title: "Desktop GUI" }, ctrl("gui.quotaPill"), ctrl("gui.commands"),
     { kind: "section", title: "Updates" }, ctrl("updates.autoCheck"), row("updates.checkNow", "Check for updates", "Run ▸", "Check npm for a newer Antigravity plugin version."),
     { kind: "section", title: "Integrations & Sign-in" },
-    ctrl("codeMode.enabled"), ctrl("skills"), ctrl("worktrees"), ctrl("authMethod"), ctrl("quotaBridge.enabled"),
+    ctrl("skills"), ctrl("worktrees"), ctrl("authMethod"), ctrl("quotaBridge.enabled"),
     row("quotaBridge.port", "Quota bridge port", portView.valueText, portView.description, { overridden: overrides.quotaBridge?.port !== undefined }),
     row("quotaBridge.token", "Quota bridge token", tokenView.valueText, tokenView.description, { overridden: overrides.quotaBridge?.hasTokenOverride === true }),
     ...(tokenView.canClear ? [row("quotaBridge.token.clear", "Clear saved token", "Clear", "Remove the saved token and use a temporary session token.")] : []),
     { kind: "section", title: "MCP Servers" },
-    mcpRow(0), mcpRow(1), ctrl("mcpForward.enabled"), mcpRow(2), mcpRow(3),
-    { kind: "section", title: "Reset" },
-    row("reset.all", "Reset all settings", hasOverrides ? "Reset" : "No saved settings", "Clear all saved settings and restore defaults."),
+    ctrl("codeMode.enabled"),
+    row("codeMode.mcpServers", "Code Mode MCP servers", formatCodeModeMcpSummary(snapshot), "Choose which MCP servers Antigravity can use in Code Mode.", { overridden: overrides.codeMode?.mcpAllow !== undefined || overrides.codeMode?.mcpDeny !== undefined }),
+    ctrl("mcpForward.enabled"),
+    row("mcpForward.servers", "MCP forwarding servers", formatMcpForwardSummary(snapshot), "Choose which MCP servers connect directly to Antigravity.", { overridden: overrides.mcpForward?.allow !== undefined || overrides.mcpForward?.deny !== undefined }),
   ];
 }
 

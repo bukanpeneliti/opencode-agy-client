@@ -11,26 +11,25 @@ import {
   formatQuotaBadge,
   formatQuotaBridgeStatusDescription,
   formatSidebarAlert,
+  isMcpServerEnabled,
   normalizeGuiQuotaPillSetting,
   quotaLevel,
+  removeMcpServerFromLists,
   resolveActiveBlockForBadge,
   resolveQuotaBridgePortState,
   resolveQuotaBridgeTokenState,
   selectLowestQuotaEntry,
+  toggleMcpServerAccess,
   type AgyBlockState,
   type QuotaBadgeView,
   type QuotaEntryLike,
   type QuotaModelClass,
 } from "./tui-helpers.js";
 
-export { normalizeGuiQuotaPillSetting };
+export { normalizeGuiQuotaPillSetting, removeMcpServerFromLists, toggleMcpServerAccess };
 
 type ComposerPillTone = "success" | "warning" | "danger" | "accent";
 export type IconName = string;
-interface UiSelectOption<Value extends string = string> {
-  readonly value: Value;
-  readonly label: string;
-}
 export const GUI_PROVIDER_ID = "agy-client";
 
 export interface GuiComposerPillInput {
@@ -170,45 +169,28 @@ export function buildModelQuotaBadges(
   return badges;
 }
 
-type McpServerAccessMode = "default" | "allow" | "deny";
-
-export const MCP_ACCESS_SELECT_OPTIONS: readonly UiSelectOption<McpServerAccessMode>[] = [
-  { value: "default", label: "Default" },
-  { value: "allow", label: "Allow" },
-  { value: "deny", label: "Deny" },
-];
-
-function describeAvailableMcpServer(server: AgyAvailableMcpServer, scope: "codeMode" | "mcpForward"): string {
+function describeAvailableMcpServer(server: AgyAvailableMcpServer, scope: "codeMode" | "mcpForward", hasExplicitAllow: boolean, entryAllow: boolean, entryDeny: boolean): string {
   const parts: string[] = [server.type, server.status];
-  if (server.disabled === true) parts.push("disabled in config");
+  if (server.disabled === true) parts.push("disabled in OpenCode config");
   if (scope === "codeMode") {
-    if (server.codemode === false) parts.push("disabled by codemode: false");
-    else if (!server.codeModeEligible) parts.push("not available in Code Mode");
+    if (server.codemode === false) parts.push("turned off for Code Mode in OpenCode settings");
+    else if (!server.codeModeEligible) parts.push("cannot run in Code Mode");
+    else if (hasExplicitAllow && !entryAllow && !entryDeny) parts.push("not included in your custom server list");
   } else if (!server.forwardEligible) {
-    parts.push("not available for forwarding");
+    parts.push("cannot be forwarded");
   }
   return parts.join(" · ");
 }
 
 export function buildMcpServerRows(availableServers: readonly AgyAvailableMcpServer[], allow: readonly string[], deny: readonly string[], scope: "codeMode" | "mcpForward") {
-  return buildMcpServerRowEntries(availableServers, allow, deny, scope).map((entry) => {
-    const mode: McpServerAccessMode = entry.deny ? "deny" : entry.allow ? "allow" : "default";
-    return {
-      name: entry.name, mode, available: entry.available, eligible: entry.eligible,
-      description: entry.server ? describeAvailableMcpServer(entry.server, scope) : `In ${mode} list (not in OpenCode MCP config)`,
-    };
-  });
-}
-
-export function applyMcpServerMode(allow: readonly string[], deny: readonly string[], serverName: string, mode: McpServerAccessMode): { readonly allow: string[]; readonly deny: string[] } {
-  const target = serverName.trim();
-  const dedupe = (arr: readonly string[]) => [...new Set(arr.map((x) => x.trim()).filter(Boolean))].filter((x) => x !== target);
-  const nextAllow = dedupe(allow), nextDeny = dedupe(deny);
-  if (target) {
-    if (mode === "allow") nextAllow.push(target);
-    if (mode === "deny") nextDeny.push(target);
-  }
-  return { allow: nextAllow, deny: nextDeny };
+  const hasExplicitAllow = allow.length > 0;
+  return buildMcpServerRowEntries(availableServers, allow, deny, scope).map((entry) => ({
+    name: entry.name,
+    enabled: entry.available && entry.eligible && isMcpServerEnabled(allow, deny, entry.name, scope),
+    available: entry.available,
+    eligible: entry.eligible,
+    description: entry.server ? describeAvailableMcpServer(entry.server, scope, hasExplicitAllow, entry.allow, entry.deny) : "Not in OpenCode MCP settings",
+  }));
 }
 
 export function formatQuotaBridgeTokenDescription(tokenInfo: AgyQuotaBridgeTokenInfo): string {

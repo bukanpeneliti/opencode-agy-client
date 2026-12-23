@@ -283,7 +283,7 @@ describe("src/tui.tsx", () => {
     }
   });
 
-  test("quota bridge port 0 and empty submit null with Auto toast", async () => {
+  test("quota bridge port 0 and empty submit null with automatic toast", async () => {
     const h = createHarness();
     const cleanup = await plugin.setup(h.context);
     try {
@@ -292,11 +292,21 @@ describe("src/tui.tsx", () => {
       const selections: Array<string | undefined> = ["quotaBridge.port", "quotaBridge.port", undefined];
       h.context.ui.dialog.select = async (_opts: any) => selections.shift();
       const rawInputs = ["0", ""];
-      h.context.ui.dialog.prompt = async (_opts: any) => rawInputs.shift();
+      const promptOpts: any[] = [];
+      h.context.ui.dialog.prompt = async (opts: any) => { promptOpts.push(opts); return rawInputs.shift(); };
       await globalCommand(h, "agy-client.settings").run();
       expect(patches).toEqual([{ quotaBridge: { port: null } }, { quotaBridge: { port: null } }]);
+      expect(promptOpts).toHaveLength(2);
+      for (const opts of promptOpts) {
+        expect(opts).toMatchObject({
+          title: "Quota bridge port",
+          description: "Enter a port from 1 to 65535, or leave empty for an automatic port.",
+          value: "",
+          placeholder: "Automatic",
+        });
+      }
       const messages = h.toasts.map((t: any) => t.message);
-      expect(messages.filter((message: string) => message === "Quota bridge port set to Auto.")).toHaveLength(2);
+      expect(messages.filter((message: string) => message === "Quota bridge port set to automatic.")).toHaveLength(2);
       expect(messages).not.toContain("Quota bridge port set to null.");
     } finally { cleanup(); await Promise.resolve(); }
   });
@@ -368,11 +378,11 @@ describe("src/tui.tsx", () => {
     try {
       const patches: any[] = [];
       h.rpc.updateSettings = async (patch: any) => { patches.push(patch); return { ...initialSettings }; };
-      const selections: Array<string | undefined> = ["codeMode.mcpAllow", "docs", undefined, undefined];
+      const selections: Array<string | undefined> = ["codeMode.mcpServers", "docs", undefined, undefined];
       let firedSettingsChanged = false;
       h.context.ui.dialog.select = async (opts: any) => {
         const value = selections.shift();
-        if (opts.title === "Code Mode: Allowed MCP servers" && !firedSettingsChanged) {
+        if (opts.title === "Code Mode MCP servers" && !firedSettingsChanged) {
           firedSettingsChanged = true;
           for (const handler of h.handlers.get(AGY_RPC_EVENT_TYPES.settingsChanged) ?? []) {
             handler({ type: AGY_RPC_EVENT_TYPES.settingsChanged, data: updatedSettings });
@@ -381,7 +391,173 @@ describe("src/tui.tsx", () => {
         return value;
       };
       await globalCommand(h, "agy-client.settings").run();
-      expect(patches).toEqual([{ codeMode: { mcpAllow: [] } }]);
+      // Latest snapshot allows only docs; toggling it off clears the allow and writes a deny.
+      expect(patches).toEqual([{ codeMode: { mcpAllow: [], mcpDeny: ["docs"] } }]);
+    } finally { cleanup(); await Promise.resolve(); }
+  });
+
+  test("MCP picker toggles Code Mode and forwarding servers on and off, removes stale entries, and toasts ineligible servers", async () => {
+    const available = [
+      { name: "docs", type: "local", status: "connected", codeModeEligible: true, forwardEligible: true },
+      { name: "remote-api", type: "remote", status: "connected", codeModeEligible: false, forwardEligible: true },
+      { name: "local-only", type: "local", status: "connected", codeModeEligible: true, forwardEligible: false },
+    ];
+    async function runPicker(effectivePatch: any, picks: Array<string | undefined>) {
+      const h = createHarness();
+      h.rpc.getSettings = async () => ({
+        ...baseSettings,
+        effective: {
+          ...baseSettings.effective,
+          codeMode: { enabled: true, mcpAllow: [], mcpDeny: [], ...(effectivePatch.codeMode ?? {}) },
+          mcpForward: { enabled: true, allow: [], deny: [], ...(effectivePatch.mcpForward ?? {}) },
+        },
+        availableMcpServers: available,
+      });
+      const cleanup = await plugin.setup(h.context);
+      const patches: any[] = [];
+      h.rpc.updateSettings = async (patch: any) => { patches.push(patch); return baseSettings; };
+      h.context.ui.dialog.select = async (_opts: any) => picks.shift();
+      try {
+        await globalCommand(h, "agy-client.settings").run();
+      } finally { cleanup(); await Promise.resolve(); }
+      return { h, patches };
+    }
+
+    // Code Mode normal mode: toggling an implicitly-on server off writes a deny.
+    expect((await runPicker({}, ["codeMode.mcpServers", "docs", undefined, undefined])).patches).toEqual([
+      { codeMode: { mcpAllow: [], mcpDeny: ["docs"] } },
+    ]);
+    // Code Mode explicit allowlist: toggling a server on writes an allow.
+    expect((await runPicker({ codeMode: { mcpAllow: ["other"] } }, ["codeMode.mcpServers", "docs", undefined, undefined])).patches).toEqual([
+      { codeMode: { mcpAllow: ["other", "docs"], mcpDeny: [] } },
+    ]);
+    // MCP forwarding opt-in: toggling on and off commits allow-list changes.
+    expect((await runPicker({}, ["mcpForward.servers", "docs", undefined, undefined])).patches).toEqual([
+      { mcpForward: { allow: ["docs"], deny: [] } },
+    ]);
+    expect((await runPicker({ mcpForward: { allow: ["docs"] } }, ["mcpForward.servers", "docs", undefined, undefined])).patches).toEqual([
+      { mcpForward: { allow: [], deny: [] } },
+    ]);
+    // Stale entries are removed from both lists.
+    expect((await runPicker({ codeMode: { mcpAllow: ["ghost"], mcpDeny: ["ghost"] } }, ["codeMode.mcpServers", "ghost", undefined, undefined])).patches).toEqual([
+      { codeMode: { mcpAllow: [], mcpDeny: [] } },
+    ]);
+    expect((await runPicker({ mcpForward: { allow: ["ghost"], deny: ["ghost"] } }, ["mcpForward.servers", "ghost", undefined, undefined])).patches).toEqual([
+      { mcpForward: { allow: [], deny: [] } },
+    ]);
+    // Ineligible servers toast and commit nothing.
+    const ineligible = await runPicker({}, ["codeMode.mcpServers", "remote-api", undefined, undefined]);
+    expect(ineligible.patches).toEqual([]);
+    expect(ineligible.h.toasts).toContainEqual(expect.objectContaining({
+      title: "Code Mode MCP servers",
+      message: "remote-api cannot run in Code Mode.",
+      variant: "info",
+    }));
+    const ineligibleForward = await runPicker({}, ["mcpForward.servers", "local-only", undefined, undefined]);
+    expect(ineligibleForward.patches).toEqual([]);
+    expect(ineligibleForward.h.toasts).toContainEqual(expect.objectContaining({
+      title: "MCP forwarding servers",
+      message: "local-only cannot be forwarded.",
+      variant: "info",
+    }));
+  });
+
+  test("nested select dialogs pass a description on every option and main rows carry no override asterisk", async () => {
+    const h = createHarness();
+    h.rpc.getSettings = async () => ({
+      ...baseSettings,
+      overrides: { tui: { sidebar: false }, gui: { quotaPill: "always" } },
+    });
+    const cleanup = await plugin.setup(h.context);
+    try {
+      const mainOpts: any[] = [];
+      const nestedOpts = new Map<string, any>();
+      const selections: Array<string | undefined> = [
+        "gui.quotaPill", undefined,
+        "tui.quotaIndicator", undefined,
+        "authMethod", undefined,
+        undefined,
+      ];
+      h.context.ui.dialog.select = async (opts: any) => {
+        if (opts.title === "Antigravity Settings") mainOpts.push(opts);
+        else nestedOpts.set(opts.title, opts);
+        return selections.shift();
+      };
+      await globalCommand(h, "agy-client.settings").run();
+
+      expect(mainOpts.length).toBeGreaterThan(0);
+      for (const opts of mainOpts) {
+        for (const option of opts.options) expect(String(option.title).endsWith(" *")).toBe(false);
+        expect(opts.options.map((option: any) => option.value)).toContain("codeMode.mcpServers");
+        expect(opts.options.map((option: any) => option.value)).toContain("mcpForward.servers");
+        expect(opts.options.map((option: any) => option.value)).not.toContain("reset.all");
+      }
+      const byTitle = (title: string) => nestedOpts.get(title)?.options;
+      expect(byTitle("Desktop quota pill")).toEqual([
+        { value: "auto", title: "Auto", description: "Show the quota pill only when using an Antigravity model." },
+        { value: "always", title: "Always", description: "Show the quota pill for all models." },
+        { value: "off", title: "Off", description: "Hide the quota pill." },
+      ]);
+      expect(byTitle("TUI quota badge")).toEqual([
+        { value: "auto", title: "Auto", description: "Show the quota badge in the footer, and hide it when opencode-quota is active." },
+        { value: "true", title: "Always", description: "Show the quota badge in the footer even when opencode-quota is active." },
+        { value: "false", title: "Off", description: "Hide the quota badge in the footer." },
+      ]);
+      const authOptions = byTitle("Fallback sign-in method");
+      expect(authOptions.map((option: any) => option.value)).toEqual(["", "oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"]);
+      for (const options of [byTitle("Desktop quota pill"), byTitle("TUI quota badge"), authOptions]) {
+        expect(options.length).toBeGreaterThan(0);
+        for (const option of options) expect(String(option.description ?? "").trim().length).toBeGreaterThan(0);
+      }
+    } finally { cleanup(); await Promise.resolve(); }
+  });
+
+  test("Antigravity Settings dialog.select options include footer and omit category so OpenCode renders row values", async () => {
+    const h = createHarness();
+    const cleanup = await plugin.setup(h.context);
+    try {
+      const mainOpts: any[] = [];
+      h.context.ui.dialog.select = async (opts: any) => {
+        if (opts.title === "Antigravity Settings") mainOpts.push(opts);
+        return undefined;
+      };
+      await globalCommand(h, "agy-client.settings").run();
+      expect(mainOpts.length).toBeGreaterThan(0);
+      for (const opts of mainOpts) {
+        expect(opts.options.length).toBeGreaterThan(0);
+        for (const option of opts.options) {
+          expect("category" in option).toBe(false);
+          expect("footer" in option).toBe(true);
+          expect(typeof option.footer).toBe("string");
+        }
+      }
+    } finally { cleanup(); await Promise.resolve(); }
+  });
+
+  test("ctrl+r in the settings dialog still triggers confirmAndResetAll", async () => {
+    const h = createHarness();
+    h.rpc.getSettings = async () => ({ ...baseSettings, overrides: { gui: { quotaPill: "always" } } });
+    const cleanup = await plugin.setup(h.context);
+    try {
+      let resetCalls = 0;
+      h.rpc.resetSettings = async () => { resetCalls += 1; return baseSettings; };
+      const confirmOpts: any[] = [];
+      h.context.ui.dialog.confirm = async (opts: any) => { confirmOpts.push(opts); return true; };
+      let calls = 0;
+      h.context.ui.dialog.select = async (opts: any) => {
+        calls += 1;
+        if (calls === 1) {
+          expect(opts.actions).toEqual([
+            expect.objectContaining({ bind: "ctrl+r", title: "Reset all", side: "right", selection: "none" }),
+          ]);
+          opts.actions[0].onTrigger();
+        }
+        return undefined;
+      };
+      await globalCommand(h, "agy-client.settings").run();
+      expect(confirmOpts).toEqual([expect.objectContaining({ title: "Reset Antigravity Settings" })]);
+      expect(resetCalls).toBe(1);
+      expect(h.toasts).toContainEqual(expect.objectContaining({ title: "Antigravity Settings", message: "Settings reset to defaults.", variant: "success" }));
     } finally { cleanup(); await Promise.resolve(); }
   });
 
@@ -965,7 +1141,7 @@ describe("src/tui.tsx", () => {
           settingsOpts = opts;
           return settingsCalls === 1 ? settingsPending.promise : Promise.resolve(undefined);
         }
-        if (opts.title === "Code Mode: Allowed MCP servers") {
+        if (opts.title === "Code Mode MCP servers") {
           mcpOpts = opts;
           return mcpPending.promise;
         }
@@ -978,13 +1154,14 @@ describe("src/tui.tsx", () => {
       expect(settingsOpts.search("quota bridge", settingsOpts.options).map((option: any) => option.value)).toContain("quotaBridge.port");
       expect(settingsOpts.search("updates", settingsOpts.options).map((option: any) => option.value)).toContain("updates.autoCheck");
       expect(h.dialogSets).toContainEqual({ size: "large" });
-      settingsPending.resolve("codeMode.mcpAllow");
+      settingsPending.resolve("codeMode.mcpServers");
       await flushMicrotasks(25);
       expect(mcpOpts).toBeDefined();
       expect(mcpOpts.search).toBe(filterSelectOptions);
       expect(mcpOpts.options.map((option: any) => option.value)).toEqual(["docs", "remote-api"]);
       expect(mcpOpts.options.every((option: any) => !("disabled" in option))).toBe(true);
-      expect(mcpOpts.search("not available in code mode", mcpOpts.options).map((option: any) => option.value)).toEqual(["remote-api"]);
+      expect(mcpOpts.options.map((option: any) => option.footer)).toEqual(["On", "Off"]);
+      expect(mcpOpts.search("cannot run in code mode", mcpOpts.options).map((option: any) => option.value)).toEqual(["remote-api"]);
       expect(h.dialogSets.filter((entry) => entry.size === "large")).toHaveLength(2);
       mcpPending.resolve(undefined);
       await run;

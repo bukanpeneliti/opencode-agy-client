@@ -124,7 +124,7 @@ const SPEC_HANDLERS: Record<SettingFieldKind, { sanitize: (v: unknown) => unknow
   guiQuotaPill: { sanitize: normalizeGuiQuotaPillValue, error: (k) => ["invalid_input", `${k} must be "auto", "always", or "off".`] },
   stringList: { sanitize: (v) => (Array.isArray(v) ? normalizeStringList(v) : undefined), error: (k) => ["invalid_input", `${k} must be an array of server names.`] },
   authMethod: { sanitize: normalizeAuthMethodValue, error: () => ["invalid_auth_method", `authMethod must be ${AUTH_METHODS.slice(0, -1).map((method) => `"${method}"`).join(", ")}, or "${AUTH_METHODS[AUTH_METHODS.length - 1]}".`] },
-  port: { sanitize: normalizeStoredPort, error: () => ["invalid_port", "Enter a whole number from 1 to 65535, or 0 for Auto."] },
+  port: { sanitize: normalizeStoredPort, error: () => ["invalid_port", "Enter a whole number from 1 to 65535, or leave empty for automatic."] },
 };
 
 const readSpec = (obj: Record<string, any>, spec: SettingFieldSpec): unknown =>
@@ -372,7 +372,7 @@ export function applyPatchToOverrides(
         next, sectionPatch.port, getExternalEnvQuotaPort?.() !== undefined,
         ["port_env_locked", `Quota bridge port is read-only while ${QUOTA_BRIDGE_PORT_ENV} is set.`],
         (v) => v === null || v === 0, normalizeStoredPort,
-        ["invalid_port", "Enter a whole number from 1 to 65535, or 0 for Auto."], "port",
+        ["invalid_port", "Enter a whole number from 1 to 65535, or leave empty for automatic."], "port",
       );
       if (portErr) return portErr;
       const tokenErr = patchQuotaBridgeSecret(

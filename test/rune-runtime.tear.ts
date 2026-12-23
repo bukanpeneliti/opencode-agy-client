@@ -934,7 +934,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
         app.resetOutcome = action.valid ? "valid" : "invalid";
         const page = app.h.settingsPages[0];
         if (page) {
-          const tree = page.render(app.h.view);
+          const tree = page.renderActions(app.h.view);
           const button = findByKey(tree, "agy-settings-reset-button");
           button.props.onPress();
         }
@@ -994,7 +994,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
         field.props.editor.SetText(nextValue);
         const tree = page.render(app.h.view);
         const texts = collectNodes(tree).filter((node) => node.type === "text").map((node) => node.props.text);
-        const portInvalidVisible = texts.includes("Enter a whole number from 1 to 65535, or 0 for Auto.");
+        const portInvalidVisible = texts.includes("Enter a whole number from 1 to 65535, or leave empty for automatic.");
         await flushMicrotasks(20);
         return { op, before, after: snap(app), portInvalidVisible, editorValue: nextValue };
       }

@@ -114,7 +114,7 @@ interface BridgeSession {
   skillBridgeDesired?: boolean; skillBridgeAttached?: boolean; worktreeBridgeAttached?: boolean;
   hasPluginHostedMcp?: boolean; lastMcpSignature?: string; eagerMcpServers?: readonly string[]; injectedAgentInstructions?: string;
   openCodeInstructions?: string; openCodeSkills?: readonly OpenCodeSkillEntry[]; openCodeSkillsSignature?: string; resolvedOpenCodeSkills?: readonly ResolvedOpenCodeSkill[]; resolvedOpenCodeSkillsGeneration?: number;
-  injectedOpenCodeInstructionsHash?: string; injectedBaseInstructionsHash?: string; injectedBridgeInstructionsHash?: string; injectedBaseChunkHashes?: readonly string[]; systemPromptAppendedHash?: string; openCodeDate?: string; lastOpenCodeDate?: string;
+  injectedOpenCodeInstructionsHash?: string; injectedBaseInstructionsHash?: string; injectedBridgeInstructionsHash?: string; injectedBaseChunkHashes?: readonly string[]; systemPromptAppendedHash?: string; systemPromptAppendedAgent?: string; openCodeDate?: string; lastOpenCodeDate?: string;
   bufferedBackgroundResults?: string[]; batchFlushTimer?: ReturnType<typeof setTimeout>; pendingBatchFlush?: boolean;
   deferredRestartWaiting?: boolean; deferredRestartNoticeText?: string; deferredRestartTimer?: ReturnType<typeof setTimeout>; bypassNextRestartSubagentWait?: boolean;
   availableCommands?: ReadonlySet<string>; supportsEmbeddedContext?: boolean; supportsImage?: boolean;
@@ -168,6 +168,9 @@ const LOCAL_META = { providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true 
 
 const wrapOpenCodeInstructions = (body: string) =>
   `[OpenCode session instructions]\nFollow these additional workspace and session instructions from OpenCode:\n${body}\n[End OpenCode session instructions]`;
+
+const wrapActiveAgentInstructions = (agent: string, customSys: string) =>
+  `[Active OpenCode agent: ${agent}]\nFollow these agent-specific workflow instructions in this session. When launching OpenCode subagents, call the opencode-subagent MCP "run" tool.\n${customSys}\n[End active OpenCode agent instructions]`;
 
 const statusUrlForMessage = (msg: string) =>
   /terms of service/i.test(msg) ? ANTIGRAVITY_TERMS_URL : /gemini_api_key|api key/i.test(msg) ? GEMINI_API_KEY_URL : ANTIGRAVITY_DOCS_URL;
@@ -2412,7 +2415,7 @@ export class AgySessionBridge {
     if (!proc || s.proc === proc) {
       Object.assign(s, {
         proc: undefined, acpSessionId: undefined, lastModelId: undefined, pendingModelId: undefined, lastAppliedThoughtLevel: undefined,
-        supportsAudio: undefined, supportsSystemPromptAppend: undefined, systemPromptAppendedHash: undefined,
+        supportsAudio: undefined, supportsSystemPromptAppend: undefined, systemPromptAppendedHash: undefined, systemPromptAppendedAgent: undefined,
         hasConfigModelOption: undefined, lastBaseModelId: undefined, lastServerThoughtLevel: undefined, hasConfigThoughtOption: undefined,
         subagentAttached: undefined, subagentOmittedForCatalog: undefined, subagentAgent: undefined,
         skillBridgeDesired: undefined, skillBridgeAttached: undefined, worktreeBridgeAttached: undefined, hasPluginHostedMcp: undefined, lastMcpSignature: undefined, eagerMcpServers: undefined,
@@ -2818,23 +2821,27 @@ export class AgySessionBridge {
           nextMcpSig = computeMcpServersSignature(mcp.servers);
 
           await this.pendingForks.get(s.sessionID)?.catch(() => {});
+          const effectiveStoredCtx = storedCtx ?? this.sessionStoredTurnContext(s);
+          const activeAgent = turnCtx?.agent || (s.agentExplicit ? s.agent : undefined) || effectiveStoredCtx.agent || s.agent;
+          const baseIns = (turnCtx?.instructions ?? effectiveStoredCtx.instructions)?.trim() || undefined;
           const [storedId, ins] = await Promise.all([
             this.storeGet<string>(`${KEY_PREFIX.session}${s.sessionID}`),
-            this.computeSessionInstructions(s, turnCtx, storedCtx ?? this.sessionStoredTurnContext(s), { worktreeBridgeAttached: worktreeAttached, skillBridgeAttached: skillAttached }),
+            this.computeSessionInstructions(s, turnCtx, effectiveStoredCtx, { worktreeBridgeAttached: worktreeAttached, skillBridgeAttached: skillAttached }),
           ]);
           const hashSourceId = typeof storedId === "string" && storedId ? s.sessionID : forkParentId;
           const prefetchOwnResumeKeys = typeof storedId === "string" && Boolean(storedId);
-          const [storedFullInsHash, storedBaseInsHash, storedBridgeInsHash, storedBaseChunkHashes, prefetchedAgent, prefetchedDate] = hashSourceId
+          const [storedFullInsHash, storedBaseInsHash, storedBridgeInsHash, storedBaseChunkHashes, storedSourceAgent, prefetchedDate] = hashSourceId
             ? await Promise.all([
                 this.resolveStoredSessionString(hashSourceId, KEY_PREFIX.instructions),
                 this.resolveStoredSessionString(hashSourceId, KEY_PREFIX.instructionsBase),
                 this.resolveStoredSessionString(hashSourceId, KEY_PREFIX.instructionsBridge),
                 this.resolveStoredBaseChunkHashes(hashSourceId),
-                prefetchOwnResumeKeys ? this.resolveStoredSessionString(s.sessionID, KEY_PREFIX.agent) : Promise.resolve(undefined),
+                this.resolveStoredSessionString(hashSourceId, KEY_PREFIX.agent),
                 prefetchOwnResumeKeys ? this.resolveStoredSessionString(s.sessionID, KEY_PREFIX.date) : Promise.resolve(undefined),
               ])
             : [undefined, undefined, undefined, undefined, undefined, undefined];
-          return { mcp, storedId, storedFullInsHash, storedBaseInsHash, storedBridgeInsHash, storedBaseChunkHashes, prefetchOwnResumeKeys, prefetchedAgent, prefetchedDate, ins };
+          const prefetchedAgent = prefetchOwnResumeKeys ? storedSourceAgent : undefined;
+          return { mcp, storedId, storedFullInsHash, storedBaseInsHash, storedBridgeInsHash, storedBaseChunkHashes, prefetchOwnResumeKeys, prefetchedAgent, prefetchedDate, ins, activeAgent, baseIns, storedSourceAgent };
         };
 
         try {
@@ -2874,15 +2881,27 @@ export class AgySessionBridge {
             }
           }
           if (!proc) throw new Error("Failed to establish Antigravity ACP process");
-          const { storedId, storedFullInsHash, storedBaseInsHash, storedBridgeInsHash, storedBaseChunkHashes, prefetchOwnResumeKeys, prefetchedAgent, prefetchedDate, ins } = prepRes;
+          const { storedId, storedFullInsHash, storedBaseInsHash, storedBridgeInsHash, storedBaseChunkHashes, prefetchOwnResumeKeys, prefetchedAgent, prefetchedDate, ins, activeAgent, baseIns, storedSourceAgent } = prepRes;
           computedInstructions = ins;
-          const buildMeta = (appendBody?: string) => {
+          let agentAppendBlock: string | undefined;
+          if (s.supportsSystemPromptAppend) {
+            const customAgentSys = turnCtx?.agentSystem !== undefined
+              ? turnCtx.agentSystem
+              : await this.loadAgentSystem(s.cwd, activeAgent).catch(() => undefined);
+            if (customAgentSys && !isPromptTextAlreadyContained(customAgentSys, baseIns)) {
+              agentAppendBlock = wrapActiveAgentInstructions(activeAgent, customAgentSys);
+            }
+          }
+          assertActive();
+          const buildMeta = (instructionsBody?: string, agentBlock?: string) => {
             const meta: Record<string, unknown> = {};
             if (eagerServerNames.length > 0) meta.eagerMcpServers = [...eagerServerNames];
-            if (appendBody) meta.systemPrompt = { append: wrapOpenCodeInstructions(appendBody) };
+            const parts = [instructionsBody ? wrapOpenCodeInstructions(instructionsBody) : undefined, agentBlock].filter((v): v is string => Boolean(v));
+            if (parts.length > 0) meta.systemPrompt = { append: parts.join("\n\n") };
             return Object.keys(meta).length > 0 ? { antigravity: meta } : undefined;
           };
-          const newSessionMeta = buildMeta(s.supportsSystemPromptAppend ? ins.text : undefined);
+          const newAgentAppendBlock = s.supportsSystemPromptAppend ? agentAppendBlock : undefined;
+          const newSessionMeta = buildMeta(s.supportsSystemPromptAppend ? ins.text : undefined, newAgentAppendBlock);
           let resumeAppendBody: string | undefined;
           if (s.supportsSystemPromptAppend && ins.text) {
             if (storedFullInsHash && storedFullInsHash === ins.hash) {
@@ -2897,7 +2916,8 @@ export class AgySessionBridge {
               resumeAppendBody = ins.text;
             }
           }
-          const resumeSessionMeta = buildMeta(resumeAppendBody);
+          const resumeAgentAppendBlock = s.supportsSystemPromptAppend && agentAppendBlock && storedSourceAgent !== activeAgent ? agentAppendBlock : undefined;
+          const resumeSessionMeta = buildMeta(resumeAppendBody, resumeAgentAppendBlock);
           let res: any, resumeFailed = false, forkedFromParentId: string | undefined;
           if (typeof storedId === "string" && storedId && proc.supportsResumeSession()) {
             try { res = await proc.withAuthRetry(() => proc.resumeSession(storedId, s.cwd, resumeSessionMeta, this.disposeAbort.signal), authed); } catch { res = undefined; resumeFailed = true; }
@@ -2952,6 +2972,14 @@ export class AgySessionBridge {
             }
             if (remaining.length > 0) await Promise.all(remaining);
             if (forkedFromParentId) await this.inheritForkedSessionState(s.sessionID, forkedFromParentId, s);
+          }
+          const appendedAgentBlock = sessionState === "fresh" ? newAgentAppendBlock : resumeAgentAppendBlock;
+          if (appendedAgentBlock) {
+            s.injectedAgentInstructions = activeAgent;
+            s.systemPromptAppendedAgent = activeAgent;
+            void this.storeSet(`${KEY_PREFIX.agent}${s.sessionID}`, activeAgent);
+          } else {
+            s.systemPromptAppendedAgent = undefined;
           }
           if (s.supportsSystemPromptAppend && ins.text) {
             const baseUnchanged = Boolean(storedBaseInsHash && ins.baseHash && storedBaseInsHash === ins.baseHash);
@@ -3406,11 +3434,18 @@ export class AgySessionBridge {
         if (s.lastContextUsed === undefined) s.lastContextUsed = prevUsed;
         return { compacted: false, summary: "" };
       }
-      s.historyCheckpoints = s.historyInterrupted = s.historyPrefix = s.capturedPriorGroups = s.injectedAgentInstructions = undefined;
-      if (s.systemPromptAppendedHash) await this.clearSessionKeys(sessionID, [KEY_PREFIX.history, KEY_PREFIX.agent]);
-      else {
+      const agentInSystemPrompt = Boolean(s.systemPromptAppendedAgent && s.injectedAgentInstructions === s.systemPromptAppendedAgent);
+      s.historyCheckpoints = s.historyInterrupted = s.historyPrefix = s.capturedPriorGroups = undefined;
+      if (!agentInSystemPrompt) s.injectedAgentInstructions = s.systemPromptAppendedAgent;
+      const keysToClear: string[] = [KEY_PREFIX.history];
+      if (!agentInSystemPrompt && !s.systemPromptAppendedAgent) keysToClear.push(KEY_PREFIX.agent);
+      if (!s.systemPromptAppendedHash) {
         s.injectedOpenCodeInstructionsHash = s.injectedBaseInstructionsHash = s.injectedBridgeInstructionsHash = s.injectedBaseChunkHashes = undefined;
-        await this.clearSessionKeys(sessionID, [KEY_PREFIX.history, KEY_PREFIX.agent, KEY_PREFIX.instructions, KEY_PREFIX.instructionsBase, KEY_PREFIX.instructionsBridge, KEY_PREFIX.instructionsBaseChunks]);
+        keysToClear.push(KEY_PREFIX.instructions, KEY_PREFIX.instructionsBase, KEY_PREFIX.instructionsBridge, KEY_PREFIX.instructionsBaseChunks);
+      }
+      await this.clearSessionKeys(sessionID, keysToClear);
+      if (!agentInSystemPrompt && s.systemPromptAppendedAgent) {
+        await this.storeSet(`${KEY_PREFIX.agent}${sessionID}`, s.systemPromptAppendedAgent);
       }
       const tokens = buildTokenUsage(promptResult?.usage);
       this.clearAuthConnectionStatus();
@@ -3518,7 +3553,7 @@ export class AgySessionBridge {
       }
       Object.assign(s, {
         availableCommands: undefined, resumeFallbackWarning: undefined, subagentOmittedForCatalog: undefined, subagentAgent: undefined,
-        injectedAgentInstructions: undefined, injectedOpenCodeInstructionsHash: undefined, injectedBaseInstructionsHash: undefined, injectedBridgeInstructionsHash: undefined, injectedBaseChunkHashes: undefined, systemPromptAppendedHash: undefined, lastOpenCodeDate: undefined, compactCapture: undefined,
+        injectedAgentInstructions: undefined, injectedOpenCodeInstructionsHash: undefined, injectedBaseInstructionsHash: undefined, injectedBridgeInstructionsHash: undefined, injectedBaseChunkHashes: undefined, systemPromptAppendedHash: undefined, systemPromptAppendedAgent: undefined, lastOpenCodeDate: undefined, compactCapture: undefined,
         revertStaged: false, historyCheckpoints: undefined, historyInterrupted: undefined, historyPrefix: undefined, capturedPriorGroups: undefined,
         lastContextUsed: undefined, lastContextSize: undefined, lastSteps: undefined, lastStepsSignature: undefined, permissionAutoContinuesInUserTurn: 0, lastError: null,
         ...(!options?.preserveRevertCommitAck ? { pendingRevertCommitAck: false } : {}),
@@ -4670,14 +4705,15 @@ export class AgySessionBridge {
     }
 
     if (sessionState === "fresh") {
-      s.injectedAgentInstructions = s.lastOpenCodeDate = undefined;
+      s.injectedAgentInstructions = s.systemPromptAppendedAgent;
+      s.lastOpenCodeDate = undefined;
       if (!s.systemPromptAppendedHash) s.injectedOpenCodeInstructionsHash = s.injectedBaseInstructionsHash = s.injectedBridgeInstructionsHash = s.injectedBaseChunkHashes = undefined;
     }
     const baseIns = (turnCtx.instructions ?? storedCtx.instructions)?.trim() || undefined;
     if (s.injectedAgentInstructions !== agentForTurn) {
       const customSys = turnCtx.agentSystem ?? (await this.loadAgentSystem(s.cwd, agentForTurn).catch(() => undefined));
       if (customSys && !isPromptTextAlreadyContained(customSys, baseIns)) {
-        blocks = [{ type: "text", text: `[Active OpenCode agent: ${agentForTurn}]\nFollow these agent-specific workflow instructions in this session. When launching OpenCode subagents, call the opencode-subagent MCP "run" tool.\n${customSys}\n[End active OpenCode agent instructions]` }, ...blocks];
+        blocks = [{ type: "text", text: wrapActiveAgentInstructions(agentForTurn, customSys) }, ...blocks];
       } else if (!customSys && s.injectedAgentInstructions !== undefined) {
         blocks = [{ type: "text", text: `[Active OpenCode agent switched to: ${agentForTurn}. Previous custom agent restrictions no longer apply.]` }, ...blocks];
       }

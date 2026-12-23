@@ -1612,6 +1612,250 @@ describe("agy 1.5.31 compatibility", () => {
     });
   });
 
+  test("session/new systemPrompt.append includes active agent instructions without a first-prompt duplicate and survives compact and unchanged resume", async () => {
+    await withTempDir("agy-agent-append-fresh-", async (directory) => {
+      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+      const sessionID = "ses_agent_append_fresh";
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const providerOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: "SESSION INSTRUCTIONS" } };
+        const { stream } = await model.doStream({
+          prompt: userPrompt,
+          headers: primaryHeaders(sessionID, "alpha"),
+          providerOptions,
+        } as any);
+        await drainStream(stream);
+        expect(harness.newSessionCalls).toHaveLength(1);
+        const append = String(harness.newSessionCalls[0][1]?.antigravity?.systemPrompt?.append ?? "");
+        expect(append).toContain("[OpenCode session instructions]");
+        expect(append).toContain("SESSION INSTRUCTIONS");
+        expect(append).toContain("[Active OpenCode agent: alpha]");
+        expect(append).toContain("ALPHA CUSTOM SYSTEM");
+        const firstPrompt = promptText(harness.promptCalls.slice(0, 1));
+        expect(firstPrompt).toContain("Run the turn context test");
+        expect(firstPrompt).not.toContain("[Active OpenCode agent:");
+        expect(firstPrompt).not.toContain("ALPHA CUSTOM SYSTEM");
+        const s = (harness.bridge as any).sessions.get(sessionID);
+        expect(s.systemPromptAppendedAgent).toBe("alpha");
+        expect(s.injectedAgentInstructions).toBe("alpha");
+
+        s.availableCommands = new Set(["compact"]);
+        const compacted = await harness.bridge.compactSession(sessionID);
+        expect(compacted.compacted).toBe(true);
+        expect(s.injectedAgentInstructions).toBe("alpha");
+        expect(harness.storage.data.get(`opencode-agy-client:agent:${sessionID}`)).toBe("alpha");
+
+        const beforeCompactTurn = harness.promptCalls.length;
+        const secondPrompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
+        const afterCompact = await model.doStream({
+          prompt: secondPrompt,
+          headers: primaryHeaders(sessionID, "alpha"),
+          providerOptions,
+        } as any);
+        await drainStream(afterCompact.stream);
+        const afterCompactText = promptText(harness.promptCalls.slice(beforeCompactTurn));
+        expect(afterCompactText).not.toContain("[Active OpenCode agent:");
+        expect(afterCompactText).not.toContain("ALPHA CUSTOM SYSTEM");
+
+        await harness.bridge.disposeSessionProcess(sessionID);
+        const beforeResumeTurn = harness.promptCalls.length;
+        const thirdPrompt = [...secondPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "again" }] }];
+        const resumed = await model.doStream({
+          prompt: thirdPrompt,
+          headers: primaryHeaders(sessionID, "alpha"),
+          providerOptions,
+        } as any);
+        await drainStream(resumed.stream);
+        expect(harness.resumeSessionCalls).toHaveLength(1);
+        expect(harness.resumeSessionCalls[0][2]?.antigravity?.systemPrompt).toBeUndefined();
+        const resumedText = promptText(harness.promptCalls.slice(beforeResumeTurn));
+        expect(resumedText).not.toContain("[Active OpenCode agent:");
+        expect(resumedText).not.toContain("ALPHA CUSTOM SYSTEM");
+        expect(resumedText).not.toContain("[OpenCode session instructions]");
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("session/new systemPrompt.append contains only the active agent block when instructions are empty", async () => {
+    await withTempDir("agy-agent-append-empty-ins-", async (directory) => {
+      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+      const sessionID = "ses_agent_append_empty_ins";
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const { stream } = await model.doStream({
+          prompt: userPrompt,
+          headers: primaryHeaders(sessionID, "alpha"),
+          providerOptions: { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM" } },
+        } as any);
+        await drainStream(stream);
+        expect(harness.newSessionCalls).toHaveLength(1);
+        const append = String(harness.newSessionCalls[0][1]?.antigravity?.systemPrompt?.append ?? "");
+        expect(append).toContain("[Active OpenCode agent: alpha]");
+        expect(append).toContain("ALPHA CUSTOM SYSTEM");
+        expect(append).not.toContain("[OpenCode session instructions]");
+        const firstPrompt = promptText(harness.promptCalls.slice(0, 1));
+        expect(firstPrompt).toContain("Run the turn context test");
+        expect(firstPrompt).not.toContain("[Active OpenCode agent:");
+        expect(firstPrompt).not.toContain("ALPHA CUSTOM SYSTEM");
+        const s = (harness.bridge as any).sessions.get(sessionID);
+        expect(s.systemPromptAppendedAgent).toBe("alpha");
+        expect(s.injectedAgentInstructions).toBe("alpha");
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("mid-session agent switch notice re-emits after compact resets the injected agent to the appended agent", async () => {
+    await withTempDir("agy-agent-append-switch-compact-", async (directory) => {
+      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+      const sessionID = "ses_agent_append_switch_compact";
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const alphaOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: "SESSION INSTRUCTIONS" } };
+        const buildOptions = { [ACP_PROVIDER_ID]: { agent: "build", instructions: "SESSION INSTRUCTIONS" } };
+        const first = await model.doStream({
+          prompt: userPrompt,
+          headers: primaryHeaders(sessionID, "alpha"),
+          providerOptions: alphaOptions,
+        } as any);
+        await drainStream(first.stream);
+
+        const beforeSwitchTurn = harness.promptCalls.length;
+        const secondPrompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
+        const second = await model.doStream({
+          prompt: secondPrompt,
+          headers: primaryHeaders(sessionID, "build"),
+          providerOptions: buildOptions,
+        } as any);
+        await drainStream(second.stream);
+        expect(promptText(harness.promptCalls.slice(beforeSwitchTurn))).toContain("[Active OpenCode agent switched to: build. Previous custom agent restrictions no longer apply.]");
+
+        const s = (harness.bridge as any).sessions.get(sessionID);
+        expect(s.systemPromptAppendedAgent).toBe("alpha");
+        s.availableCommands = new Set(["compact"]);
+        const compacted = await harness.bridge.compactSession(sessionID);
+        expect(compacted.compacted).toBe(true);
+        expect(s.injectedAgentInstructions).toBe("alpha");
+        expect(harness.storage.data.get(`opencode-agy-client:agent:${sessionID}`)).toBe("alpha");
+
+        const beforeThirdTurn = harness.promptCalls.length;
+        const thirdPrompt = [...secondPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "again" }] }];
+        const third = await model.doStream({
+          prompt: thirdPrompt,
+          headers: primaryHeaders(sessionID, "build"),
+          providerOptions: buildOptions,
+        } as any);
+        await drainStream(third.stream);
+        const thirdText = promptText(harness.promptCalls.slice(beforeThirdTurn));
+        expect(thirdText).toContain("[Active OpenCode agent switched to: build. Previous custom agent restrictions no longer apply.]");
+        expect(thirdText).not.toContain("ALPHA CUSTOM SYSTEM");
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("session/resume appends active agent instructions after an agent switch while the process is down", async () => {
+    await withTempDir("agy-agent-append-resume-switch-", async (directory) => {
+      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+      const sessionID = "ses_agent_append_resume_switch";
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const alphaOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: "SESSION INSTRUCTIONS" } };
+        const buildOptions = { [ACP_PROVIDER_ID]: { agent: "build", instructions: "SESSION INSTRUCTIONS" } };
+        const first = await model.doStream({
+          prompt: userPrompt,
+          headers: primaryHeaders(sessionID, "alpha"),
+          providerOptions: alphaOptions,
+        } as any);
+        await drainStream(first.stream);
+
+        const secondPrompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
+        const second = await model.doStream({
+          prompt: secondPrompt,
+          headers: primaryHeaders(sessionID, "build"),
+          providerOptions: buildOptions,
+        } as any);
+        await drainStream(second.stream);
+
+        await harness.bridge.disposeSessionProcess(sessionID);
+        const beforeResumeTurn = harness.promptCalls.length;
+        const thirdPrompt = [...secondPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "again" }] }];
+        const third = await model.doStream({
+          prompt: thirdPrompt,
+          headers: primaryHeaders(sessionID, "alpha"),
+          providerOptions: alphaOptions,
+        } as any);
+        await drainStream(third.stream);
+        expect(harness.resumeSessionCalls).toHaveLength(1);
+        const resumeAppend = String(harness.resumeSessionCalls[0][2]?.antigravity?.systemPrompt?.append ?? "");
+        expect(resumeAppend).toContain("[Active OpenCode agent: alpha]");
+        expect(resumeAppend).toContain("ALPHA CUSTOM SYSTEM");
+        const resumedText = promptText(harness.promptCalls.slice(beforeResumeTurn));
+        expect(resumedText).toContain("again");
+        expect(resumedText).not.toContain("[Active OpenCode agent:");
+        expect(resumedText).not.toContain("ALPHA CUSTOM SYSTEM");
+        const s = (harness.bridge as any).sessions.get(sessionID);
+        expect(s.systemPromptAppendedAgent).toBe("alpha");
+        expect(s.injectedAgentInstructions).toBe("alpha");
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("session/new systemPrompt.append skips the agent block when the agent system is already in instructions", async () => {
+    await withTempDir("agy-agent-append-dedupe-", async (directory) => {
+      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+      const sessionID = "ses_agent_append_dedupe";
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const { stream } = await model.doStream({
+          prompt: userPrompt,
+          headers: primaryHeaders(sessionID, "alpha"),
+          providerOptions: { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "SHARED AGENT SYSTEM", instructions: "BASE INSTRUCTIONS\n\nSHARED AGENT SYSTEM" } },
+        } as any);
+        await drainStream(stream);
+        expect(harness.newSessionCalls).toHaveLength(1);
+        const append = String(harness.newSessionCalls[0][1]?.antigravity?.systemPrompt?.append ?? "");
+        expect(append).toContain("[OpenCode session instructions]");
+        expect(append).toContain("SHARED AGENT SYSTEM");
+        expect(append).not.toContain("[Active OpenCode agent:");
+        expect(promptText(harness.promptCalls.slice(0, 1))).not.toContain("[Active OpenCode agent:");
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("active agent instructions fall back to the user prompt when systemPrompt append is not advertised", async () => {
+    await withTempDir("agy-agent-append-fallback-", async (directory) => {
+      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: false });
+      const sessionID = "ses_agent_append_fallback";
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const { stream } = await model.doStream({
+          prompt: userPrompt,
+          headers: primaryHeaders(sessionID, "alpha"),
+          providerOptions: { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: "SESSION INSTRUCTIONS" } },
+        } as any);
+        await drainStream(stream);
+        expect(harness.newSessionCalls).toHaveLength(1);
+        expect(harness.newSessionCalls[0][1]?.antigravity?.systemPrompt).toBeUndefined();
+        const firstPrompt = promptText(harness.promptCalls.slice(0, 1));
+        expect(firstPrompt).toContain("[Active OpenCode agent: alpha]");
+        expect(firstPrompt).toContain("ALPHA CUSTOM SYSTEM");
+        const s = (harness.bridge as any).sessions.get(sessionID);
+        expect(s.systemPromptAppendedAgent).toBeUndefined();
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
   test("eagerMcpServers includes only built-in plugin servers and excludes forwarded MCP servers", async () => {
     await withTempDir("agy-151-eager-mcp-", async (directory) => {
       const harness = createAg151Harness(directory, { builtins: true });

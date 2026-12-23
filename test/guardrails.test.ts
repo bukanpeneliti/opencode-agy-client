@@ -5202,6 +5202,7 @@ describe("catalog and health probe", () => {
     let dispose: (() => Promise<void>) | undefined;
     try {
       dispose = (await plugin.setup(withPluginServices(ctx))) as () => Promise<void>;
+      expect(Array.from(commands.keys()).sort()).toEqual(["agy-quota", "agy-refresh", "agy-status"]);
       const refreshHandler = commands.get("agy-refresh");
       expect(refreshHandler).toBeDefined();
       expect(rpcHandlers?.reset).toBeDefined();

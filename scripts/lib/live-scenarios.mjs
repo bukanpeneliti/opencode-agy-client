@@ -1103,6 +1103,9 @@ async function scenarioBootstrap(ctx) {
   for (const required of ["agy-status", "agy-quota", "agy-refresh"]) {
     if (!commandNames.has(required)) throw new Error(`bootstrap: command "${required}" is not registered by GET /api/command`);
   }
+  for (const forbidden of ["agy-goal", "plan", "grill-me", "browser", "schedule", "teamwork", "learn", "boost", "swarm"]) {
+    if (commandNames.has(forbidden)) throw new Error(`bootstrap: unexpected forwarded command "${forbidden}" is still registered by GET /api/command`);
+  }
   return {
     status: "ok",
     pluginLoaded: true,

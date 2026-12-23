@@ -145,7 +145,7 @@ Run these slash commands in chat (matching actions are also in the Desktop and T
 - `/agy-quota`: Shows your current Antigravity quota.
 - `/agy-refresh`: Refreshes the current session's `agy` connection while keeping your chat history.
 
-Antigravity workflow commands (`/agy-goal`, `/plan`, `/grill-me`, `/browser`, `/schedule`, `/teamwork`, `/learn`, `/boost`, `/swarm`) are also available when using an `agy-client/*` model, unless another OpenCode command already uses that name.
+Native Antigravity slash commands (such as `/plan`, `/grill-me`, `/browser`, `/schedule`, `/teamwork`, `/learn`, `/boost`, and `/swarm`) pass through as normal prompt text on `agy-client/*` models, while OpenCode's own slash commands (`/goal`, `/compact`, `/btw`) stay native.
 
 To change settings, open **Settings → Antigravity** in Desktop or Web, or run **Antigravity: Settings** from the TUI command palette. UI, update, and quota bridge settings apply immediately; feature toggles, MCP settings, and fallback sign-in apply to new sessions automatically (or immediately after `/agy-refresh`).
 

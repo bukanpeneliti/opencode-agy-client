@@ -19,18 +19,6 @@ import {
   type OverridesMutationResult, type StoredSettingsOverrides,
 } from "./settings-store.js";
 
-const ACP_WORKFLOW_COMMANDS = [
-  ["agy-goal", "goal", "Keep working until the goal is complete (Antigravity /goal)."],
-  ["plan", "plan", "Plan step by step before starting a task (Antigravity)."],
-  ["grill-me", "grill-me", "Answer questions to align on a plan (Antigravity)."],
-  ["browser", "browser", "Use Antigravity's browser agent for web tasks (Antigravity)."],
-  ["schedule", "schedule", "Run an instruction on a schedule or timer (Antigravity)."],
-  ["teamwork", "teamwork", "Use a team of Antigravity agents for large tasks (Antigravity)."],
-  ["learn", "learn", "Review recent work to save reusable skills or rules (Antigravity)."],
-  ["boost", "boost", "Run Antigravity's multi-agent workflow for complex tasks (Antigravity)."],
-  ["swarm", "swarm", "Run parallel Antigravity agents (Preview, high quota use; Antigravity)."],
-] as const;
-
 const AUTH_METHODS = [
   { id: "oauth-personal", type: "external", label: "Google login (personal, with agy)" },
   { id: "oauth-business", type: "external", label: "Google login (Work or Enterprise, with agy)" },
@@ -298,9 +286,9 @@ export default Plugin.define({
       }
     };
 
-    const emitCommandOutput = async (sessionID: any, commandName: string, text: string, resolvedProviderID?: string) => {
+    const emitCommandOutput = async (sessionID: any, commandName: string, text: string) => {
       if (typeof sessionID !== "string" || !sessionID) return;
-      if ((resolvedProviderID ?? (await resolveSessionProviderID(sessionID))) === ACP_PROVIDER_ID) {
+      if ((await resolveSessionProviderID(sessionID)) === ACP_PROVIDER_ID) {
         bridge.setPendingCommandReply(sessionID, commandName, text);
         try { await ctx.session.synthetic({ sessionID, text: `/${commandName}`, description: `opencode-agy-client /${commandName}`, resume: true }); return; }
         catch { bridge.consumePendingCommandReply(sessionID); }
@@ -363,7 +351,6 @@ export default Plugin.define({
       forkSessionIdCache.set(sid, forkID);
     };
 
-    const commandTargets: Array<{ name: string; acpCommand: string; description: string }> = ACP_WORKFLOW_COMMANDS.map(([name, acpCommand, description]) => ({ name, acpCommand, description }));
     const [
       mcpReg, websearchReg, toolReg,
       , ,
@@ -540,19 +527,6 @@ export default Plugin.define({
           if (!stopped) void bridge.probeCatalogAndHealth({ force: true }).catch(() => {});
           await emitCommandOutput(input?.sessionID, "agy-refresh", "Session refreshed. OpenCode keeps your chat history. Your next message starts a new Antigravity session.");
         });
-        for (const { name, acpCommand, description } of commandTargets) {
-          const get = (ed as { readonly get?: (name: string) => unknown }).get;
-          if (typeof get === "function" && get.call(ed, name)) continue;
-          addCmd(name, description, async (input) => {
-            const sid = input?.sessionID;
-            if (typeof sid !== "string" || !sid) return;
-            const prov = await resolveSessionProviderID(sid);
-            if (prov !== ACP_PROVIDER_ID) { await emitCommandOutput(sid, name, `/${name} requires an Antigravity model. Switch to an Antigravity model to run /${acpCommand}.`, prov); return; }
-            const args = extractCommandArgs(input).trim(), text = args ? `/${acpCommand} ${args}` : `/${acpCommand}`;
-            const promptInput = input?.prompt && typeof input.prompt === "object" ? input.prompt : undefined;
-            await ctx.session.prompt({ ...promptInput, sessionID: sid, text, ...(input?.delivery !== undefined ? { delivery: input.delivery } : {}) }).catch(() => {});
-          });
-        }
       }),
       (async () => {
         try {

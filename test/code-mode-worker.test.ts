@@ -447,6 +447,36 @@ async function withWebfetchFixture(
   }
 }
 
+async function withCountingFetchFixture(
+  handler: (req: http.IncomingMessage, res: http.ServerResponse) => void,
+  run: (url: string, limits: any, hits: () => number) => Promise<void>,
+): Promise<void> {
+  let hitCount = 0;
+  const server = http.createServer((req, res) => {
+    hitCount += 1;
+    handler(req, res);
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("expected TCP server address");
+  const origLookup = dns.lookup;
+  const origRequest = http.request;
+  dns.lookup = (async () => [{ address: "93.184.216.34", family: 4 }]) as any;
+  http.request = ((options: any, callback?: any) =>
+    origRequest.call(http, { ...options, host: "127.0.0.1", port: address.port, family: 4 }, callback)) as any;
+  try {
+    await run("http://example.test/page", { maxFileBytes: 1024, maxOutputBytes: 4096, maxToolCalls: 4, timeoutMs: 5_000 }, () => hitCount);
+  } finally {
+    dns.lookup = origLookup;
+    http.request = origRequest;
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}
+
 propTest(
   "fetchTool rejects invalid methods, bodies, headers, redirects, and private targets before any network request",
   property(fetchValidationCase, async (item) => {
@@ -748,6 +778,167 @@ describe("code-mode-mcp pure helpers", () => {
       if (!outcome.ok) throw new Error(JSON.stringify(outcome.error));
       expect(outcome.value).toEqual({ status: 200, text: "", byteLength: 0 });
     });
+  });
+
+  test("fetchTool rejects invalid AbortSignal values and pre-aborted signals before any network request", async () => {
+    await withCountingFetchFixture(
+      (_req, res) => {
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end("hello");
+      },
+      async (url, limits, hits) => {
+        for (const signal of [123, {}, "abort", true] as any[]) {
+          let caught: unknown;
+          try {
+            await fetchTool(url, { signal }, limits);
+          } catch (err) {
+            caught = err;
+          }
+          expect(caught).toBeInstanceOf(TypeError);
+          expect(String((caught as Error).message)).toBe("fetch signal must be an AbortSignal");
+        }
+        expect(hits()).toBe(0);
+
+        let preAborted: unknown;
+        try {
+          await fetchTool(url, { signal: AbortSignal.abort() }, limits);
+        } catch (err) {
+          preAborted = err;
+        }
+        expect((preAborted as any).name).toBe("AbortError");
+        expect(hits()).toBe(0);
+
+        const nullSignal = await fetchTool(url, { signal: null }, limits);
+        expect(nullSignal.status).toBe(200);
+        expect(nullSignal.ok).toBe(true);
+        expect(hits()).toBe(1);
+      },
+    );
+
+    await withWebfetchFixture("hello", "text/plain", async (url, limits) => {
+      const result = await fetchTool(url, { signal: null }, limits);
+      expect(result.status).toBe(200);
+      expect(result.ok).toBe(true);
+    });
+  });
+
+  test("psychoscript Runtime rejects invalid AbortSignal values and pre-aborted signals with zero hits", async () => {
+    await withCountingFetchFixture(
+      (_req, res) => {
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end("hello");
+      },
+      async (url, limits, hits) => {
+        const makeRuntime = () =>
+          Runtime.make({
+            limits: { timeoutMs: 5_000, maxOutputBytes: 4_096 },
+            typescript: true,
+            translate: { functions: "drop", promises: "await", arrayBuffers: "preserve" },
+            globals: () => ({
+              fetch: Host.fn(async ([rawUrl, init]: any[]) => fetchTool(rawUrl, init, limits), { type: "async" }),
+            }),
+          });
+
+        for (const literal of ["123", "{}", '"abort"', "true"]) {
+          const outcome = await makeRuntime().execute(`await fetch(${JSON.stringify(url)}, { signal: ${literal} }); return 1;`);
+          expect(outcome.ok).toBe(false);
+          if (!outcome.ok) expect(String((outcome.error as any).message)).toContain("fetch signal must be an AbortSignal");
+        }
+        expect(hits()).toBe(0);
+
+        const preAborted = await makeRuntime().execute(`await fetch(${JSON.stringify(url)}, { signal: AbortSignal.abort() }); return 1;`);
+        expect(preAborted.ok).toBe(false);
+        if (!preAborted.ok) expect(String((preAborted.error as any).message)).toContain("AbortError");
+        expect(hits()).toBe(0);
+      },
+    );
+  });
+
+  test("psychoscript Runtime aborts an in-flight fetch when AbortController aborts a held response", async () => {
+    await withCountingFetchFixture(
+      () => {
+        // Held response: never write or end; the abort must tear the request down.
+      },
+      async (url, limits, hits) => {
+        const runtime = Runtime.make({
+          limits: { timeoutMs: 5_000, maxOutputBytes: 4_096 },
+          typescript: true,
+          translate: { functions: "drop", promises: "await", arrayBuffers: "preserve" },
+          globals: () => ({
+            fetch: Host.fn(async ([rawUrl, init]: any[]) => fetchTool(rawUrl, init, limits), { type: "async" }),
+            waitHit: Host.fn(
+              async () => {
+                for (let i = 0; i < 200; i += 1) {
+                  if (hits() >= 1) return 1;
+                  await new Promise((resolve) => setTimeout(resolve, 10));
+                }
+                return 0;
+              },
+              { type: "async" },
+            ),
+          }),
+        });
+        const code = `const c = new AbortController(); const p = fetch(${JSON.stringify(url)}, { signal: c.signal }); const h = await waitHit(); c.abort(); try { await p; return { ok: true, h }; } catch (e) { return { aborted: true, h, name: e && e.name, message: String(e && e.message || e) }; }`;
+        const outcome = await runtime.execute(code);
+        expect(outcome.ok).toBe(true);
+        if (!outcome.ok) throw new Error(JSON.stringify(outcome.error));
+        const value = outcome.value as any;
+        expect(value.aborted).toBe(true);
+        expect(value.h).toBe(1);
+        expect(["AbortError", "Error"]).toContain(value.name);
+        expect(String(value.message)).toContain("aborted");
+        expect(hits()).toBe(1);
+      },
+    );
+  });
+
+  test("executeCodeModeScript exposes abort globals and maps signal validation and aborts", async () => {
+    const root = createWorkspaceFixture();
+    try {
+      const runExec = async (code: string) =>
+        executeCodeModeScript(
+          { workspaceRoot: root, timeoutMs: 5_000, maxOutputBytes: 1024 * 1024, maxFileBytes: 1024 * 1024, maxToolCalls: 1_000, code, mcpServerNames: [] },
+          { search: async () => [], call: async () => ({}) },
+          undefined,
+        );
+
+      const globals = await runExec(
+        "const c = new AbortController(); return { ac: typeof AbortController, as: typeof AbortSignal, de: typeof DOMException, inst: c.signal instanceof AbortSignal };",
+      );
+      expect(globals.output.result).toEqual({ ac: "function", as: "function", de: "function", inst: true });
+
+      await withCountingFetchFixture(
+        (_req, res) => {
+          res.writeHead(200, { "Content-Type": "text/plain" });
+          res.end("hello");
+        },
+        async (url, _limits, hits) => {
+          const invalid = await runExec(`await fetch(${JSON.stringify(url)}, { signal: 123 }); return 1;`).then(
+            () => null,
+            (err: unknown) => err,
+          );
+          expect(invalid).toBeInstanceOf(DiagnosticError);
+          expect((invalid as any).diagnostic.kind).toBe("InvalidToolInput");
+          expect(String((invalid as any).diagnostic.message)).toContain("fetch signal must be an AbortSignal");
+          expect(hits()).toBe(0);
+
+          const preAborted = await runExec(`await fetch(${JSON.stringify(url)}, { signal: AbortSignal.abort() }); return 1;`).then(
+            () => null,
+            (err: unknown) => err,
+          );
+          expect(preAborted).toBeInstanceOf(DiagnosticError);
+          expect((preAborted as any).diagnostic.kind).toBe("ToolFailure");
+          expect(String((preAborted as any).diagnostic.message)).toContain("operation was aborted");
+          expect(hits()).toBe(0);
+
+          const nullSignal = await runExec(`const r = await fetch(${JSON.stringify(url)}, { signal: null }); return { status: r.status, text: await r.text() };`);
+          expect(nullSignal.output.result).toEqual({ status: 200, text: "hello" });
+          expect(hits()).toBe(1);
+        },
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 

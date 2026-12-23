@@ -33,7 +33,7 @@
   },
   "dependencies": {
     "@ai-sdk/provider": "^3.0.19",
-    "psychoscript": "^0.20.0"
+    "psychoscript": "^0.21.0"
   },
   "devDependencies": {
     "@anomaly/tear": "^0.4.0",

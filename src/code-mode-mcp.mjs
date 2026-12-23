@@ -1040,13 +1040,19 @@ export function requestPinnedTarget(target, headers, signal, method = "GET") {
   });
 }
 
-async function fetchPinnedResponse({ url, method = "GET", headers, timeoutMs, redirect = "follow", maxFileBytes, readBody, errorPrefix }) {
+const abortErrorFromSignal = (signal) => (signal.reason instanceof Error ? signal.reason : new DOMException(typeof signal.reason === "string" && signal.reason ? signal.reason : "This operation was aborted", "AbortError"));
+
+async function fetchPinnedResponse({ url, method = "GET", headers, timeoutMs, signal: callerSignal, redirect = "follow", maxFileBytes, readBody, errorPrefix }) {
+  if (callerSignal?.aborted) throw abortErrorFromSignal(callerSignal);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const requestSignal = callerSignal ? AbortSignal.any([controller.signal, callerSignal]) : controller.signal;
   try {
+    if (requestSignal.aborted) throw abortErrorFromSignal(requestSignal);
     let target = await resolvePinnedTarget(url), response, redirectCount = 0;
     for (;;) {
-      response = await requestPinnedTarget(target, headers, controller.signal, method);
+      if (requestSignal.aborted) throw abortErrorFromSignal(requestSignal);
+      response = await requestPinnedTarget(target, headers, requestSignal, method);
       const statusCode = response.statusCode ?? 0;
       if (![301, 302, 303, 307, 308].includes(statusCode)) break;
       if (redirect === "error") { response.destroy(); throw new Error(`${errorPrefix} failed: redirect response received in redirect 'error' mode`); }
@@ -1054,12 +1060,19 @@ async function fetchPinnedResponse({ url, method = "GET", headers, timeoutMs, re
       if (redirect === "manual" || !loc) break;
       response.destroy();
       if (redirectCount >= 5) throw new Error(`${errorPrefix} redirect limit exceeded`);
+      if (requestSignal.aborted) throw abortErrorFromSignal(requestSignal);
       target = await resolvePinnedTarget(new URL(loc, target.url));
       redirectCount += 1;
     }
     const status = response.statusCode ?? 0, statusText = response.statusMessage ?? "", responseHeaders = response.headers;
     let result = {};
-    try { if (readBody) result = await readBody(response, maxFileBytes); } finally { response.destroy(); }
+    if (readBody) {
+      const onAbort = () => { response.destroy(abortErrorFromSignal(requestSignal)); };
+      requestSignal.addEventListener("abort", onAbort, { once: true });
+      try { result = await readBody(response, maxFileBytes); } finally { requestSignal.removeEventListener("abort", onAbort); response.destroy(); }
+    } else {
+      response.destroy();
+    }
     return { target, status, statusText, redirectCount, responseHeaders, ...result };
   } finally {
     clearTimeout(timer);
@@ -1164,17 +1177,23 @@ export async function fetchTool(rawUrl, init, limits) {
   if (typeof rawUrl !== "string" || !rawUrl.trim()) throw new TypeError("fetch url must be a non-empty string");
   if (init !== undefined && !isPlainRecord(init)) throw new TypeError("fetch init must be a plain object");
   const options = init ?? {};
+  const signal = options.signal === undefined || options.signal === null ? undefined : options.signal;
+  if (signal !== undefined && !(signal instanceof AbortSignal)) {
+    throw new TypeError("fetch signal must be an AbortSignal");
+  }
   const rawMethod = options.method === undefined ? "GET" : options.method;
   if (typeof rawMethod !== "string") throw new TypeError("fetch method must be a string");
   const method = rawMethod.toUpperCase();
   if (method !== "GET" && method !== "HEAD") throw new TypeError("fetch only supports GET and HEAD methods");
   if (options.body !== undefined && options.body !== null) throw new TypeError("fetch does not support a request body");
-  const timeoutMs = boundedNumber(options.timeoutMs, 30_000, 1_000, 120_000);
+  const timeoutMs = signal !== undefined && options.timeoutMs === undefined
+    ? boundedNumber(limits.timeoutMs, 120_000, 1_000, 120_000)
+    : boundedNumber(options.timeoutMs, 30_000, 1_000, 120_000);
   const redirect = options.redirect === undefined ? "follow" : options.redirect;
   if (redirect !== "follow" && redirect !== "manual" && redirect !== "error") throw new TypeError("fetch redirect must be 'follow', 'manual', or 'error'");
   const headers = sanitizeFetchHeaders(options.headers);
   const { target, status, statusText, redirectCount, responseHeaders, bytes, truncated } = await fetchPinnedResponse({
-    url: rawUrl.trim(), method, headers, timeoutMs, redirect, maxFileBytes: limits.maxFileBytes, errorPrefix: "fetch",
+    url: rawUrl.trim(), method, headers, timeoutMs, signal, redirect, maxFileBytes: limits.maxFileBytes, errorPrefix: "fetch",
     readBody: method === "HEAD" ? undefined : readLimitedResponseBytes,
   });
   const rawBytes = method === "HEAD" || !bytes ? Buffer.alloc(0) : Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);

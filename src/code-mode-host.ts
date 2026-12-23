@@ -1154,7 +1154,7 @@ export class CodeModeHost {
       "await tools.glob({ pattern, path?, includeStats?, sortBy?: \"path\" | \"mtime\" | \"none\", limit? }) -> { files, truncated }; " +
       "await tools.grep({ pattern, path?, include?, limit?, caseSensitive?, literal?, multiline?, filesOnly?, contextLines?, maxMatchesPerFile? }) -> { matches | files, truncated, skippedFiles }; " +
       `await tools.webfetch({ url, timeoutMs?, format?: "markdown" | "text" | "raw" | "json", maxChars? }) -> { url, status, contentType, content | json, truncated }; ` +
-      "read-only global fetch(url, init?) supports GET and HEAD (init: { method?, headers?, timeoutMs?, redirect?: \"follow\" | \"manual\" | \"error\" }) and returns { ok, status, statusText, url, redirected, headers, truncated, text(), json(), arrayBuffer() }. " +
+      "read-only global fetch(url, init?) supports GET and HEAD (init: { method?, headers?, timeoutMs?, redirect?: \"follow\" | \"manual\" | \"error\", signal?: AbortSignal | null }) and returns { ok, status, statusText, url, redirected, headers, truncated, text(), json(), arrayBuffer() }. " +
       "Use await search({ query?, server?, namespace?, tool?, includeSchema?, offset?, limit? }) to discover built-in tools (namespace \"builtin\"), read-only OpenCode tools (namespace \"opencode\"), and proxied MCP tools." +
       `${this.getNamespaceDescription(proxiedNames)} File access stays inside the workspace; shell, edit, write, process, credential, and session administration access are unavailable. ` +
       "By default execute blocks up to 2 minutes (120000 ms) in the foreground; if still running, it continues in the background and later notifies via <background-result kind=\"codemode\">. " +

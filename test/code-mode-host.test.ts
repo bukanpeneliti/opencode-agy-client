@@ -4948,6 +4948,7 @@ describe("Code Mode v2 worker DX, fetch, search, and telemetry", () => {
         expect(description).toContain("multiline?");
         expect(description).toContain("skippedFiles");
         expect(description).toContain("fetch(url, init?)");
+        expect(description).toContain("signal?: AbortSignal | null");
         expect(description).toContain("offset?");
         expect(description).toContain('format?: "markdown" | "text" | "raw" | "json"');
         expect(description).toContain('sortBy?: "path" | "mtime" | "none"');

@@ -59,7 +59,7 @@ export function mapCodeModeInnerToolName(rawTool: string): string {
     case "webfetch":
     case "fetch": return "webfetch";
     case "opencode.websearch": return "websearch";
-    case "search": return "code.search";
+    case "search": return "codemode_search";
     default: break;
   }
   if (tool.includes(".")) return tool;

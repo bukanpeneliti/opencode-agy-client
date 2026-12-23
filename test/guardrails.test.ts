@@ -1525,7 +1525,7 @@ describe("ACP MCP server hash-suffix normalization and reload handover", () => {
       expect(mapCodeModeInnerToolName("webfetch")).toBe("webfetch");
       expect(mapCodeModeInnerToolName("fetch")).toBe("webfetch");
       expect(mapCodeModeInnerToolName("opencode.websearch")).toBe("websearch");
-      expect(mapCodeModeInnerToolName("search")).toBe("code.search");
+      expect(mapCodeModeInnerToolName("search")).toBe("codemode_search");
       expect(mapCodeModeInnerToolName("opencode-memory.memory_context")).toBe("opencode-memory.memory_context");
       expect(mapCodeModeInnerToolName("opencode.models")).toBe("opencode.models");
       expect(mapCodeModeInnerToolName("browse.snapshot")).toBe("browse.snapshot");

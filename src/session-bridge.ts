@@ -4181,7 +4181,11 @@ export class AgySessionBridge {
       state.count += 1;
       state.open.set(syntheticId, toolName);
       this.closeOpenBlocks(turn);
-      const inputJson = serializeCappedToolInput(ev.input ?? {}, { scrub: true, maxChars: 2_048 });
+      const rawInput = ev.input ?? {};
+      const normalizedInput = toolName === "codemode_search" && typeof rawInput.server === "string" && rawInput.server.trim() && !(typeof rawInput.namespace === "string" && rawInput.namespace.trim())
+        ? { ...rawInput, namespace: rawInput.server.trim() }
+        : rawInput;
+      const inputJson = serializeCappedToolInput(normalizedInput, { scrub: true, maxChars: 2_048 });
       this.emitToolCall(turn, syntheticId, toolName, inputJson);
       return;
     }

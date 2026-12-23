@@ -6361,6 +6361,44 @@ describe("Code Mode live inner tool streaming", () => {
     });
   });
 
+  test("handleCodeModeToolEvent streams inner search as codemode_search and normalizes server to namespace", async () => {
+    await withTempDir("agy-cm-search-turn-", async (root) => {
+      const bridge = createReloadTestBridge({
+        directory: root,
+        storage: createReloadTestStorage(),
+        session: { get: async () => ({}), wait: async () => {} },
+      });
+      try {
+        const session = (bridge as any).getOrCreateSession("ses_cm_search_live");
+        const parts: any[] = [];
+        session.activeTurn = {
+          modelID: "gemini-4-neon",
+          controller: { enqueue: (part: any) => parts.push(part) },
+          partSeq: 0,
+          activeNativeTools: new Map(),
+          codeModeExecutions: new Map(),
+          emittedStepCallIds: new Set(),
+          pendingStepCallIds: new Set(),
+          resolvedQuestionsByCallId: new Map(),
+          resolvedQuestionQueue: [],
+          hasStreamedContent: false,
+        };
+        (bridge as any).handleCodeModeToolEvent({ sessionID: "ses_cm_search_live", executionId: "exec-search", event: "start", callId: 1, tool: "search", status: "running", input: { server: "opencode-memory", query: "sessions" } });
+        (bridge as any).handleCodeModeToolEvent({ sessionID: "ses_cm_search_live", executionId: "exec-search", event: "start", callId: 2, tool: "search", status: "running", input: { server: "opencode-memory", namespace: "explicit-ns", query: "sessions" } });
+        const calls = parts.filter((part) => part.type === "tool-call");
+        expect(calls).toHaveLength(2);
+        expect(calls[0].toolName).toBe("codemode_search");
+        expect(JSON.parse(calls[0].input)).toEqual({ server: "opencode-memory", query: "sessions", namespace: "opencode-memory" });
+        expect(calls[1].toolName).toBe("codemode_search");
+        expect(JSON.parse(calls[1].input).namespace).toBe("explicit-ns");
+        (bridge as any).handleCodeModeToolEvent({ sessionID: "ses_cm_search_live", executionId: "exec-search", event: "detach" });
+        session.activeTurn = undefined;
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
   test("closePendingToolsOnAbort settles open inner Code Mode calls with error results and clears executions", async () => {
     await withTempDir("agy-cm-abort-turn-", async (root) => {
       const bridge = createReloadTestBridge({

@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { CodeModeHost, isTransientMcpError, type CodeModeLiveToolEvent } from "../src/code-mode-host.js";
+import { CodeModeHost, isTransientMcpError, summarizeProcessStderr, type CodeModeLiveToolEvent } from "../src/code-mode-host.js";
 import {
   CODE_MODE_BACKGROUND_TIMEOUT_MS,
   CODE_MODE_MAX_OUTPUT_BYTES,
@@ -6670,5 +6670,71 @@ describe("LoopbackMcpHttpServer in-flight request cancellation", () => {
     } finally {
       await server.dispose().catch(() => {});
     }
+  });
+});
+
+describe("summarizeProcessStderr", () => {
+  test("returns the Error line for a multiline Node.js module-not-found failure", () => {
+    const stderr = [
+      "Error [ERR_MODULE_NOT_FOUND]: Cannot find module 'file:///missing/runtime/model.js' imported from file:///worker/index.js",
+      "    at finalizeResolution (node:internal/modules/esm/resolve:271:11)",
+      "    at moduleResolve (node:internal/modules/esm/resolve:861:10)",
+      "{",
+      "  code: 'ERR_MODULE_NOT_FOUND',",
+      "  url: 'file:///missing/runtime/model.js'",
+      "}",
+      "Node.js v26.15.1",
+    ].join("\n");
+    expect(summarizeProcessStderr(stderr)).toBe(
+      "Error [ERR_MODULE_NOT_FOUND]: Cannot find module 'file:///missing/runtime/model.js' imported from file:///worker/index.js",
+    );
+  });
+
+  test("returns the SyntaxError line ahead of caret, stack, and version lines", () => {
+    const stderr = [
+      "SyntaxError: Unexpected token ';'",
+      ";",
+      "^",
+      "    at compileSourceTextModule (node:internal/modules/esm/utils:346:16)",
+      "Node.js v26.15.1",
+    ].join("\n");
+    expect(summarizeProcessStderr(stderr)).toBe("SyntaxError: Unexpected token ';'");
+  });
+
+  test("returns a plain single-line message verbatim", () => {
+    expect(
+      summarizeProcessStderr("opencode-agy-client Code Mode worker requires an absolute OPENCODE_AGY_CLIENT_WORKSPACE_ROOT"),
+    ).toBe("opencode-agy-client Code Mode worker requires an absolute OPENCODE_AGY_CLIENT_WORKSPACE_ROOT");
+  });
+
+  test("skips the trailing Node.js version line for a plain message", () => {
+    const stderr = [
+      "opencode-agy-client Code Mode worker requires an absolute OPENCODE_AGY_CLIENT_WORKSPACE_ROOT",
+      "Node.js v26.15.1",
+    ].join("\n");
+    expect(summarizeProcessStderr(stderr)).toBe(
+      "opencode-agy-client Code Mode worker requires an absolute OPENCODE_AGY_CLIENT_WORKSPACE_ROOT",
+    );
+  });
+
+  test("returns an empty string for empty and whitespace-only stderr", () => {
+    expect(summarizeProcessStderr("")).toBe("");
+    expect(summarizeProcessStderr("  \n\t\n   ")).toBe("");
+  });
+
+  test("scrubs extra secrets and built-in secret patterns", () => {
+    const extraSecret = "s3cr3t-value-123";
+    const builtInSecret = ["sk-", "ant-", "x".repeat(24)].join("");
+    const summarized = summarizeProcessStderr(`Error: failed with ${extraSecret} and ${builtInSecret}`, [extraSecret]);
+    expect(summarized).not.toContain(extraSecret);
+    expect(summarized).not.toContain(builtInSecret);
+    expect(summarized).toBe("Error: failed with [REDACTED] and [REDACTED]");
+  });
+
+  test("caps an over-500-char Error line at 500 chars ending with ...", () => {
+    const summarized = summarizeProcessStderr(`Error: ${"x".repeat(600)}`);
+    expect(summarized.length).toBe(500);
+    expect(summarized.endsWith("...")).toBe(true);
+    expect(summarized.startsWith("Error: ")).toBe(true);
   });
 });

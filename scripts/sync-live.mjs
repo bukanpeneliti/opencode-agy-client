@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { findOpenCodeExeOnWindows } from "./live-verify.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -89,9 +89,156 @@ function runNpm(npmArgs, options = {}) {
   });
 }
 
-function hasDependencies(packageJsonText) {
+export function getRuntimeDependencyNames(packageJsonText) {
   const pkg = JSON.parse(packageJsonText);
-  return Boolean(pkg?.dependencies && typeof pkg.dependencies === "object" && Object.keys(pkg.dependencies).length > 0);
+  if (!pkg?.dependencies || typeof pkg.dependencies !== "object") return [];
+  return Object.keys(pkg.dependencies).filter((name) => typeof name === "string" && name.length > 0);
+}
+
+function hasDependencies(packageJsonText) {
+  return getRuntimeDependencyNames(packageJsonText).length > 0;
+}
+
+function getDependenciesSignature(packageJsonText) {
+  if (!packageJsonText) return "";
+  const pkg = JSON.parse(packageJsonText);
+  const deps = pkg?.dependencies && typeof pkg.dependencies === "object" ? pkg.dependencies : {};
+  return JSON.stringify(Object.entries(deps).sort(([a], [b]) => a.localeCompare(b)));
+}
+
+function isSafeDependencyName(name) {
+  if (typeof name !== "string" || name.length === 0) return false;
+  if (name.includes("..") || name.includes("\\") || name.startsWith("/") || name.endsWith("/") || name.startsWith("\\") || name.endsWith("\\")) return false;
+  return /^(@[a-z0-9._-]+\/)?[a-z0-9._-]+$/i.test(name);
+}
+
+export function verifyRuntimeDependencies(targetDir, depNames) {
+  if (!depNames || depNames.length === 0) return [];
+  const probeScript = `
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+const deps = JSON.parse(process.argv.at(-1) || "[]");
+const baseUrl = pathToFileURL(path.join(process.cwd(), "package.json")).href;
+const nmDir = path.resolve(process.cwd(), "node_modules");
+const failures = [];
+for (const dep of deps) {
+  try {
+    const resolvedUrl = import.meta.resolve(dep, baseUrl);
+    const resolvedPath = fileURLToPath(resolvedUrl);
+    const inside = process.platform === "win32"
+      ? resolvedPath.toLowerCase().startsWith(nmDir.toLowerCase() + path.sep) || resolvedPath.toLowerCase() === nmDir.toLowerCase()
+      : resolvedPath.startsWith(nmDir + path.sep) || resolvedPath === nmDir;
+    if (!inside) throw new Error("resolved entry point is outside node_modules: " + resolvedPath);
+    await import(resolvedUrl);
+  } catch (err) {
+    const message = err && err.message ? String(err.message) : String(err);
+    failures.push({ dep: dep, error: message.split("\\n")[0] || message });
+  }
+}
+process.stdout.write(JSON.stringify(failures));
+`;
+  const result = runCapture(process.execPath, ["--input-type=module", "-e", probeScript, JSON.stringify(depNames)], { cwd: targetDir });
+  if (result.error || result.status !== 0) {
+    let errorText = result.error?.message ? String(result.error.message) : "";
+    if (!errorText && result.stderr) errorText = String(result.stderr).trim().split(/\r?\n/).filter(Boolean)[0] ?? "";
+    if (!errorText) errorText = `dependency verification probe exited with code ${result.status}`;
+    return depNames.map((dep) => ({ dep, error: errorText }));
+  }
+  try {
+    const parsed = JSON.parse(result.stdout || "[]");
+    if (!Array.isArray(parsed)) throw new Error("invalid probe output");
+    return parsed;
+  } catch {
+    return depNames.map((dep) => ({ dep, error: "dependency verification probe produced invalid output" }));
+  }
+}
+
+function removeBrokenDependencies(targetDir, failures) {
+  const seen = new Set();
+  for (const failure of failures) {
+    const dep = failure?.dep;
+    if (typeof dep !== "string" || seen.has(dep)) continue;
+    seen.add(dep);
+    if (!isSafeDependencyName(dep)) continue;
+    rmSync(path.join(targetDir, "node_modules", ...dep.split("/")), { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+}
+
+export function ensureRuntimeDependenciesInstalled(targetDir, desiredPackageJsonText, options = {}) {
+  const depNames = getRuntimeDependencyNames(desiredPackageJsonText);
+  if (depNames.length === 0) return { installed: false, repaired: false };
+  const targetPackageJson = path.join(targetDir, "package.json");
+  const previousText = existsSync(targetPackageJson) ? readFileSync(targetPackageJson, "utf8") : undefined;
+  let previousSignature;
+  try {
+    previousSignature = getDependenciesSignature(previousText ?? "");
+  } catch {
+    previousSignature = "";
+  }
+  const depsChanged = previousSignature !== getDependenciesSignature(desiredPackageJsonText);
+  const initialBroken = verifyRuntimeDependencies(targetDir, depNames);
+  if (!depsChanged && initialBroken.length === 0) return { installed: false, repaired: false };
+
+  const restorePackageJson = () => {
+    if (!options.restorePackageJsonOnFailure) return;
+    try {
+      if (previousText !== undefined) writeFileWithRetry(targetPackageJson, previousText);
+      else rmSync(targetPackageJson, { force: true });
+    } catch {}
+  };
+
+  if (previousText !== desiredPackageJsonText) {
+    writeFileWithRetry(targetPackageJson, desiredPackageJsonText);
+  }
+
+  const attemptInstall = () => {
+    console.log(`Installing dependencies in ${targetDir}`);
+    let result;
+    try {
+      result = options.installFn ? options.installFn(["install", "--no-package-lock"], { cwd: targetDir, stdio: "inherit" }) : runNpm(["install", "--no-package-lock"], { cwd: targetDir, stdio: "inherit" });
+    } catch (err) {
+      restorePackageJson();
+      throw new Error(`npm install --no-package-lock failed in ${targetDir}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (result?.error) {
+      restorePackageJson();
+      throw new Error(`npm install --no-package-lock failed to run in ${targetDir}: ${result.error.message}`);
+    }
+    if (typeof result?.status === "number" && result.status !== 0) {
+      restorePackageJson();
+      throw new Error(`npm install --no-package-lock exited with code ${result.status} in ${targetDir}`);
+    }
+  };
+
+  let repaired = initialBroken.length > 0;
+  if (initialBroken.length > 0) {
+    console.log(
+      `Runtime dependencies failed verification in ${targetDir}: ${initialBroken.map((failure) => `${failure.dep}: ${failure.error}`).join("; ")}. Removing broken packages before install.`,
+    );
+    removeBrokenDependencies(targetDir, initialBroken);
+  }
+
+  attemptInstall();
+
+  let afterInstallBroken = verifyRuntimeDependencies(targetDir, depNames);
+  if (afterInstallBroken.length > 0) {
+    console.log(
+      `Runtime dependencies still failed verification after install in ${targetDir}: ${afterInstallBroken.map((failure) => `${failure.dep}: ${failure.error}`).join("; ")}. Removing broken packages and retrying install.`,
+    );
+    removeBrokenDependencies(targetDir, afterInstallBroken);
+    attemptInstall();
+    afterInstallBroken = verifyRuntimeDependencies(targetDir, depNames);
+    if (afterInstallBroken.length === 0) repaired = true;
+  }
+
+  if (afterInstallBroken.length > 0) {
+    restorePackageJson();
+    throw new Error(
+      `runtime dependencies failed verification after install in ${targetDir}: ${afterInstallBroken.map((failure) => `${failure.dep}: ${failure.error}`).join("; ")}`,
+    );
+  }
+
+  return { installed: true, repaired };
 }
 
 function checkResult(result, label) {
@@ -258,7 +405,19 @@ const repoSrc = path.join(repoRoot, "src");
 const repoPackageJson = path.join(repoRoot, "package.json");
 const targetPackageJson = path.join(target, "package.json");
 
+let desiredPackageJsonText;
+if (workingTree) {
+  desiredPackageJsonText = readFileSync(repoPackageJson, "utf8");
+} else {
+  const headPackageResult = runCapture(gitCmd(), ["-C", repoRoot, "show", `${headSha}:package.json`]);
+  checkResult(headPackageResult, `git -C ${repoRoot} show ${headSha}:package.json`);
+  desiredPackageJsonText = headPackageResult.stdout || "";
+}
+
 if (dryRun) {
+  if (hasDependencies(desiredPackageJsonText)) {
+    console.log(`dry-run: verify runtime dependencies and run npm install --no-package-lock in ${target} if needed`);
+  }
   if (workingTree) {
     console.log(`dry-run: sync ${repoSrc} into ${targetSrc} in place and remove stale files`);
     console.log(`dry-run: copy ${repoPackageJson} to ${targetPackageJson}`);
@@ -266,23 +425,18 @@ if (dryRun) {
     console.log(`dry-run: git -C ${target} checkout --detach --force ${headSha}`);
     console.log(`dry-run: git -C ${target} clean -fd -- src`);
   }
-  let packageHasDependencies = false;
-  if (workingTree) {
-    packageHasDependencies = hasDependencies(readFileSync(repoPackageJson, "utf8"));
-  } else {
-    const headPackageResult = runCapture(gitCmd(), ["-C", repoRoot, "show", `${headSha}:package.json`]);
-    checkResult(headPackageResult, `git -C ${repoRoot} show ${headSha}:package.json`);
-    packageHasDependencies = hasDependencies(headPackageResult.stdout || "");
-  }
-  if (packageHasDependencies) {
-    console.log(`dry-run: run npm install --no-package-lock in ${target}`);
-  }
   if (!noRestart) {
     console.log("dry-run: would run opencode service restart (skipped in dry-run)");
   } else {
     console.log("dry-run: opencode service restart skipped (--no-restart)");
   }
   process.exit(0);
+}
+
+try {
+  ensureRuntimeDependenciesInstalled(target, desiredPackageJsonText, { restorePackageJsonOnFailure: !workingTree });
+} catch (err) {
+  fail(err instanceof Error ? err.message : String(err));
 }
 
 if (workingTree) {
@@ -296,11 +450,6 @@ if (workingTree) {
     `git -C ${target} checkout --detach --force ${headSha}`,
   );
   checkResult(runInherit(gitCmd(), ["-C", target, "clean", "-fd", "--", "src"]), `git -C ${target} clean -fd -- src`);
-}
-
-if (existsSync(targetPackageJson) && hasDependencies(readFileSync(targetPackageJson, "utf8"))) {
-  console.log(`Installing dependencies in ${target}`);
-  checkResult(runNpm(["install", "--no-package-lock"], { cwd: target, stdio: "inherit" }), "npm install --no-package-lock");
 }
 
 // --- Restart the OpenCode service --------------------------------------------------

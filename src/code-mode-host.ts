@@ -584,6 +584,32 @@ function registeredToolListSignature(tools: readonly RegisteredOpenCodeTool[]): 
   }
 }
 
+const PROCESS_STDERR_ERROR_LINE_RE = /^(?:[A-Z][A-Za-z0-9_]*Error|Error|DOMException|AggregateError|AssertionError)\b(?:\s*\[[^\]]+\])?:/;
+const PROCESS_STDERR_NOISE_LINE_RE = /^(?:Node\.js v\d+|at\s+|\^+$|[{}]+$)/;
+const PROCESS_STDERR_MAX_CHARS = 500;
+
+export function summarizeProcessStderr(stderrTail: string, extraSecrets?: readonly string[]): string {
+  const lines = stderrTail.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (lines.length === 0) return "";
+  let picked = "";
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    if (PROCESS_STDERR_ERROR_LINE_RE.test(lines[i]!)) {
+      picked = lines[i]!;
+      break;
+    }
+  }
+  if (!picked) {
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      if (!PROCESS_STDERR_NOISE_LINE_RE.test(lines[i]!)) {
+        picked = lines[i]!;
+        break;
+      }
+    }
+  }
+  const scrubbed = scrubSecrets(picked || lines[lines.length - 1]!, extraSecrets);
+  return scrubbed.length > PROCESS_STDERR_MAX_CHARS ? `${scrubbed.slice(0, PROCESS_STDERR_MAX_CHARS - 3)}...` : scrubbed;
+}
+
 function proxiedTargetSignature(t: CodeModeStdioMcpTarget): string {
   const env = Object.entries(t.env ?? {}).sort(([a], [b]) => a.localeCompare(b));
   const { type, name, command, args, cwd, protocol, startupTimeoutMs, catalogTimeoutMs, executionTimeoutMs } = t;
@@ -634,7 +660,7 @@ class StdioMcpProxyClient {
     proc.stderr.on("data", (c: Buffer) => { this.stderrTail = `${this.stderrTail}${c.toString("utf8")}`.slice(-4_000); });
     proc.stdout.on("data", (c: Buffer) => parser.push(c));
     proc.on("error", (err) => this.failClosed(scrubSecrets(`${target.name} process error: ${err.message}`, this.envSecrets), onExit));
-    proc.on("exit", (code, signal) => { const tail = scrubSecrets(this.stderrTail.trim().split("\n").at(-1) ?? "", this.envSecrets); this.failClosed(`${target.name} exited (code=${code}, signal=${signal})${tail ? `: ${tail}` : ""}`, onExit); });
+    proc.on("exit", (code, signal) => { const tail = summarizeProcessStderr(this.stderrTail, this.envSecrets); this.failClosed(`${target.name} exited (code=${code}, signal=${signal})${tail ? `: ${tail}` : ""}`, onExit); });
   }
 
   private getStartupTimeoutMs = () => parseClampedTimeoutMs(this.target.startupTimeoutMs) ?? 30_000;
@@ -2426,7 +2452,7 @@ export class CodeModeHost {
       const onStderrData = (c: Buffer) => { stderrTail = (stderrTail + c.toString("utf8")).slice(-4_000); };
       const onStdoutData = (c: Buffer) => stdoutParser.push(c);
       const onChildError = (err: Error) => finish(new Error("Code Mode worker error: " + formatError(err)));
-      const onChildExit = (code: number | null, signal: NodeJS.Signals | null) => finish(new Error("Code Mode worker exited without a result (code=" + code + ", signal=" + signal + ")" + (stderrTail ? ": " + scrubSecrets(stderrTail.trim().split("\n").at(-1) ?? "") : "")));
+      const onChildExit = (code: number | null, signal: NodeJS.Signals | null) => { const tail = summarizeProcessStderr(stderrTail); finish(new Error("Code Mode worker exited without a result (code=" + code + ", signal=" + signal + ")" + (tail ? ": " + tail : ""))); };
       child.stdin.on("error", onStdinError);
       child.stderr.on("data", onStderrData);
       child.stdout.on("data", onStdoutData);

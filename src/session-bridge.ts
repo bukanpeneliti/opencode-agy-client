@@ -1090,7 +1090,7 @@ function formatSubagentBatchWaitingStatus(
 const RESTART_RESUME_NOTICE_PREFIX = "The server restarted while you were working";
 const RELOAD_RESUME_NOTICE_TEXT = "[OpenCode plugin reloaded; continue from where you left off.]";
 
-export function isRestartOrReloadResumePrompt(prompt: readonly any[]): boolean {
+function isRestartOrReloadResumePrompt(prompt: readonly any[]): boolean {
   const trailing = extractTrailingUserMessages(prompt);
   if (trailing.length === 0) return false;
   let found = false;
@@ -1106,7 +1106,7 @@ export function isRestartOrReloadResumePrompt(prompt: readonly any[]): boolean {
   return found;
 }
 
-export function formatSubagentRestartWaitingStatus(
+function formatSubagentRestartWaitingStatus(
   tasks: ReadonlyArray<{ readonly sessionID?: string; readonly description?: string }>,
 ): string {
   const header = `> **${tasks.length === 1 ? "Background task" : "Background tasks"}** · \`${tasks.length} running\``;
@@ -2784,6 +2784,8 @@ export class AgySessionBridge {
         };
 
         const runPrep = async () => {
+          const permWaitPromise = this.hydratePermissionWaits(s);
+          void permWaitPromise.catch(() => {});
           try {
             const info = await this.ctx.session.get({ sessionID: s.sessionID }, { signal: this.disposeAbort.signal });
             if (!s.agentExplicit && typeof info?.agent === "string" && info.agent.trim()) s.agent = info.agent.trim();
@@ -2793,9 +2795,9 @@ export class AgySessionBridge {
             const hasSubMeta = Boolean(info?.metadata && typeof info.metadata === "object" && Object.prototype.hasOwnProperty.call(info.metadata, "opencodeAgyClientSubagent"));
             infoIsChild = Boolean((typeof info?.parentID === "string" && info.parentID.trim()) || hasSubMeta);
             const rawTitle = typeof info?.title === "string" ? info.title : undefined;
-            await Promise.all([this.hydrateTitleState(s, rawTitle), this.hydratePermissionWaits(s)]);
+            await Promise.all([this.hydrateTitleState(s, rawTitle), permWaitPromise]);
             if (!s.userRenamedTitle && s.lastAcpTitle && rawTitle?.trim() !== s.lastAcpTitle) this.pushAcpTitle(s, s.lastAcpTitle, true);
-          } catch { await Promise.allSettled([this.hydrateTitleState(s, undefined), this.hydratePermissionWaits(s)]); }
+          } catch { await Promise.allSettled([this.hydrateTitleState(s, undefined), permWaitPromise.catch(() => this.hydratePermissionWaits(s))]); }
 
           const isBrokerChild = Boolean(this.bridgeOptions.subagentBroker?.isChildSession?.(s.sessionID));
           s.isChildSession = Boolean(s.isChildSession || infoIsChild || isBrokerChild);
@@ -2818,15 +2820,18 @@ export class AgySessionBridge {
             this.computeSessionInstructions(s, turnCtx, storedCtx ?? this.sessionStoredTurnContext(s), { worktreeBridgeAttached: worktreeAttached, skillBridgeAttached: skillAttached }),
           ]);
           const hashSourceId = typeof storedId === "string" && storedId ? s.sessionID : forkParentId;
-          const [storedFullInsHash, storedBaseInsHash, storedBridgeInsHash, storedBaseChunkHashes] = hashSourceId
+          const prefetchOwnResumeKeys = typeof storedId === "string" && Boolean(storedId);
+          const [storedFullInsHash, storedBaseInsHash, storedBridgeInsHash, storedBaseChunkHashes, prefetchedAgent, prefetchedDate] = hashSourceId
             ? await Promise.all([
                 this.resolveStoredSessionString(hashSourceId, KEY_PREFIX.instructions),
                 this.resolveStoredSessionString(hashSourceId, KEY_PREFIX.instructionsBase),
                 this.resolveStoredSessionString(hashSourceId, KEY_PREFIX.instructionsBridge),
                 this.resolveStoredBaseChunkHashes(hashSourceId),
+                prefetchOwnResumeKeys ? this.resolveStoredSessionString(s.sessionID, KEY_PREFIX.agent) : Promise.resolve(undefined),
+                prefetchOwnResumeKeys ? this.resolveStoredSessionString(s.sessionID, KEY_PREFIX.date) : Promise.resolve(undefined),
               ])
-            : [undefined, undefined, undefined, undefined];
-          return { mcp, storedId, storedFullInsHash, storedBaseInsHash, storedBridgeInsHash, storedBaseChunkHashes, ins };
+            : [undefined, undefined, undefined, undefined, undefined, undefined];
+          return { mcp, storedId, storedFullInsHash, storedBaseInsHash, storedBridgeInsHash, storedBaseChunkHashes, prefetchOwnResumeKeys, prefetchedAgent, prefetchedDate, ins };
         };
 
         try {
@@ -2866,7 +2871,7 @@ export class AgySessionBridge {
             }
           }
           if (!proc) throw new Error("Failed to establish Antigravity ACP process");
-          const { storedId, storedFullInsHash, storedBaseInsHash, storedBridgeInsHash, storedBaseChunkHashes, ins } = prepRes;
+          const { storedId, storedFullInsHash, storedBaseInsHash, storedBridgeInsHash, storedBaseChunkHashes, prefetchOwnResumeKeys, prefetchedAgent, prefetchedDate, ins } = prepRes;
           computedInstructions = ins;
           const buildMeta = (appendBody?: string) => {
             const meta: Record<string, unknown> = {};
@@ -2921,10 +2926,12 @@ export class AgySessionBridge {
             }
             const remaining: Array<Promise<void>> = [];
             if (s.injectedAgentInstructions === undefined) {
-              remaining.push(this.resolveStoredSessionString(s.sessionID, KEY_PREFIX.agent).then((v) => { if (v) s.injectedAgentInstructions = v; }));
+              if (prefetchedAgent) s.injectedAgentInstructions = prefetchedAgent;
+              else if (!prefetchOwnResumeKeys) remaining.push(this.resolveStoredSessionString(s.sessionID, KEY_PREFIX.agent).then((v) => { if (v) s.injectedAgentInstructions = v; }));
             }
             if (s.lastOpenCodeDate === undefined) {
-              remaining.push(this.resolveStoredSessionString(s.sessionID, KEY_PREFIX.date).then((v) => { if (v) s.lastOpenCodeDate = v; }));
+              if (prefetchedDate) s.lastOpenCodeDate = prefetchedDate;
+              else if (!prefetchOwnResumeKeys) remaining.push(this.resolveStoredSessionString(s.sessionID, KEY_PREFIX.date).then((v) => { if (v) s.lastOpenCodeDate = v; }));
             }
             if (!reusedOwnHashes) {
               if (s.injectedOpenCodeInstructionsHash === undefined) {
@@ -2965,7 +2972,7 @@ export class AgySessionBridge {
           if (resumeFailed) s.resumeFallbackWarning = "Could not resume the previous Antigravity session. Started a new session.";
           s.lastModelId = typeof res?.models?.currentModelId === "string" && res.models.currentModelId.trim() ? res.models.currentModelId.trim() : undefined;
           s.lastAppliedThoughtLevel = undefined;
-          await this.storeSet(`${KEY_PREFIX.session}${s.sessionID}`, s.acpSessionId);
+          void this.storeSet(`${KEY_PREFIX.session}${s.sessionID}`, s.acpSessionId).catch(() => {});
           if (res?.models?.availableModels?.length || res?.configOptions?.length) this.updateCatalogFromSessionData(res);
         } catch (err) {
           disposedByBridge = true;
@@ -3759,12 +3766,18 @@ export class AgySessionBridge {
     const delayMs = Math.max(0, this.bridgeOptions.batchFlushGraceMs ?? BATCH_IDLE_FLUSH_GRACE_MS);
     s.deferredRestartTimer = setTimeout(() => {
       s.deferredRestartTimer = undefined;
-      if (this.disposed || !s.deferredRestartWaiting || s.activeTurn || this.bridgeOptions.subagentBroker?.hasActiveRuns?.(s.sessionID)) return;
-      const noticeText = s.deferredRestartNoticeText || "The server restarted while you were working. Continue from where you left off without repeating completed work.";
-      s.deferredRestartWaiting = false;
-      s.deferredRestartNoticeText = undefined;
-      s.bypassNextRestartSubagentWait = true;
-      void this.ctx.session.synthetic({ sessionID: s.sessionID, text: noticeText, delivery: "queue", resume: true }, { signal: this.disposeAbort.signal }).catch(() => {});
+      void (async () => {
+        if (this.disposed || !s.deferredRestartWaiting || s.activeTurn || this.bridgeOptions.subagentBroker?.hasActiveRuns?.(s.sessionID)) return;
+        if (typeof this.bridgeOptions.subagentBroker?.reconcileActiveRuns === "function") {
+          await this.bridgeOptions.subagentBroker.reconcileActiveRuns(s.sessionID).catch(() => {});
+        }
+        if (this.disposed || !s.deferredRestartWaiting || s.activeTurn || this.bridgeOptions.subagentBroker?.hasActiveRuns?.(s.sessionID)) return;
+        const noticeText = s.deferredRestartNoticeText || "The server restarted while you were working. Continue from where you left off without repeating completed work.";
+        s.deferredRestartWaiting = false;
+        s.deferredRestartNoticeText = undefined;
+        s.bypassNextRestartSubagentWait = true;
+        void this.ctx.session.synthetic({ sessionID: s.sessionID, text: noticeText, delivery: "queue", resume: true }, { signal: this.disposeAbort.signal }).catch(() => {});
+      })();
     }, delayMs);
     s.deferredRestartTimer.unref?.();
   }
@@ -4529,6 +4542,7 @@ export class AgySessionBridge {
     sessionState: "live" | "resumed" | "fresh", historyDecision: ReturnType<typeof decideHistorySync>, history: { hasExternalHistory: boolean; trailingExternalAssistantCount: number; contextList?: ReadonlyArray<any> },
     priorPrompt: readonly any[], effectivePrompt: readonly any[], flushBufferedOnly: boolean,
     precomputedIns?: Awaited<ReturnType<AgySessionBridge["computeSessionInstructions"]>>,
+    reconciledSubagents?: boolean,
   ) {
     const flushed = this.clearBatchBuffer(s);
     const flushedSet = flushed.length > 0 ? new Set(flushed) : undefined;
@@ -4593,7 +4607,7 @@ export class AgySessionBridge {
     if (handoff) blocks = [handoff, ...blocks];
     const isRestartResumePrompt = extractTrailingUserMessages(effectivePrompt).some((m) => msgText(m).includes("The server restarted while you were working"));
     if (sessionState === "resumed" || sessionState === "fresh" || isRestartResumePrompt) {
-      await this.bridgeOptions.subagentBroker?.reconcileActiveRuns?.(sessionID).catch(() => {});
+      if (!reconciledSubagents) await this.bridgeOptions.subagentBroker?.reconcileActiveRuns?.(sessionID).catch(() => {});
       const activeRuns = this.bridgeOptions.subagentBroker?.listActiveRuns?.(sessionID) ?? [];
       if (activeRuns.length > 0) {
         const list = activeRuns.map((r) => `- ${r.sessionID} (${r.agent}): ${r.description}`).join("\n");
@@ -4769,6 +4783,7 @@ export class AgySessionBridge {
         if (pendingReply !== undefined) return { stream: bridge.immediateStream("local_command", pendingReply) };
 
         const broker = bridge.bridgeOptions.subagentBroker, s = bridge.getOrCreateSession(sessionID);
+        let reconciledSubagentsThisTurn = false;
         const priorSuppressed = await bridge.loadSuppressedBackgroundCounts(s);
         const bgFilter = filterSettledBackgroundPrompt(options?.prompt ?? [], broker, priorSuppressed);
         await bridge.saveSuppressedBackgroundCounts(s, bgFilter.nextSuppressedCounts);
@@ -4806,6 +4821,7 @@ export class AgySessionBridge {
         const bypassRestartWait = s.bypassNextRestartSubagentWait === true;
         if (bypassRestartWait) s.bypassNextRestartSubagentWait = false;
         if (!flushBufferedOnly && broker && isRestartOnly && !bypassRestartWait) {
+          reconciledSubagentsThisTurn = true;
           const pendingSubagents: ReadonlyArray<{ readonly sessionID: string; readonly agent: string; readonly description: string }> = typeof broker.findPendingParentSubagentWork === "function"
             ? await broker.findPendingParentSubagentWork(sessionID, { prompt: effectivePrompt, sinceMs: s.lastActivityAt || undefined }).catch(() => [])
             : (await broker.reconcileActiveRuns?.(sessionID).catch(() => {}), broker.listActiveRuns?.(sessionID) ?? []);
@@ -4948,7 +4964,7 @@ export class AgySessionBridge {
           if (abortSignal?.aborted) throw new Error("Aborted");
           const history = await bridge.inspectExternalHistory(sessionID, effectivePrompt, ensured.sessionState);
           if (abortSignal?.aborted) throw new Error("Aborted");
-          promptBlocks = await bridge.assembleTurnContextBlocks(s, sessionID, agentForTurn, turnContext, storedCtx, ensured.sessionState, historyDecision, history, priorPrompt, effectivePrompt, flushBufferedOnly, ensured.computedInstructions);
+          promptBlocks = await bridge.assembleTurnContextBlocks(s, sessionID, agentForTurn, turnContext, storedCtx, ensured.sessionState, historyDecision, history, priorPrompt, effectivePrompt, flushBufferedOnly, ensured.computedInstructions, reconciledSubagentsThisTurn);
           if (abortSignal?.aborted) throw new Error("Aborted");
         } catch (err) {
           if (bridge.disposed) return handleDisposedDuringPrep();

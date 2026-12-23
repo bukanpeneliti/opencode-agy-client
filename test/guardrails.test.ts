@@ -8460,7 +8460,7 @@ describe("subagent restored context and suppressed background counts", () => {
     readonly description: string;
     readonly graceMs?: number;
   }) => {
-    const state = { active: false, pending: false, findCalls: 0, ensureCalls: 0 };
+    const state = { active: false, pending: false, findCalls: 0, ensureCalls: 0, reconcileCalls: 0, runningOnReconcile: false };
     const sentPrompts: any[][] = [];
     const syntheticCalls: any[] = [];
     const task = { sessionID: args.childID, agent: "explore", description: args.description };
@@ -8471,7 +8471,10 @@ describe("subagent restored context and suppressed background counts", () => {
       countOtherActiveRuns: () => (state.active ? 1 : 0),
       consumeSettledChildIds: () => new Set<string>(),
       shouldSuppressCancelledNotice: () => false,
-      reconcileActiveRuns: async () => {},
+      reconcileActiveRuns: async () => {
+        state.reconcileCalls += 1;
+        if (state.runningOnReconcile) state.active = true;
+      },
       listActiveRuns: () => (state.active ? [task] : []),
       hasActiveRuns: () => state.active,
       findPendingParentSubagentWork: async () => {
@@ -8619,6 +8622,45 @@ describe("subagent restored context and suppressed background counts", () => {
       expect(state.findCalls).toBe(1);
       await delay(40);
       expect(syntheticCalls.length).toBe(1);
+    } finally {
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("restart fallback reconciles before firing and aborts the duplicate synthetic prompt when the child became running during the grace window", async () => {
+    const childID = "ses_d6454e598ffe37QvTqLesuvW96";
+    const { bridge, model, state, syntheticCalls, headersFor, userMsg } = setupRestartGateBridge({ projectID: "proj_restart_gate_reconcile_abort", childID, description: "Resumed running task", graceMs: 40 });
+    try {
+      state.active = false;
+      state.pending = true;
+      const parentID = "ses_restart_gate_reconcile_abort";
+      const waiting = await drainStream((await model.doStream({
+        prompt: [userMsg("The server restarted while you were working. Continue from where you left off without repeating completed work.")],
+        headers: headersFor(parentID),
+      } as any)).stream);
+      expect(waiting.rawFinish).toBe("subagent_restart_waiting");
+      const liveSession = (bridge as any).sessions.get(parentID);
+      expect(liveSession?.deferredRestartWaiting).toBe(true);
+      expect(liveSession?.deferredRestartTimer).toBeDefined();
+
+      // The child session starts running in OpenCode before the 1.5s fallback timer fires.
+      state.pending = false;
+      state.runningOnReconcile = true;
+      await delay(120);
+      expect(state.reconcileCalls).toBeGreaterThanOrEqual(1);
+      expect(state.active).toBe(true);
+      expect(syntheticCalls.length).toBe(0);
+      expect(liveSession?.deferredRestartWaiting).toBe(true);
+      expect(liveSession?.deferredRestartTimer).toBeUndefined();
+
+      // Once the child finishes, the deferred wait falls back to a single synthetic continuation.
+      state.runningOnReconcile = false;
+      state.active = false;
+      bridge.notifySubagentRunsDrained(parentID);
+      await delay(120);
+      expect(syntheticCalls.length).toBe(1);
+      expect(liveSession?.deferredRestartWaiting).toBe(false);
+      expect(liveSession?.bypassNextRestartSubagentWait).toBe(true);
     } finally {
       await bridge.disposeAll({ allowHandover: false });
     }

@@ -1037,6 +1037,42 @@ describe("SubagentBroker node tests", () => {
     expect(isAgyCommand('echo "C:\\Program Files\\agy.exe"')).toBe(false);
   });
 
+  test("isAgyCommand ignores quoted regex and text while catching wrappers and substitutions", () => {
+    for (const command of [
+      'rg "foo|agy acp"',
+      'rg "(agy|acp)"',
+      "rg 'foo; agy status'",
+      'memory_db.py logs --match "location still held|agy acp exited|code=66"',
+      'echo "agy --version"',
+      "echo '$(agy --version)'",
+      "echo '`agy --version`'",
+      "bash -c 'rg \"foo|agy status\"'",
+    ]) {
+      expect(isAgyCommand(command)).toBe(false);
+    }
+    for (const command of [
+      "agy --version",
+      "FOO=1 agy status",
+      "env FOO=1 agy status",
+      "echo x | agy status",
+      "(agy status)",
+      '& "C:/Program Files/agy.exe" status',
+      'bash -c "agy --version"',
+      "sh -c 'agy status'",
+      'bash -lc "echo hi && agy status"',
+      'cmd /c "agy --version"',
+      'pwsh -NoProfile -Command "agy --version"',
+      'echo "$(agy --version)"',
+      "echo `agy --version`",
+      "Start-Process agy",
+      'Start-Process -FilePath "C:\\bin\\agy.exe"',
+      "Start-Process -FilePath=agy",
+      'Start-Process -FilePath:"C:\\bin\\agy.exe"',
+    ]) {
+      expect(isAgyCommand(command)).toBe(true);
+    }
+  });
+
   test("dispose during session.create removes the orphaned child session", async () => {
     const harness = createHarness();
     const ctx = makeBrokerContext(harness) as any;
@@ -2922,6 +2958,40 @@ describe("SubagentBroker node tests", () => {
     expect(hasSensitiveShellToken('pwsh -File verify.ps1 -ServerUrl "http://user:pass@127.0.0.1:$port"')).toBe(true);
   });
 
+  test("hasSensitiveShellToken exempts search patterns while blocking sensitive paths and substitutions", () => {
+    for (const command of [
+      'rg "credential"',
+      'rg "foo credential bar"',
+      'rg "cannot access credential or secret paths"',
+      'rg "credential|secret" src/',
+      'grep -e "secret_key" src/index.ts',
+      'memory_db.py logs --match "credential|secret|token"',
+      'git grep "oauth_creds" src/',
+      'rg -- "-pattern" src/index.ts',
+    ]) {
+      expect(hasSensitiveShellToken(command)).toBe(false);
+    }
+    for (const command of [
+      "cat .env",
+      'cat ".env"',
+      'rg "foo" .env',
+      'rg "credential" ~/.ssh/id_rsa',
+      'rg -g "*credentials*" foo',
+      "grep -f .env foo",
+      "cat *credentials*",
+      "cat .git/config",
+      "FOO=.env echo hi",
+      'echo "$(cat .env)"',
+      'bash -c "cat .env"',
+      `node -e "fs.readFileSync('.env')"`,
+      `python -c "open('.env').read()"`,
+      `rg -- "-pattern" .env`,
+      "echo '$(cat .env)'",
+    ]) {
+      expect(hasSensitiveShellToken(command)).toBe(true);
+    }
+  });
+
   test("discoverAgentCatalog runs agent.list in parallel with model calls and deduplicates cold-cache fan-out", async () => {
     const order: string[] = [];
     let agentListCalls = 0;
@@ -4255,6 +4325,108 @@ describe("SubagentBroker regression: dispose race, settled cancel, and reload re
         await broker.dispose();
       }
     });
+  });
+
+  test("findPendingParentSubagentWork lists once and reconcileActiveRuns fetches parent info once for multiple running children", async () => {
+    await withTempDir("agy-subagent-ipc-dedupe-", async (root) => {
+      const parentID = "p1";
+      const childID = "child-ipc-dedupe";
+      const now = Date.now();
+      const sessions = new Map<string, any>([
+        [parentID, { id: parentID, agent: "build", model: { providerID: "agy-client", id: "gemini-3-pro" }, location: { directory: root }, permissions: [] }],
+        [
+          childID,
+          {
+            id: childID,
+            parentID,
+            agent: "reviewer",
+            title: "Idle child title",
+            model: { providerID: "openai", id: "gpt-5.4" },
+            location: { directory: root },
+            metadata: { opencodeAgyClientSubagent: { parentSessionID: parentID, agent: "reviewer", description: "Idle task", model: "openai/gpt-5.4" } },
+            time: { idle: now - 1_000, updated: now - 1_000 },
+          },
+        ],
+      ]);
+      const ctx = createBrokerContext({
+        root,
+        storage: createReloadTestStorage(),
+        sessions,
+        nextChildID: () => "unused-child",
+        wait: async () => {},
+        context: async () => [],
+      });
+      let listCalls = 0;
+      let activeCalls = 0;
+      ctx.session.list = async () => {
+        listCalls += 1;
+        return { data: [sessions.get(childID)] };
+      };
+      ctx.session.active = async () => {
+        activeCalls += 1;
+        return {};
+      };
+      const broker = new SubagentBroker(ctx, root);
+      try {
+        const pending = await broker.findPendingParentSubagentWork(parentID);
+        expect(pending).toEqual([{ sessionID: childID, agent: "reviewer", description: "Idle task" }]);
+        expect(listCalls).toBe(1);
+        expect(activeCalls).toBe(1);
+      } finally {
+        await broker.dispose();
+      }
+    });
+
+    const harness = createHarness();
+    const ids = ["reconcile-multi-1", "reconcile-multi-2"];
+    const makeChild = (id: string) => ({
+      id,
+      parentID: "p1",
+      agent: "explore",
+      title: `Title ${id}`,
+      model: { providerID: "openai", id: "gpt-5.4" },
+      location: { directory: process.cwd() },
+      metadata: {
+        opencodeAgyClientSubagent: {
+          parentSessionID: "p1",
+          agent: "explore",
+          model: "openai/gpt-5.4",
+          description: `Task ${id}`,
+        },
+      },
+      permissions: [],
+      inFlightPrompts: 1,
+      messages: [],
+      waiters: [],
+    }) as ChildState;
+    const children = ids.map(makeChild);
+    for (const child of children) harness.sessions.set(child.id, child);
+    const ctx = (harness.broker as any).ctx;
+    let parentGetCalls = 0;
+    const originalGet = ctx.session.get.bind(ctx.session);
+    ctx.session.get = async (input: { readonly sessionID: string }) => {
+      if (input.sessionID === "p1") parentGetCalls += 1;
+      return originalGet(input);
+    };
+    ctx.session.active = async () => ({ [ids[0]]: { type: "running" }, [ids[1]]: { type: "running" } });
+    ctx.session.list = async () => ({ data: children });
+    try {
+      await harness.broker.start();
+      await harness.broker.reconcileActiveRuns("p1");
+      expect(parentGetCalls).toBe(1);
+      expect(harness.broker.listActiveRuns("p1")).toHaveLength(2);
+      for (const child of children) {
+        child.messages.push({ type: "assistant", finish: "stop", content: [{ type: "text", text: "done" }] });
+        child.inFlightPrompts = 0;
+        flushWaiters(child);
+      }
+      const deadline = Date.now() + 2_000;
+      while (harness.broker.hasActiveRuns("p1") && Date.now() < deadline) await yieldTick();
+      expect(harness.broker.hasActiveRuns("p1")).toBe(false);
+    } finally {
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
   });
 });
 

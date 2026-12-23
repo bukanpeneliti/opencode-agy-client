@@ -96,14 +96,22 @@ const BLOCKED_AGY_CHILD_ANTIGRAVITY_ACTIONS = new Set([
   "antigravity.subagent",
   "antigravity.run_workflow",
 ]);
-const AGY_COMMAND_PATTERN = /(?:^|[;&|(\n`]|(?:\$\()|\b(?:start-process|cmd(?:\.exe)?\s+\/c|pwsh(?:\.exe)?\s+-[a-z]*c\w*|powershell(?:\.exe)?\s+-[a-z]*c\w*)\s+)(?:\s*&\s*)?\s*(?:"(?:[^"]*[\\/])?agy(?:\.(?:exe|cmd|bat|ps1))?"|'(?:[^']*[\\/])?agy(?:\.(?:exe|cmd|bat|ps1))?'|(?:[^\s"'`;&|()]*[\\/])?agy(?:\.(?:exe|cmd|bat|ps1))?\b)(?=\s|$|[;&|)])/i;
-const AGY_EXECUTABLE_PATTERN = /^(?:"(?:[^"]*[\\/])?agy(?:\.(?:exe|cmd|bat|ps1))?"|'(?:[^']*[\\/])?agy(?:\.(?:exe|cmd|bat|ps1))?'|(?:[^\s"'`;&|()]*[\\/])?agy(?:\.(?:exe|cmd|bat|ps1))?)(?=$|[\s;&|)"'`])/i;
-const SHELL_SEGMENT_SEPARATOR_RE = /&&|\|\||[;&|\n]|\$\(|`|\(|\)/;
-const SHELL_ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s"'`;&|()]*)\s*/;
-const SHELL_WRAPPER_KEYWORDS = new Set(["env", "command", "exec", "nohup", "nice", "time", "timeout", "sudo"]);
-const SHELL_WRAPPER_OPTION_RE = /^(?:--|-{1,2}[A-Za-z0-9][^\s]*)\s*/;
-const SHELL_WRAPPER_VALUE_OPTIONS = new Set(["-u", "--user", "-g", "--group", "-n", "-s", "--signal", "-k", "--kill-after", "-c", "--close-from", "-p", "--prompt", "-r", "--role", "-t", "--type", "-U", "--other-user"]);
-const SHELL_WRAPPER_NUMBER_RE = /^\d+(?:\.\d+)?[smhd]?\s*/;
+const AGY_EXECUTABLE_BASENAME_RE = /^agy(?:\.(?:exe|cmd|bat|ps1))?$/i;
+const SHELL_ENV_ASSIGNMENT_TOKEN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const SHELL_WRAPPER_KEYWORDS = new Set(["env", "command", "exec", "nohup", "nice", "time", "timeout", "sudo", "start-process"]);
+const SHELL_WRAPPER_OPTION_TOKEN_RE = /^(?:--|-{1,2}[A-Za-z0-9].*)$/;
+const SHELL_WRAPPER_VALUE_OPTIONS = new Set([
+  "-u", "--user", "-g", "--group", "-n", "-s", "--signal", "-k", "--kill-after", "-c", "--close-from", "-p", "--prompt", "-r", "--role", "-t", "--type", "-U", "--other-user",
+  "-workingdirectory", "-windowstyle", "-verb", "-credential", "-redirectstandardoutput", "-redirectstandarderror", "-redirectstandardinput", "-environment", "-argumentlist", "-args",
+]);
+const SHELL_WRAPPER_NUMBER_RE = /^\d+(?:\.\d+)?[smhd]?$/;
+const SHELL_WRAPPER_SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
+const POWERSHELL_VALUE_OPTIONS = new Set(["-executionpolicy", "-ep", "-workingdirectory", "-windowstyle", "-inputformat", "-outputformat", "-configurationname", "-settingsfile"]);
+const SEARCH_EXECUTABLES = new Set(["rg", "grep", "egrep", "fgrep", "findstr", "select-string"]);
+const PATTERN_OPTION_NAMES = new Set(["--match", "--regexp", "--pattern", "-pattern"]);
+const SEARCH_SHORT_VALUE_FLAGS = new Set(["-g", "-t", "-T", "-A", "-B", "-C", "-m", "-f", "-d"]);
+const SEARCH_LONG_VALUE_FLAGS = new Set(["--glob", "--iglob", "--type", "--type-not", "--max-count", "--include", "--exclude", "--exclude-dir", "--directories", "--file"]);
+const MAX_SHELL_RECURSION_DEPTH = 4;
 const SENSITIVE_GLOB_BASENAME_RE = /^(?:\.env|\.envrc|\.netrc|\.npmrc|\.pgpass|\.pypirc|\.htpasswd|\.my\.cnf|\.git-credentials|\.vault-token|id_(?:rsa|dsa|ecdsa|ed25519)|credentials?|secrets?|auth|token|oauth_creds|service[-_]?account|application_default_credentials)(?:[.\-_].*)?$/i;
 
 export function isBlockedSubagentName(name: string, namespace?: string): boolean {
@@ -113,46 +121,322 @@ export function isBlockedSubagentName(name: string, namespace?: string): boolean
   return BLOCKED_SUBAGENT_NAMES.has(lower) || BLOCKED_PREFIXES.some((p) => lower.startsWith(p));
 }
 
-function stripShellWrapperPrefixes(segment: string): string {
-  let rest = segment;
-  for (;;) {
-    rest = rest.replace(/^\s+/, "");
-    const assign = SHELL_ENV_ASSIGNMENT_RE.exec(rest);
-    if (assign) { rest = rest.slice(assign[0].length); continue; }
-    const word = /^([A-Za-z_][A-Za-z0-9_.-]*)(?:\s+|$)/.exec(rest);
-    if (!word || !SHELL_WRAPPER_KEYWORDS.has(word[1].toLowerCase())) return rest;
-    rest = rest.slice(word[0].length);
-    for (;;) {
-      const opt = SHELL_WRAPPER_OPTION_RE.exec(rest);
-      if (opt) {
-        rest = rest.slice(opt[0].length);
-        if (SHELL_WRAPPER_VALUE_OPTIONS.has(opt[0].trim())) { const v = /^[^\s"'`;&|()]+\s*/.exec(rest); if (v) rest = rest.slice(v[0].length); }
-        continue;
-      }
-      const next = SHELL_WRAPPER_NUMBER_RE.exec(rest) ?? SHELL_ENV_ASSIGNMENT_RE.exec(rest);
-      if (!next) break;
-      rest = rest.slice(next[0].length);
+type ShellQuoteChar = "'" | '"';
+
+interface ShellWord {
+  readonly raw: string;
+  readonly value: string;
+  readonly quoted: boolean;
+  readonly quoteChar?: ShellQuoteChar;
+  readonly substitutions: readonly string[];
+}
+
+interface MutableShellWord {
+  raw: string;
+  value: string;
+  quoted: boolean;
+  quoteChar?: ShellQuoteChar;
+  substitutions: string[];
+}
+
+interface ShellSegment {
+  readonly words: readonly ShellWord[];
+}
+
+function readCommandSubstitutionParen(text: string, openParenIndex: number): { readonly inner: string; readonly endIndex: number } | undefined {
+  let depth = 0;
+  let quote: "'" | '"' | "`" | undefined;
+  for (let i = openParenIndex; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = undefined;
+      continue;
+    }
+    if (quote === '"' || quote === "`") {
+      if (ch === "\\") { i += 1; continue; }
+      if (ch === quote) quote = undefined;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") { quote = ch; continue; }
+    if (ch === "(") { depth += 1; continue; }
+    if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) return { inner: text.slice(openParenIndex + 1, i), endIndex: i + 1 };
     }
   }
+  return undefined;
+}
+
+function readCommandSubstitutionBacktick(text: string, startIndex: number): { readonly inner: string; readonly endIndex: number } | undefined {
+  for (let i = startIndex + 1; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (ch === "\\") { i += 1; continue; }
+    if (ch === "`") return { inner: text.slice(startIndex + 1, i), endIndex: i + 1 };
+  }
+  return undefined;
+}
+
+function parseShell(command: string): ShellSegment[] {
+  const segments: ShellSegment[] = [];
+  let words: ShellWord[] = [];
+  let current: MutableShellWord | undefined;
+  const ensureCurrent = (): MutableShellWord => {
+    current ??= { raw: "", value: "", quoted: false, substitutions: [] };
+    return current;
+  };
+  const flushWord = () => {
+    if (current) { words.push(current); current = undefined; }
+  };
+  const flushSegment = () => {
+    flushWord();
+    if (words.length > 0) { segments.push({ words }); words = []; }
+  };
+  const length = command.length;
+  let i = 0;
+  while (i < length) {
+    const ch = command[i]!;
+    if (ch === "'") {
+      const word = ensureCurrent();
+      word.quoted = true;
+      word.quoteChar ??= "'";
+      word.raw += ch;
+      i += 1;
+      while (i < length && command[i] !== "'") {
+        const c = command[i]!;
+        word.raw += c;
+        word.value += c;
+        i += 1;
+      }
+      if (i < length) { word.raw += command[i]!; i += 1; }
+      continue;
+    }
+    if (ch === '"') {
+      const word = ensureCurrent();
+      word.quoted = true;
+      word.quoteChar ??= '"';
+      word.raw += ch;
+      i += 1;
+      while (i < length && command[i] !== '"') {
+        const c = command[i]!;
+        if (c === "\\") {
+          const nextCh = command[i + 1];
+          if (nextCh === '"' || nextCh === "\\") {
+            word.raw += c + nextCh;
+            word.value += nextCh;
+            i += 2;
+            continue;
+          }
+          word.raw += c;
+          word.value += c;
+          i += 1;
+          continue;
+        }
+        if (c === "$" && command[i + 1] === "(") {
+          const sub = readCommandSubstitutionParen(command, i + 1);
+          if (sub) {
+            const slice = command.slice(i, sub.endIndex);
+            word.raw += slice;
+            word.value += slice;
+            word.substitutions.push(sub.inner);
+            i = sub.endIndex;
+            continue;
+          }
+        }
+        if (c === "`") {
+          const sub = readCommandSubstitutionBacktick(command, i);
+          if (sub) {
+            const slice = command.slice(i, sub.endIndex);
+            word.raw += slice;
+            word.value += slice;
+            word.substitutions.push(sub.inner);
+            i = sub.endIndex;
+            continue;
+          }
+        }
+        word.raw += c;
+        word.value += c;
+        i += 1;
+      }
+      if (i < length) { word.raw += command[i]!; i += 1; }
+      continue;
+    }
+    if (ch === "$" && command[i + 1] === "(") {
+      const sub = readCommandSubstitutionParen(command, i + 1);
+      if (sub) {
+        const word = ensureCurrent();
+        const slice = command.slice(i, sub.endIndex);
+        word.raw += slice;
+        word.value += slice;
+        word.substitutions.push(sub.inner);
+        i = sub.endIndex;
+        continue;
+      }
+    }
+    if (ch === "`") {
+      const sub = readCommandSubstitutionBacktick(command, i);
+      if (sub) {
+        const word = ensureCurrent();
+        const slice = command.slice(i, sub.endIndex);
+        word.raw += slice;
+        word.value += slice;
+        word.substitutions.push(sub.inner);
+        i = sub.endIndex;
+        continue;
+      }
+    }
+    if (ch === " " || ch === "\t" || ch === "\r") {
+      flushWord();
+      i += 1;
+      continue;
+    }
+    if (ch === "\n" || ch === ";" || ch === "(" || ch === ")") {
+      flushSegment();
+      i += 1;
+      continue;
+    }
+    if (ch === "&") {
+      flushSegment();
+      i += command[i + 1] === "&" ? 2 : 1;
+      continue;
+    }
+    if (ch === "|") {
+      flushSegment();
+      i += command[i + 1] === "|" ? 2 : 1;
+      continue;
+    }
+    if (ch === "<" || ch === ">") {
+      flushWord();
+      i += 1;
+      continue;
+    }
+    const word = ensureCurrent();
+    word.raw += ch;
+    word.value += ch;
+    i += 1;
+  }
+  flushSegment();
+  return segments;
+}
+
+function executableBasename(value: string): string {
+  const parts = value.trim().split(/[\\/]/);
+  return (parts[parts.length - 1] ?? "").toLowerCase();
+}
+
+function isAgyExecutableToken(value: string): boolean {
+  return AGY_EXECUTABLE_BASENAME_RE.test(executableBasename(value));
+}
+
+interface ShellWrapperScan {
+  readonly index: number;
+  readonly startProcessAgy: boolean;
+}
+
+function scanShellWrappers(words: readonly ShellWord[]): ShellWrapperScan {
+  let i = 0;
+  let startProcessAgy = false;
+  while (i < words.length) {
+    const word = words[i]!;
+    if (!word.quoted && word.value === "&") { i += 1; continue; }
+    if (!word.quoted && SHELL_ENV_ASSIGNMENT_TOKEN_RE.test(word.value)) { i += 1; continue; }
+    const wrapper = word.value.toLowerCase();
+    if (!SHELL_WRAPPER_KEYWORDS.has(wrapper)) return { index: i, startProcessAgy };
+    i += 1;
+    while (i < words.length) {
+      const option = words[i]!;
+      const value = option.value;
+      if (SHELL_WRAPPER_OPTION_TOKEN_RE.test(value)) {
+        const lower = value.toLowerCase();
+        if (wrapper === "start-process") {
+          const filePath = /^-filepath[:=](.+)$/i.exec(value);
+          if (filePath && isAgyExecutableToken(filePath[1]!.replace(/^["']|["']$/g, ""))) startProcessAgy = true;
+        }
+        i += 1;
+        if (SHELL_WRAPPER_VALUE_OPTIONS.has(lower)) i += 1;
+        continue;
+      }
+      if (SHELL_WRAPPER_NUMBER_RE.test(value) || (!option.quoted && SHELL_ENV_ASSIGNMENT_TOKEN_RE.test(value))) {
+        i += 1;
+        continue;
+      }
+      break;
+    }
+  }
+  return { index: i, startProcessAgy };
+}
+
+function nestedShellCommandStrings(words: readonly ShellWord[], execIndex: number): string[] {
+  const base = executableBasename(words[execIndex]?.value ?? "");
+  const after = words.slice(execIndex + 1);
+  const joinRemaining = (tokens: readonly ShellWord[]): string | undefined => {
+    if (tokens.length === 0) return undefined;
+    if (tokens.length === 1) return tokens[0]!.value;
+    return tokens.map((token) => token.raw).join(" ");
+  };
+  if (base === "cmd" || base === "cmd.exe") {
+    const optionIndex = after.findIndex((word) => {
+      const value = word.value.toLowerCase();
+      return value === "/c" || value === "/k";
+    });
+    if (optionIndex < 0) return [];
+    const command = joinRemaining(after.slice(optionIndex + 1));
+    return command ? [command] : [];
+  }
+  if (base === "pwsh" || base === "pwsh.exe" || base === "powershell" || base === "powershell.exe") {
+    for (let i = 0; i < after.length; i += 1) {
+      const value = after[i]!.value.toLowerCase();
+      if (value === "-file") return [];
+      if (!value.startsWith("-")) continue;
+      if (value === "-c" || (value.length >= 2 && "-command".startsWith(value))) {
+        const command = joinRemaining(after.slice(i + 1));
+        return command ? [command] : [];
+      }
+      if (POWERSHELL_VALUE_OPTIONS.has(value)) i += 1;
+    }
+    return [];
+  }
+  const shellBase = base.replace(/\.exe$/i, "");
+  if (SHELL_WRAPPER_SHELLS.has(shellBase)) {
+    for (let i = 0; i < after.length; i += 1) {
+      const value = after[i]!.value;
+      if (value.startsWith("--")) continue;
+      if (/^-[A-Za-z]*c$/i.test(value)) {
+        const command = joinRemaining(after.slice(i + 1));
+        return command ? [command] : [];
+      }
+      if (value === "-o" || value === "+o" || value === "-O" || value === "+O") i += 1;
+    }
+    return [];
+  }
+  return [];
+}
+
+function isAgyCommandInternal(command: string, depth: number): boolean {
+  for (const segment of parseShell(command)) {
+    const words = segment.words;
+    for (const word of words) {
+      if (depth < MAX_SHELL_RECURSION_DEPTH) {
+        for (const substitution of word.substitutions) {
+          if (isAgyCommandInternal(substitution, depth + 1)) return true;
+        }
+      }
+    }
+    const wrapperScan = scanShellWrappers(words);
+    if (wrapperScan.startProcessAgy) return true;
+    const execIndex = wrapperScan.index;
+    if (execIndex >= words.length) continue;
+    if (isAgyExecutableToken(words[execIndex]!.value)) return true;
+    if (depth < MAX_SHELL_RECURSION_DEPTH) {
+      for (const nested of nestedShellCommandStrings(words, execIndex)) {
+        if (isAgyCommandInternal(nested, depth + 1)) return true;
+      }
+    }
+  }
+  return false;
 }
 
 export function isAgyCommand(command: string): boolean {
-  const text = String(command ?? "");
-  return AGY_COMMAND_PATTERN.test(text) || text.split(SHELL_SEGMENT_SEPARATOR_RE).some((s) => AGY_EXECUTABLE_PATTERN.test(stripShellWrapperPrefixes(s)));
-}
-
-function shellTokens(command: string): string[] {
-  const tokens: string[] = [];
-  let cur = "", quote: '"' | "'" | undefined;
-  const flush = () => { if (cur) tokens.push(cur); cur = ""; };
-  for (const ch of command) {
-    if (quote) { if (ch === quote) { flush(); quote = undefined; } else cur += ch; continue; }
-    if (ch === '"' || ch === "'") { flush(); quote = ch; continue; }
-    if (/[\s;&|()<>]/.test(ch)) { flush(); continue; }
-    cur += ch;
-  }
-  flush();
-  return tokens;
+  return isAgyCommandInternal(String(command ?? ""), 0);
 }
 
 function isSensitiveGlobToken(token: string): boolean {
@@ -185,15 +469,137 @@ function isSensitiveShellToken(token: string, isAllowedPath?: (candidate: string
   return false;
 }
 
-export function hasSensitiveShellToken(command: string, isAllowedPath?: (candidate: string) => boolean): boolean {
-  for (const raw of shellTokens(String(command ?? ""))) {
-    const cleanedRaw = raw.replace(/^["'`]+|["'`,;]+$/g, "");
-    if (cleanedRaw && isAllowedPath?.(cleanedRaw)) continue;
-    for (const c of new Set<string>([raw, ...raw.split(/[\s"'`]+/), ...raw.split(/[()[\]{},;]+/)])) {
-      if (c && isSensitiveShellToken(c, isAllowedPath)) return true;
+function splitOptionEquals(value: string): { readonly name: string; readonly lowerName: string; readonly value: string } | undefined {
+  if (!value.startsWith("-")) return undefined;
+  const eq = value.indexOf("=");
+  if (eq <= 1) return undefined;
+  const name = value.slice(0, eq);
+  return { name, lowerName: name.toLowerCase(), value: value.slice(eq + 1) };
+}
+
+function isPatternOptionToken(value: string, isSearch: boolean): boolean {
+  if (value === "-e") return isSearch;
+  return PATTERN_OPTION_NAMES.has(value.toLowerCase());
+}
+
+function isExplicitPatternFlag(value: string): boolean {
+  if (value === "-e" || value === "-f") return true;
+  const lower = value.toLowerCase();
+  return PATTERN_OPTION_NAMES.has(lower) || lower === "--file";
+}
+
+function isSearchValueFlag(value: string): boolean {
+  if (SEARCH_SHORT_VALUE_FLAGS.has(value)) return true;
+  return SEARCH_LONG_VALUE_FLAGS.has(value.toLowerCase());
+}
+
+function searchScanStart(words: readonly ShellWord[], execIndex: number): number | undefined {
+  const base = executableBasename(words[execIndex]?.value ?? "");
+  const baseNoExe = base.replace(/\.exe$/i, "");
+  if (SEARCH_EXECUTABLES.has(baseNoExe)) return execIndex + 1;
+  if (base === "git" || base === "git.exe") {
+    let i = execIndex + 1;
+    while (i < words.length) {
+      const value = words[i]!.value;
+      if (value === "-c" || value === "-C" || value === "--git-dir" || value === "--work-tree") { i += 2; continue; }
+      if (value.startsWith("-")) { i += 1; continue; }
+      return value.toLowerCase() === "grep" ? i + 1 : undefined;
+    }
+  }
+  return undefined;
+}
+
+function searchPatternExemptIndices(words: readonly ShellWord[], scanStart: number, isSearch: boolean): Set<number> {
+  const exempt = new Set<number>();
+  let explicitPatternOptionSeen = false;
+  let firstPositionalConsumed = false;
+  let optionsEnded = false;
+  let i = scanStart;
+  while (i < words.length) {
+    const value = words[i]!.value;
+    if (!value) { i += 1; continue; }
+    if (!optionsEnded && value === "--") {
+      optionsEnded = true;
+      i += 1;
+      continue;
+    }
+    if (!optionsEnded && value.startsWith("-") && value.length > 1) {
+      const eqOption = splitOptionEquals(value);
+      if (eqOption) {
+        if (PATTERN_OPTION_NAMES.has(eqOption.lowerName)) {
+          exempt.add(i);
+          explicitPatternOptionSeen = true;
+        } else if (isSearch && (SEARCH_LONG_VALUE_FLAGS.has(eqOption.lowerName) || SEARCH_SHORT_VALUE_FLAGS.has(eqOption.name))) {
+          if (eqOption.lowerName === "--file" || eqOption.name === "-f") explicitPatternOptionSeen = true;
+        }
+        i += 1;
+        continue;
+      }
+      if (isPatternOptionToken(value, isSearch)) {
+        if (i + 1 < words.length) exempt.add(i + 1);
+        if (isExplicitPatternFlag(value)) explicitPatternOptionSeen = true;
+        i += 2;
+        continue;
+      }
+      if (isSearch && isSearchValueFlag(value)) {
+        if (isExplicitPatternFlag(value)) explicitPatternOptionSeen = true;
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (isSearch && !explicitPatternOptionSeen && !firstPositionalConsumed) {
+      exempt.add(i);
+      firstPositionalConsumed = true;
+    }
+    i += 1;
+  }
+  return exempt;
+}
+
+function hasSensitiveShellTokenInternal(command: string, isAllowedPath: ((candidate: string) => boolean) | undefined, depth: number): boolean {
+  for (const segment of parseShell(command)) {
+    const words = segment.words;
+    for (const word of words) {
+      if (depth < MAX_SHELL_RECURSION_DEPTH) {
+        for (const substitution of word.substitutions) {
+          if (hasSensitiveShellTokenInternal(substitution, isAllowedPath, depth + 1)) return true;
+        }
+      }
+    }
+    const execIndex = scanShellWrappers(words).index;
+    const scanStart = execIndex < words.length ? searchScanStart(words, execIndex) : undefined;
+    const exempt = searchPatternExemptIndices(words, scanStart ?? (execIndex + 1), scanStart !== undefined);
+    for (let i = 0; i < words.length; i += 1) {
+      if (exempt.has(i)) continue;
+      const word = words[i]!;
+      const value = word.value;
+      if (!value) continue;
+      if (isAllowedPath?.(value)) continue;
+      if (isSensitiveShellToken(value, isAllowedPath)) return true;
+      const eq = value.indexOf("=");
+      if (eq > 0 && eq < value.length - 1) {
+        const key = value.slice(0, eq);
+        const val = value.slice(eq + 1).replace(/^["'`]+|["'`]+$/g, "");
+        if (val && isAllowedPath?.(val) && !isSensitiveResource(key) && !isSensitiveGlobToken(key)) continue;
+      }
+      for (const fragment of value.split(/[\s"'`()[\]{},;]+/)) {
+        if (!fragment) continue;
+        if (isSensitiveShellToken(fragment, isAllowedPath)) return true;
+      }
+    }
+    if (depth < MAX_SHELL_RECURSION_DEPTH && execIndex < words.length) {
+      for (const nested of nestedShellCommandStrings(words, execIndex)) {
+        if (hasSensitiveShellTokenInternal(nested, isAllowedPath, depth + 1)) return true;
+      }
     }
   }
   return false;
+}
+
+export function hasSensitiveShellToken(command: string, isAllowedPath?: (candidate: string) => boolean): boolean {
+  return hasSensitiveShellTokenInternal(String(command ?? ""), isAllowedPath, 0);
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -434,7 +840,7 @@ export class SubagentBroker {
   private readonly settledChildren = new Map<string, number>();
   private readonly reloadCancelledChildren = new Map<string, number>();
   private readonly pendingReloadRuns = new Map<string, { readonly parentSessionID: string; readonly sessionID: string; readonly agent: string; readonly description: string; readonly savedAt: number; readonly promptHash?: string }>();
-  private readonly reconcileInFlight = new Map<string, Promise<void>>();
+  private readonly reconcileInFlight = new Map<string, Promise<{ readonly listed: any[]; readonly listAttempted: boolean }>>();
   private readonly completedRuns = new Map<string, { readonly parentSessionID: string; readonly status: "completed" | "failed" | "cancelled"; readonly finishedAt: number }>();
   private readonly agentCatalogCache = new Map<string, { expiresAt: number; data: { subagents: ReadonlyMap<string, SubagentTarget>; primaryAgents: ReadonlyMap<string, PrimaryAgentPolicy>; chatModels: readonly ChatModelInfo[] | undefined } }>();
   private readonly agentCatalogInFlight = new Map<string, Promise<{ subagents: ReadonlyMap<string, SubagentTarget>; primaryAgents: ReadonlyMap<string, PrimaryAgentPolicy>; chatModels: readonly ChatModelInfo[] | undefined }>>();
@@ -711,20 +1117,21 @@ export class SubagentBroker {
     return out;
   }
 
-  async reconcileActiveRuns(parentSessionID: string): Promise<void> {
-    if (this.disposed || !parentSessionID) return;
+  private async reconcileActiveRunsWithListed(parentSessionID: string): Promise<{ readonly listed: any[]; readonly listAttempted: boolean }> {
+    if (this.disposed || !parentSessionID) return { listed: [], listAttempted: false };
     const sessionApi = this.ctx.session as any;
-    if (typeof sessionApi.active !== "function" || typeof sessionApi.list !== "function") return;
+    if (typeof sessionApi.active !== "function" || typeof sessionApi.list !== "function") return { listed: [], listAttempted: false };
     const inflight = this.reconcileInFlight.get(parentSessionID);
     if (inflight) return inflight;
-    let task: Promise<void>;
+    let task: Promise<{ readonly listed: any[]; readonly listAttempted: boolean }>;
     task = (async () => {
       const [activeMap, listed] = await Promise.all([
         this.withTimeout(Promise.resolve(sessionApi.active()), 2_000).catch(() => undefined),
         this.withTimeout(Promise.resolve(sessionApi.list({ parentID: parentSessionID, archived: false, limit: 50 })), 2_000).catch(() => undefined),
       ]);
-      if (!isRecord(activeMap)) return;
-      const sessions = Array.isArray((listed as any)?.data) ? (listed as any).data : [];
+      const sessions = Array.isArray(listed) ? listed : Array.isArray((listed as any)?.data) ? (listed as any).data : [];
+      if (!isRecord(activeMap)) return { listed: sessions, listAttempted: true };
+      let parentInfoPromise: Promise<unknown> | undefined;
       for (const child of sessions) {
         if (typeof child?.id !== "string" || !child.id || child.parentID !== parentSessionID || child.time?.archived) continue;
         const activeEntry = activeMap[child.id];
@@ -739,8 +1146,10 @@ export class SubagentBroker {
         const promptHash = nonEmpty(subMeta?.promptHash) || undefined;
         if (!agent || !model || !isAllowedSubagentModel(model)) continue;
         await this.start();
-        if (this.disposed) return;
-        const parentInfo = await this.withTimeout(Promise.resolve(this.ctx.session.get({ sessionID: parentSessionID })), 2_000).catch(() => undefined);
+        if (this.disposed) return { listed: sessions, listAttempted: true };
+        if (this.childRuns.has(child.id)) continue;
+        parentInfoPromise ??= this.withTimeout(Promise.resolve(this.ctx.session.get({ sessionID: parentSessionID })), 2_000).catch(() => undefined);
+        const parentInfo = await parentInfoPromise;
         const parentAgent = nonEmpty((parentInfo as any)?.agent) || "build";
         const parentCwd = nonEmpty((parentInfo as any)?.location?.directory) || this.workspaceRoot;
         if (this.disposed || this.childRuns.has(child.id)) continue;
@@ -749,6 +1158,7 @@ export class SubagentBroker {
         this.pendingReloadRuns.delete(child.id);
         run.completionPromise = this.completeBackgroundRun(run, child.id, 0, "");
       }
+      return { listed: sessions, listAttempted: true };
     })().finally(() => {
       if (this.reconcileInFlight.get(parentSessionID) === task) this.reconcileInFlight.delete(parentSessionID);
     });
@@ -756,23 +1166,37 @@ export class SubagentBroker {
     return task;
   }
 
+  async reconcileActiveRuns(parentSessionID: string): Promise<void> {
+    await this.reconcileActiveRunsWithListed(parentSessionID);
+  }
+
   async findPendingParentSubagentWork(
     parentSessionID: string,
     options?: { readonly prompt?: readonly any[]; readonly sinceMs?: number },
   ): Promise<ReadonlyArray<{ readonly sessionID: string; readonly agent: string; readonly description: string }>> {
     if (this.disposed || !parentSessionID) return [];
-    await this.reconcileActiveRuns(parentSessionID).catch(() => {});
+    const reconciled = await this.reconcileActiveRunsWithListed(parentSessionID).catch(() => ({ listed: [] as any[], listAttempted: false }));
     const out: Array<{ readonly sessionID: string; readonly agent: string; readonly description: string }> = [...this.listActiveRuns(parentSessionID)];
     const seen = new Set(out.map((r) => r.sessionID));
     const sessionApi = this.ctx.session as any;
-    if (typeof sessionApi.list !== "function") return out;
-    const [listedRaw, contextRaw] = await Promise.all([
-      this.withTimeout(Promise.resolve(sessionApi.list({ parentID: parentSessionID, archived: false, limit: 50 })), 2_000).catch(() => undefined),
-      typeof sessionApi.context === "function"
-        ? this.withTimeout(Promise.resolve(sessionApi.context({ sessionID: parentSessionID })), 2_000).catch(() => undefined)
-        : Promise.resolve(undefined),
-    ]);
-    const sessions: any[] = Array.isArray(listedRaw) ? listedRaw : Array.isArray((listedRaw as any)?.data) ? (listedRaw as any).data : [];
+    let sessions: any[];
+    let contextRaw: any;
+    if (reconciled.listAttempted) {
+      sessions = reconciled.listed;
+      contextRaw = typeof sessionApi.context === "function"
+        ? await this.withTimeout(Promise.resolve(sessionApi.context({ sessionID: parentSessionID })), 2_000).catch(() => undefined)
+        : undefined;
+    } else {
+      if (typeof sessionApi.list !== "function") return out;
+      const [listedRaw, contextRawRes] = await Promise.all([
+        this.withTimeout(Promise.resolve(sessionApi.list({ parentID: parentSessionID, archived: false, limit: 50 })), 2_000).catch(() => undefined),
+        typeof sessionApi.context === "function"
+          ? this.withTimeout(Promise.resolve(sessionApi.context({ sessionID: parentSessionID })), 2_000).catch(() => undefined)
+          : Promise.resolve(undefined),
+      ]);
+      sessions = Array.isArray(listedRaw) ? listedRaw : Array.isArray((listedRaw as any)?.data) ? (listedRaw as any).data : [];
+      contextRaw = contextRawRes;
+    }
     const contextMsgs: any[] = Array.isArray(contextRaw) ? contextRaw : Array.isArray((contextRaw as any)?.data) ? (contextRaw as any).data : [];
     const isLocalStatusMsg = (m: any) => m?.native?.[ACP_PROVIDER_ID]?.localStatus === true || m?.native?.localStatus === true || m?.providerMetadata?.[ACP_PROVIDER_ID]?.localStatus === true;
     const extractText = (m: any): string => {

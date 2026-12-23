@@ -5,7 +5,7 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { AcpHttpMcpServer } from "./code-mode-config.js";
 
-export const MCP_SERVER_VERSION = "0.12.0";
+export const MCP_SERVER_VERSION = "0.12.1";
 const MCP_MAX_STRING_ARG_CHARS = 512;
 const ALLOWED_LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
 const MCP_CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;

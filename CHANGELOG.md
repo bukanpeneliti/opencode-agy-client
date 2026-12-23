@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+## 0.12.1 - 2026-12-23
+
+### Highlights
+
+- **Custom Agent Prompts via ACP systemPrompt**: Sends initial custom primary agent instructions via ACP `systemPrompt.append` (up to 64 KB) so untitled session titles derive from the user request, and re-applies prompts on agent or edit changes. ([`2497c71`](https://github.com/bukanpeneliti/opencode-agy-client/commit/2497c71), [`d57e941`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d57e941))
+- **Session Bridge and Read-Only Subagent Hardening**: Persists read-only child flags across reloads, guards idle child retirement, persists cooldown identity across restarts, skips native `/compact` on unresumable fallbacks, and hardens fork title inheritance and restart flush notices. ([`d57e941`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d57e941))
+
+### Provider
+
+#### Bug fixes
+
+- Moved initial custom primary agent instructions into ACP `systemPrompt.append` on `session/new` and agent-changed resume or fork turns so `agy acp` derives untitled session titles from the user request, while keeping the user-block fallback when append is unsupported and omitting `opencode-subagent` wrapper guidance when the subagent bridge is unattached. ([`2497c71`](https://github.com/bukanpeneliti/opencode-agy-client/commit/2497c71), [`d57e941`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d57e941))
+- Raised the custom agent prompt cap from 16 KB to 64 KB, persisted `systemPromptAppendedAgent` and agent prompt hashes across resume, fork, compaction, and prompt edits, and forwarded `agent` in the session context hook only when `input.agent` is non-empty. ([`2497c71`](https://github.com/bukanpeneliti/opencode-agy-client/commit/2497c71), [`d57e941`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d57e941))
+- Persisted cooldown identity across restarts so credential switches clear stale breakers and uncached connection switches clear stale model catalogs, and skipped native `/compact` when `ensureAcpSession` falls back to a fresh session. ([`d57e941`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d57e941))
+- Keyed the resolved OpenCode skills cache by working directory for moved sessions, inherited parent title state on fork with per-session auto-title tracking and delete/rename race protection, and prepended deferred restart notices onto buffered background result flushes. ([`d57e941`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d57e941))
+
+### Subagents
+
+#### Bug fixes
+
+- Persisted `readOnly` on `pendingReloadRuns`, included pending reload entries in `isReadOnlyChildSession`, hydrated sticky read-only child flags from subagent metadata during turn preparation, and re-checked busy, prep, restart-wait, and batch-flush state under the session lock in `retireIdleChildSession`. ([`d57e941`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d57e941))
+
 ## 0.12.0 - 2026-12-23
 
 ### Highlights

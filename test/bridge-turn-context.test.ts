@@ -17,6 +17,7 @@ import {
   formatStatusPlain,
   invalidateAgentSystemCache,
   isPromptTextAlreadyContained,
+  normalizeToolDisplayName,
   parseHistoryCheckpoints,
   readAcpTurnContext,
   resolveAgentSystem,
@@ -6303,6 +6304,97 @@ describe("Track A startup and session performance", () => {
       } finally {
         nowSpy.mockRestore();
         clearInstructionRuleCache();
+      }
+    });
+  });
+});
+
+describe("Code Mode live inner tool streaming", () => {
+  test("normalizeToolDisplayName uses dotted names for Code Mode tools and forwarded MCP tools", () => {
+    expect(normalizeToolDisplayName("mcp_code_execute")).toBe("execute");
+    expect(normalizeToolDisplayName("mcp_code_wait")).toBe("code.wait");
+    expect(normalizeToolDisplayName("mcp_code_cancel")).toBe("code.cancel");
+    expect(normalizeToolDisplayName("mcp_opencode-memory_memory_context")).toBe("opencode-memory.memory_context");
+    expect(normalizeToolDisplayName("mcp_context7_query-docs")).toBe("context7.query-docs");
+    expect(normalizeToolDisplayName("mcp_opencode-skill_load")).toBe("skill");
+    expect(normalizeToolDisplayName("mcp_opencode-subagent_run")).toBe("subagent");
+  });
+
+  test("handleCodeModeToolEvent streams providerExecuted inner parts and settles on detach", async () => {
+    await withTempDir("agy-cm-live-turn-", async (root) => {
+      const bridge = createReloadTestBridge({
+        directory: root,
+        storage: createReloadTestStorage(),
+        session: { get: async () => ({}), wait: async () => {} },
+      });
+      try {
+        const session = (bridge as any).getOrCreateSession("ses_cm_turn_live");
+        const parts: any[] = [];
+        session.activeTurn = {
+          modelID: "gemini-4-neon",
+          controller: { enqueue: (part: any) => parts.push(part) },
+          partSeq: 0,
+          activeNativeTools: new Map(),
+          codeModeExecutions: new Map(),
+          emittedStepCallIds: new Set(),
+          pendingStepCallIds: new Set(),
+          resolvedQuestionsByCallId: new Map(),
+          resolvedQuestionQueue: [],
+          hasStreamedContent: false,
+        };
+        (bridge as any).handleCodeModeToolEvent({ sessionID: "ses_cm_turn_live", executionId: "exec-9", event: "start", callId: 1, tool: "read", status: "running", input: { path: "README.md" } });
+        (bridge as any).handleCodeModeToolEvent({ sessionID: "ses_cm_turn_live", executionId: "exec-9", event: "end", callId: 1, tool: "read", status: "completed", input: { path: "README.md" }, durationMs: 7 });
+        (bridge as any).handleCodeModeToolEvent({ sessionID: "ses_cm_turn_live", executionId: "exec-9", event: "detach" });
+        const calls = parts.filter((part) => part.type === "tool-call");
+        expect(calls).toHaveLength(1);
+        expect(calls[0].toolName).toBe("read");
+        expect(calls[0].toolCallId).toBe("cm_exec-9_1");
+        expect(calls[0].providerExecuted).toBe(true);
+        const results = parts.filter((part) => part.type === "tool-result");
+        expect(results).toHaveLength(1);
+        expect(results[0].result).toEqual({ type: "text", value: "Completed in 7ms" });
+        expect(session.activeTurn.codeModeExecutions.size).toBe(0);
+        session.activeTurn = undefined;
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("closePendingToolsOnAbort settles open inner Code Mode calls with error results and clears executions", async () => {
+    await withTempDir("agy-cm-abort-turn-", async (root) => {
+      const bridge = createReloadTestBridge({
+        directory: root,
+        storage: createReloadTestStorage(),
+        session: { get: async () => ({}), wait: async () => {} },
+      });
+      try {
+        const session = (bridge as any).getOrCreateSession("ses_cm_turn_abort");
+        const parts: any[] = [];
+        session.activeTurn = {
+          modelID: "gemini-4-neon",
+          controller: { enqueue: (part: any) => parts.push(part) },
+          partSeq: 0,
+          activeNativeTools: new Map(),
+          codeModeExecutions: new Map(),
+          emittedStepCallIds: new Set(),
+          pendingStepCallIds: new Set(),
+          resolvedQuestionsByCallId: new Map(),
+          resolvedQuestionQueue: [],
+          hasStreamedContent: false,
+        };
+        (bridge as any).handleCodeModeToolEvent({ sessionID: "ses_cm_turn_abort", executionId: "exec-abort", event: "start", callId: 1, tool: "read", status: "running", input: { path: "README.md" } });
+        (bridge as any).closePendingToolsOnAbort(session.activeTurn, () => ({ status: "cancelled", message: "Tool call cancelled before completion." }));
+        const results = parts.filter((part) => part.type === "tool-result");
+        expect(results).toHaveLength(1);
+        expect(results[0].toolCallId).toBe("cm_exec-abort_1");
+        expect(results[0].toolName).toBe("read");
+        expect(results[0].isError).toBe(true);
+        expect(results[0].result).toEqual({ status: "cancelled", message: "Tool call cancelled before completion." });
+        expect(session.activeTurn.codeModeExecutions.size).toBe(0);
+        session.activeTurn = undefined;
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
       }
     });
   });

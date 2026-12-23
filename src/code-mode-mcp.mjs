@@ -27,6 +27,8 @@ function stripErasableTypeScript(code) {
 }
 
 const MAX_INPUT_BYTES = 4 * 1024 * 1024;
+const MAX_WORKER_RUNS = 50;
+const MAX_WORKER_RSS_BYTES = 256 * 1024 * 1024;
 const MAX_GLOB_RESULTS = 1_000;
 const MAX_GLOB_SCAN = 20_000;
 const MAX_GREP_MATCHES = 1_000;
@@ -69,7 +71,21 @@ function normalizeDiagnostic(raw) {
     const scrubbed = formatError(s);
     if (scrubbed && !seen.has(scrubbed)) { seen.add(scrubbed); if (suggestions.push(scrubbed) >= 6) break; }
   }
-  return { kind, message: formatError(raw?.message ?? raw), ...(loc ? { location: loc } : {}), ...(suggestions.length > 0 ? { suggestions } : {}) };
+  const message = formatError(raw?.message ?? raw);
+  if (kind === "ExecutionFailure") {
+    const timerRe = /(?:Unknown identifier '?)(setTimeout|setInterval|setImmediate|clearTimeout|clearInterval)'?\b|\b(setTimeout|setInterval|setImmediate|clearTimeout|clearInterval)\b[^.\n]*\bnot defined\b/;
+    const evalRe = /(?:Unknown identifier '?)(eval|Function)'?\b|\b(eval|Function)\b[^.\n]*\bnot defined\b/;
+    const nodeGlobalRe = /(?:Unknown identifier '?)(require|process|Buffer)'?\b|\b(require|process|Buffer)\b[^.\n]*\bnot defined\b|Cannot import\s+"[^"]+": this runtime doesn'?t provide it/;
+    const extra = timerRe.test(message)
+      ? "No timers (setTimeout/setInterval) exist in Code Mode; use tool wait_for/timeout options or return immediately."
+      : evalRe.test(message)
+        ? "Dynamic eval/Function is unavailable in Code Mode; run static JS directly."
+        : nodeGlobalRe.test(message)
+          ? "Node globals (require/process/Buffer) are unavailable in Code Mode; use tools.* and standard JS."
+          : undefined;
+    if (extra && !seen.has(extra) && suggestions.length < 6) suggestions.push(extra);
+  }
+  return { kind, message, ...(loc ? { location: loc } : {}), ...(suggestions.length > 0 ? { suggestions } : {}) };
 }
 
 function editDistance(a, b) {
@@ -530,7 +546,7 @@ async function globTool(input, root) {
   const pattern = normalizeGlobPattern(requiredString(input, "pattern"));
   const includeStats = assertBoolean(input, "includeStats", false);
   const sortBy = optionalString(input, "sortBy") ?? "path";
-  if (sortBy !== "path" && sortBy !== "mtime") throw new TypeError("sortBy must be 'path' or 'mtime'");
+  if (sortBy !== "path" && sortBy !== "mtime" && sortBy !== "none") throw new TypeError("sortBy must be 'path', 'mtime', or 'none'");
   const resultLimit = boundedNumber(input.limit, MAX_GLOB_RESULTS, 1, MAX_GLOB_RESULTS);
   const start = await resolveExistingPath(root, optionalString(input, "path") ?? ".");
   const needStats = Boolean(includeStats || sortBy === "mtime");
@@ -538,9 +554,10 @@ async function globTool(input, root) {
   let hitScanLimit = false;
   for await (const { rel, stat } of iterateSafeFiles(root, start, pattern, { needStats })) {
     entries.push(needStats ? { path: rel, size: stat?.size ?? 0, mtimeMs: Math.round(stat?.mtimeMs ?? 0) } : { path: rel });
+    if (sortBy === "none" && entries.length > resultLimit) { hitScanLimit = true; break; }
     if (entries.length >= MAX_GLOB_SCAN) { hitScanLimit = true; break; }
   }
-  entries.sort(sortBy === "mtime" ? (a, b) => b.mtimeMs - a.mtimeMs || a.path.localeCompare(b.path) : (a, b) => a.path.localeCompare(b.path));
+  if (sortBy !== "none" && entries.length > 1) entries.sort(sortBy === "mtime" ? (a, b) => b.mtimeMs - a.mtimeMs || a.path.localeCompare(b.path) : (a, b) => a.path.localeCompare(b.path));
   const truncated = entries.length > resultLimit || hitScanLimit;
   const files = entries.slice(0, resultLimit);
   return { files: includeStats ? files : files.map((e) => e.path), truncated };
@@ -1218,9 +1235,11 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
       for (const [key, value] of Object.entries(args)) {
         if (count >= 20) break;
         let summarized;
-        if (typeof value === "string") summarized = scrubSecrets(value).slice(0, 120);
+        if (typeof value === "string") summarized = scrubSecrets(value).slice(0, 200);
         else if (typeof value === "number" || typeof value === "boolean" || value === null) summarized = value;
-        else if (Array.isArray(value)) summarized = "[array(" + value.length + ")]";
+        else if (Array.isArray(value)) summarized = value.length <= 5
+          ? value.map((item) => typeof item === "string" ? scrubSecrets(item).slice(0, 200) : typeof item === "number" || typeof item === "boolean" || item === null ? item : "[value]")
+          : "[array(" + value.length + ")]";
         else if (typeof value === "object") summarized = "[object]";
         else if (value === undefined) continue;
         else summarized = scrubSecrets(String(value)).slice(0, 80);
@@ -1228,7 +1247,7 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
         count += 1;
       }
     }
-    return capSummaryObject(out, 200);
+    return capSummaryObject(out, 500);
   };
   const callToolName = (name, input) => name === "__mcp_search" ? "search" : name === "__mcp_call"
     ? (typeof input.server === "string" && input.server ? scrubSecrets(input.server).slice(0, 80) : "mcp") + "." + (typeof input.tool === "string" && input.tool ? scrubSecrets(input.tool).slice(0, 120) : "call")
@@ -1434,16 +1453,13 @@ function startCodeModeWorker() {
         { code: "await search({ query: 'w' }); return 0;", workspaceRoot, timeoutMs: 2_000, maxOutputBytes: 4_096, maxFileBytes: 4_096 },
         { search: async () => [], call: async () => null },
       );
-      const scratch = Runtime.make({ typescript: true });
-      const compiled = scratch.compile("return 0;");
-      if (compiled.ok) await scratch.execute(compiled.value);
     } catch {}
     try {
       stripErasableTypeScript("const x: number = 1; return x;");
     } catch {}
   })().catch(() => {});
 
-  let nextHostId = 1, runStarted = false, stdinClosed = false;
+  let nextHostId = 1, running = false, runsCompleted = 0, stdinClosed = false;
   const pendingHost = new Map();
   const requestHost = (payload) => {
     if (stdinClosed) return Promise.reject(new Error("Host closed worker stdin"));
@@ -1464,10 +1480,10 @@ function startCodeModeWorker() {
   };
 
   process.stdout.on("error", (err) => { if (err.code === "EPIPE") process.exit(0); process.stderr.write(`Code Mode worker stdout error: ${formatError(err)}\n`); });
-  process.stdin.on("error", (err) => { stdinClosed = true; if (err.code === "EPIPE") process.exit(0); failPending(`Host stdin error: ${formatError(err)}`); });
+  process.stdin.on("error", (err) => { stdinClosed = true; if (!running || err.code === "EPIPE") process.exit(0); failPending(`Host stdin error: ${formatError(err)}`); });
 
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-  rl.on("close", () => { stdinClosed = true; failPending("Host closed worker stdin"); });
+  rl.on("close", () => { stdinClosed = true; if (!running) process.exit(0); failPending("Host closed worker stdin"); });
   rl.on("line", (rawLine) => {
     if (Buffer.byteLength(rawLine, "utf8") > MAX_INPUT_BYTES + 65_536) return writeNdjson({ type: "done", ok: false, error: "Code Mode worker input exceeded limit" }, () => process.exit(1));
     const line = rawLine.trim();
@@ -1482,10 +1498,11 @@ function startCodeModeWorker() {
       const errText = typeof msg.error === "string" ? msg.error : "MCP call failed";
       return msg.ok ? pending.resolve(msg.value) : pending.reject(msg.kind === "InvalidToolInput" ? new TypeError(errText) : new Error(errText));
     }
-    if (msg.type === "run" && !runStarted) {
-      runStarted = true;
-      if (typeof msg.code !== "string") return writeNdjson({ type: "done", ok: false, error: "code must be a string" }, () => process.exit(0));
-      if (Buffer.byteLength(msg.code, "utf8") > MAX_INPUT_BYTES) return writeNdjson({ type: "done", ok: false, error: "Code Mode input exceeds the 4 MB limit" }, () => process.exit(0));
+    if (msg.type === "run") {
+      if (running) return;
+      running = true;
+      if (typeof msg.code !== "string") return writeNdjson({ type: "done", ok: false, reusable: false, error: "code must be a string" }, () => process.exit(0));
+      if (Buffer.byteLength(msg.code, "utf8") > MAX_INPUT_BYTES) return writeNdjson({ type: "done", ok: false, reusable: false, error: "Code Mode input exceeds the 4 MB limit" }, () => process.exit(0));
       const mcpServerNames = Array.isArray(msg.mcpServerNames) ? msg.mcpServerNames.filter((s) => typeof s === "string" && s.length > 0) : [];
       let toolEventCount = 0;
       const maxToolEvents = 256;
@@ -1493,17 +1510,20 @@ function startCodeModeWorker() {
       let outputJson;
       void warmPromise.then(() => runCodeMode({ ...limits, code: msg.code, mcpServerNames, sessionID: typeof msg.sessionID === "string" && msg.sessionID ? msg.sessionID : undefined, onPrepared: () => writeNdjson({ type: "prepared" }), onOutputJson: (json) => { outputJson = json; } }, hostBridge, onToolEvent)).then(
         ({ output, toolCalls }) => {
+          runsCompleted += 1;
+          const reusable = msg.keepAlive === true && !stdinClosed && runsCompleted < MAX_WORKER_RUNS && process.memoryUsage().rss <= MAX_WORKER_RSS_BYTES;
+          const settle = () => { if (reusable) running = false; else process.exit(0); };
           if (typeof outputJson === "string") {
-            const line = `{"type":"done","ok":true,"output":${outputJson},"toolCalls":${JSON.stringify(toolCalls)}}\n`;
-            process.stdout.write(line, "utf8", () => process.exit(0));
+            const line = `{"type":"done","ok":true,"reusable":${reusable},"output":${outputJson},"toolCalls":${JSON.stringify(toolCalls)}}\n`;
+            process.stdout.write(line, "utf8", settle);
           } else {
-            writeNdjson({ type: "done", ok: true, output, toolCalls }, () => process.exit(0));
+            writeNdjson({ type: "done", ok: true, reusable, output, toolCalls }, settle);
           }
         },
         (error) => {
           const diagError = error instanceof DiagnosticError ? error : undefined;
           const diagnostic = diagError ? diagError.diagnostic : normalizeDiagnostic({ kind: "ExecutionFailure", message: error });
-          writeNdjson({ type: "done", ok: false, error: diagnostic.message, diagnostic,
+          writeNdjson({ type: "done", ok: false, reusable: false, error: diagnostic.message, diagnostic,
             ...(diagError?.logs?.length ? { logs: diagError.logs } : {}),
             ...(diagError?.logsTruncated ? { logsTruncated: true } : {}),
             toolCalls: Array.isArray(diagError?.toolCalls) ? diagError.toolCalls : [],

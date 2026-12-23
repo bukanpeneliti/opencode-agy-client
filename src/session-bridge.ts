@@ -11,7 +11,7 @@ import {
 } from "./acp-client.js";
 import { AgyNotFoundError, getLastSeenAgyQuota, hasEnvGeminiApiKey, isKnownAcpAuthMethod, resolveAgyBinaryDiagnostic, resolveAuthMethodDetailed, scrubSecrets, type AgyBinaryDiagnostic } from "./binary.js";
 import { buildForwardedMcpServers, normalizeCodeModeOptions, resolveCodeModeRuntimeDiagnostic, resolveCodeModeRuntimeDiagnosticAsync, type AcpMcpServer, type CodeModeOptions, type CodeModeRuntimeDiagnostic, type McpForwardOptions } from "./code-mode-config.js";
-import { CodeModeHost } from "./code-mode-host.js";
+import { CodeModeHost, type CodeModeLiveToolEvent } from "./code-mode-host.js";
 import { normalizePathKey } from "./mcp-http.js";
 import { isPathInsideRoot, isSensitiveResource, scrubDeepValue, utf8SafePrefixEnd } from "./security.mjs";
 import { WorktreeBridgeHost, buildOpenCodeWorktreeInstructionBlock, isOpenCodeWorktreeToolName } from "./worktree-bridge.js";
@@ -38,7 +38,7 @@ import {
 import {
   DEFAULT_TOOL_INPUT_MAX_CHARS, GENERIC_CALL_MCP_TITLE_RE, QUESTION_TOOL_DISPLAY_NAME, SUPPRESSED_ACP_UI_TOOLS, TOOL_OUTPUT_MAX_CHARS,
   buildCodeModeInstructionBlock, deriveToolTitle, extractEditPermissionMetadata, extractStepsFromPayload, extractToolContentText, extractToolExitCode,
-  formatCodeModeToolOutput, formatStepsChecklist, formatStepsTitle, joinHeadTailWithCap, normalizeToolDisplayName, normalizeToolInput, scrubAndTruncateToolOutput, scrubUnknownValueBounded,
+  formatCodeModeToolOutput, formatStepsChecklist, formatStepsTitle, joinHeadTailWithCap, mapCodeModeInnerToolName, normalizeToolDisplayName, normalizeToolInput, scrubAndTruncateToolOutput, scrubUnknownValueBounded,
   serializeCappedToolInput, stepsSignature, toOpenCodeTodos, truncateToolOutput, unwrapLazyMcpToolCall, type NormalizedStep,
 } from "./session-tools.js";
 import {
@@ -93,6 +93,7 @@ interface ActiveTurn {
   readonly modelID: string; controller?: ReadableStreamDefaultController<any>; controllerCleanup?: () => void;
   openTextId?: string; openReasoningId?: string; partSeq: number;
   readonly activeNativeTools: Map<string, ActiveNativeToolState>;
+  codeModeExecutions: Map<string, { count: number; open: Map<string, string> }>;
   readonly emittedStepCallIds: Set<string>; readonly pendingStepCallIds: Set<string>;
   readonly resolvedQuestionsByCallId: Map<string, ResolvedQuestionResult>;
   readonly resolvedQuestionQueue: Array<{ readonly callId?: string; readonly resolved: ResolvedQuestionResult }>;
@@ -137,6 +138,7 @@ interface BridgeSession {
 type CooldownBucket = QuotaBucket | "global";
 interface CooldownEntry { readonly until: number; readonly reason: string; readonly kind?: QuotaErrorKind; readonly retrySeconds?: number; }
 export const COOLDOWN_MIN_MS = 60_000, COOLDOWN_MAX_MS = 24 * 60 * 60 * 1000;
+const MAX_STREAMED_CODE_MODE_INNER_CALLS = 10;
 
 const KEY_PREFIX = {
   session: "opencode-agy-client:session:", title: "opencode-agy-client:title:", agent: "opencode-agy-client:agent:",
@@ -1586,6 +1588,7 @@ export class AgySessionBridge {
       { projectID: this.ctx.location?.project?.id, model: this.ctx.model, provider: this.ctx.provider, worktree: this.ctx.worktree, isWebsearchDisabled: this.bridgeOptions.isWebsearchDisabled, websearch: this.ctx.websearch, permission: this.ctx.permission, tool: this.ctx.tool, vcs: this.ctx.vcs, reference: this.ctx.reference, skill: this.ctx.skill, agent: this.ctx.agent, session: this.ctx.session },
       (sid) => this.sessions.get(sid)?.agent,
       (sid) => Boolean(this.sessions.get(sid)?.isReadOnlySubagentChild || this.bridgeOptions.subagentBroker?.isReadOnlyChildSession?.(sid)),
+      (ev) => this.handleCodeModeToolEvent(ev),
     ));
   }
   private ensureSkillBridgeHost(): SkillBridgeHost {
@@ -4154,6 +4157,42 @@ export class AgySessionBridge {
     const wireResult = !isError && typeof result === "string" ? { type: "text", value: result } : result;
     this.emitPart(turn, { type: "tool-result", toolCallId, toolName, result: wireResult, isError, dynamic: true, providerMetadata: ACP_META });
   }
+  private handleCodeModeToolEvent(ev: CodeModeLiveToolEvent): void {
+    const s = this.sessions.get(ev.sessionID);
+    const turn = s?.activeTurn;
+    if (!turn || !turn.controller || turn.cancelled || turn.abortedOnApiError) return;
+    const executions = (turn.codeModeExecutions ??= new Map());
+    if (ev.event === "detach") {
+      const state = executions.get(ev.executionId);
+      if (!state) return;
+      executions.delete(ev.executionId);
+      for (const [syntheticId, openToolName] of state.open) {
+        this.emitToolResult(turn, syntheticId, openToolName, scrubAndTruncateToolOutput(ev.error || "Continued in background"), Boolean(ev.error));
+      }
+      return;
+    }
+    if (typeof ev.callId !== "number" || !ev.tool) return;
+    const syntheticId = `cm_${ev.executionId}_${ev.callId}`;
+    const toolName = mapCodeModeInnerToolName(ev.tool);
+    if (ev.event === "start") {
+      let state = executions.get(ev.executionId);
+      if (!state) { state = { count: 0, open: new Map() }; executions.set(ev.executionId, state); }
+      if (state.open.has(syntheticId) || state.count >= MAX_STREAMED_CODE_MODE_INNER_CALLS) return;
+      state.count += 1;
+      state.open.set(syntheticId, toolName);
+      this.closeOpenBlocks(turn);
+      const inputJson = serializeCappedToolInput(ev.input ?? {}, { scrub: true, maxChars: 2_048 });
+      this.emitToolCall(turn, syntheticId, toolName, inputJson);
+      return;
+    }
+    const state = executions.get(ev.executionId);
+    if (!state || !state.open.has(syntheticId)) return;
+    const openToolName = state.open.get(syntheticId)!;
+    state.open.delete(syntheticId);
+    const isErr = ev.status === "error";
+    const text = isErr ? (ev.error || "Tool call failed") : ev.durationMs !== undefined ? `Completed in ${ev.durationMs}ms` : "Completed";
+    this.emitToolResult(turn, syntheticId, openToolName, scrubAndTruncateToolOutput(text), isErr);
+  }
   private emitReasoningNote(turn: ActiveTurn, text: string): void {
     if (!turn.controller) return;
     this.closeOpenBlocks(turn);
@@ -4202,6 +4241,14 @@ export class AgySessionBridge {
   }
   private closePendingToolsOnAbort(t: ActiveTurn, makeResult: () => unknown): void {
     this.clearToolHeartbeatTimer(t); this.closeOpenBlocks(t);
+    if (t.codeModeExecutions) {
+      for (const state of t.codeModeExecutions.values()) {
+        for (const [syntheticId, toolName] of state.open) {
+          this.emitToolResult(t, syntheticId, toolName, makeResult(), true);
+        }
+      }
+      t.codeModeExecutions.clear();
+    }
     for (const [toolCallId, st] of t.activeNativeTools) this.emitToolResult(t, toolCallId, st.displayName, makeResult(), true);
     t.activeNativeTools.clear();
   }
@@ -4995,7 +5042,7 @@ export class AgySessionBridge {
         const rebuilt = buildHistoryCheckpointWindow(effectivePrompt, { savedPrefix: pfxSaved, groups: promptGroups });
         const submittedHistory = flushBufferedOnly ? undefined : historyRebuilt || ensured.sessionState === "fresh" ? capHistoryWindowAtToolBoundary(effectivePrompt, rebuilt, { savedPrefix: pfxSaved, groups: promptGroups }) : rebuilt;
         const turn: ActiveTurn = {
-          modelID, partSeq: 0, activeNativeTools: new Map(), emittedStepCallIds: new Set(), pendingStepCallIds: new Set(),
+          modelID, partSeq: 0, activeNativeTools: new Map(), codeModeExecutions: new Map(), emittedStepCallIds: new Set(), pendingStepCallIds: new Set(),
           resolvedQuestionsByCallId: new Map(), resolvedQuestionQueue: [], hasStreamedContent: false,
           submittedHistory,
         };

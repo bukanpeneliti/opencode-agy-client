@@ -23,6 +23,7 @@ import {
   extractEditPermissionMetadata,
   extractToolContentText,
   formatCodeModeToolOutput,
+  mapCodeModeInnerToolName,
   normalizeToolInput,
   serializeCappedToolInput,
   truncateToolOutput,
@@ -309,6 +310,7 @@ function markInterruptedTurn(bridge: AgySessionBridge, sessionID: string): void 
     modelID: "gemini-3-pro-preview",
     partSeq: 0,
     activeNativeTools: new Map(),
+    codeModeExecutions: new Map(),
     emittedStepCallIds: new Set(),
     pendingStepCallIds: new Set(),
     resolvedQuestionsByCallId: new Map(),
@@ -1482,7 +1484,7 @@ describe("ACP MCP server hash-suffix normalization and reload handover", () => {
         }).effectiveName,
       ).toBe("mcp_custom_deadbeef_query");
 
-      expect(normalizeToolDisplayName("mcp_code_f5437ac6_execute")).toBe("code mode");
+      expect(normalizeToolDisplayName("mcp_code_f5437ac6_execute")).toBe("execute");
       expect(normalizeToolDisplayName("mcp_opencode-subagent_ddd60268_run")).toBe("subagent");
       expect(normalizeToolDisplayName("mcp_opencode-subagent_40ef021d_cancel")).toBe("subagent cancel");
       expect(normalizeToolDisplayName("mcp_opencode-skill_9a5aebfa_load")).toBe("skill");
@@ -1491,6 +1493,11 @@ describe("ACP MCP server hash-suffix normalization and reload handover", () => {
       expect(normalizeToolDisplayName("mcp_opencode-worktree_7638040d_worktree_list")).toBe("worktree list");
       expect(normalizeToolDisplayName("mcp_opencode-worktree_7638040d_worktree_remove")).toBe("worktree remove");
       expect(normalizeToolDisplayName("mcp_opencode-worktree_7638040d_session_move")).toBe("session move");
+      expect(normalizeToolDisplayName("mcp_code_execute")).toBe("execute");
+      expect(normalizeToolDisplayName("mcp_code_wait")).toBe("code.wait");
+      expect(normalizeToolDisplayName("mcp_code_cancel")).toBe("code.cancel");
+      expect(normalizeToolDisplayName("mcp_opencode-memory_memory_context")).toBe("opencode-memory.memory_context");
+      expect(normalizeToolDisplayName("mcp_context7_query-docs")).toBe("context7.query-docs");
 
       expect(isOpenCodeSkillToolName("mcp_opencode-skill_9a5aebfa_load")).toBe(true);
       expect(isOpenCodeWorktreeToolName("mcp_opencode-worktree_31d11329_worktree_create")).toBe(true);
@@ -1505,10 +1512,25 @@ describe("ACP MCP server hash-suffix normalization and reload handover", () => {
             title: "mcp_code_f5437ac6_execute",
             rawInput: { code: "return await tools.read({ path: 'README.md' });" },
           } as any,
-          "code mode",
+          "execute",
           true,
         ),
       ).toBe("read");
+    });
+
+    test("mapCodeModeInnerToolName maps builtins, dotted MCP tools, and fallbacks", () => {
+      expect(mapCodeModeInnerToolName("read")).toBe("read");
+      expect(mapCodeModeInnerToolName("glob")).toBe("glob");
+      expect(mapCodeModeInnerToolName("grep")).toBe("grep");
+      expect(mapCodeModeInnerToolName("webfetch")).toBe("webfetch");
+      expect(mapCodeModeInnerToolName("fetch")).toBe("webfetch");
+      expect(mapCodeModeInnerToolName("opencode.websearch")).toBe("websearch");
+      expect(mapCodeModeInnerToolName("search")).toBe("code.search");
+      expect(mapCodeModeInnerToolName("opencode-memory.memory_context")).toBe("opencode-memory.memory_context");
+      expect(mapCodeModeInnerToolName("opencode.models")).toBe("opencode.models");
+      expect(mapCodeModeInnerToolName("browse.snapshot")).toBe("browse.snapshot");
+      expect(mapCodeModeInnerToolName("customtool")).toBe("code.customtool");
+      expect(mapCodeModeInnerToolName("")).toBe("code.tool");
     });
 
     test("maps suffixed Code Mode, skill, and worktree permission requests to canonical actions and omits Code Mode script", async () => {
@@ -2783,6 +2805,7 @@ describe("Code Mode tool result wire format", () => {
       controller: { enqueue: (part: any) => parts.push(part) },
       partSeq: 0,
       activeNativeTools: new Map(),
+      codeModeExecutions: new Map(),
       emittedStepCallIds: new Set(),
       pendingStepCallIds: new Set(),
       resolvedQuestionsByCallId: new Map(),
@@ -2792,6 +2815,26 @@ describe("Code Mode tool result wire format", () => {
     for (const update of updates) (bridge as any).handleAcpUpdate(session, update);
     session.activeTurn = undefined;
     return parts;
+  }
+
+  function collectLiveInnerParts(bridge: AgySessionBridge, sessionID: string, events: any[], turnPatch: Record<string, unknown> = {}): { readonly parts: any[]; readonly session: any } {
+    const session = (bridge as any).getOrCreateSession(sessionID);
+    const parts: any[] = [];
+    session.activeTurn = {
+      modelID: "gemini-4-neon",
+      controller: { enqueue: (part: any) => parts.push(part) },
+      partSeq: 0,
+      activeNativeTools: new Map(),
+      codeModeExecutions: new Map(),
+      emittedStepCallIds: new Set(),
+      pendingStepCallIds: new Set(),
+      resolvedQuestionsByCallId: new Map(),
+      resolvedQuestionQueue: [],
+      hasStreamedContent: false,
+      ...turnPatch,
+    };
+    for (const ev of events) (bridge as any).handleCodeModeToolEvent(ev);
+    return { parts, session };
   }
 
   test("wraps non-error Code Mode string results as text so OpenCode dev does not JSON-stringify them twice", async () => {
@@ -2814,8 +2857,8 @@ describe("Code Mode tool result wire format", () => {
         ]);
         const call = parts.find((part) => part.type === "tool-call");
         const result = parts.find((part) => part.type === "tool-result");
-        expect(call.toolName).toBe("code mode");
-        expect(result.toolName).toBe("code mode");
+        expect(call.toolName).toBe("execute");
+        expect(result.toolName).toBe("execute");
         expect(result.isError).toBe(false);
         expect(result.result).toEqual({ type: "text", value: "plain result\n\nLogs:\nlog line" });
       } finally {
@@ -2843,9 +2886,99 @@ describe("Code Mode tool result wire format", () => {
           },
         ]);
         const result = parts.find((part) => part.type === "tool-result");
-        expect(result.toolName).toBe("code mode");
+        expect(result.toolName).toBe("execute");
         expect(result.isError).toBe(true);
         expect(result.result).toBe("[error] boom\nSuggestions: read");
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("streams live inner Code Mode tool parts and settles open calls on background detach", async () => {
+    await withTempDir("agy-cm-live-inner-", async (root) => {
+      const bridge = createCodeModeResultBridge(root);
+      try {
+        const { parts } = collectLiveInnerParts(bridge, "ses_cm_live", [
+          { sessionID: "ses_cm_live", executionId: "exec-1", event: "start", callId: 1, tool: "read", status: "running", input: { path: "README.md" } },
+          { sessionID: "ses_cm_live", executionId: "exec-1", event: "end", callId: 1, tool: "read", status: "completed", input: { path: "README.md" }, durationMs: 12 },
+          { sessionID: "ses_cm_live", executionId: "exec-1", event: "start", callId: 2, tool: "opencode-memory.memory_context", status: "running", input: { query: "prior context" } },
+          { sessionID: "ses_cm_live", executionId: "exec-1", event: "detach" },
+        ]);
+        const calls = parts.filter((part) => part.type === "tool-call");
+        expect(calls.map((part) => part.toolName)).toEqual(["read", "opencode-memory.memory_context"]);
+        expect(calls.map((part) => part.toolCallId)).toEqual(["cm_exec-1_1", "cm_exec-1_2"]);
+        expect(calls.every((part) => part.providerExecuted === true)).toBe(true);
+        expect(JSON.parse(calls[0].input)).toEqual({ path: "README.md" });
+        const results = parts.filter((part) => part.type === "tool-result");
+        expect(results.map((part) => part.toolCallId)).toEqual(["cm_exec-1_1", "cm_exec-1_2"]);
+        expect(results[0].isError).toBe(false);
+        expect(results[0].result).toEqual({ type: "text", value: "Completed in 12ms" });
+        expect(results[1].isError).toBe(false);
+        expect(results[1].result).toEqual({ type: "text", value: "Continued in background" });
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("settles open inner calls as errors on error detach and failed ends", async () => {
+    await withTempDir("agy-cm-live-detach-error-", async (root) => {
+      const bridge = createCodeModeResultBridge(root);
+      try {
+        const { parts } = collectLiveInnerParts(bridge, "ses_cm_live_err", [
+          { sessionID: "ses_cm_live_err", executionId: "exec-2", event: "start", callId: 1, tool: "grep", status: "running", input: { pattern: "x" } },
+          { sessionID: "ses_cm_live_err", executionId: "exec-2", event: "end", callId: 1, tool: "grep", status: "error", input: { pattern: "x" }, error: "grep exploded" },
+          { sessionID: "ses_cm_live_err", executionId: "exec-2", event: "start", callId: 2, tool: "read", status: "running", input: { path: "a.txt" } },
+          { sessionID: "ses_cm_live_err", executionId: "exec-2", event: "detach", error: "worker crashed" },
+        ]);
+        const results = parts.filter((part) => part.type === "tool-result");
+        expect(results).toHaveLength(2);
+        expect(results[0].isError).toBe(true);
+        expect(results[0].result).toBe("grep exploded");
+        expect(results[1].isError).toBe(true);
+        expect(results[1].result).toBe("worker crashed");
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("caps streamed inner calls at 10 per execution and ignores duplicate starts and late ends", async () => {
+    await withTempDir("agy-cm-live-cap-", async (root) => {
+      const bridge = createCodeModeResultBridge(root);
+      try {
+        const events: any[] = [];
+        for (let callId = 1; callId <= 12; callId += 1) {
+          events.push({ sessionID: "ses_cm_cap", executionId: "exec-3", event: "start", callId, tool: "read", status: "running", input: { path: `f${callId}.txt` } });
+        }
+        events.push({ sessionID: "ses_cm_cap", executionId: "exec-3", event: "start", callId: 1, tool: "read", status: "running", input: { path: "dup.txt" } });
+        for (let callId = 1; callId <= 12; callId += 1) {
+          events.push({ sessionID: "ses_cm_cap", executionId: "exec-3", event: "end", callId, tool: "read", status: "completed", input: {}, durationMs: 1 });
+        }
+        const { parts } = collectLiveInnerParts(bridge, "ses_cm_cap", events);
+        const calls = parts.filter((part) => part.type === "tool-call");
+        expect(calls).toHaveLength(10);
+        expect(calls.map((part) => part.toolCallId)).toEqual(Array.from({ length: 10 }, (_, i) => `cm_exec-3_${i + 1}`));
+        expect(parts.filter((part) => part.type === "tool-result")).toHaveLength(10);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("ignores live inner events with no active turn or a cancelled turn", async () => {
+    await withTempDir("agy-cm-live-noturn-", async (root) => {
+      const bridge = createCodeModeResultBridge(root);
+      try {
+        const session = (bridge as any).getOrCreateSession("ses_cm_noturn");
+        session.activeTurn = undefined;
+        expect(() => (bridge as any).handleCodeModeToolEvent({ sessionID: "ses_cm_noturn", executionId: "exec-4", event: "start", callId: 1, tool: "read", status: "running", input: {} })).not.toThrow();
+        expect(() => (bridge as any).handleCodeModeToolEvent({ sessionID: "ses_unknown", executionId: "exec-4", event: "start", callId: 1, tool: "read", status: "running", input: {} })).not.toThrow();
+        const { parts } = collectLiveInnerParts(bridge, "ses_cm_cancelled", [
+          { sessionID: "ses_cm_cancelled", executionId: "exec-5", event: "start", callId: 1, tool: "read", status: "running", input: { path: "a.txt" } },
+        ], { cancelled: true });
+        expect(parts).toEqual([]);
       } finally {
         await bridge.disposeAll({ allowHandover: false });
       }
@@ -9241,11 +9374,11 @@ propTest(
     }),
     ({ hex8, validCodeMode, hashedCodeMode, nonCodeMode, worktreePair, builtinPair }) => {
       expect(isCodeModeToolName(validCodeMode)).toBe(true);
-      expect(normalizeToolDisplayName(validCodeMode)).toBe("code mode");
+      expect(normalizeToolDisplayName(validCodeMode)).toBe("execute");
 
       const hashedCm = `${hashedCodeMode}_${hex8}_execute`;
       expect(isCodeModeToolName(hashedCm)).toBe(true);
-      expect(normalizeToolDisplayName(hashedCm)).toBe("code mode");
+      expect(normalizeToolDisplayName(hashedCm)).toBe("execute");
 
       expect(isCodeModeToolName(nonCodeMode)).toBe(false);
 
@@ -11215,12 +11348,28 @@ describe("pre-cap scrubbing margin and head/tail retention", () => {
     expect(formatted).toMatch(/\n\.\.\.\[truncated \d+ chars by agy-client at 65536 chars\]\.\.\.\n/);
   });
 
-  test("formatCodeModeToolOutput skips pretty JSON stringify on payloads already exceeding TOOL_OUTPUT_MAX_CHARS", () => {
+  test("formatCodeModeToolOutput emits compact JSON and skips pretty JSON stringify on payloads already exceeding TOOL_OUTPUT_MAX_CHARS", () => {
+    expect(formatCodeModeToolOutput({ result: { a: 1, nested: { b: 2 } }, logs: ["hi"] }, false)).toBe('{"a":1,"nested":{"b":2}}\n\nLogs:\nhi');
     const big = { items: Array.from({ length: 5_000 }, (_, i) => `entry-${i}-${"x".repeat(10)}`) };
     const out = formatCodeModeToolOutput({ result: big }, false);
     expect(out.length).toBeLessThanOrEqual(65_536);
     expect(out.startsWith('{"items":["entry-0-')).toBe(true);
     expect(out.endsWith('"]}')).toBe(true);
+  });
+
+  test("formatCodeModeToolOutput renders Failed call before Completed calls with capped input", () => {
+    const out = formatCodeModeToolOutput({
+      error: "boom",
+      kind: "ToolFailure",
+      failedCall: { tool: "read", input: { path: "missing.txt", pattern: "x".repeat(300) }, error: "ENOENT" },
+      completedCalls: [{ tool: "read", status: "error", durationMs: 3 }],
+    }, true);
+    expect(out).toContain('Failed call: read({"path":"missing.txt","pattern":"');
+    expect(out).toContain(" -> ENOENT");
+    expect(out.indexOf("Failed call:")).toBeLessThan(out.indexOf("Completed calls:"));
+    const failedLine = out.split("\n").find((line) => line.startsWith("Failed call:")) ?? "";
+    expect(failedLine.length).toBeLessThanOrEqual(360);
+    expect(failedLine).not.toContain("x".repeat(210));
   });
 });
 

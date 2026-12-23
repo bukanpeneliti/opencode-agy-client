@@ -38,13 +38,32 @@ export function normalizeToolDisplayName(rawName: string, kind?: string): string
   const trimmed = canonicalizePluginMcpToolName(rawName);
   if (!trimmed) return (typeof kind === "string" && KIND_DISPLAY_NAMES[kind.trim().toLowerCase()]) || "tool";
   const lower = trimmed.toLowerCase();
-  if (isCodeModeToolName(trimmed)) return "code mode";
+  if (isCodeModeToolName(trimmed)) return "execute";
   if (BUILTIN_DISPLAY_NAMES[lower]) return BUILTIN_DISPLAY_NAMES[lower];
   if (lower.startsWith("mcp_")) {
     const rest = trimmed.slice(4), sep = rest.indexOf("_");
-    if (sep > 0 && sep < rest.length - 1) return `${toWords(rest.slice(0, sep))}: ${toWords(rest.slice(sep + 1))}`;
+    if (sep > 0 && sep < rest.length - 1) {
+      const server = rest.slice(0, sep).trim(), tool = rest.slice(sep + 1).trim();
+      if (server && tool) return `${server}.${tool}`;
+    }
   }
   return toWords(trimmed) || "tool";
+}
+
+export function mapCodeModeInnerToolName(rawTool: string): string {
+  const tool = rawTool.trim();
+  switch (tool) {
+    case "read": return "read";
+    case "glob": return "glob";
+    case "grep": return "grep";
+    case "webfetch":
+    case "fetch": return "webfetch";
+    case "opencode.websearch": return "websearch";
+    case "search": return "code.search";
+    default: break;
+  }
+  if (tool.includes(".")) return tool;
+  return tool ? `code.${tool}` : "code.tool";
 }
 
 type NormalizedStepStatus = "pending" | "in_progress" | "done" | "skipped" | "failed";
@@ -175,11 +194,20 @@ export function normalizeToolInput(raw: unknown, displayName?: string): unknown 
     if (inc) { out.include = inc; delete out.Includes; }
   }
   for (const k of (displayName && INPUT_DELETES[displayName]) ?? []) delete out[k];
-  if (summary && out.description === undefined) out.description = summary;
-  if (displayName === "code mode" && out.description === undefined && typeof out.code === "string") {
-    const cmSummary = deriveCodeModeSummary(out.code);
-    if (cmSummary) out.description = cmSummary;
+  if (displayName === "execute") {
+    if (out.description === undefined && summary) out.description = summary;
+    if (out.description === undefined && typeof out.code === "string") {
+      const derivedSummary = deriveCodeModeSummary(out.code);
+      if (derivedSummary) out.description = derivedSummary;
+    }
+    return {
+      ...(typeof out.code === "string" ? { code: out.code } : {}),
+      ...(out.description !== undefined ? { description: out.description } : {}),
+      ...(obj.background === true ? { background: true } : {}),
+      ...(typeof obj.timeout === "number" && Number.isFinite(obj.timeout) ? { timeout: obj.timeout } : {}),
+    };
   }
+  if (summary && out.description === undefined) out.description = summary;
   return out;
 }
 
@@ -282,7 +310,7 @@ export function buildCodeModeInstructionBlock(proxiedNames: readonly string[], o
   const oc = openCodeTools.length > 0 ? ` Read-only OpenCode tools are available under \`tools.opencode\` (${openCodeTools.map((t) => `tools.opencode.${t}`).join(", ")}).` : "";
   const ws = openCodeTools.includes("websearch") ? " For web search, use tools.opencode.websearch inside execute for multi-query or search-then-fetch scripts, and native search_web for quick single lookups." : "";
   const px = proxiedNames.length > 0 ? ` It also reaches connected OpenCode MCP and plugin tool namespaces (${proxiedNames.join(", ")}).` : "";
-  return `Prefer the \`code\` MCP server's \`execute\` tool for read-only workspace discovery (tools.glob, tools.grep), reading 2 or more files or filtering large files (tools.read), and web fetches (tools.webfetch or the read-only global fetch(url, init?)).${oc}${ws}${px} Use await search({ query?, server?, namespace?, tool?, includeSchema?, offset?, limit? }) to discover built-in tools (namespace "builtin"), OpenCode tools (namespace "opencode"), and proxied MCP tools, then await tools.<server>.<tool>(args). Send plain JavaScript without markdown code fences or JSON wrappers. Combine independent read-only calls in one script with Promise.allSettled and return a compact JSON-serializable summary (target under 9 KB so results stay inline without truncation). If a large result from an expensive web or MCP call is truncated to a file, read the saved output file with native read_file (using line ranges or ByteOffset) before re-running the call. The \`execute\` tool accepts optional \`timeout\` (foreground wait in ms, default 120000; when it expires the script continues in the background) and \`background: true\` to start in the background immediately. Background jobs notify via <background-result kind="codemode"> when finished, can be awaited in-turn with \`wait({ jobId?, timeoutMs? })\` (suppressing the duplicate notification), and can be stopped with \`cancel({ jobId })\`. Do not poll, sleep, or re-run a background job. Use native read for single small files and native shell for commands that need external binaries or modify files.`;
+  return `Prefer the \`code\` MCP server's \`execute\` tool for read-only discovery (tools.glob, tools.grep, tools.read for 2+ files or large-file filtering, tools.webfetch / global fetch(url, init?)).${oc}${ws}${px} Use await search({ query?, server?, namespace?, tool?, includeSchema?, offset?, limit? }) for built-in ("builtin"), OpenCode ("opencode"), and proxied tools, then await tools.<server>.<tool>(args). Send plain JavaScript without markdown code fences or JSON wrappers. Batch independent calls with Promise.allSettled; return a compact summary (target under 9 KB inline). If a large web/MCP result is truncated to a file, read it with native read_file (line ranges or ByteOffset) before re-running. \`execute\` takes \`timeout\` (ms, default 120000; expiry continues in the background) and \`background: true\`. Background jobs notify via <background-result kind="codemode">, can be awaited with \`wait({ jobId?, timeoutMs? })\` (suppressing the duplicate notification), or stopped with \`cancel({ jobId })\`. Do not poll, sleep, or re-run. No timers (setTimeout) or eval. Use native read for one small file and native shell for external binaries or file-modifying commands.`;
 }
 
 function mapStrings(value: unknown, fn: (s: string) => string): unknown {
@@ -358,7 +386,7 @@ export function formatCodeModeToolOutput(raw: unknown, isError = false): string 
   const obj = parseJsonRecord(raw);
   if (obj) {
     const error = typeof obj.error === "string" ? obj.error : undefined;
-    if (error !== undefined && (isError || typeof obj.kind === "string" || Array.isArray(obj.completedCalls) || Array.isArray(obj.suggestions))) {
+    if (error !== undefined && (isError || typeof obj.kind === "string" || Array.isArray(obj.completedCalls) || Array.isArray(obj.suggestions) || obj.failedCall !== undefined)) {
       const kind = typeof obj.kind === "string" && obj.kind ? `[${obj.kind}] ` : "";
       let text = `${kind}${error}`;
       const loc = parseJsonRecord(obj.location);
@@ -374,6 +402,15 @@ export function formatCodeModeToolOutput(raw: unknown, isError = false): string 
         const callError = typeof call.error === "string" && call.error ? call.error : undefined;
         return [`- ${tool} (${status}${duration !== undefined ? `, ${duration}ms` : ""}${callError ? `: ${callError}` : ""})`];
       }) : [];
+      const failedCall = parseJsonRecord(obj.failedCall);
+      let failedLine = "";
+      if (failedCall) {
+        const failedTool = typeof failedCall.tool === "string" && failedCall.tool ? failedCall.tool : "tool";
+        const compactInput = (JSON.stringify(failedCall.input ?? {}) ?? "{}").slice(0, 200);
+        const callError = typeof failedCall.error === "string" && failedCall.error ? failedCall.error : undefined;
+        failedLine = `Failed call: ${failedTool}(${compactInput})${callError ? ` -> ${callError}` : ""}`.slice(0, 360);
+      }
+      if (failedLine) text += `\n\n${failedLine}`;
       if (callLines.length > 0) text += `\n\nCompleted calls:\n${callLines.join("\n")}`;
       const warningsText = formatCodeModeWarnings(obj.warnings);
       if (warningsText) text += `\n\n${warningsText}`;
@@ -388,14 +425,7 @@ export function formatCodeModeToolOutput(raw: unknown, isError = false): string 
       let body: string;
       if (typeof obj.result === "string") body = obj.result;
       else if (obj.result === null || obj.result === undefined) body = logsText || warningsText ? "" : "null";
-      else {
-        const compact = JSON.stringify(obj.result) ?? "null";
-        if (typeof obj.result !== "object" || compact.length > TOOL_OUTPUT_MAX_CHARS) body = compact;
-        else {
-          const pretty = JSON.stringify(obj.result, null, 2) ?? "null";
-          body = pretty.length > TOOL_OUTPUT_MAX_CHARS ? compact : pretty;
-        }
-      }
+      else body = JSON.stringify(obj.result) ?? "null";
       const text = [body, warningsText, logsText].filter((section) => section.length > 0).join("\n\n");
       return scrubAndTruncateToolOutput(text);
     }

@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { CodeModeHost, isTransientMcpError } from "../src/code-mode-host.js";
+import { CodeModeHost, isTransientMcpError, type CodeModeLiveToolEvent } from "../src/code-mode-host.js";
 import {
   CODE_MODE_BACKGROUND_TIMEOUT_MS,
   CODE_MODE_MAX_OUTPUT_BYTES,
@@ -2412,7 +2412,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       warnings: [{ kind: "ExecutionFailure", message: "Unhandled rejection warn-boom", location: { line: 1, column: 16 } }],
       logs: ["hello log"],
     }));
-    expect(formatted).toContain('"answer": 42');
+    expect(formatted).toContain('"answer":42');
     expect(formatted).toContain("Warnings:");
     expect(formatted).toContain("[ExecutionFailure] Unhandled rejection warn-boom (line 1, col 16)");
     expect(formatted).toContain("Logs:");
@@ -2668,8 +2668,8 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(params.options).toContain("[REDACTED]");
       expect(params.options).not.toContain("sk-ant-api03-abcdefghijklmnop");
       expect(params.options).toContain("} (required) - Options object");
-      expect(params.query).toBe(`string - ${"d".repeat(120)}`);
-      expect(JSON.stringify(params).length).toBeLessThanOrEqual(600);
+      expect(params.query).toBe(`string - ${"d".repeat(60)}`);
+      expect(JSON.stringify(params).length).toBeLessThanOrEqual(900);
     } finally {
       await host.dispose().catch(() => {});
     }
@@ -2700,22 +2700,22 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
     }
   });
 
-  test("formatToolResult pretty-prints payloads above 9500 bytes and falls back to compact when pretty exceeds output limit", async () => {
+  test("formatToolResult pretty-prints payloads above 16000 bytes and falls back to compact when pretty exceeds output limit", async () => {
     const cwd = process.cwd();
     const host = new CodeModeHost(cwd, { enabled: true }, () => [], undefined, () => "build");
     try {
       const format = (payload: unknown) => (host as any).formatToolResult(payload);
 
-      const atThreshold = { items: ["a".repeat(9_500 - '{"items":[""]}'.length)] };
-      expect(Buffer.byteLength(JSON.stringify(atThreshold), "utf8")).toBe(9_500);
+      const atThreshold = { items: ["a".repeat(16_000 - '{"items":[""]}'.length)] };
+      expect(Buffer.byteLength(JSON.stringify(atThreshold), "utf8")).toBe(16_000);
       const smallRes = format(atThreshold);
       const smallText = String(smallRes.content[0].text);
       expect(smallRes.isError).toBe(false);
       expect(smallText.includes("\n")).toBe(false);
       expect(JSON.parse(smallText)).toEqual(atThreshold);
 
-      const aboveThreshold = { items: ["a".repeat(9_501 - '{"items":[""]}'.length)] };
-      expect(Buffer.byteLength(JSON.stringify(aboveThreshold), "utf8")).toBe(9_501);
+      const aboveThreshold = { items: ["a".repeat(16_001 - '{"items":[""]}'.length)] };
+      expect(Buffer.byteLength(JSON.stringify(aboveThreshold), "utf8")).toBe(16_001);
       const prettyRes = format(aboveThreshold);
       const prettyText = String(prettyRes.content[0].text);
       expect(prettyRes.isError).toBe(false);
@@ -2739,6 +2739,10 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(JSON.parse(String(errRes.content[0].text))).toEqual({
         error: `Code Mode result exceeds the ${CODE_MODE_MAX_OUTPUT_BYTES}-byte output limit`,
       });
+
+      const secretRes = (host as any).formatToolResult({ msg: "token sk-abcdefghijklmnop" }, false, ["sk-abcdefghijklmnop"]);
+      expect(String(secretRes.content[0].text)).not.toContain("sk-abcdefghijklmnop");
+      expect(String(secretRes.content[0].text)).toContain("[REDACTED]");
     } finally {
       await host.dispose().catch(() => {});
     }
@@ -2763,15 +2767,16 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(spawnedPids.length).toBe(1);
       expect([...hostAny.warmWorkers.values()][0].targetDepth).toBe(1);
       expect([...hostAny.warmWorkers.values()][0].slots.length).toBe(1);
+      const initialPid = spawnedPids[0]!;
 
       const target1 = { url: server1!.url, auth: server1!.headers?.[0]?.value ?? "" };
 
-      // First execute consumes the pre-spawned warm worker and warms the pool to depth 2 while active.
+      // First execute consumes the pre-spawned warm worker, spawns one standby while active, then returns the used worker.
       const res1 = await runExecute(target1, "const callOneLocal = 'from-call-1'; return { ok: 1, callOneLocal };");
       expect(res1.ok).toBe(true);
       expect(res1.result).toEqual({ ok: 1, callOneLocal: "from-call-1" });
       expect(hostAny.warmWorkers.size).toBe(1);
-      expect(spawnedPids.length).toBe(3);
+      expect(spawnedPids.length).toBe(2);
 
       const standbyPool1 = [...hostAny.warmWorkers.values()][0];
       expect(standbyPool1).toBeDefined();
@@ -2781,6 +2786,8 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       const standbyPid1 = standbyEntry1.child.pid;
       expect(typeof standbyPid1).toBe("number");
       expect(standbyPool1.slots[1].child.pid).not.toBe(standbyPid1);
+      const returnedEntry1 = standbyPool1.slots[1];
+      expect(returnedEntry1.child.pid).toBe(initialPid);
 
       // Spy on takeWarmWorker to confirm call 2 consumes the exact standby worker handle.
       const origTakeWarmWorker = hostAny.takeWarmWorker.bind(host);
@@ -2793,15 +2800,18 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       const res2 = await runExecute(target1, "return { leaked: typeof callOneLocal };");
       expect(res2.ok).toBe(true);
       expect(res2.result).toEqual({ leaked: "undefined" });
-      expect(claimedChild).toBe(standbyEntry1.child);
-      expect(claimedChild.pid).toBe(standbyPid1);
+      expect(claimedChild).toBe(returnedEntry1.child);
+      expect(claimedChild.pid).toBe(initialPid);
+      expect(spawnedPids.length).toBe(2);
 
-      // Pool refills to depth 2 afterward with distinct processes.
+      // Call 2 reuses the returned worker and spawns none; pool holds depth 2 with distinct processes.
       expect(hostAny.warmWorkers.size).toBe(1);
       const refilledPool = [...hostAny.warmWorkers.values()][0];
       expect(refilledPool.targetDepth).toBe(2);
       expect(refilledPool.slots.length).toBe(2);
-      expect(refilledPool.slots.some((s: any) => s.child === standbyEntry1.child)).toBe(false);
+      expect(spawnedPids.length).toBe(2);
+      expect(refilledPool.slots.some((s: any) => s.child === standbyEntry1.child)).toBe(true);
+      expect(refilledPool.slots.some((s: any) => s.child.pid === initialPid)).toBe(true);
       const standbyChildren2 = refilledPool.slots.map((s: any) => s.child);
 
       const waitForProcessExit = async (child: any) => {
@@ -2944,7 +2954,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(res.ok).toBe(true);
       expect(res.result).toBe(7);
       expect(claimedChild).toBe(expectedChild);
-      expect(pool.slots.some((slot: any) => slot.child === expectedChild)).toBe(false);
+      expect(pool.slots.some((slot: any) => slot.child === expectedChild)).toBe(true);
       expect(pool.slots.some((slot: any) => slot.child === discardedChild)).toBe(false);
 
       await host.dispose();
@@ -3100,7 +3110,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
     }
   });
 
-  test("buildMcpServer alone spawns no worker; first execute runs typed code in a fresh worker, warms depth 2, and clean done exits with code 0", async () => {
+  test("buildMcpServer pre-spawns one worker; first execute runs typed code, warms depth 2, and returns the used worker to the pool", async () => {
     const host = new CodeModeHost(process.cwd(), { enabled: true }, () => []);
     try {
       const hostAny = host as any;
@@ -3125,19 +3135,189 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(pool).toBeDefined();
       expect(pool.targetDepth).toBe(2);
       expect(pool.slots.length).toBe(2);
-      expect(spawnedChildren.length).toBe(3);
+      expect(spawnedChildren.length).toBe(2);
       const coldChild = spawnedChildren[0];
-
-      if (coldChild.exitCode === null && coldChild.signalCode === null) {
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, 2_000);
-          coldChild.once("exit", () => { clearTimeout(timer); resolve(); });
-        });
-      }
-      expect(coldChild.exitCode).toBe(0);
+      expect(pool.slots.some((s: any) => s.child === coldChild)).toBe(true);
+      expect(coldChild.exitCode).toBeNull();
       expect(coldChild.signalCode).toBeNull();
     } finally {
       await host.dispose();
+    }
+  });
+
+  test("sequential clean executions reuse the same warm worker process with no JS state leakage and no extra spawn", async () => {
+    const host = new CodeModeHost(process.cwd(), { enabled: true }, () => []);
+    const hostAny = host as any;
+    try {
+      const spawnedPids: number[] = [];
+      const origSpawnWorker = hostAny.spawnWorkerProcess.bind(host);
+      hostAny.spawnWorkerProcess = (nodeBinary: string, workspaceRoot: string) => {
+        const child = origSpawnWorker(nodeBinary, workspaceRoot);
+        if (typeof child.pid === "number") spawnedPids.push(child.pid);
+        return child;
+      };
+      const server = await host.buildMcpServer("reuse-s1", process.cwd());
+      expect(server).toBeDefined();
+      expect(spawnedPids).toHaveLength(1);
+      const initialPid = spawnedPids[0]!;
+      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+
+      const first = await runExecute(target, "let leakLocal = 'run1'; let globalSeen; try { globalThis.__codemodeLeak = 123; globalSeen = globalThis.__codemodeLeak; } catch (e) { globalSeen = 'unavailable:' + (e && e.message || e); } return { leakLocal, globalSeen };");
+      expect(first.ok).toBe(true);
+      expect(first.result.leakLocal).toBe("run1");
+      const poolAfterFirst = [...hostAny.warmWorkers.values()][0];
+      expect(poolAfterFirst.slots).toHaveLength(2);
+      expect(poolAfterFirst.slots.some((s: any) => s.child.pid === initialPid)).toBe(true);
+      expect(spawnedPids).toHaveLength(2);
+      expect(spawnedPids[0]).toBe(initialPid);
+
+      const second = await runExecute(target, "let globalSeen; try { globalSeen = typeof globalThis.__codemodeLeak; } catch (e) { globalSeen = 'unavailable:' + (e && e.message || e); } return { local: typeof leakLocal, globalSeen };");
+      expect(second.ok).toBe(true);
+      expect(second.result.local).toBe("undefined");
+      expect(second.result.globalSeen).not.toBe(123);
+      expect(second.result.globalSeen === "undefined" || String(second.result.globalSeen).startsWith("unavailable:")).toBe(true);
+      const poolAfterSecond = [...hostAny.warmWorkers.values()][0];
+      expect(poolAfterSecond.slots).toHaveLength(2);
+      expect(poolAfterSecond.slots.some((s: any) => s.child.pid === initialPid)).toBe(true);
+      expect(spawnedPids).toHaveLength(2);
+      expect(spawnedPids[0]).toBe(initialPid);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("errored execution worker is not returned to the warm pool and the next run uses a different process", async () => {
+    const host = new CodeModeHost(process.cwd(), { enabled: true }, () => []);
+    const hostAny = host as any;
+    try {
+      const spawnedPids: number[] = [];
+      const origSpawnWorker = hostAny.spawnWorkerProcess.bind(host);
+      hostAny.spawnWorkerProcess = (nodeBinary: string, workspaceRoot: string) => {
+        const child = origSpawnWorker(nodeBinary, workspaceRoot);
+        if (typeof child.pid === "number") spawnedPids.push(child.pid);
+        return child;
+      };
+      const server = await host.buildMcpServer("noreuse-s1", process.cwd());
+      expect(server).toBeDefined();
+      expect(spawnedPids).toHaveLength(1);
+      const initialPid = spawnedPids[0]!;
+      hostAny.scheduleWarmWorker = () => {};
+      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+
+      const failed = await runExecute(target, "throw new Error('boom');");
+      expect(failed.ok).toBe(false);
+      expect(String(failed.error ?? "")).toContain("boom");
+      const poolAfterError = [...hostAny.warmWorkers.values()][0];
+      expect(poolAfterError?.slots ?? []).toHaveLength(0);
+      expect(spawnedPids).toEqual([initialPid]);
+
+      const succeeded = await runExecute(target, "return 5;");
+      expect(succeeded.ok).toBe(true);
+      expect(succeeded.result).toBe(5);
+      expect(spawnedPids).toHaveLength(2);
+      expect(spawnedPids[1]).not.toBe(initialPid);
+      const poolAfterSuccess = [...hostAny.warmWorkers.values()][0];
+      expect(poolAfterSuccess.slots).toHaveLength(1);
+      expect(poolAfterSuccess.slots[0].child.pid).toBe(spawnedPids[1]);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("cancelled execution worker is hard-killed and not returned to the warm pool", async () => {
+    const s = makeScenarioHost();
+    const hostAny = s.host as any;
+    try {
+      const spawned: any[] = [];
+      const origSpawnWorker = hostAny.spawnWorkerProcess.bind(s.host);
+      hostAny.spawnWorkerProcess = (nodeBinary: string, workspaceRoot: string) => {
+        const child = origSpawnWorker(nodeBinary, workspaceRoot);
+        spawned.push(child);
+        return child;
+      };
+      const server = await s.host.buildMcpServer("cancel-s1", s.cwd);
+      expect(server).toBeDefined();
+      expect(spawned).toHaveLength(1);
+      hostAny.scheduleWarmWorker = () => {};
+      const cap = hostAny.server.capabilities.get("cancel-s1");
+      const ac = new AbortController();
+      const running = hostAny.runInWorker(cap, "return await tools.fake.get_weather({ delayMs: 600 });", ac.signal);
+      await sleep(150);
+      ac.abort();
+      const err = await running.catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect(String((err as Error).message)).toContain("cancelled");
+      const pool = [...hostAny.warmWorkers.values()][0];
+      expect(pool?.slots ?? []).toHaveLength(0);
+      expect(hostAny.activeWorkers.size).toBe(0);
+      const child = spawned[0];
+      if (child.exitCode === null && child.signalCode === null) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 2_000);
+          child.once("exit", () => { clearTimeout(timer); resolve(); });
+        });
+      }
+      expect(child.exitCode !== null || child.signalCode !== null).toBe(true);
+    } finally {
+      await s.host.dispose().catch(() => {});
+    }
+  });
+
+  test("backgrounded execution worker is not returned to the warm pool on completion", async () => {
+    const s = makeScenarioHost();
+    const hostAny = s.host as any;
+    try {
+      const spawnedPids: number[] = [];
+      const origSpawnWorker = hostAny.spawnWorkerProcess.bind(s.host);
+      hostAny.spawnWorkerProcess = (nodeBinary: string, workspaceRoot: string) => {
+        const child = origSpawnWorker(nodeBinary, workspaceRoot);
+        if (typeof child.pid === "number") spawnedPids.push(child.pid);
+        return child;
+      };
+      const server = await s.host.buildMcpServer("bgreuse-s1", s.cwd);
+      expect(server).toBeDefined();
+      expect(spawnedPids).toHaveLength(1);
+      const initialPid = spawnedPids[0]!;
+      hostAny.scheduleWarmWorker = () => {};
+      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+      const res = await runExecute(target, "await tools.fake.get_weather({ delayMs: 300 }); return { ok: true };", { background: true });
+      expect(res.ok).toBe(true);
+      expect(res.result.status).toBe("running");
+      await waitForSynthetic(s.state);
+      await sleep(50);
+      const pool = [...hostAny.warmWorkers.values()][0];
+      expect(pool?.slots ?? []).toHaveLength(0);
+      expect((pool?.slots ?? []).some((slot: any) => slot.child.pid === initialPid)).toBe(false);
+      expect(spawnedPids).toEqual([initialPid]);
+    } finally {
+      await s.host.dispose().catch(() => {});
+    }
+  });
+
+  test("failing inner tool populates failedCall and timer errors carry sandbox suggestions in buildExecutionErrorPayload", async () => {
+    const host = new CodeModeHost(process.cwd(), { enabled: true }, () => []);
+    const hostAny = host as any;
+    try {
+      const server = await host.buildMcpServer("failedcall-s1", process.cwd());
+      expect(server).toBeDefined();
+      const cap = hostAny.server.capabilities.get("failedcall-s1");
+
+      const err = await hostAny.runInWorker(cap, 'return await tools.read({ path: "definitely-missing-code-mode-test.txt" });', new AbortController().signal).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(Error);
+      const payload = hostAny.buildExecutionErrorPayload(err);
+      expect(payload.failedCall).toMatchObject({ tool: "read", input: { path: "definitely-missing-code-mode-test.txt" } });
+      expect(typeof payload.failedCall.error).toBe("string");
+      expect(payload.failedCall.error.length).toBeGreaterThan(0);
+      expect(typeof payload.failedCall.durationMs).toBe("number");
+      expect(payload.completedCalls[0]).toMatchObject({ tool: "read", status: "error" });
+
+      const timerErr = await hostAny.runInWorker(cap, "setTimeout(() => {}, 1); return 1;", new AbortController().signal).catch((e: unknown) => e);
+      expect(timerErr).toBeInstanceOf(Error);
+      const timerPayload = hostAny.buildExecutionErrorPayload(timerErr);
+      expect(timerPayload.suggestions).toContain("No timers (setTimeout/setInterval) exist in Code Mode; use tool wait_for/timeout options or return immediately.");
+      expect(timerPayload.failedCall).toBeUndefined();
+    } finally {
+      await host.dispose().catch(() => {});
     }
   });
 
@@ -3197,6 +3377,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
           tool: "search_docs",
           description: "Search PDF documents",
           params: { q: "string (required)" },
+          signature: "{ q: string }",
         },
       ]);
       expect(searchResult.result.res).toEqual({ hits: ["budget"] });
@@ -3623,7 +3804,7 @@ describe("Code Mode host perf caches", () => {
       const hostAny = host as any;
       const deadline = Date.now() + 10_000;
       const search = (query: string) => hostAny.handleProxiedSearch({ query, server: "reg" }, deadline) as Promise<Array<Record<string, any>>>;
-      const expectedParams = { q: "string (required) - Query text", mode: 'enum("fast"|"slow")' };
+      const expectedParams = { q: "string (required) - Query text", mode: '"fast" | "slow"' };
       const first = await search("alpha");
       expect(first[0]?.tool).toBe("alpha_lookup");
       expect(first[0]?.params).toEqual(expectedParams);
@@ -3673,7 +3854,7 @@ describe("Code Mode host perf caches", () => {
       expect(firstPool.slots.length).toBe(2);
       const firstTimer = firstPool.slots[0].timer;
       const firstChild = firstPool.slots[0].child;
-      expect(spawnedPids.length).toBe(3);
+      expect(spawnedPids.length).toBe(2);
 
       await host.buildMcpServer("warm-refresh-s2", cwd);
       expect(hostAny.warmWorkers.size).toBe(1);
@@ -3681,7 +3862,7 @@ describe("Code Mode host perf caches", () => {
       expect(refreshedPool.slots.length).toBe(2);
       expect(refreshedPool.slots[0].child).toBe(firstChild);
       expect(refreshedPool.slots[0].timer).not.toBe(firstTimer);
-      expect(spawnedPids.length).toBe(3);
+      expect(spawnedPids.length).toBe(2);
     } finally {
       await host.dispose().catch(() => {});
     }
@@ -4494,6 +4675,17 @@ describe("Code Mode v2 worker DX, fetch, search, and telemetry", () => {
         expect(all.payload.result.map((item: any) => item.tool)).toEqual(["read", "glob", "grep", "webfetch", "fetch"]);
         expect(all.payload.result.every((item: any) => item.server === "builtin")).toBe(true);
         expect(all.payload.result[0].params).toHaveProperty("path");
+        const grepItem = all.payload.result.find((item: any) => item.tool === "grep");
+        expect(grepItem).toBeDefined();
+        expect(typeof grepItem.signature).toBe("string");
+        expect(grepItem.signature).toContain("pattern: string");
+        expect(grepItem.signature).toContain("contextLines?: number");
+        expect(grepItem.signature).toContain("maxMatchesPerFile?: number");
+        for (const param of ["pattern", "path", "include", "limit", "caseSensitive", "literal", "multiline", "filesOnly", "contextLines", "maxMatchesPerFile"]) {
+          expect(grepItem.params).toHaveProperty(param);
+          expect(grepItem.signature).toContain(param);
+        }
+        expect(JSON.stringify(grepItem.params)).not.toContain("...");
         const ranked = await call(`return await search({ query: "fetch", namespace: "builtin" });`);
         expect(ranked.isError).toBe(false);
         expect(ranked.payload.result[0].tool).toBe("fetch");
@@ -4512,6 +4704,37 @@ describe("Code Mode v2 worker DX, fetch, search, and telemetry", () => {
     });
   });
 
+  test("search compact items preserve full enum unions up to 8 values in params and signature", async () => {
+    const cwd = process.cwd();
+    const handler: any = {
+      name: "enum_lookup",
+      description: "Enum lookup",
+      options: { namespace: "reg" },
+      input: {
+        type: "object",
+        properties: {
+          action: { type: "string", enum: ["get", "base", "status", "branches", "diff", "extra"] },
+        },
+        required: ["action"],
+      },
+      execute: async () => ({ output: { ok: true } }),
+    };
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true, mcpAllow: ["reg"] },
+      () => [["reg", { type: "remote", url: "https://mcp.example.com" }]],
+      { tool: { list: async () => [handler] } } as any,
+      () => "build",
+    );
+    try {
+      const found = await (host as any).handleProxiedSearch({ query: "enum_lookup", server: "reg" }, Date.now() + 10_000);
+      expect(found[0]?.tool).toBe("enum_lookup");
+      expect(found[0]?.params.action).toBe('"get" | "base" | "status" | "branches" | "diff" | "extra" (required)');
+      expect(found[0]?.signature).toContain('action: "get" | "base" | "status" | "branches" | "diff" | "extra"');
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
 
   test("Code Mode records inner tool calls in recentExecutions and reports completedCalls on failure", async () => {
     await withTempDir("agy-cm2-telemetry-", async (root) => {
@@ -4571,28 +4794,107 @@ describe("Code Mode v2 worker DX, fetch, search, and telemetry", () => {
   });
 
 
-  test("normalizeToolInput derives code mode descriptions from comments and referenced tools without overwriting existing ones", () => {
+  test("normalizeToolInput derives code execute summaries from comments and referenced tools without overwriting existing ones", () => {
     const commentedCode = "// Inspect auth flow\nreturn await tools.read({ path: 'a.ts' });";
-    const commented = normalizeToolInput({ code: commentedCode }, "code mode") as Record<string, unknown>;
+    const commented = normalizeToolInput({ code: commentedCode }, "execute") as Record<string, unknown>;
     expect(commented.description).toBe("Inspect auth flow");
     expect(commented.code).toBe(commentedCode);
+    expect(Object.keys(commented)).toEqual(["code", "description"]);
 
+    const derivedCode = "const a = await tools.read({ path: 'a' }); const b = await tools.grep({ pattern: 'x' }); const s = await search({ query: 'q' }); const f = await fetch('https://example.com');";
     const derived = normalizeToolInput(
       {
-        code: "const a = await tools.read({ path: 'a' }); const b = await tools.grep({ pattern: 'x' }); const s = await search({ query: 'q' }); const f = await fetch('https://example.com');",
+        code: derivedCode,
       },
-      "code mode",
+      "execute",
     ) as Record<string, unknown>;
     expect(derived.description).toBe("read + grep + search + fetch");
+    expect(derived.code).toBe(derivedCode);
 
-    const preserved = normalizeToolInput({ description: "Keep custom", code: "// Ignored\nreturn 1;" }, "code mode") as Record<string, unknown>;
+    const preserved = normalizeToolInput({ description: "Keep custom", code: "// Ignored\nreturn 1;" }, "execute") as Record<string, unknown>;
     expect(preserved.description).toBe("Keep custom");
+    expect(preserved.code).toBe("// Ignored\nreturn 1;");
     expect(deriveCodeModeSummary("return 1;")).toBeUndefined();
+
+    const fromToolSummary = normalizeToolInput({ toolSummary: "Summarized run", code: "return 1;" }, "execute") as Record<string, unknown>;
+    expect(fromToolSummary.description).toBe("Summarized run");
+    expect(fromToolSummary.code).toBe("return 1;");
+    expect(fromToolSummary.toolSummary).toBeUndefined();
+
+    const withOptions = normalizeToolInput({ code: "// Run it\nreturn 1;", background: true, timeout: 5_000 }, "execute") as Record<string, unknown>;
+    expect(withOptions).toEqual({ code: "// Run it\nreturn 1;", description: "Run it", background: true, timeout: 5_000 });
+
+    const invalidOptions = normalizeToolInput({ code: "// Run it\nreturn 1;", background: false, timeout: "soon" }, "execute") as Record<string, unknown>;
+    expect(invalidOptions).toEqual({ code: "// Run it\nreturn 1;", description: "Run it" });
   });
 
 
+  describe("Code Mode live inner tool events", () => {
+    async function withLiveHost<T>(root: string, events: CodeModeLiveToolEvent[], fn: (call: (name: string, args: Record<string, unknown>) => Promise<{ readonly isError: boolean; readonly payload: any; readonly text: string }>) => Promise<T>): Promise<T> {
+      const host = new CodeModeHost(root, { enabled: true }, () => [], undefined, () => "build", undefined, (ev) => events.push(ev));
+      try {
+        const server = await host.buildMcpServer("sess-live", root);
+        expect(server).toBeDefined();
+        const call = async (name: string, args: Record<string, unknown>) => {
+          const res = await callCodeModeRpc(server!, "tools/call", { name, arguments: args });
+          const textValue = res.result.content[0].text as string;
+          return { isError: res.result.isError === true, payload: JSON.parse(textValue), text: textValue };
+        };
+        return await fn(call);
+      } finally {
+        await host.dispose();
+      }
+    }
+
+    test("fires scrubbed start and end events during foreground execution and detach on finish", async () => {
+      await withTempDir("agy-cm-live-events-", async (root) => {
+        fs.writeFileSync(path.join(root, "sample.txt"), "alpha\nbeta\n", "utf8");
+        const events: CodeModeLiveToolEvent[] = [];
+        await withLiveHost(root, events, async (call) => {
+          const res = await call("execute", { code: `const r = await tools.read({ path: "sample.txt" }); return r.content;` });
+          expect(res.isError).toBe(false);
+          expect(res.payload.result).toContain("alpha");
+          const grepRes = await call("execute", { code: `return await tools.grep({ pattern: "token=supersecretvalue123" });` });
+          expect(grepRes.isError).toBe(false);
+        });
+        const starts = events.filter((ev) => ev.event === "start");
+        const ends = events.filter((ev) => ev.event === "end");
+        const readStart = starts.find((ev) => ev.tool === "read");
+        expect(readStart).toBeDefined();
+        expect(readStart!.sessionID).toBe("sess-live");
+        expect(readStart!.status).toBe("running");
+        expect(readStart!.input?.path).toBe("sample.txt");
+        const readEnd = ends.find((ev) => ev.tool === "read" && ev.executionId === readStart!.executionId);
+        expect(readEnd).toBeDefined();
+        expect(readEnd!.status).toBe("completed");
+        expect(typeof readEnd!.durationMs).toBe("number");
+        expect(events.some((ev) => ev.event === "detach" && ev.executionId === readStart!.executionId)).toBe(true);
+        expect(JSON.stringify(events)).not.toContain("supersecretvalue123");
+      });
+    });
+
+    test("emits detach on background handoff and suppresses later tool events", async () => {
+      await withTempDir("agy-cm-live-bg-", async (root) => {
+        fs.writeFileSync(path.join(root, "sample.txt"), "alpha\nbeta\n", "utf8");
+        const events: CodeModeLiveToolEvent[] = [];
+        await withLiveHost(root, events, async (call) => {
+          const res = await call("execute", { code: `const r = await tools.read({ path: "sample.txt" }); return r.content;`, background: true });
+          expect(res.isError).toBe(false);
+          expect(res.payload.status).toBe("running");
+          expect(typeof res.payload.jobId).toBe("string");
+          await sleep(750);
+          await call("wait", { jobId: res.payload.jobId, timeoutMs: 10_000 }).catch(() => null);
+          const detachIndex = events.findIndex((ev) => ev.event === "detach");
+          expect(detachIndex).toBeGreaterThanOrEqual(0);
+          expect(events.slice(detachIndex + 1).filter((ev) => ev.event === "start" || ev.event === "end")).toEqual([]);
+          expect(events.filter((ev) => ev.event === "detach")).toHaveLength(1);
+        });
+      });
+    });
+  });
+
   test("formatCodeModeToolOutput unwraps success and error envelopes and scrubs secrets", () => {
-    expect(formatCodeModeToolOutput(JSON.stringify({ result: { a: 1 }, logs: ["hi"] }))).toBe('{\n  "a": 1\n}\n\nLogs:\nhi');
+    expect(formatCodeModeToolOutput(JSON.stringify({ result: { a: 1 }, logs: ["hi"] }))).toBe('{"a":1}\n\nLogs:\nhi');
     expect(formatCodeModeToolOutput(JSON.stringify({ result: "plain text" }))).toBe("plain text");
     expect(formatCodeModeToolOutput(JSON.stringify({ result: null, logs: ["only log"] }))).toBe("Logs:\nonly log");
 
@@ -4638,6 +4940,7 @@ describe("Code Mode v2 worker DX, fetch, search, and telemetry", () => {
         expect(init.result.instructions).toBe(expected);
         expect(init.result.instructions).toContain("fetch(url, init?)");
         expect(init.result.instructions).toContain("offset?");
+        expect(init.result.instructions).toContain("No timers (setTimeout) or eval.");
         const listed = await callCodeModeRpc(server!, "tools/list", {});
         const description = listed.result.tools[0].description as string;
         expect(description).toContain("final expression");
@@ -4647,6 +4950,8 @@ describe("Code Mode v2 worker DX, fetch, search, and telemetry", () => {
         expect(description).toContain("fetch(url, init?)");
         expect(description).toContain("offset?");
         expect(description).toContain('format?: "markdown" | "text" | "raw" | "json"');
+        expect(description).toContain('sortBy?: "path" | "mtime" | "none"');
+        expect(description).toContain("No timers (setTimeout), eval, or Node globals; use tool wait_for/timeout options.");
       } finally {
         await host.dispose();
       }

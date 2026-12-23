@@ -29,7 +29,7 @@ const WARM_WORKER_IDLE_MS = 60_000, MAX_WARM_WORKERS = 4, MAX_WARM_DEPTH = 2, MA
 const BUILTIN_NAMESPACE = "builtin";
 const MCP_IDLE_TIMEOUT_MS = 15 * 60_000, REAPER_INTERVAL_MS = 60_000, OPENCODE_MCP_TOOL_LIST_TTL_MS = 30_000;
 const MAX_SEARCH_CATALOG_CACHE_ENTRIES = 32;
-const CODE_MODE_PRETTY_THRESHOLD_BYTES = 9_500;
+const CODE_MODE_PRETTY_THRESHOLD_BYTES = 16_000;
 
 interface WarmWorkerSlot {
   readonly child: ChildProcessWithoutNullStreams;
@@ -112,6 +112,17 @@ interface OpenCodeMcpToolMatch {
 }
 interface CodeModeDiagnostic { readonly kind: string; readonly message: string; readonly location?: { readonly line: number; readonly column: number }; readonly suggestions?: readonly string[]; }
 interface CodeModeToolCallRecord { readonly tool: string; readonly status: "running" | "completed" | "error"; readonly input: Record<string, unknown>; readonly durationMs?: number; readonly error?: string; }
+export interface CodeModeLiveToolEvent {
+  readonly sessionID: string;
+  readonly executionId: string;
+  readonly event: "start" | "end" | "detach";
+  readonly callId?: number;
+  readonly tool?: string;
+  readonly status?: "running" | "completed" | "error";
+  readonly input?: Record<string, unknown>;
+  readonly durationMs?: number;
+  readonly error?: string;
+}
 interface CodeModeExecutionRecord {
   readonly sessionID: string; readonly startedAt: number; readonly finishedAt: number; readonly ok: boolean; readonly durationMs: number;
   readonly toolCalls: readonly CodeModeToolCallRecord[]; readonly error?: string;
@@ -148,7 +159,9 @@ const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v ===
 const isFiniteNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 function copyCompactSearchItem(item: Record<string, unknown>): Record<string, unknown> {
   const params = item.params;
-  return isPlainObject(params) ? { ...item, params: { ...params } } : { ...item };
+  const copy: Record<string, unknown> = isPlainObject(params) ? { ...item, params: { ...params } } : { ...item };
+  if (typeof item.signature === "string") copy.signature = item.signature;
+  return copy;
 }
 const nonEmptyStr = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
 const formatError = (error: unknown, secrets?: Iterable<string>) => scrubSecrets(error instanceof Error ? error.message : String(error), secrets).slice(0, 4_000);
@@ -190,6 +203,7 @@ const boolProp = (description: string) => ({ type: "boolean", description });
 const intProp = (minimum: number, maximum: number | undefined, description: string) => ({ type: "integer", minimum, ...(maximum !== undefined ? { maximum } : {}), description });
 
 const inputSchemaSummaryCache = new WeakMap<Record<string, unknown>, Record<string, string>>();
+const inputSchemaSignatureCache = new WeakMap<Record<string, unknown>, string>();
 
 function summarizeInputSchema(schema: Record<string, unknown>): Record<string, string> {
   if (!isPlainObject(schema)) return {};
@@ -200,51 +214,100 @@ function summarizeInputSchema(schema: Record<string, unknown>): Record<string, s
     inputSchemaSummaryCache.set(schema, {});
     return {};
   }
-  const MAX_SUMMARY_CHARS = 600, MAX_DESCRIPTION_CHARS = 120, MAX_DEPTH = 2;
-  const descriptionSuffix = (d: any): string => {
-    if (!d || typeof d !== "object" || typeof d.description !== "string") return "";
+  const MAX_SUMMARY_CHARS = 900, MAX_TYPE_ONLY_CHARS = 1_200, MAX_DESCRIPTION_CHARS = 60, MAX_DEPTH = 2;
+  const descriptionSuffix = (d: any, includeDescriptions: boolean): string => {
+    if (!includeDescriptions || !d || typeof d !== "object" || typeof d.description !== "string") return "";
     const text = scrubSecrets(d.description.trim()).slice(0, MAX_DESCRIPTION_CHARS);
     return text ? ` - ${text}` : "";
   };
   const requiredSet = (d: any): Set<string> => new Set(Array.isArray(d?.required) ? d.required.filter((r: unknown): r is string => typeof r === "string") : []);
-  const describeInner = (d: any, req: Set<string>, depth: number): string => {
+  const describeInner = (d: any, req: Set<string>, depth: number, includeDescriptions: boolean): string => {
     const entries = Object.entries(d.properties as Record<string, unknown>);
-    const inner = entries.slice(0, 10).map(([k, v]) => `${k}: ${describe(v, depth + 1)}${req.has(k) ? " (required)" : ""}${descriptionSuffix(v)}`);
+    const inner = entries.slice(0, 10).map(([k, v]) => `${k}: ${describe(v, depth + 1, includeDescriptions)}${req.has(k) ? " (required)" : ""}${descriptionSuffix(v, includeDescriptions)}`);
     return `{${inner.join(", ")}${entries.length > 10 ? ", ..." : ""}}`;
   };
-  function describe(d: any, depth: number): string {
+  function describe(d: any, depth: number, includeDescriptions = true): string {
     if (!d || typeof d !== "object") return "unknown";
     if (Array.isArray(d.enum)) {
       if (d.enum.length === 0) return "never";
-      return `enum(${d.enum.slice(0, 5).map((v: unknown) => JSON.stringify(v)).join("|")}${d.enum.length > 5 ? "|..." : ""})`;
+      return `${d.enum.slice(0, 8).map((v: unknown) => JSON.stringify(v) ?? "unknown").join(" | ")}${d.enum.length > 8 ? " | ..." : ""}`;
     }
-    if (Array.isArray(d.anyOf) && d.anyOf.length > 0) return d.anyOf.slice(0, 3).map((item: any) => describe(item, depth + 1)).join(" | ");
-    if (Array.isArray(d.oneOf) && d.oneOf.length > 0) return d.oneOf.slice(0, 3).map((item: any) => describe(item, depth + 1)).join(" | ");
-    if (Array.isArray(d.allOf) && d.allOf.length > 0) return d.allOf.slice(0, 3).map((item: any) => describe(item, depth + 1)).join(" & ");
+    if (Array.isArray(d.anyOf) && d.anyOf.length > 0) return d.anyOf.slice(0, 3).map((item: any) => describe(item, depth + 1, includeDescriptions)).join(" | ");
+    if (Array.isArray(d.oneOf) && d.oneOf.length > 0) return d.oneOf.slice(0, 3).map((item: any) => describe(item, depth + 1, includeDescriptions)).join(" | ");
+    if (Array.isArray(d.allOf) && d.allOf.length > 0) return d.allOf.slice(0, 3).map((item: any) => describe(item, depth + 1, includeDescriptions)).join(" & ");
     if (Array.isArray(d.type)) return d.type.join(" | ");
-    if (d.type === "array") return d.items && depth <= MAX_DEPTH ? `array<${describe(d.items, depth + 1)}>` : "array";
+    if (d.type === "array") return d.items && depth <= MAX_DEPTH ? `array<${describe(d.items, depth + 1, includeDescriptions)}>` : "array";
     if (d.type === "object" || isPlainObject(d.properties)) {
-      if (depth <= MAX_DEPTH && isPlainObject(d.properties) && Object.keys(d.properties).length > 0) return describeInner(d, requiredSet(d), depth);
-      if (depth <= MAX_DEPTH && isPlainObject(d.additionalProperties)) return `Record<string, ${describe(d.additionalProperties, depth + 1)}>`;
+      if (depth <= MAX_DEPTH && isPlainObject(d.properties) && Object.keys(d.properties).length > 0) return describeInner(d, requiredSet(d), depth, includeDescriptions);
+      if (depth <= MAX_DEPTH && isPlainObject(d.additionalProperties)) return `Record<string, ${describe(d.additionalProperties, depth + 1, includeDescriptions)}>`;
       return "object";
     }
     return typeof d.type === "string" ? d.type : "any";
   }
   const req = requiredSet(schema);
-  const out: Record<string, string> = {};
-  for (const [k, d] of Object.entries(props)) out[k] = `${describe(d, 0)}${req.has(k) ? " (required)" : ""}${descriptionSuffix(d)}`;
-  let json = JSON.stringify(out);
-  while (json.length > MAX_SUMMARY_CHARS) {
-    const keys = Object.keys(out);
-    if (keys.length === 0) break;
-    const last = keys[keys.length - 1]!;
-    const excess = json.length - MAX_SUMMARY_CHARS;
-    if (out[last]!.length <= excess) delete out[last];
-    else out[last] = out[last]!.slice(0, out[last]!.length - excess);
-    json = JSON.stringify(out);
+  const buildOut = (includeDescriptions: boolean): Record<string, string> => {
+    const built: Record<string, string> = {};
+    for (const [k, d] of Object.entries(props)) built[k] = `${describe(d, 0, includeDescriptions)}${req.has(k) ? " (required)" : ""}${descriptionSuffix(d, includeDescriptions)}`;
+    return built;
+  };
+  let out = buildOut(true);
+  if (JSON.stringify(out).length > MAX_SUMMARY_CHARS) {
+    out = buildOut(false);
+    let json = JSON.stringify(out);
+    while (json.length > MAX_TYPE_ONLY_CHARS) {
+      const keys = Object.keys(out);
+      if (keys.length === 0) break;
+      const last = keys[keys.length - 1]!;
+      const excess = json.length - MAX_TYPE_ONLY_CHARS;
+      if (out[last]!.length <= excess) delete out[last];
+      else out[last] = out[last]!.slice(0, out[last]!.length - excess);
+      json = JSON.stringify(out);
+    }
   }
   inputSchemaSummaryCache.set(schema, { ...out });
   return out;
+}
+
+function renderInputSignature(schema: unknown): string {
+  if (!isPlainObject(schema)) return "{}";
+  const cached = inputSchemaSignatureCache.get(schema);
+  if (cached !== undefined) return cached;
+  const MAX_SIGNATURE_CHARS = 800, MAX_DEPTH = 3;
+  const requiredSet = (d: any): Set<string> => new Set(Array.isArray(d?.required) ? d.required.filter((r: unknown): r is string => typeof r === "string") : []);
+  const typeName = (t: string): string => (t === "integer" ? "number" : t);
+  const describeInner = (d: any, req: Set<string>, depth: number): string => {
+    const entries = Object.entries(d.properties as Record<string, unknown>);
+    const inner = entries.slice(0, 12).map(([k, v]) => `${k}${req.has(k) ? "" : "?"}: ${describe(v, depth + 1)}`);
+    return `{ ${inner.join(", ")}${entries.length > 12 ? ", ..." : ""} }`;
+  };
+  function describe(d: any, depth: number): string {
+    if (!d || typeof d !== "object") return "unknown";
+    if (Array.isArray(d.enum)) {
+      if (d.enum.length === 0) return "never";
+      return `${d.enum.slice(0, 8).map((v: unknown) => JSON.stringify(v) ?? "unknown").join(" | ")}${d.enum.length > 8 ? " | ..." : ""}`;
+    }
+    if (Array.isArray(d.anyOf) && d.anyOf.length > 0) return d.anyOf.slice(0, 3).map((item: any) => describe(item, depth + 1)).join(" | ");
+    if (Array.isArray(d.oneOf) && d.oneOf.length > 0) return d.oneOf.slice(0, 3).map((item: any) => describe(item, depth + 1)).join(" | ");
+    if (Array.isArray(d.allOf) && d.allOf.length > 0) return d.allOf.slice(0, 3).map((item: any) => describe(item, depth + 1)).join(" & ");
+    if (Array.isArray(d.type)) return d.type.map((t: unknown): string => (typeof t === "string" ? typeName(t) : "unknown")).join(" | ");
+    if (d.type === "array") {
+      if (!d.items || depth >= MAX_DEPTH) return "unknown[]";
+      const inner = describe(d.items, depth + 1);
+      return /[|&]/.test(inner) && !inner.startsWith("{") ? `(${inner})[]` : `${inner}[]`;
+    }
+    if (d.type === "object" || isPlainObject(d.properties)) {
+      if (depth < MAX_DEPTH && isPlainObject(d.properties) && Object.keys(d.properties).length > 0) return describeInner(d, requiredSet(d), depth);
+      if (depth < MAX_DEPTH && isPlainObject(d.additionalProperties)) return `Record<string, ${describe(d.additionalProperties, depth + 1)}>`;
+      if (d.additionalProperties === true) return "Record<string, unknown>";
+      return "object";
+    }
+    return typeof d.type === "string" ? typeName(d.type) : "unknown";
+  }
+  let signature = "{}";
+  if (isPlainObject(schema.properties) && Object.keys(schema.properties).length > 0) signature = describeInner(schema, requiredSet(schema), 0);
+  if (signature.length > MAX_SIGNATURE_CHARS) signature = signature.slice(0, MAX_SIGNATURE_CHARS);
+  inputSchemaSignatureCache.set(schema, signature);
+  return signature;
 }
 
 function validateMcpToolArguments(inputSchema: Record<string, unknown>, callArgs: Record<string, unknown>, signature: string | (() => string)): void {
@@ -768,7 +831,7 @@ export class CodeModeHost {
         path: strProp("Workspace directory or file to start from. Defaults to the workspace root."),
         includeStats: boolProp("Return { path, size, mtimeMs } objects. Defaults to false."),
         limit: intProp(1, 1000, "Maximum number of files to return. Defaults to 1000."),
-        sortBy: strProp("Sort files by path or modification time. Defaults to \"path\".", { enum: ["path", "mtime"] }),
+        sortBy: strProp("Sort by path, modification time, or none. Defaults to \"path\".", { enum: ["path", "mtime", "none"] }),
       }, ["pattern"]),
     },
     {
@@ -820,6 +883,7 @@ export class CodeModeHost {
   private readonly server: LoopbackMcpHttpServer<SessionCapability>;
   private readonly activeWorkers = new Map<string, Set<ChildProcess>>(); private readonly pendingTerminations = new Set<Promise<void>>();
   private readonly warmWorkers = new Map<string, WarmWorkspacePool>();
+  private readonly warmWorkerSpawnedAt = new WeakMap<ChildProcessWithoutNullStreams, number>();
   private readonly activeWorkspaceExecutions = new Map<string, number>();
   private readonly activeJobs = new Map<string, ActiveCodeModeJob>();
   private readonly completedJobs = new Map<string, CompletedCodeModeJob>();
@@ -848,6 +912,7 @@ export class CodeModeHost {
     private readonly defaultCwd: string, rawOptions: CodeModeOptions | undefined, private readonly getOpenCodeMcpServers: () => ReadonlyArray<readonly [string, any]>,
     private readonly openCodeCtx?: CodeModeOpenCodeContext, private readonly getSessionAgent?: (sessionID: string) => string | undefined,
     private readonly isReadOnlySession?: (sessionID: string) => boolean,
+    private readonly onToolEvent?: (event: CodeModeLiveToolEvent) => void,
   ) {
     this.limits = normalizeCodeModeOptions(rawOptions);
     this.server = new LoopbackMcpHttpServer<SessionCapability>({
@@ -1083,17 +1148,18 @@ export class CodeModeHost {
 
   private buildToolDefinition = (proxiedNames: readonly string[]) => ({
     name: CODE_MODE_TOOL_NAME, title: "Code Mode", description:
-      "Execute read-only JavaScript for batched file exploration, aggregation, and web/MCP lookup. Use `return` or a final expression to produce a compact JSON-serializable value. Send plain JavaScript without markdown code fences or JSON wrappers. Erasable TypeScript syntax is accepted. `sessionID` is available as a read-only global. " +
-      "Workspace tools: await tools.read({ path, offset?, limit?, lineNumbers? }) -> { path, content, totalLines, truncated, next? } for files and { path, entries, totalEntries, truncated, next? } for directories (lineNumbers: true prefixes each selected line with its 1-based line number); " +
-      "await tools.glob({ pattern, path?, includeStats?, sortBy?, limit? }) -> { files, truncated }; " +
-      "await tools.grep({ pattern, path?, include?, limit?, caseSensitive?, literal?, multiline?, filesOnly?, contextLines?, maxMatchesPerFile? }) -> { matches | files, truncated, skippedFiles } (multiline: true matches across lines); " +
-      `await tools.webfetch({ url, timeoutMs?, format?: "markdown" | "text" | "raw" | "json", maxChars? }) -> { url, status, contentType, content | json, truncated } (defaults to "markdown"); ` +
+      "Execute read-only JavaScript for batched exploration and lookup. Use `return` or a final expression for a compact JSON-serializable value. Send plain JavaScript without markdown code fences or JSON wrappers; erasable TypeScript syntax is accepted. `sessionID` is a read-only global. " +
+      "No timers (setTimeout), eval, or Node globals; use tool wait_for/timeout options. " +
+      "await tools.read({ path, offset?, limit?, lineNumbers? }) -> { path, content, totalLines, truncated, next? } for files or { path, entries, totalEntries, truncated, next? } for directories (lineNumbers: true prefixes each selected line with its 1-based line number); " +
+      "await tools.glob({ pattern, path?, includeStats?, sortBy?: \"path\" | \"mtime\" | \"none\", limit? }) -> { files, truncated }; " +
+      "await tools.grep({ pattern, path?, include?, limit?, caseSensitive?, literal?, multiline?, filesOnly?, contextLines?, maxMatchesPerFile? }) -> { matches | files, truncated, skippedFiles }; " +
+      `await tools.webfetch({ url, timeoutMs?, format?: "markdown" | "text" | "raw" | "json", maxChars? }) -> { url, status, contentType, content | json, truncated }; ` +
       "read-only global fetch(url, init?) supports GET and HEAD (init: { method?, headers?, timeoutMs?, redirect?: \"follow\" | \"manual\" | \"error\" }) and returns { ok, status, statusText, url, redirected, headers, truncated, text(), json(), arrayBuffer() }. " +
       "Use await search({ query?, server?, namespace?, tool?, includeSchema?, offset?, limit? }) to discover built-in tools (namespace \"builtin\"), read-only OpenCode tools (namespace \"opencode\"), and proxied MCP tools." +
       `${this.getNamespaceDescription(proxiedNames)} File access stays inside the workspace; shell, edit, write, process, credential, and session administration access are unavailable. ` +
-      "By default execute blocks up to 2 minutes (120000 ms) in the foreground; if the script is still running, it continues in the background without stopping and later notifies the session via <background-result kind=\"codemode\">. " +
+      "By default execute blocks up to 2 minutes (120000 ms) in the foreground; if still running, it continues in the background and later notifies via <background-result kind=\"codemode\">. " +
       "Pass timeout (positive integer milliseconds, clamped to 1000-170000) to change the foreground wait, or background: true to return a running job immediately. " +
-      "Background jobs can be awaited with wait({ jobId?, timeoutMs? }) (which claims the result without a duplicate notice) or stopped with cancel({ jobId }). Do not poll, sleep, or re-run a background job.",
+      "Await background jobs with wait({ jobId?, timeoutMs? }) (claims the result without a duplicate notice) or stop them with cancel({ jobId }). Do not poll, sleep, or re-run a background job.",
     inputSchema: { $schema: "https://json-schema.org/draft/2020-12/schema", ...mcpObjectSchema({
       code: { type: "string", description: "JavaScript async body. Example: const { files } = await tools.glob({ pattern: '**/*.ts', path: 'src' }); const first = files[0] ? await tools.read({ path: files[0], limit: 40 }) : null; return { count: files.length, first };" },
       timeout: intProp(1, CODE_MODE_MAX_FOREGROUND_TIMEOUT_MS, `Foreground wait in milliseconds before continuing in the background. Defaults to ${CODE_MODE_TIMEOUT_MS} (2 minutes); values are clamped to 1000-${CODE_MODE_MAX_FOREGROUND_TIMEOUT_MS}.`),
@@ -1150,7 +1216,7 @@ export class CodeModeHost {
     });
   }
 
-  private formatToolResult(payload: unknown, isError = false) {
+  private formatToolResult(payload: unknown, isError = false, cachedSecrets?: readonly string[]) {
     const compact = JSON.stringify(payload);
     const compactBytes = Buffer.byteLength(compact, "utf8");
     if (compactBytes > CODE_MODE_MAX_OUTPUT_BYTES) {
@@ -1161,7 +1227,7 @@ export class CodeModeHost {
       const pretty = JSON.stringify(payload, null, 2);
       if (Buffer.byteLength(pretty, "utf8") <= CODE_MODE_MAX_OUTPUT_BYTES) text = pretty;
     }
-    return mcpTextResult(scrubSecrets(text, this.collectProxiedEnvSecrets()), isError);
+    return mcpTextResult(scrubSecrets(text, cachedSecrets ?? this.collectProxiedEnvSecrets()), isError);
   }
 
   private trackTermination(p: Promise<unknown>): Promise<void> {
@@ -1634,7 +1700,7 @@ export class CodeModeHost {
           built.push({
             server, serverLc, serverSegments, serverStems, tool, nameLc, nameSegments, nameSegmentSet, nameStems,
             descLc, descSegmentSet, descStems, paramSegmentSet, paramStems, paramLc,
-            compactItem: { server, tool: tool.name, description: tool.description, params: summarizeInputSchema(tool.inputSchema) },
+            compactItem: { server, tool: tool.name, description: tool.description, params: summarizeInputSchema(tool.inputSchema), signature: renderInputSignature(tool.inputSchema) },
             fullItem: { server, tool: tool.name, description: tool.description, inputSchema: tool.inputSchema },
           });
         }
@@ -1855,27 +1921,36 @@ export class CodeModeHost {
     return out;
   }
 
-  private applyToolEvent(executionCalls: Map<string, CodeModeToolCallRecord>, msg: any, cachedSecrets?: readonly string[]): void {
+  private applyToolEvent(executionCalls: Map<string, CodeModeToolCallRecord>, msg: any, cachedSecrets?: readonly string[]): CodeModeToolCallRecord | undefined {
     const rawId = msg.callId, callId = typeof rawId === "number" && Number.isFinite(rawId) ? String(rawId) : typeof rawId === "string" && rawId ? rawId : undefined;
-    if (!callId) return;
+    if (!callId) return undefined;
     const secrets = cachedSecrets ?? this.collectProxiedEnvSecrets(), previous = executionCalls.get(callId);
     const rawTool = typeof msg.tool === "string" && msg.tool.trim() ? msg.tool : previous?.tool ?? "unknown", toolName = scrubSecrets(rawTool, secrets).slice(0, 200);
     const input = isPlainObject(msg.input) ? sanitizeSummaryObject(msg.input, secrets, 50, 0) : previous?.input ?? {};
-    if (msg.event === "start") { executionCalls.set(callId, { tool: toolName, status: "running", input }); return; }
+    if (msg.event === "start") {
+      const record: CodeModeToolCallRecord = { tool: toolName, status: "running", input };
+      executionCalls.set(callId, record);
+      return record;
+    }
     if (msg.event === "end") {
       const status: "running" | "completed" | "error" = msg.status === "error" ? "error" : msg.status === "running" ? "running" : "completed";
       const durationMs = isFiniteNum(msg.durationMs) ? Math.max(0, Math.round(msg.durationMs)) : undefined, errorText = typeof msg.error === "string" && msg.error ? formatError(msg.error, secrets) : undefined;
-      executionCalls.set(callId, { tool: toolName, status, input, ...(durationMs !== undefined ? { durationMs } : {}), ...(errorText ? { error: errorText } : {}) });
+      const record: CodeModeToolCallRecord = { tool: toolName, status, input, ...(durationMs !== undefined ? { durationMs } : {}), ...(errorText ? { error: errorText } : {}) };
+      executionCalls.set(callId, record);
+      return record;
     }
+    return undefined;
   }
 
   private buildExecutionErrorPayload(error: unknown, cachedSecrets?: readonly string[]): Record<string, unknown> {
     const secrets = cachedSecrets ?? this.collectProxiedEnvSecrets();
     if (!(error instanceof CodeModeDiagnosticError)) return { error: formatError(error, secrets) };
     const d = error.diagnostic;
+    const failedCall = [...(error.toolCalls ?? [])].reverse().find((c) => c.status === "error");
     return { error: formatError(error, secrets), kind: d.kind,
       ...(d.location ? { location: d.location } : {}), ...(d.suggestions?.length ? { suggestions: d.suggestions } : {}),
       ...(error.logs?.length ? { logs: error.logs } : {}), ...(error.logsTruncated ? { logsTruncated: true } : {}),
+      ...(failedCall ? { failedCall: { tool: failedCall.tool, input: failedCall.input, ...(failedCall.error ? { error: failedCall.error } : {}), ...(failedCall.durationMs !== undefined ? { durationMs: failedCall.durationMs } : {}) } } : {}),
       ...(error.toolCalls?.length ? { completedCalls: error.toolCalls.slice(-20) } : {}) };
   }
 
@@ -2004,6 +2079,7 @@ export class CodeModeHost {
         const [slot] = pool.slots.splice(chosenIndex, 1);
         clearTimeout(slot!.timer);
         slot!.detach();
+        this.warmWorkerSpawnedAt.set(slot!.child, slot!.spawnedAt);
         return slot!.child;
       }
     }
@@ -2017,6 +2093,40 @@ export class CodeModeHost {
       this.warmWorkers.set(key, { slots: [], targetDepth: burstTarget });
     }
     return undefined;
+  }
+
+  private returnWarmWorker(workspaceRoot: string, nodeBinary: string, child: ChildProcessWithoutNullStreams, spawnedAt: number): boolean {
+    const key = normalizePathKey(workspaceRoot);
+    if (this.server.disposed || !this.limits.enabled || !this.hasActiveCapabilityForWorkspace(key)) return false;
+    if (child.killed || child.exitCode !== null || child.signalCode !== null || child.stdin.destroyed || !child.stdin.writable) return false;
+    let pool = this.warmWorkers.get(key);
+    if (!pool) {
+      if (this.warmWorkers.size >= MAX_WARM_WORKERS) {
+        const oldest = this.warmWorkers.keys().next().value as string | undefined;
+        if (oldest !== undefined) {
+          for (const evicted of this.evictWarmWorker(oldest)) void this.trackTermination(terminateProcessTree(evicted, 0));
+        }
+      }
+      pool = { slots: [], targetDepth: 1 };
+      this.warmWorkers.set(key, pool);
+    }
+    if (pool.slots.length >= pool.targetDepth) return false;
+    const onStdinError = () => {};
+    child.stdin.on("error", onStdinError);
+    const onIdleExit = () => { this.removeWarmSlot(key, slot); };
+    child.on("exit", onIdleExit);
+    child.on("error", onIdleExit);
+    const detach = () => {
+      child.off("exit", onIdleExit);
+      child.off("error", onIdleExit);
+      child.stdin.off("error", onStdinError);
+    };
+    const timer = this.createWarmWorkerTimer(key, child);
+    const slot: WarmWorkerSlot = { child, nodeBinary, spawnedAt, timer, detach };
+    this.warmWorkerSpawnedAt.set(child, spawnedAt);
+    pool.slots.push(slot);
+    this.touchWarmWorkerPool(key, pool);
+    return true;
   }
 
   private scheduleWarmWorker(workspaceRoot: string, nodeBinary: string, targetDepth?: number): void {
@@ -2037,8 +2147,9 @@ export class CodeModeHost {
       if (targetDepth !== undefined) pool.targetDepth = Math.min(MAX_BURST_WARM_DEPTH, Math.max(pool.targetDepth, targetDepth));
       if (pool.slots.length > 0) this.refreshWarmWorkerPool(key, pool);
     }
-    if ((this.activeWorkspaceExecutions.get(key) ?? 0) > 1) return;
-    while (pool.slots.length < pool.targetDepth) {
+    const inFlight = this.activeWorkspaceExecutions.get(key) ?? 0;
+    if (inFlight > 1) return;
+    while (pool.slots.length + inFlight < pool.targetDepth) {
       let child: ChildProcessWithoutNullStreams;
       try { child = this.spawnWorkerProcess(nodeBinary, workspaceRoot); } catch { break; }
       const onStdinError = () => {};
@@ -2053,6 +2164,7 @@ export class CodeModeHost {
       };
       const timer = this.createWarmWorkerTimer(key, child);
       const slot: WarmWorkerSlot = { child, nodeBinary, spawnedAt: Date.now(), timer, detach };
+      this.warmWorkerSpawnedAt.set(child, slot.spawnedAt);
       pool.slots.push(slot);
     }
   }
@@ -2080,9 +2192,14 @@ export class CodeModeHost {
     };
     const mcpServerNames = [...(this.getOpenCodeVirtualTools().length > 0 ? [OPENCODE_NAMESPACE] : []), ...cachedRunTargets.map((t) => t.name)], deadlineMs = Date.now() + CODE_MODE_BACKGROUND_TIMEOUT_MS;
     const workspaceRoot = path.resolve(cap.cwd), workspaceKey = normalizePathKey(workspaceRoot);
-    const child = (() => {
+    const { child, workerSpawnedAt } = (() => {
       try {
-        return this.takeWarmWorker(workspaceRoot, nodeBinary) ?? this.spawnWorkerProcess(nodeBinary, workspaceRoot);
+        const taken = this.takeWarmWorker(workspaceRoot, nodeBinary);
+        if (taken) return { child: taken, workerSpawnedAt: this.warmWorkerSpawnedAt.get(taken) ?? Date.now() };
+        const spawned = this.spawnWorkerProcess(nodeBinary, workspaceRoot);
+        const spawnedAt = Date.now();
+        this.warmWorkerSpawnedAt.set(spawned, spawnedAt);
+        return { child: spawned, workerSpawnedAt: spawnedAt };
       } catch (error) { this.releaseExecutionSlot(); throw error; }
     })();
     this.activeWorkspaceExecutions.set(workspaceKey, (this.activeWorkspaceExecutions.get(workspaceKey) ?? 0) + 1);
@@ -2104,7 +2221,6 @@ export class CodeModeHost {
         this.warmWorkers.set(workspaceKey, { slots: [], targetDepth: burstTarget });
       }
     }
-    child.stdin.on("error", () => {});
     const executionId = "exec-" + ++this.executionSeq, executionCalls = new Map<string, CodeModeToolCallRecord>(), startedAt = Date.now();
     this.activeCallsByExecution.set(executionId, executionCalls);
     const jobId = "cm-" + ++this.jobSeq;
@@ -2116,6 +2232,7 @@ export class CodeModeHost {
       let workerSettled = false, callSettled = false, suppressed = false, prepared = false, cancelled = false, stderrTail = "";
       let foregroundTimer: ReturnType<typeof setTimeout> | undefined, backgroundTimer: ReturnType<typeof setTimeout> | undefined;
       let onAbort = () => {};
+      let detachWorkerListeners = () => {};
 
       const job: ActiveCodeModeJob = {
         jobId, sessionID: cap.sessionID, backgrounded: false,
@@ -2134,9 +2251,10 @@ export class CodeModeHost {
         if (backgroundTimer) { clearTimeout(backgroundTimer); backgroundTimer = undefined; }
       };
 
-      const finish = (err?: Error, value?: unknown, msgToolCalls?: unknown, cleanDone = false) => {
+      const finish = (err?: Error, value?: unknown, msgToolCalls?: unknown, cleanDone = false, reusable = false) => {
         if (workerSettled) return;
         workerSettled = true; clearTimers(); abortSignal.removeEventListener("abort", onAbort); jobAbort.abort();
+        detachWorkerListeners();
         const set = this.activeWorkers.get(cap.sessionID);
         if (set) { set.delete(child); if (set.size === 0) this.activeWorkers.delete(cap.sessionID); }
         const remainingWs = (this.activeWorkspaceExecutions.get(workspaceKey) ?? 1) - 1;
@@ -2145,7 +2263,6 @@ export class CodeModeHost {
           if (!this.server.disposed && this.limits.enabled && this.hasActiveCapabilityForWorkspace(workspaceKey)) {
             const pool = this.warmWorkers.get(workspaceKey);
             if (pool) pool.targetDepth = Math.min(MAX_BURST_WARM_DEPTH, Math.max(1, pool.targetDepth));
-            queueMicrotask(() => this.scheduleWarmWorker(workspaceRoot, nodeBinary));
           } else {
             const pool = this.warmWorkers.get(workspaceKey);
             if (pool && pool.slots.length === 0) { pool.targetDepth = 1; this.warmWorkers.delete(workspaceKey); }
@@ -2157,33 +2274,68 @@ export class CodeModeHost {
         const { secrets: currentSecrets } = getRunTargetsAndSecrets();
         const finishedAt = Date.now();
         const toolCalls = Array.isArray(msgToolCalls) ? this.sanitizeToolCalls(msgToolCalls, currentSecrets) : this.sanitizeToolCalls([...executionCalls.values()], currentSecrets), errorText = err ? formatError(err, currentSecrets) : undefined;
+        if (!job.backgrounded) {
+          try { this.onToolEvent?.({ sessionID: cap.sessionID, executionId, event: "detach", ...(errorText ? { error: errorText } : {}) }); } catch {}
+        }
         this.recentExecutions.push({ sessionID: cap.sessionID, startedAt, finishedAt, ok: !err, durationMs: Math.max(0, finishedAt - startedAt), toolCalls, ...(errorText ? { error: errorText } : {}) });
         while (this.recentExecutions.length > 10) this.recentExecutions.shift();
         this.activeCallsByExecution.delete(executionId); this.releaseExecutionSlot();
-        if (cleanDone) {
-          if (child.exitCode === null && child.signalCode === null) {
-            void this.trackTermination(new Promise<void>((resolve) => {
-              let settled = false;
-              const onExit = () => {
-                if (settled) return;
-                settled = true;
-                clearTimeout(graceTimer);
-                child.off("exit", onExit);
-                resolve();
-              };
-              const graceTimer = setTimeout(() => {
-                if (settled) return;
-                settled = true;
-                child.off("exit", onExit);
-                void terminateProcessTree(child, 0).catch(() => {}).finally(resolve);
-              }, CLEAN_WORKER_EXIT_GRACE_MS);
-              graceTimer.unref?.();
-              if (child.exitCode !== null || child.signalCode !== null) onExit();
-              else child.once("exit", onExit);
-            }));
+        let returnedToPool = false;
+        if (cleanDone && reusable && !err && !job.backgrounded) {
+          returnedToPool = this.returnWarmWorker(workspaceRoot, nodeBinary, child, workerSpawnedAt);
+        }
+        if (remainingWs <= 0) this.scheduleWarmWorker(workspaceRoot, nodeBinary);
+        if (!returnedToPool) {
+          child.on("error", () => {});
+          child.stdin.on("error", () => {});
+          if (cleanDone && !reusable) {
+            if (child.exitCode === null && child.signalCode === null) {
+              void this.trackTermination(new Promise<void>((resolve) => {
+                let settled = false;
+                const onExit = () => {
+                  if (settled) return;
+                  settled = true;
+                  clearTimeout(graceTimer);
+                  child.off("exit", onExit);
+                  resolve();
+                };
+                const graceTimer = setTimeout(() => {
+                  if (settled) return;
+                  settled = true;
+                  child.off("exit", onExit);
+                  void terminateProcessTree(child, 0).catch(() => {}).finally(resolve);
+                }, CLEAN_WORKER_EXIT_GRACE_MS);
+                graceTimer.unref?.();
+                if (child.exitCode !== null || child.signalCode !== null) onExit();
+                else child.once("exit", onExit);
+              }));
+            }
+          } else if (cleanDone && reusable) {
+            try { child.stdin.end(); } catch {}
+            if (child.exitCode === null && child.signalCode === null) {
+              void this.trackTermination(new Promise<void>((resolve) => {
+                let settled = false;
+                const onExit = () => {
+                  if (settled) return;
+                  settled = true;
+                  clearTimeout(graceTimer);
+                  child.off("exit", onExit);
+                  resolve();
+                };
+                const graceTimer = setTimeout(() => {
+                  if (settled) return;
+                  settled = true;
+                  child.off("exit", onExit);
+                  void terminateProcessTree(child, 0).catch(() => {}).finally(resolve);
+                }, 500);
+                graceTimer.unref?.();
+                if (child.exitCode !== null || child.signalCode !== null) onExit();
+                else child.once("exit", onExit);
+              }));
+            }
+          } else {
+            void this.trackTermination(terminateProcessTree(child, 0));
           }
-        } else {
-          void this.trackTermination(terminateProcessTree(child, 0));
         }
         if (job.backgrounded) {
           let waiter: JobWaiter | undefined, sessionWideWaiter: JobWaiter | undefined;
@@ -2214,6 +2366,7 @@ export class CodeModeHost {
       const handoffToBackground = () => {
         if (workerSettled || job.backgrounded) return;
         job.backgrounded = true;
+        try { this.onToolEvent?.({ sessionID: cap.sessionID, executionId, event: "detach" }); } catch {}
         if (foregroundTimer) { clearTimeout(foregroundTimer); foregroundTimer = undefined; }
         abortSignal.removeEventListener("abort", onAbort);
         backgroundTimer = setTimeout(() => finish(new Error("Code Mode background execution timed out after " + CODE_MODE_BACKGROUND_TIMEOUT_MS + "ms")), Math.max(1_000, deadlineMs - Date.now()));
@@ -2243,11 +2396,25 @@ export class CodeModeHost {
             if (options.background) handoffToBackground();
             return;
           }
-          if (msg.type === "tool_event") { this.applyToolEvent(executionCalls, msg, getRunTargetsAndSecrets().secrets); return; }
+          if (msg.type === "tool_event") {
+            const record = this.applyToolEvent(executionCalls, msg, getRunTargetsAndSecrets().secrets);
+            if (!job.backgrounded && this.onToolEvent && record && typeof msg.callId === "number") {
+              try {
+                this.onToolEvent({
+                  sessionID: cap.sessionID, executionId,
+                  event: msg.event === "end" ? "end" : "start",
+                  callId: msg.callId, tool: record.tool, status: record.status, input: record.input,
+                  ...(record.durationMs !== undefined ? { durationMs: record.durationMs } : {}),
+                  ...(record.error !== undefined ? { error: record.error } : {}),
+                });
+              } catch {}
+            }
+            return;
+          }
           if (msg.type === "done") {
-            if (msg.ok) return finish(undefined, msg.output, msg.toolCalls, true);
+            if (msg.ok) return finish(undefined, msg.output, msg.toolCalls, true, msg.reusable === true);
             const failure = isPlainObject(msg.diagnostic) && typeof msg.diagnostic.kind === "string" ? this.buildWorkerDiagnostic(msg, getRunTargetsAndSecrets().secrets) : new Error(typeof msg.error === "string" ? msg.error : "Code Mode execution failed");
-            return finish(failure, undefined, msg.toolCalls, true);
+            return finish(failure, undefined, msg.toolCalls, true, msg.reusable === true);
           }
           const runEnv = msg.type === "mcp_search" || msg.type === "mcp_call" ? getRunTargetsAndSecrets() : undefined;
           const rpcCall = msg.type === "mcp_search" ? this.handleProxiedSearch(msg, deadlineMs, runEnv!.targets, runEnv!.secrets, Boolean(this.isReadOnlySession?.(cap.sessionID))) : msg.type === "mcp_call" ? this.handleProxiedCall(cap, msg, deadlineMs, jobAbort.signal, runEnv!.targets, runEnv!.secrets) : undefined;
@@ -2255,12 +2422,25 @@ export class CodeModeHost {
         },
         { maxBytes: maxLineBytes, onOverflow: () => finish(new Error("Code Mode worker output exceeded the " + maxLineBytes + "-byte line limit")) },
       );
-      child.stderr.on("data", (c: Buffer) => { stderrTail = (stderrTail + c.toString("utf8")).slice(-4_000); });
-      child.stdout.on("data", (c: Buffer) => stdoutParser.push(c));
-      child.on("error", (err) => finish(new Error("Code Mode worker error: " + formatError(err))));
-      child.on("exit", (code, signal) => finish(new Error("Code Mode worker exited without a result (code=" + code + ", signal=" + signal + ")" + (stderrTail ? ": " + scrubSecrets(stderrTail.trim().split("\n").at(-1) ?? "") : ""))));
+      const onStdinError = () => {};
+      const onStderrData = (c: Buffer) => { stderrTail = (stderrTail + c.toString("utf8")).slice(-4_000); };
+      const onStdoutData = (c: Buffer) => stdoutParser.push(c);
+      const onChildError = (err: Error) => finish(new Error("Code Mode worker error: " + formatError(err)));
+      const onChildExit = (code: number | null, signal: NodeJS.Signals | null) => finish(new Error("Code Mode worker exited without a result (code=" + code + ", signal=" + signal + ")" + (stderrTail ? ": " + scrubSecrets(stderrTail.trim().split("\n").at(-1) ?? "") : "")));
+      child.stdin.on("error", onStdinError);
+      child.stderr.on("data", onStderrData);
+      child.stdout.on("data", onStdoutData);
+      child.on("error", onChildError);
+      child.on("exit", onChildExit);
+      detachWorkerListeners = () => {
+        child.stdin.off("error", onStdinError);
+        child.stderr.off("data", onStderrData);
+        child.stdout.off("data", onStdoutData);
+        child.off("error", onChildError);
+        child.off("exit", onChildExit);
+      };
       if (child.exitCode !== null || child.signalCode !== null) return finish(new Error("Code Mode worker exited before starting"));
-      writeLine({ type: "run", code, mcpServerNames, sessionID: cap.sessionID });
+      writeLine({ type: "run", code, mcpServerNames, sessionID: cap.sessionID, keepAlive: true });
       if (options.background) {
         foregroundTimer = setTimeout(() => {
           if (!prepared) finish(new Error("Code Mode worker timed out before preparing script"));

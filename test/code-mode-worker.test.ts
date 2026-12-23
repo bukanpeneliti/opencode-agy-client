@@ -973,6 +973,41 @@ describe("warm worker subprocess", () => {
     });
   });
 
+  test("keepAlive keeps the worker alive for sequential runs and stdin close exits cleanly; omitting keepAlive exits after one run", async () => {
+    await withWorkerFixture(async (worker) => {
+      worker.send({ type: "run", code: "return 1;", keepAlive: true });
+      const first = await worker.next((message) => message.type === "done");
+      expect(first.ok).toBe(true);
+      expect(first.reusable).toBe(true);
+      expect(first.output.result).toBe(1);
+      expect(worker.child.exitCode).toBeNull();
+      expect(worker.child.signalCode).toBeNull();
+
+      worker.send({ type: "run", code: "let secondRunLocal = 2; return secondRunLocal;", keepAlive: true });
+      const second = await worker.next((message) => message.type === "done");
+      expect(second.ok).toBe(true);
+      expect(second.reusable).toBe(true);
+      expect(second.output.result).toBe(2);
+      expect(worker.child.exitCode).toBeNull();
+
+      worker.child.stdin.end();
+      const exit = await worker.exited;
+      expect(exit.timedOut).toBe(false);
+      expect(exit.code).toBe(0);
+    }, {}, process.execPath, WORKER_TEST_TIMEOUT_MS);
+
+    await withWorkerFixture(async (worker) => {
+      worker.send({ type: "run", code: "return 3;" });
+      const done = await worker.next((message) => message.type === "done");
+      expect(done.ok).toBe(true);
+      expect(done.reusable).toBe(false);
+      expect(done.output.result).toBe(3);
+      const exit = await worker.exited;
+      expect(exit.timedOut).toBe(false);
+      expect(exit.code).toBe(0);
+    }, {}, process.execPath, WORKER_TEST_TIMEOUT_MS);
+  });
+
   test(
     "emits zero stdout before receiving run and still executes search and read cleanly",
     async () => {
@@ -1045,6 +1080,55 @@ describe("erasable TypeScript annotations in execute scripts", () => {
     expect(err).toBeInstanceOf(DiagnosticError);
     expect((err as any).diagnostic.kind).toBe("ParseError");
     expect(String((err as any).diagnostic.message)).toContain("value");
+  });
+});
+
+describe("glob sortBy none early-stop and sandbox diagnostics", () => {
+  const runScript = async (root: string, code: string): Promise<any> =>
+    executeCodeModeScript(
+      { workspaceRoot: root, timeoutMs: 5_000, maxOutputBytes: 1024 * 1024, maxFileBytes: 1024 * 1024, maxToolCalls: 1_000, code, mcpServerNames: [] },
+      { search: async () => [], call: async () => ({}) },
+      undefined,
+    );
+
+  test("sortBy none stops after limit+1 matches, returns exact limit with truncated true, and invalid sortBy names all three modes", async () => {
+    const root = createWorkspaceFixture();
+    try {
+      for (let i = 0; i < 5; i += 1) fs.writeFileSync(path.join(root, `extra-${i}.txt`), "x", "utf8");
+      const limited = await runScript(root, 'return await tools.glob({ pattern: "*.txt", sortBy: "none", limit: 2 });');
+      expect(limited.output.result.files).toHaveLength(2);
+      expect(limited.output.result.truncated).toBe(true);
+      expect(new Set(limited.output.result.files).size).toBe(2);
+
+      const all = await runScript(root, 'return await tools.glob({ pattern: "*.txt", sortBy: "none", limit: 100 });');
+      expect(all.output.result.files).toHaveLength(8);
+      expect(all.output.result.truncated).toBe(false);
+      expect(new Set(all.output.result.files)).toEqual(new Set(["notes.txt", "multi.txt", "large.txt", "extra-0.txt", "extra-1.txt", "extra-2.txt", "extra-3.txt", "extra-4.txt"]));
+
+      const invalid = await runScript(root, 'return await tools.glob({ pattern: "*.txt", sortBy: "bogus" });').catch((e: unknown) => e);
+      expect(invalid).toBeInstanceOf(DiagnosticError);
+      expect(String((invalid as any).diagnostic.message)).toContain("sortBy must be 'path', 'mtime', or 'none'");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("timer, eval, and Node-global references attach concrete sandbox suggestions", async () => {
+    const root = createWorkspaceFixture();
+    try {
+      const cases: Array<{ readonly code: string; readonly suggestion: string }> = [
+        { code: "setTimeout(() => {}, 1); return 1;", suggestion: "No timers (setTimeout/setInterval) exist in Code Mode; use tool wait_for/timeout options or return immediately." },
+        { code: 'return eval("1 + 1");', suggestion: "Dynamic eval/Function is unavailable in Code Mode; run static JS directly." },
+        { code: 'return require("node:fs");', suggestion: "Node globals (require/process/Buffer) are unavailable in Code Mode; use tools.* and standard JS." },
+      ];
+      for (const { code, suggestion } of cases) {
+        const err = await runScript(root, code).catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(DiagnosticError);
+        expect((err as any).diagnostic.suggestions).toContain(suggestion);
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 

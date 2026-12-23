@@ -3192,7 +3192,7 @@ describe("provider model registration", () => {
     });
   });
 
-  test("sanitizes embedded v2 tool parts on compaction, generate, and title hooks for non-ACP models", async () => {
+  test("sanitizes embedded v2 tool parts on compaction, generate, and title hooks for non-ACP models, and on generate for ACP models", async () => {
     await withTempDir("agy-cross-provider-hooks-", async (root) => {
       const storage = createReloadTestStorage();
       const hooks: Record<string, ((input: any) => Promise<void> | void) | undefined> = {};
@@ -3256,12 +3256,23 @@ describe("provider model registration", () => {
             },
           ];
           const acpSnapshot = JSON.parse(JSON.stringify(acpMessages));
-          await hooks[hookName]!({
+          const acpInput: any = {
             sessionID: `sess_${hookName}_acp`,
             model: { providerID: "agy-client", modelID: "gemini-4-neon" },
             messages: acpMessages,
-          });
-          expect(acpMessages).toEqual(acpSnapshot);
+            ...(hookName === "generate" ? { system: ["sys"], tools: { read: {} } } : {}),
+          };
+          await hooks[hookName]!(acpInput);
+          if (hookName === "generate") {
+            const acpAssistantContent = acpMessages[1].content as any[];
+            expect(acpAssistantContent.every((part) => part.type === "text")).toBe(true);
+            expect(acpAssistantContent[0].text).toContain("[Antigravity tool call `read_file`:");
+            expect(acpAssistantContent[0].text).toContain("[Antigravity tool `read_file` result: readme body]");
+            expect(acpInput.system).toEqual([]);
+            expect(acpInput.tools).toEqual({});
+          } else {
+            expect(acpMessages).toEqual(acpSnapshot);
+          }
         }
       } finally {
         await cleanup?.();

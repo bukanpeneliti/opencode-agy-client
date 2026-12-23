@@ -79,6 +79,7 @@ interface AgyBridgeOptions {
   readonly resolveBinaryDiagnostic?: () => AgyBinaryDiagnostic;
   readonly resolveCodeModeRuntimeDiagnostic?: () => CodeModeRuntimeDiagnostic;
   readonly onBlockStateChanged?: (state: AgyBlockState) => void;
+  readonly btwTimeoutMs?: number;
 }
 interface QuotaBridgeStatusInfo { readonly enabled: boolean; readonly active: boolean; readonly port?: number; readonly url?: string; readonly requestedPort?: number; readonly fallback?: boolean; }
 interface PermissionWaitLogEntry { readonly tool: string; readonly durationMs: number; readonly outcome: "allowed" | "denied" | "cancelled"; }
@@ -161,6 +162,8 @@ const BATCH_IDLE_FLUSH_GRACE_MS = 1_500, BATCH_FLUSH_MARKER = "[opencode-agy-cli
 const REVERSE_REQUEST_TIMEOUT_MS = 5 * 60_000, TOOL_HEARTBEAT_FIRST_MS = 60_000, TOOL_HEARTBEAT_INTERVAL_MS = 60_000;
 const TOOL_HEARTBEAT_CHECK_MS = 15_000, PERMISSION_WAIT_LOG_MAX = 50, RELOAD_HANDOVER_MS = 10_000, DEFERRED_SHUTDOWN_CLOSE_MS = 5_000, SESSION_IDLE_TIMEOUT_MS = 15 * 60_000;
 const FORM_FALLBACK_POLL_MS = 15_000, COMPACT_TIMEOUT_MS = 90_000;
+const BTW_MAX_QUEUED_PER_SESSION = 3;
+const DEFAULT_BTW_TIMEOUT_MS = 120_000;
 const COOLDOWN_BUCKETS: readonly CooldownBucket[] = ["global", "claude-gpt", "gemini", "other"];
 const ANTIGRAVITY_DOCS_URL = "https://antigravity.google/docs/faq", ANTIGRAVITY_TERMS_URL = "https://antigravity.google/terms", GEMINI_API_KEY_URL = "https://aistudio.google.com/apikey";
 const ACP_META = { [ACP_PROVIDER_ID]: { acp: true } } as const;
@@ -1523,6 +1526,8 @@ export class AgySessionBridge {
   private readonly deletedSessionIds = new Set<string>();
   private readonly explicitlyCancelledIds = new Set<string>();
   private readonly shutdownInterruptedIds = new Set<string>();
+  private readonly btwChains = new Map<string, Promise<void>>();
+  private readonly btwQueuedCounts = new Map<string, number>();
   private disposedForShutdown = false;
   private persistedInterruptedIds = new Set<string>();
   private persistedInterruptedReason: "reload" | "shutdown" = "reload";
@@ -4954,6 +4959,219 @@ export class AgySessionBridge {
     } finally { s.pendingModelId = undefined; }
   }
 
+  private async runEphemeralGenerate(args: {
+    readonly sessionID: string;
+    readonly modelID: string;
+    readonly headers: Record<string, string | undefined>;
+    readonly prompt: readonly any[];
+    readonly abortSignal?: AbortSignal;
+  }): Promise<LanguageModelV3StreamResult> {
+    const { sessionID, modelID, headers, prompt, abortSignal } = args;
+    await this.loadPersistedCooldown();
+    if (this.disposed) return { stream: this.immediateStream("plugin_disposed", PLUGIN_RELOADED_NOTICE) };
+    if (abortSignal?.aborted) return { stream: this.immediateErrorStream(new Error("Aborted"), "error") };
+    const tosDisabled = this.getTosDisabledState(this.sessions.get(sessionID)?.authIdentity ?? this.lastAuthIdentity);
+    if (tosDisabled) return { stream: this.immediateErrorStream(new Error(`Google disabled Antigravity on this account for a Terms of Service violation (${tosDisabled.reason}). Switch accounts or API keys with /connect, or reload after appeal.`), "tos_disabled") };
+    const cooldown = this.cooldownForModel(modelID);
+    if (cooldown) return { stream: this.immediateErrorStream(new Error(formatCircuitOpenMessage(cooldown)), "circuit_open") };
+    if ((this.btwQueuedCounts.get(sessionID) ?? 0) >= BTW_MAX_QUEUED_PER_SESSION) return { stream: this.immediateErrorStream(new Error("Too many concurrent side questions for this session. Wait for one to finish and try again."), "btw_queue_full") };
+
+    const prev = this.btwChains.get(sessionID) ?? Promise.resolve();
+    let releaseSlot!: () => void;
+    const slotPromise = new Promise<void>((resolve) => { releaseSlot = resolve; });
+    const chained = prev.then(() => slotPromise, () => slotPromise);
+    this.btwChains.set(sessionID, chained);
+    this.btwQueuedCounts.set(sessionID, (this.btwQueuedCounts.get(sessionID) ?? 0) + 1);
+    let slotReleased = false;
+    const releaseQueueSlot = () => {
+      if (slotReleased) return;
+      slotReleased = true;
+      releaseSlot();
+      const next = (this.btwQueuedCounts.get(sessionID) ?? 1) - 1;
+      if (next <= 0) {
+        this.btwQueuedCounts.delete(sessionID);
+        if (this.btwChains.get(sessionID) === chained) this.btwChains.delete(sessionID);
+      } else this.btwQueuedCounts.set(sessionID, next);
+    };
+
+    const btwTimeoutMs = this.bridgeOptions.btwTimeoutMs ?? DEFAULT_BTW_TIMEOUT_MS;
+    const combinedAbort = new AbortController();
+    const stream = new ReadableStream<any>({
+      start: (controller) => {
+        void (async () => {
+          let closed = false;
+          const safeEnqueue = (chunk: any) => {
+            if (closed) return;
+            try { controller.enqueue(chunk); } catch { closed = true; }
+          };
+          safeEnqueue({ type: "stream-start", warnings: [] });
+          let proc: AcpProcess | undefined;
+          let acpSessionId: string | undefined;
+          let secrets: readonly string[] | undefined;
+          let textStarted = false;
+          let prompting = false;
+          const textId = "t_1";
+          let timedOut = false;
+          let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+          const onDisposeAbort = () => combinedAbort.abort(new Error("Plugin disposed"));
+          const onExternalAbort = () => combinedAbort.abort(abortSignal?.reason instanceof Error ? abortSignal.reason : new Error("Aborted"));
+          const onCombinedAbort = () => {
+            if (proc && acpSessionId && !proc.isClosed) { try { proc.notifyCancel(acpSessionId); } catch {} }
+            if (proc) void proc.dispose().catch(() => {});
+          };
+          if (this.disposeAbort.signal.aborted) combinedAbort.abort(new Error("Plugin disposed"));
+          else this.disposeAbort.signal.addEventListener("abort", onDisposeAbort, { once: true });
+          if (abortSignal) {
+            if (abortSignal.aborted) onExternalAbort();
+            else abortSignal.addEventListener("abort", onExternalAbort, { once: true });
+          }
+          if (Number.isFinite(btwTimeoutMs) && btwTimeoutMs > 0) {
+            timeoutTimer = setTimeout(() => { timedOut = true; combinedAbort.abort(new Error(`Side question timed out after ${btwTimeoutMs}ms`)); }, btwTimeoutMs);
+            timeoutTimer.unref?.();
+          }
+          const raceAbort = <T>(p: Promise<T>): Promise<T> => {
+            if (combinedAbort.signal.aborted) return Promise.reject(combinedAbort.signal.reason instanceof Error ? combinedAbort.signal.reason : new Error("Aborted"));
+            return new Promise<T>((res, rej) => {
+              const onA = () => rej(combinedAbort.signal.reason instanceof Error ? combinedAbort.signal.reason : new Error("Aborted"));
+              combinedAbort.signal.addEventListener("abort", onA, { once: true });
+              p.then((v) => { combinedAbort.signal.removeEventListener("abort", onA); res(v); }, (e) => { combinedAbort.signal.removeEventListener("abort", onA); rej(e); });
+            });
+          };
+          try {
+            await raceAbort(prev);
+            if (this.disposed) throw new Error("Plugin disposed");
+            if (abortSignal?.aborted) throw new Error("Aborted");
+            const tosAfterQueue = this.getTosDisabledState(this.sessions.get(sessionID)?.authIdentity ?? this.lastAuthIdentity);
+            if (tosAfterQueue) throw new Error(`Google disabled Antigravity on this account for a Terms of Service violation (${tosAfterQueue.reason}). Switch accounts or API keys with /connect, or reload after appeal.`);
+            const cooldownAfterQueue = this.cooldownForModel(modelID);
+            if (cooldownAfterQueue) throw new Error(formatCircuitOpenMessage(cooldownAfterQueue));
+            const auth = await raceAbort(this.resolveAuth());
+            secrets = auth.apiKey ? [auth.apiKey] : undefined;
+            const tosAfterAuth = this.getTosDisabledState(auth.identity ?? this.lastAuthIdentity);
+            if (tosAfterAuth) throw new Error(`Google disabled Antigravity on this account for a Terms of Service violation (${tosAfterAuth.reason}). Switch accounts or API keys with /connect, or reload after appeal.`);
+            const rawVar = String(headers["x-opencode-variant"] ?? "").trim();
+            const variant = rawVar && rawVar.toLowerCase() !== "default" ? rawVar : undefined;
+            const target = resolveAcpModelTarget(this.catalog, modelID, variant);
+            const parent = this.sessions.get(sessionID);
+            const parentBusy = Boolean(parent?.activeTurn || parent?.preparingTurn || parent?.startLock);
+            const storedAcpId = await raceAbort(this.storeGet<string>(`${KEY_PREFIX.session}${sessionID}`).catch(() => undefined));
+            const parentAcpId = (parent?.acpSessionId || (typeof storedAcpId === "string" ? storedAcpId : "")).trim() || undefined;
+            let cwd = parent?.cwd;
+            if (!cwd) {
+              try {
+                const info: any = await raceAbort(this.ctx.session.get({ sessionID }, { signal: combinedAbort.signal }).catch(() => undefined));
+                if (typeof info?.location?.directory === "string" && info.location.directory) cwd = info.location.directory;
+              } catch {}
+            }
+            if (!cwd) cwd = this.defaultCwd;
+
+            proc = this.createProcFn({
+              authMethod: auth.method,
+              apiKey: auth.apiKey,
+              env: { ...process.env, OPENCODE_SESSION_ID: sessionID },
+              mcpServers: [],
+              onPermissionRequest: async () => ({ outcome: "cancelled" }),
+              onElicitationRequest: async () => ({ action: "cancel" }),
+              onUpdate: (sid, u) => {
+                if (closed || !prompting) return;
+                if (sid && acpSessionId && sid !== acpSessionId) return;
+                if (u.sessionUpdate !== "agent_message_chunk") return;
+                const content: any = u.content;
+                if (!content || Array.isArray(content) || content.type !== "text" || typeof content.text !== "string" || content.text.length === 0) return;
+                if (!textStarted) { textStarted = true; safeEnqueue({ type: "text-start", id: textId }); }
+                safeEnqueue({ type: "text-delta", id: textId, delta: scrubSecrets(content.text, secrets) });
+              },
+            });
+            this.activeProcs.add(proc);
+            combinedAbort.signal.addEventListener("abort", onCombinedAbort);
+            if (combinedAbort.signal.aborted) onCombinedAbort();
+            await raceAbort(proc.initialize());
+            const authed = await raceAbort(proc.authenticateIfConfigured(auth.method));
+
+            let sessionRes: any;
+            let usedFork = false;
+            if (!parentBusy && parentAcpId && typeof proc.supportsForkSession === "function" && proc.supportsForkSession()) {
+              try {
+                sessionRes = await raceAbort(proc.withAuthRetry(() => proc.forkSession(parentAcpId, cwd, undefined, combinedAbort.signal), authed));
+                if (sessionRes?.sessionId) { acpSessionId = String(sessionRes.sessionId); usedFork = true; }
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                if (combinedAbort.signal.aborted || this.disposed || this.disposeAbort.signal.aborted || abortSignal?.aborted || isTosDisabledError(msg) || isQuotaFailureError(msg) || isGlobalBreakerError(msg)) throw err;
+                sessionRes = undefined;
+              }
+            }
+            if (!acpSessionId) {
+              sessionRes = await raceAbort(proc.withAuthRetry(() => proc.newSession(cwd, undefined, combinedAbort.signal), authed));
+              if (!sessionRes?.sessionId) throw new Error("Antigravity did not return a session id for the side question.");
+              acpSessionId = String(sessionRes.sessionId);
+            }
+
+            const ephemeralSession: BridgeSession = { sessionID, cwd, agent: parent?.agent ?? "build", lastActivityAt: Date.now(), lastError: null };
+            if (sessionRes) this.recordSessionConfigOptions(ephemeralSession, sessionRes);
+            const modelErr = await this.applyModelSelection(ephemeralSession, proc, acpSessionId, target, raceAbort, combinedAbort.signal);
+            if (modelErr) throw new Error(modelErr);
+
+            let blocks = buildThinPromptBlocks(prompt, {
+              embeddedContext: typeof proc.supportsEmbeddedContext === "function" ? proc.supportsEmbeddedContext() : true,
+              image: typeof proc.supportsImage === "function" ? proc.supportsImage() : true,
+              audio: typeof proc.supportsAudio === "function" ? proc.supportsAudio() : false,
+            });
+            const priorPrompt = extractPriorPromptMessages(prompt);
+            let handoff: ReturnType<typeof buildPlainTextHandoffBlock>;
+            if (!usedFork) {
+              handoff = buildPlainTextHandoffBlock(priorPrompt, { mode: "full" });
+            } else if (priorPrompt.length > 0) {
+              const history = await raceAbort(this.inspectExternalHistory(sessionID, prompt, "resumed"));
+              if (history.hasExternalHistory && history.trailingExternalAssistantCount > 0) {
+                handoff = buildPlainTextHandoffBlock(sliceDeltaMessages(priorPrompt, history.trailingExternalAssistantCount), { mode: "delta" });
+              }
+            }
+            if (handoff) blocks = [handoff, ...blocks];
+
+            let promptRes: any;
+            prompting = true;
+            try {
+              promptRes = await raceAbort(proc.prompt(acpSessionId, blocks, { signal: combinedAbort.signal, timeoutMs: btwTimeoutMs }));
+            } finally {
+              prompting = false;
+            }
+            if (textStarted) safeEnqueue({ type: "text-end", id: textId });
+            safeEnqueue({ type: "finish", finishReason: { unified: "stop", raw: promptRes?.stopReason ?? "end_turn" }, usage: buildUsage(promptRes?.usage) });
+            closed = true;
+            try { controller.close(); } catch {}
+          } catch (err) {
+            const rawMsg = err instanceof Error ? err.message : String(err ?? "");
+            const safeMessage = scrubSecrets(timedOut ? `Side question timed out after ${btwTimeoutMs}ms` : rawMsg, secrets) || "Antigravity side question failed";
+            if (isTosDisabledError(safeMessage) || isQuotaFailureError(safeMessage) || isGlobalBreakerError(safeMessage)) {
+              try { this.recordUpstreamFailure(safeMessage, { modelID, secrets }); } catch {}
+            }
+            if (textStarted) safeEnqueue({ type: "text-end", id: textId });
+            safeEnqueue({ type: "error", error: new Error(safeMessage) });
+            safeEnqueue({ type: "finish", finishReason: { unified: "error", raw: "error" }, usage: buildUsage() });
+            closed = true;
+            try { controller.close(); } catch {}
+          } finally {
+            if (timeoutTimer) clearTimeout(timeoutTimer);
+            try { this.disposeAbort.signal.removeEventListener("abort", onDisposeAbort); } catch {}
+            try { abortSignal?.removeEventListener("abort", onExternalAbort); } catch {}
+            try { combinedAbort.signal.removeEventListener("abort", onCombinedAbort); } catch {}
+            if (proc) {
+              try {
+                if (acpSessionId && !proc.isClosed && typeof proc.supportsCloseSession === "function" && proc.supportsCloseSession()) await proc.closeSession(acpSessionId).catch(() => {});
+              } catch {}
+              this.intentionallyDisposed.add(proc);
+              this.activeProcs.delete(proc);
+              await proc.dispose().catch(() => {});
+            }
+            releaseQueueSlot();
+          }
+        })();
+      },
+      cancel: () => { combinedAbort.abort(new Error("Stream cancelled")); },
+    });
+    return { stream };
+  }
+
   createLanguageModel(modelID: string): LanguageModelV3 {
     const bridge = this;
     return {
@@ -4980,7 +5198,7 @@ export class AgySessionBridge {
         const hdrs: Record<string, string | undefined> = options?.headers ?? {}, kind = String(hdrs["x-opencode-request-kind"] ?? "").trim();
         const sessionID = String(hdrs["x-opencode-session-id"] ?? "").trim();
         const abortSignal: AbortSignal | undefined = options?.abortSignal;
-        if (sessionID && !abortSignal?.aborted) { bridge.explicitlyCancelledIds.delete(sessionID); bridge.shutdownInterruptedIds.delete(sessionID); }
+        if (kind === "primary" && sessionID && !abortSignal?.aborted) { bridge.explicitlyCancelledIds.delete(sessionID); bridge.shutdownInterruptedIds.delete(sessionID); }
         if (bridge.disposed) {
           if (kind === "primary" && sessionID && !abortSignal?.aborted && !bridge.bridgeOptions.subagentBroker?.isChildSession?.(sessionID)) {
             await bridge.persistInterruptedTurns({ reason: bridge.persistedInterruptedReason, extraSessionIds: [sessionID], onlyExtra: true }).catch(() => {});
@@ -4988,6 +5206,10 @@ export class AgySessionBridge {
             return { stream: bridge.immediateStream("plugin_disposed", PLUGIN_RELOADING_NOTICE) };
           }
           return { stream: bridge.immediateStream("plugin_disposed", PLUGIN_RELOADED_NOTICE) };
+        }
+        if (kind === "generate") {
+          if (!sessionID) return { stream: bridge.immediateStream("session_required", "Refused request: missing x-opencode-session-id header.") };
+          return bridge.runEphemeralGenerate({ sessionID, modelID, headers: hdrs, prompt: options?.prompt ?? [], abortSignal });
         }
         if (kind !== "primary") return { stream: bridge.immediateStream("auxiliary_refused", `Blocked background request (${kind || "unspecified"}): Antigravity runs user messages only.`) };
         if (!sessionID) return { stream: bridge.immediateStream("session_required", "Refused request: missing x-opencode-session-id header.") };

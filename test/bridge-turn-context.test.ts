@@ -25,6 +25,8 @@ import {
   type AcpTurnContext,
   type AgentSystemApi,
 } from "../src/session-bridge.js";
+import plugin from "../src/index.js";
+import { SETTINGS_MIGRATED_STORAGE_KEY, SETTINGS_STORAGE_KEY } from "../src/settings-store.js";
 
 interface TestStorage {
   readonly data: Map<string, unknown>;
@@ -637,6 +639,589 @@ describe("turn context option helpers", () => {
     expect(await resolveAgentSystem(undefined, "wrapped")).toBeUndefined();
     expect(await resolveAgentSystem({}, "wrapped")).toBeUndefined();
     expect(seen[0]).toEqual({ agentID: "wrapped", location: { directory: "/workspace" } });
+  });
+});
+
+describe("native /btw generate support", () => {
+  const tickSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+  const waitForCondition = async (fn: () => boolean, tries = 200): Promise<void> => {
+    for (let i = 0; i < tries; i++) {
+      if (fn()) return;
+      await tickSleep(2);
+    }
+    expect(fn()).toBe(true);
+  };
+  const btwHeaders = (sessionID: string, variant?: string) => ({
+    "x-opencode-session-id": sessionID,
+    "x-opencode-request-kind": "generate",
+    "x-opencode-agent": "build",
+    ...(variant ? { "x-opencode-variant": variant } : {}),
+  });
+  const btwPrompt = (trailing: string, prior?: readonly any[]) => [
+    ...(prior ?? []),
+    { role: "user", content: [{ type: "text", text: trailing }] },
+  ];
+  const settledPrior = [
+    { role: "user", content: [{ type: "text", text: "earlier question" }] },
+    { role: "assistant", content: [{ type: "text", text: "prior answer" }] },
+  ];
+  const acpMarkedPrior = [
+    { role: "user", content: [{ type: "text", text: "earlier question" }] },
+    { role: "assistant", content: [{ type: "text", text: "prior answer", providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } } }] },
+  ];
+  const chunkText = (chunks: readonly any[]) => chunks.filter((c) => c?.type === "text-delta").map((c) => c.delta).join("");
+
+  interface BtwHarnessOptions {
+    readonly btwTimeoutMs?: number;
+    readonly forkError?: Error;
+    readonly contextMessages?: readonly any[];
+    readonly promptImpl?: (proc: any, sessionId: string, blocks: readonly any[]) => Promise<any>;
+  }
+
+  const createBtwHarness = (directory: string, options: BtwHarnessOptions = {}) => {
+    const storage = createStorage();
+    const procs: any[] = [];
+    const promptCalls: PromptCall[] = [];
+    const forkCalls: any[][] = [];
+    const newSessionCalls: any[][] = [];
+    const setModelCalls: Array<{ sessionId: string; modelId: string }> = [];
+    const setConfigCalls: Array<{ sessionId: string; configId: string; value: string }> = [];
+    const permissionAssertCalls: any[] = [];
+    let seq = 0;
+    const createProc = (procOptions: any): any => {
+      const handlers: any = {
+        onUpdate: procOptions?.onUpdate,
+        onPermissionRequest: procOptions?.onPermissionRequest,
+        onElicitationRequest: procOptions?.onElicitationRequest,
+        onExit: procOptions?.onExit,
+      };
+      const proc: any = {
+        isClosed: false,
+        agentVersion: "1.6.0",
+        options: procOptions,
+        handlers,
+        disposed: false,
+        notifyCancelCalls: [] as string[],
+        closeSessionCalls: [] as string[],
+        supportsEmbeddedContext: () => true,
+        supportsImage: () => true,
+        supportsAudio: () => false,
+        supportsSystemPromptAppend: () => false,
+        supportsResumeSession: () => true,
+        supportsForkSession: () => true,
+        supportsCloseSession: () => true,
+        initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
+        authenticateIfConfigured: async () => false,
+        withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
+        newSession: async (...args: any[]) => {
+          newSessionCalls.push(args);
+          return { sessionId: `acp-new-${++seq}`, models: { currentModelId: "gemini-default" } };
+        },
+        resumeSession: async (sessionId: string) => ({ sessionId, models: { currentModelId: "gemini-default" } }),
+        forkSession: async (...args: any[]) => {
+          forkCalls.push(args);
+          if (options.forkError) throw options.forkError;
+          return { sessionId: `acp-fork-${++seq}`, models: { currentModelId: "gemini-default" } };
+        },
+        setConfigOption: async (sessionId: string, configId: string, value: string) => {
+          setConfigCalls.push({ sessionId, configId, value });
+          return { configOptions: [] };
+        },
+        setModel: async (sessionId: string, modelId: string) => {
+          setModelCalls.push({ sessionId, modelId });
+          return {};
+        },
+        prompt: async (sessionId: string, blocks: ReadonlyArray<any>) => {
+          promptCalls.push({ sessionId, blocks });
+          if (options.promptImpl) return await options.promptImpl(proc, sessionId, blocks);
+          handlers.onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "side answer" } });
+          return { stopReason: "end_turn", usage: { inputTokens: 100, outputTokens: 20 } };
+        },
+        notifyCancel: (sessionId: string) => { proc.notifyCancelCalls.push(sessionId); },
+        closeSession: async (sessionId: string) => { proc.closeSessionCalls.push(sessionId); },
+        rebindHandlers: (next: any) => Object.assign(handlers, next),
+        setMcpServers: () => {},
+        dispose: async () => { proc.disposed = true; proc.isClosed = true; },
+      };
+      procs.push(proc);
+      return proc;
+    };
+    const bridge = new AgySessionBridge(
+      {
+        location: { directory, project: { id: "proj_btw" } },
+        storage,
+        permission: { assert: async (input: any) => { permissionAssertCalls.push(input); } },
+        provider: { reload: async () => {} },
+        session: {
+          get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }),
+          context: async () => options.contextMessages ?? [],
+          interrupt: async () => {},
+        },
+        skill: { list: async () => ({ location: { directory }, data: [] }) },
+      } as any,
+      directory,
+      {
+        codeMode: { enabled: false },
+        skills: false,
+        worktrees: false,
+        disableHandover: true,
+        createProc,
+        ...(options.btwTimeoutMs !== undefined ? { btwTimeoutMs: options.btwTimeoutMs } : {}),
+      } as any,
+    );
+    return { bridge, storage, procs, promptCalls, forkCalls, newSessionCalls, setModelCalls, setConfigCalls, permissionAssertCalls };
+  };
+
+  test("case 1: idle session forks into an ephemeral proc, reapplies model and variant, and leaves the parent untouched", async () => {
+    await withTempDir("agy-btw-idle-", async (directory) => {
+      const harness = createBtwHarness(directory);
+      const { bridge } = harness;
+      const sid = "ses_btw_idle";
+      try {
+        (bridge as any).catalog = [{
+          id: "gemini-helium", name: "Gemini Helium", defaultAcpModelId: "gemini-helium-medium",
+          variants: [
+            { id: "low", acpModelId: "gemini-helium-low", thoughtLevel: "low" },
+            { id: "medium", acpModelId: "gemini-helium-medium", thoughtLevel: "medium" },
+          ],
+        }];
+        const parent = (bridge as any).getOrCreateSession(sid);
+        const parentProc: any = { isClosed: false, marker: "parent-proc", notifyCancel: () => {}, dispose: async () => { parentProc.isClosed = true; } };
+        parent.proc = parentProc;
+        parent.acpSessionId = "acp-parent-1";
+        parent.cwd = directory;
+        await harness.storage.set(`opencode-agy-client:session:${sid}`, "acp-parent-1");
+
+        const model = bridge.createLanguageModel("gemini-helium");
+        const { stream } = await model.doStream({ prompt: btwPrompt("what did we decide?", acpMarkedPrior), headers: btwHeaders(sid, "low") } as any);
+        const chunks = await drainStream(stream);
+        await waitForCondition(() => harness.procs[0]?.disposed === true);
+
+        expect(chunkText(chunks)).toContain("side answer");
+        const finish = chunks.find((c) => c.type === "finish");
+        expect(finish?.finishReason?.unified).toBe("stop");
+        expect(finish?.usage?.outputTokens?.total).toBe(20);
+        expect(harness.procs).toHaveLength(1);
+        expect(harness.procs[0].options.mcpServers).toEqual([]);
+        expect(harness.procs[0].options.env.OPENCODE_SESSION_ID).toBe(sid);
+        expect(harness.forkCalls).toHaveLength(1);
+        expect(harness.forkCalls[0][0]).toBe("acp-parent-1");
+        expect(harness.forkCalls[0][1]).toBe(directory);
+        expect(harness.setModelCalls).toEqual([{ sessionId: "acp-fork-1", modelId: "gemini-helium-low" }]);
+        expect(harness.promptCalls).toHaveLength(1);
+        expect(harness.promptCalls[0].sessionId).toBe("acp-fork-1");
+        const sentText = promptText(harness.promptCalls);
+        expect(sentText).toContain("what did we decide?");
+        expect(sentText).not.toContain("[Conversation handoff");
+        expect(sentText).not.toContain("earlier question");
+        expect(harness.procs[0].closeSessionCalls).toEqual(["acp-fork-1"]);
+        expect(parent.proc).toBe(parentProc);
+        expect(parent.acpSessionId).toBe("acp-parent-1");
+        expect((bridge as any).sessions.get(sid)).toBe(parent);
+        expect(harness.storage.data.get(`opencode-agy-client:session:${sid}`)).toBe("acp-parent-1");
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("case 2: mid-turn session never forks or interrupts the parent and sends a full handoff to a fresh ephemeral session", async () => {
+    await withTempDir("agy-btw-midturn-", async (directory) => {
+      const harness = createBtwHarness(directory);
+      const { bridge } = harness;
+      const sid = "ses_btw_midturn";
+      try {
+        const parent = (bridge as any).getOrCreateSession(sid);
+        const parentProc: any = { isClosed: false, marker: "parent-proc", notifyCancel: () => {}, dispose: async () => { parentProc.isClosed = true; }, supportsCloseSession: () => false };
+        parent.proc = parentProc;
+        parent.acpSessionId = "acp-parent-2";
+        parent.cwd = directory;
+        const liveTurn = { modelID: "gemini-helium", activeNativeTools: new Map() };
+        parent.activeTurn = liveTurn;
+
+        const model = bridge.createLanguageModel("gemini-helium");
+        const { stream } = await model.doStream({ prompt: btwPrompt("summarize the blocker", settledPrior), headers: btwHeaders(sid) } as any);
+        const chunks = await drainStream(stream);
+        await waitForCondition(() => harness.procs[0]?.disposed === true);
+
+        expect(chunkText(chunks)).toContain("side answer");
+        expect(harness.forkCalls).toHaveLength(0);
+        expect(harness.newSessionCalls).toHaveLength(1);
+        const sentText = promptText(harness.promptCalls);
+        expect(sentText).toContain("[Conversation handoff from earlier turns");
+        expect(sentText).toContain("earlier question");
+        expect(sentText).toContain("prior answer");
+        expect(sentText).toContain("summarize the blocker");
+        expect(parent.activeTurn).toBe(liveTurn);
+        expect(parent.proc).toBe(parentProc);
+        expect(parent.acpSessionId).toBe("acp-parent-2");
+        expect(harness.procs[0].closeSessionCalls).toHaveLength(1);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("case 3a: brand-new session falls back to newSession with a full handoff and stores no acp session id", async () => {
+    await withTempDir("agy-btw-fresh-", async (directory) => {
+      const harness = createBtwHarness(directory);
+      const { bridge } = harness;
+      const sid = "ses_btw_fresh";
+      try {
+        const model = bridge.createLanguageModel("gemini-helium");
+        const { stream } = await model.doStream({ prompt: btwPrompt("fresh side question", settledPrior), headers: btwHeaders(sid) } as any);
+        const chunks = await drainStream(stream);
+        await waitForCondition(() => harness.procs[0]?.disposed === true);
+
+        expect(chunkText(chunks)).toContain("side answer");
+        expect(harness.forkCalls).toHaveLength(0);
+        expect(harness.newSessionCalls).toHaveLength(1);
+        expect(promptText(harness.promptCalls)).toContain("[Conversation handoff from earlier turns");
+        expect(harness.storage.data.has(`opencode-agy-client:session:${sid}`)).toBe(false);
+        expect((bridge as any).sessions.has(sid)).toBe(false);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("case 3b: generic fork failure falls back to newSession with a full handoff", async () => {
+    await withTempDir("agy-btw-forkfail-", async (directory) => {
+      const harness = createBtwHarness(directory, { forkError: new Error("fork exploded generic") });
+      const { bridge } = harness;
+      const sid = "ses_btw_forkfail";
+      try {
+        const parent = (bridge as any).getOrCreateSession(sid);
+        parent.acpSessionId = "acp-parent-3";
+        parent.cwd = directory;
+        await harness.storage.set(`opencode-agy-client:session:${sid}`, "acp-parent-3");
+
+        const model = bridge.createLanguageModel("gemini-helium");
+        const { stream } = await model.doStream({ prompt: btwPrompt("fallback question", settledPrior), headers: btwHeaders(sid) } as any);
+        const chunks = await drainStream(stream);
+        await waitForCondition(() => harness.procs[0]?.disposed === true);
+
+        expect(chunkText(chunks)).toContain("side answer");
+        expect(harness.forkCalls).toHaveLength(1);
+        expect(harness.newSessionCalls).toHaveLength(1);
+        expect(promptText(harness.promptCalls)).toContain("[Conversation handoff from earlier turns");
+        expect(harness.storage.data.get(`opencode-agy-client:session:${sid}`)).toBe("acp-parent-3");
+        expect(parent.acpSessionId).toBe("acp-parent-3");
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("case 4: ephemeral permission and elicitation callbacks cancel without any permission assert", async () => {
+    await withTempDir("agy-btw-permission-", async (directory) => {
+      let permOutcome: any;
+      let elicOutcome: any;
+      const harness = createBtwHarness(directory, {
+        promptImpl: async (proc, sessionId) => {
+          permOutcome = await proc.handlers.onPermissionRequest({});
+          elicOutcome = await proc.handlers.onElicitationRequest({});
+          proc.handlers.onUpdate(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
+          return { stopReason: "end_turn" };
+        },
+      });
+      const { bridge } = harness;
+      const sid = "ses_btw_permission";
+      try {
+        const model = bridge.createLanguageModel("gemini-helium");
+        const { stream } = await model.doStream({ prompt: btwPrompt("needs permission?"), headers: btwHeaders(sid) } as any);
+        const chunks = await drainStream(stream);
+        expect(chunkText(chunks)).toContain("ok");
+        expect(permOutcome).toEqual({ outcome: "cancelled" });
+        expect({ outcome: permOutcome }).toEqual({ outcome: { outcome: "cancelled" } });
+        expect(elicOutcome).toEqual({ action: "cancel" });
+        expect(harness.permissionAssertCalls).toHaveLength(0);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("case 5: concurrent /btw calls serialize per session and the fourth exceeds the queue cap", async () => {
+    await withTempDir("agy-btw-queue-", async (directory) => {
+      let releaseGate: () => void = () => {};
+      const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+      let markStarted: () => void = () => {};
+      const firstStarted = new Promise<void>((resolve) => { markStarted = resolve; });
+      let active = 0;
+      let maxActive = 0;
+      const harness = createBtwHarness(directory, {
+        promptImpl: async (proc, sessionId) => {
+          active += 1;
+          maxActive = Math.max(maxActive, active);
+          markStarted();
+          try {
+            await gate;
+          } finally {
+            active -= 1;
+          }
+          proc.handlers.onUpdate(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "queued answer" } });
+          return { stopReason: "end_turn" };
+        },
+      });
+      const { bridge } = harness;
+      const sid = "ses_btw_queue";
+      try {
+        const model = bridge.createLanguageModel("gemini-helium");
+        const calls = [0, 1, 2, 3].map(() => model.doStream({ prompt: btwPrompt("queued?"), headers: btwHeaders(sid) } as any));
+        await firstStarted;
+        const fourth = await calls[3];
+        const fourthChunks = await drainStream(fourth.stream);
+        const fourthError = fourthChunks.find((c) => c.type === "error");
+        expect(fourthError?.error?.message).toContain("Too many concurrent side questions");
+        expect(fourthError?.error?.statusCode).toBeUndefined();
+        expect(chunksRaw(fourthChunks)).toBe("btw_queue_full");
+
+        releaseGate();
+        const results = await Promise.all(calls.slice(0, 3));
+        for (const result of results) {
+          const chunks = await drainStream(result.stream);
+          expect(chunkText(chunks)).toContain("queued answer");
+          expect(chunks.find((c) => c.type === "finish")?.finishReason?.unified).toBe("stop");
+        }
+        await waitForCondition(() => harness.procs.every((p) => p.disposed) && harness.procs.length === 3);
+        expect(maxActive).toBe(1);
+        expect(harness.procs).toHaveLength(3);
+        expect((bridge as any).btwQueuedCounts.size).toBe(0);
+        expect((bridge as any).btwChains.size).toBe(0);
+      } finally {
+        releaseGate();
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  const chunksRaw = (chunks: readonly any[]) => String(chunks.find((c) => c.type === "finish")?.finishReason?.raw ?? "");
+
+  test("case 6a: upstream quota failure trips cooldown and emits a plain non-retryable Error", async () => {
+    await withTempDir("agy-btw-quota-", async (directory) => {
+      const harness = createBtwHarness(directory, {
+        promptImpl: async () => { throw new Error("RESOURCE_EXHAUSTED 429 quota exceeded"); },
+      });
+      const { bridge } = harness;
+      const sid = "ses_btw_quota";
+      try {
+        const model = bridge.createLanguageModel("gemini-helium");
+        const { stream } = await model.doStream({ prompt: btwPrompt("quota?"), headers: btwHeaders(sid) } as any);
+        const chunks = await drainStream(stream);
+        const errChunk = chunks.find((c) => c.type === "error");
+        expect(errChunk?.error).toBeInstanceOf(Error);
+        expect(errChunk?.error?.message).toContain("RESOURCE_EXHAUSTED");
+        expect(errChunk?.error?.statusCode).toBeUndefined();
+        expect(errChunk?.error?.constructor?.name).not.toBe("APICallError");
+        expect(chunks.find((c) => c.type === "finish")?.finishReason?.unified).toBe("error");
+        expect(bridge.getModelBlockReason("gemini-helium")).toContain("cooldown is active");
+
+        const procsBefore = harness.procs.length;
+        const second = await model.doStream({ prompt: btwPrompt("again?"), headers: btwHeaders(sid) } as any);
+        const secondChunks = await drainStream(second.stream);
+        expect(chunksRaw(secondChunks)).toBe("circuit_open");
+        expect(secondChunks.find((c) => c.type === "error")?.error).toBeInstanceOf(Error);
+        expect(secondChunks.find((c) => c.type === "error")?.error?.statusCode).toBeUndefined();
+        expect(harness.procs).toHaveLength(procsBefore);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("case 6b: upstream ToS failure latches the account and later /btw calls fail as plain Errors", async () => {
+    await withTempDir("agy-btw-tos-", async (directory) => {
+      const harness = createBtwHarness(directory, {
+        promptImpl: async () => { throw new Error("Account disabled in this account for violation of Terms of Service"); },
+      });
+      const { bridge } = harness;
+      const sid = "ses_btw_tos";
+      try {
+        const model = bridge.createLanguageModel("gemini-helium");
+        const { stream } = await model.doStream({ prompt: btwPrompt("tos?"), headers: btwHeaders(sid) } as any);
+        const chunks = await drainStream(stream);
+        expect(chunks.find((c) => c.type === "error")?.error?.statusCode).not.toBe(403);
+        expect((bridge as any).getTosDisabledState()).toBeDefined();
+
+        const procsBefore = harness.procs.length;
+        const second = await model.doStream({ prompt: btwPrompt("again?"), headers: btwHeaders(sid) } as any);
+        const secondChunks = await drainStream(second.stream);
+        expect(chunksRaw(secondChunks)).toBe("tos_disabled");
+        expect(secondChunks.find((c) => c.type === "error")?.error?.message).toContain("Terms of Service violation");
+        expect(secondChunks.find((c) => c.type === "error")?.error?.statusCode).toBeUndefined();
+        expect(harness.procs).toHaveLength(procsBefore);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("case 7a: title and compaction kinds remain auxiliary_refused and spawn no proc", async () => {
+    await withTempDir("agy-btw-aux-", async (directory) => {
+      const harness = createBtwHarness(directory);
+      const { bridge } = harness;
+      const sid = "ses_btw_aux";
+      try {
+        const model = bridge.createLanguageModel("gemini-helium");
+        for (const kind of ["title", "compaction"]) {
+          const { stream } = await model.doStream({ prompt: btwPrompt("background"), headers: { ...btwHeaders(sid), "x-opencode-request-kind": kind } } as any);
+          const chunks = await drainStream(stream);
+          expect(chunksRaw(chunks)).toBe("auxiliary_refused");
+          expect(chunkText(chunks)).toContain(`Blocked background request (${kind})`);
+        }
+        expect(harness.procs).toHaveLength(0);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("case 7b: generate hook clears system and tools for agy-client and preserves them for other providers", async () => {
+    await withTempDir("agy-btw-generate-hook-", async (directory) => {
+      const storage = createStorage();
+      storage.data.set(SETTINGS_STORAGE_KEY, { codeMode: { enabled: false }, skills: false, worktrees: false, quotaBridge: { enabled: false } });
+      storage.data.set(SETTINGS_MIGRATED_STORAGE_KEY, { migratedAt: 0, version: 1 });
+      const sessionHooks = new Map<string, Array<(input: any) => any>>();
+      const eventQueue = {
+        closed: false,
+        notifyFn: undefined as (() => void) | undefined,
+        subscribe({ signal }: { signal?: AbortSignal } = {}) {
+          const queue: any[] = [];
+          const self = this;
+          signal?.addEventListener("abort", () => { self.closed = true; self.notifyFn?.(); }, { once: true });
+          return {
+            async *[Symbol.asyncIterator]() {
+              while (!self.closed && !signal?.aborted) {
+                if (queue.length > 0) { yield queue.shift(); continue; }
+                await new Promise<void>((resolve) => { self.notifyFn = resolve; });
+              }
+            },
+          };
+        },
+      };
+      const ctx: any = {
+        location: { directory, project: { id: "proj_btw_hook" } },
+        options: {},
+        storage,
+        provider: {
+          transform: async (fn: any) => {
+            const map = new Map<string, any>();
+            fn({ get: (id: string) => map.get(id), add: (entry: any) => map.set(entry?.info?.id, entry), remove: (id: string) => map.delete(id) });
+          },
+          reload: async () => {},
+        },
+        aisdk: { hook: async () => ({ dispose: async () => {} }) },
+        session: {
+          get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }),
+          hook: async (name: string, cb: (input: any) => any) => {
+            const list = sessionHooks.get(name) ?? [];
+            list.push(cb);
+            sessionHooks.set(name, list);
+            return { dispose: async () => {} };
+          },
+        },
+        event: { subscribe: (opts: any) => eventQueue.subscribe(opts) },
+        agent: { list: async () => ({ data: [] }) },
+        model: { default: async () => undefined, list: async () => ({ data: [] }) },
+      };
+      const servicesCtx = {
+        mcp: { transform: async () => ({ dispose: async () => {} }) },
+        websearch: { transform: async () => ({ dispose: async () => {} }) },
+        tool: { transform: async () => ({ dispose: async () => {} }) },
+        integration: {
+          transform: async () => ({ dispose: async () => {} }),
+          connection: { active: async () => undefined, resolve: async () => undefined, status: async () => {} },
+        },
+        command: { transform: async () => ({ dispose: async () => {} }) },
+        ...ctx,
+      };
+      const hydrateSpy = spyOn(AgySessionBridge.prototype, "hydrateCatalog" as any).mockImplementation(async function (this: AgySessionBridge) { void this; });
+      let dispose: (() => Promise<void>) | undefined;
+      try {
+        dispose = (await plugin.setup(servicesCtx as any)) as unknown as () => Promise<void>;
+        const generateHooks = sessionHooks.get("generate") ?? [];
+        expect(generateHooks).toHaveLength(1);
+        const hook = generateHooks[0];
+        const acpInput: any = {
+          sessionID: "ses_hook_acp",
+          model: { providerID: ACP_PROVIDER_ID },
+          messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+          system: ["system prompt"],
+          tools: { read: {} },
+        };
+        await hook(acpInput);
+        expect(acpInput.system).toEqual([]);
+        expect(acpInput.tools).toEqual({});
+        expect(acpInput.messages[0].content[0].text).toBe("hi");
+
+        const otherInput: any = {
+          sessionID: "ses_hook_other",
+          model: { providerID: "openai" },
+          messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+          system: ["system prompt"],
+          tools: { read: {} },
+        };
+        await hook(otherInput);
+        expect(otherInput.system).toEqual(["system prompt"]);
+        expect(otherInput.tools).toEqual({ read: {} });
+      } finally {
+        hydrateSpy.mockRestore();
+        await dispose?.().catch(() => {});
+      }
+    });
+  });
+
+  test("case 8a: btw timeout cancels and disposes the ephemeral proc and removes it from activeProcs", async () => {
+    await withTempDir("agy-btw-timeout-", async (directory) => {
+      const harness = createBtwHarness(directory, {
+        btwTimeoutMs: 60,
+        promptImpl: async () => await new Promise<any>(() => {}),
+      });
+      const { bridge } = harness;
+      const sid = "ses_btw_timeout";
+      try {
+        const model = bridge.createLanguageModel("gemini-helium");
+        const { stream } = await model.doStream({ prompt: btwPrompt("slow?"), headers: btwHeaders(sid) } as any);
+        const chunks = await drainStream(stream);
+        expect(chunks.find((c) => c.type === "error")?.error?.message).toContain("timed out");
+        expect(chunks.find((c) => c.type === "finish")?.finishReason?.unified).toBe("error");
+        await waitForCondition(() => harness.procs[0]?.disposed === true && !(bridge as any).activeProcs.has(harness.procs[0]));
+        expect(harness.procs[0].notifyCancelCalls).toHaveLength(1);
+        expect(harness.procs[0].notifyCancelCalls[0]).toBe(harness.promptCalls[0].sessionId);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("case 8b: disposeAll mid-/btw cancels and disposes the ephemeral proc and removes it from activeProcs", async () => {
+    await withTempDir("agy-btw-dispose-", async (directory) => {
+      let markStarted: () => void = () => {};
+      const promptStarted = new Promise<void>((resolve) => { markStarted = resolve; });
+      const harness = createBtwHarness(directory, {
+        promptImpl: async () => {
+          markStarted();
+          await new Promise<any>(() => {});
+        },
+      });
+      const { bridge } = harness;
+      const sid = "ses_btw_dispose";
+      try {
+        const model = bridge.createLanguageModel("gemini-helium");
+        const { stream } = await model.doStream({ prompt: btwPrompt("hang?"), headers: btwHeaders(sid) } as any);
+        const draining = drainStream(stream);
+        await promptStarted;
+        await bridge.disposeAll({ allowHandover: false });
+        const chunks = await draining;
+        expect(chunks.find((c) => c.type === "error")).toBeDefined();
+        expect(chunks.find((c) => c.type === "finish")?.finishReason?.unified).toBe("error");
+        await waitForCondition(() => harness.procs[0]?.disposed === true && !(bridge as any).activeProcs.has(harness.procs[0]));
+        expect(harness.procs[0].notifyCancelCalls.length).toBeGreaterThanOrEqual(1);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    });
   });
 });
 

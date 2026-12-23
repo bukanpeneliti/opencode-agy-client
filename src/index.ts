@@ -450,7 +450,11 @@ export default Plugin.define({
         }),
         ctx.session.hook("generate", (input) => {
           stripLocalReports(input);
-          if (input.model?.providerID !== ACP_PROVIDER_ID) sanitizeForNonAcpModel(input.messages);
+          if (input.model?.providerID !== ACP_PROVIDER_ID) { sanitizeForNonAcpModel(input.messages); return; }
+          flagAcpToolErrors(input.messages);
+          sanitizeForNonAcpModel(input.messages);
+          input.system = [];
+          input.tools = {};
         }),
         (async () => {
           const first = await ctx.session.hook("title", (input) => {

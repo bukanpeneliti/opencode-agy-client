@@ -15,6 +15,7 @@
 - Canonicalized parent directories when tracking missing rule files across symlinked paths. ([`b721570`](https://github.com/bukanpeneliti/opencode-agy-client/commit/b721570))
 - Clarified suppressed background subagent status notices to explain plugin reloads, active runs, and duplicate updates directly. ([`3644342`](https://github.com/bukanpeneliti/opencode-agy-client/commit/3644342))
 - Deferred Rune cold-boot automatic update checks until the local server reports connected and live, and silenced background auto-check error toasts while keeping manual update errors visible. ([`fc2da86`](https://github.com/bukanpeneliti/opencode-agy-client/commit/fc2da86))
+- Settled active ACP turn streams with `AbortError` on `opencode reload` (`location.shutdown`) to prevent stuck `running` turns, deferred `delivery: "steer"` pivots to tool-batch boundaries (`NEXT_INVOCATION` semantics), and stopped emitting prior context-window counts on zero-LLM local status replies. ([`5c1be6e`](https://github.com/bukanpeneliti/opencode-agy-client/commit/5c1be6e), [`8f46260`](https://github.com/bukanpeneliti/opencode-agy-client/commit/8f46260))
 
 ### Code Mode
 
@@ -23,6 +24,7 @@
 - Tracked idle warm-worker termination asynchronously during `revokeSession` so session resets return immediately while `dispose()` still drains process cleanup. ([`9984fd4`](https://github.com/bukanpeneliti/opencode-agy-client/commit/9984fd4))
 - Pre-warmed the standby worker `runCodeMode` tool path with zero stdout, switched `redactMultilineSecrets` to whole-string redaction with a newline-count parity fallback, and cached Code Mode tool search indexing and schema summaries. ([`beb76c7`](https://github.com/bukanpeneliti/opencode-agy-client/commit/beb76c7))
 - Optimized sensitive-path scanning (`isSensitiveRelativePath`), query-parameter redaction, `Bearer` pre-gating, and unchanged-text `redactMultilineSecrets` fast paths with differential parity tests. ([`f4d8c3e`](https://github.com/bukanpeneliti/opencode-agy-client/commit/f4d8c3e))
+- Accelerated `scrubSecrets` prefix matching and case-insensitive glob scanning, and handled parallel MCP cancellation cleanly across concurrent tool calls. ([`923e95c`](https://github.com/bukanpeneliti/opencode-agy-client/commit/923e95c))
 
 ### Subagents
 
@@ -30,6 +32,11 @@
 
 - Hid the internal batch-flush timeline card, replaced the 120-second mid-batch flush timer with an idle-drain grace hook when the last active sibling finishes, and updated the waiting notice to report exact finished and running task counts. ([`c3bd29f`](https://github.com/bukanpeneliti/opencode-agy-client/commit/c3bd29f))
 - Rendered background-task waiting, suppressed, and batch-flush notices as structured blockquotes with a blank blockquote line before up to 5 native clickable `ses_...` session chips across Mobile, Web, Rune Desktop, and TUI (falling back to escaped, 60-code-point-truncated plain titles when no valid session ID is present). ([`2e696d3`](https://github.com/bukanpeneliti/opencode-agy-client/commit/2e696d3), [`4530db2`](https://github.com/bukanpeneliti/opencode-agy-client/commit/4530db2), [`97822f2`](https://github.com/bukanpeneliti/opencode-agy-client/commit/97822f2))
+
+#### Bug fixes
+
+- Reconciled live subagent runs across restarts, hardened parallel permission prompts, blocked flattened `opencode_worktree`/`opencode_subagent`/`opencode_delegate` child tool names, and updated reused child session titles and metadata. ([`94150d7`](https://github.com/bukanpeneliti/opencode-agy-client/commit/94150d7), [`5c1be6e`](https://github.com/bukanpeneliti/opencode-agy-client/commit/5c1be6e))
+- Persisted reload-cancelled child suppression across reloads, stripped superseded `cancelled` notices, and held restart-resume turns at `subagent_restart_waiting` while owned subagents finish. ([`8f46260`](https://github.com/bukanpeneliti/opencode-agy-client/commit/8f46260))
 
 ## 0.11.0 - 2026-12-21
 

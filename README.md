@@ -78,7 +78,7 @@ Everything works with zero configuration. New Antigravity models appear automati
 
 ### Code Mode and MCP servers
 
-Code Mode lets Antigravity search files, read code, fetch web pages, inspect your OpenCode workspace, and query your OpenCode MCP servers in a single step, so exploring large projects takes fewer turns. Long scripts can run in the background (up to 15 minutes) in an isolated process.
+Code Mode lets Antigravity search files, read code, fetch web pages, inspect your OpenCode workspace, and query your OpenCode MCP servers in a single step, so exploring large projects takes fewer turns. Foreground runs stream live inner tool cards (`execute` with the `</>` code viewer, `codemode_search`, and dotted `server.tool` chips), and long scripts can run in the background (up to 15 minutes) in an isolated process.
 
 You can control which OpenCode MCP servers Antigravity can use in **Antigravity Settings** (per-server `Allow` / `Deny` / `Default` pickers in Desktop; Allowed and Denied lists in TUI):
 

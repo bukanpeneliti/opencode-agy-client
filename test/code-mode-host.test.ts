@@ -22,7 +22,7 @@ import {
   type CodeModeRuntimeProbeResult,
 } from "../src/code-mode-config.js";
 import { buildCodeModeInstructionBlock, deriveCodeModeSummary, formatCodeModeToolOutput, normalizeToolInput } from "../src/session-tools.js";
-import { LoopbackMcpHttpServer, isAllowedLoopbackOrigin, isLoopbackHostHeader, sha256, verifyBearerAuthorization, type McpSessionCapability } from "../src/mcp-http.js";
+import { LoopbackMcpHttpServer, isAllowedLoopbackOrigin, isLoopbackHostHeader, normalizePathKey, sha256, verifyBearerAuthorization, type McpSessionCapability } from "../src/mcp-http.js";
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -2836,6 +2836,120 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       await host.dispose();
       expect(hostAny.warmWorkers.size).toBe(0);
       for (const child of standbyChildren3) {
+        expect(await waitForProcessExit(child)).toBe(true);
+      }
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("burst concurrent executions raise warm target depth, defer replacement spawning while active, and replenish without leaks on revokeSession/dispose", async () => {
+    const s = makeScenarioHost();
+    const host = s.host;
+    const hostAny = host as any;
+    try {
+      const server = await host.buildMcpServer("burst-s1", s.cwd);
+      expect(server).toBeDefined();
+      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+      const key = normalizePathKey(s.cwd);
+      const spawned: any[] = [];
+      const origSpawnWorker = hostAny.spawnWorkerProcess.bind(host);
+      hostAny.spawnWorkerProcess = (nodeBinary: string, workspaceRoot: string) => {
+        const child = origSpawnWorker(nodeBinary, workspaceRoot);
+        spawned.push(child);
+        return child;
+      };
+
+      const running = Array.from({ length: 6 }, () => runExecute(target, "return await tools.fake.get_weather({ delayMs: 600 });"));
+      const deadline = Date.now() + 5_000;
+      while ((hostAny.activeWorkspaceExecutions.get(key) ?? 0) !== 6 && Date.now() < deadline) await sleep(10);
+      expect(hostAny.activeWorkspaceExecutions.get(key)).toBe(6);
+      const poolDuringBurst = hostAny.warmWorkers.get(key);
+      expect(poolDuringBurst).toBeDefined();
+      expect(poolDuringBurst.targetDepth).toBe(6);
+      const spawnsAtBurstPeak = spawned.length;
+      const slotsAtBurstPeak = poolDuringBurst.slots.length;
+      await sleep(150);
+      expect(hostAny.activeWorkspaceExecutions.get(key)).toBe(6);
+      expect(spawned.length).toBe(spawnsAtBurstPeak);
+      expect(poolDuringBurst.slots.length).toBe(slotsAtBurstPeak);
+      expect(poolDuringBurst.slots.length).toBeLessThan(6);
+
+      const results = await Promise.all(running);
+      expect(results.every((r) => r.ok && r.result?.ok === true)).toBe(true);
+      expect(hostAny.activeWorkspaceExecutions.size).toBe(0);
+      const replenishDeadline = Date.now() + 5_000;
+      while ((hostAny.warmWorkers.get(key)?.slots.length ?? 0) !== 6 && Date.now() < replenishDeadline) await sleep(10);
+      const poolAfterBurst = hostAny.warmWorkers.get(key);
+      expect(poolAfterBurst).toBeDefined();
+      expect(poolAfterBurst.targetDepth).toBe(6);
+      expect(poolAfterBurst.slots.length).toBe(6);
+
+      await host.revokeSession("burst-s1");
+      expect(hostAny.warmWorkers.size).toBe(0);
+      expect(hostAny.activeWorkspaceExecutions.size).toBe(0);
+      await sleep(50);
+      expect(hostAny.warmWorkers.size).toBe(0);
+
+      const server2 = await host.buildMcpServer("burst-s2", s.cwd);
+      expect(server2).toBeDefined();
+      await host.dispose();
+      expect(hostAny.warmWorkers.size).toBe(0);
+      await sleep(50);
+      expect(hostAny.warmWorkers.size).toBe(0);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("takeWarmWorker selects the oldest valid spawned slot and discards mismatched slots", async () => {
+    const cwd = process.cwd();
+    const host = new CodeModeHost(cwd, { enabled: true }, () => [], undefined, () => "build");
+    const hostAny = host as any;
+    const waitForProcessExit = async (child: any) => {
+      if (child.exitCode !== null || child.signalCode !== null) return true;
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 2_000);
+        child.once("exit", () => { clearTimeout(timer); resolve(); });
+      });
+      return child.exitCode !== null || child.signalCode !== null;
+    };
+    try {
+      const server = await host.buildMcpServer("oldest-s1", cwd);
+      expect(server).toBeDefined();
+      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+      const key = normalizePathKey(cwd);
+      const nodeBinary = hostAny.lastResolvedNodeBinary;
+      expect(typeof nodeBinary).toBe("string");
+      hostAny.scheduleWarmWorker(cwd, nodeBinary, 3);
+      const pool = hostAny.warmWorkers.get(key);
+      expect(pool).toBeDefined();
+      expect(pool.slots.length).toBe(3);
+      const allChildren = pool.slots.map((slot: any) => slot.child);
+      pool.slots[0].spawnedAt = 300;
+      pool.slots[1].spawnedAt = 100;
+      pool.slots[1].nodeBinary = "mismatched-node";
+      pool.slots[2].spawnedAt = 200;
+      const expectedChild = pool.slots[2].child;
+      const discardedChild = pool.slots[1].child;
+
+      const origTakeWarmWorker = hostAny.takeWarmWorker.bind(host);
+      let claimedChild: any;
+      hostAny.takeWarmWorker = (workspaceRoot: string, binary: string) => {
+        claimedChild = origTakeWarmWorker(workspaceRoot, binary);
+        return claimedChild;
+      };
+
+      const res = await runExecute(target, "return 7;");
+      expect(res.ok).toBe(true);
+      expect(res.result).toBe(7);
+      expect(claimedChild).toBe(expectedChild);
+      expect(pool.slots.some((slot: any) => slot.child === expectedChild)).toBe(false);
+      expect(pool.slots.some((slot: any) => slot.child === discardedChild)).toBe(false);
+
+      await host.dispose();
+      expect(hostAny.warmWorkers.size).toBe(0);
+      for (const child of allChildren) {
         expect(await waitForProcessExit(child)).toBe(true);
       }
     } finally {

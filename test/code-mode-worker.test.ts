@@ -2317,6 +2317,61 @@ describe("code-mode-mcp polish: search shorthand, read/glob/grep, and warnings",
   );
 
   test(
+    "tools.glob and tools.grep missing paths match read recovery, reject sensitive paths, and keep workspace escapes fail-closed",
+    async () => {
+      await withWorkerFixture(async (worker, root) => {
+        fs.writeFileSync(path.join(root, "don\u2019t.txt"), "needle curly content\n", "utf8");
+        fs.mkdirSync(path.join(root, ".git"), { recursive: true });
+        fs.writeFileSync(path.join(root, ".git", "config"), "needle gitconfig\n", "utf8");
+        const code = [
+          "const out = {};",
+          'try { await tools.glob({ pattern: "*.txt", path: "notes.md" }); out.globMissing = "resolved"; } catch (e) { out.globMissing = String(e && e.message || e); }',
+          'try { await tools.grep({ pattern: "needle", path: "missingDir/notes.txt" }); out.grepMissing = "resolved"; } catch (e) { out.grepMissing = String(e && e.message || e); }',
+          `try { out.globCanonical = (await tools.glob({ pattern: "*.txt", path: "don't.txt" })).files; } catch (e) { out.globCanonical = String(e && e.message || e); }`,
+          `try { out.grepCanonical = (await tools.grep({ pattern: "needle", path: "don't.txt" })).matches.map((m) => m.path); } catch (e) { out.grepCanonical = String(e && e.message || e); }`,
+          'out.globEnv = null;',
+          'try { await tools.glob({ pattern: "*", path: ".env" }); out.globEnv = "resolved"; } catch (e) { out.globEnv = String(e && e.message || e); }',
+          'out.grepEnv = null;',
+          'try { await tools.grep({ pattern: "needle", path: ".env" }); out.grepEnv = "resolved"; } catch (e) { out.grepEnv = String(e && e.message || e); }',
+          'out.globGit = null;',
+          'try { await tools.glob({ pattern: "*", path: ".git" }); out.globGit = "resolved"; } catch (e) { out.globGit = String(e && e.message || e); }',
+          'out.grepGit = null;',
+          'try { await tools.grep({ pattern: "needle", path: ".git/config" }); out.grepGit = "resolved"; } catch (e) { out.grepGit = String(e && e.message || e); }',
+          'out.globEscape = null;',
+          'try { await tools.glob({ pattern: "*.txt", path: "../outside.txt" }); out.globEscape = "resolved"; } catch (e) { out.globEscape = String(e && e.message || e); }',
+          'out.grepEscape = null;',
+          'try { await tools.grep({ pattern: "needle", path: "../outside.txt" }); out.grepEscape = "resolved"; } catch (e) { out.grepEscape = String(e && e.message || e); }',
+          "return out;",
+        ].join("\n");
+        worker.send({ type: "run", code });
+        const done = await worker.next((message) => message.type === "done");
+        expect(done.ok).toBe(true);
+        const result = done.output.result;
+        expect(result.globMissing).toContain("Path not found: notes.md");
+        expect(result.globMissing).toContain("Did you mean");
+        expect(result.globMissing).toContain("notes.txt");
+        expect(result.grepMissing).toContain("Path not found: missingDir/notes.txt");
+        expect(result.grepMissing).toContain("Nearest existing parent:");
+        expect(result.globCanonical).toEqual(["don\u2019t.txt"]);
+        expect(result.grepCanonical).toEqual(["don\u2019t.txt"]);
+        expect(result.globEnv).toContain("sensitive");
+        expect(result.grepEnv).toContain("sensitive");
+        expect(result.globGit).toContain("sensitive");
+        expect(result.grepGit).toContain("sensitive");
+        expect(result.globEscape).toContain("outside the workspace");
+        expect(result.grepEscape).toContain("outside the workspace");
+        expect(result.globEnv).not.toBe("resolved");
+        expect(result.grepEnv).not.toBe("resolved");
+        expect(result.globGit).not.toBe("resolved");
+        expect(result.grepGit).not.toBe("resolved");
+        expect(result.globEscape).not.toBe("resolved");
+        expect(result.grepEscape).not.toBe("resolved");
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
     "tools.glob honours limit, tools.grep windows long lines, and psychoscript warnings are forwarded",
     async () => {
       await withWorkerFixture(async (worker) => {

@@ -126,7 +126,16 @@ async function resolveExistingPath(root, candidate) {
   const absolute = path.resolve(root, candidate);
   if (!isPathInsideRoot(root, absolute)) throw new Error(`Path is outside the workspace: ${candidate}`);
   assertReadablePath(root, absolute);
-  const real = await fs.realpath(absolute);
+  let real;
+  try {
+    real = await fs.realpath(absolute);
+  } catch (error) {
+    if (error && typeof error === "object" && (error.code === "ENOENT" || error.code === "ENOTDIR")) {
+      const recovered = await recoverCanonicalPath(root, absolute);
+      if (!recovered) throw await buildMissingReadError(root, candidate, absolute);
+      real = recovered;
+    } else throw error;
+  }
   if (!isPathInsideRoot(root, real)) throw new Error(`Path resolves outside the workspace: ${candidate}`);
   assertReadablePath(root, real);
   return real;
@@ -1421,9 +1430,6 @@ function startCodeModeWorker() {
 
   const warmPromise = (async () => {
     try {
-      if (typeof Runtime.warmup === "function") {
-        await Runtime.warmup();
-      }
       await runCodeMode(
         { code: "await search({ query: 'w' }); return 0;", workspaceRoot, timeoutMs: 2_000, maxOutputBytes: 4_096, maxFileBytes: 4_096 },
         { search: async () => [], call: async () => null },

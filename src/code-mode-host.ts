@@ -25,7 +25,7 @@ import { normalizeRecordedWorktrees } from "./worktree-bridge.js";
 const WORKER_PATH = fileURLToPath(new URL("./code-mode-mcp.mjs", import.meta.url));
 const WORKER_PATH_EXISTS = fs.existsSync(WORKER_PATH);
 const OPENCODE_NAMESPACE = "opencode", MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024, MAX_CONCURRENT_EXECUTIONS = 6, MAX_SEARCH_RESULTS = 50;
-const WARM_WORKER_IDLE_MS = 60_000, MAX_WARM_WORKERS = 4, MAX_WARM_DEPTH = 2, CLEAN_WORKER_EXIT_GRACE_MS = 75;
+const WARM_WORKER_IDLE_MS = 60_000, MAX_WARM_WORKERS = 4, MAX_WARM_DEPTH = 2, MAX_BURST_WARM_DEPTH = MAX_CONCURRENT_EXECUTIONS, CLEAN_WORKER_EXIT_GRACE_MS = 75;
 const BUILTIN_NAMESPACE = "builtin";
 const MCP_IDLE_TIMEOUT_MS = 15 * 60_000, REAPER_INTERVAL_MS = 60_000, OPENCODE_MCP_TOOL_LIST_TTL_MS = 30_000;
 const MAX_SEARCH_CATALOG_CACHE_ENTRIES = 32;
@@ -34,6 +34,7 @@ const CODE_MODE_PRETTY_THRESHOLD_BYTES = 9_500;
 interface WarmWorkerSlot {
   readonly child: ChildProcessWithoutNullStreams;
   readonly nodeBinary: string;
+  readonly spawnedAt: number;
   timer: ReturnType<typeof setTimeout>;
   readonly detach: () => void;
 }
@@ -1982,30 +1983,38 @@ export class CodeModeHost {
   private takeWarmWorker(workspaceRoot: string, nodeBinary: string): ChildProcessWithoutNullStreams | undefined {
     const key = normalizePathKey(workspaceRoot);
     const pool = this.warmWorkers.get(key);
+    const active = this.activeWorkspaceExecutions.get(key) ?? 0;
+    const burstTarget = active > 0 ? Math.min(MAX_BURST_WARM_DEPTH, Math.max(MAX_WARM_DEPTH, active + 1)) : 0;
     if (pool) {
       this.touchWarmWorkerPool(key, pool);
-      while (pool.slots.length > 0) {
-        const slot = pool.slots.shift()!;
+      if (active > 0) pool.targetDepth = Math.min(MAX_BURST_WARM_DEPTH, Math.max(pool.targetDepth, burstTarget));
+      for (let i = pool.slots.length - 1; i >= 0; i -= 1) {
+        const slot = pool.slots[i]!;
+        if (slot.nodeBinary === nodeBinary && !slot.child.killed && slot.child.exitCode === null && slot.child.signalCode === null && !slot.child.stdin.destroyed) continue;
+        pool.slots.splice(i, 1);
         clearTimeout(slot.timer);
         slot.detach();
-        if (slot.nodeBinary === nodeBinary && !slot.child.killed && slot.child.exitCode === null && slot.child.signalCode === null && !slot.child.stdin.destroyed) {
-          return slot.child;
-        }
         void this.trackTermination(terminateProcessTree(slot.child, 0));
       }
-    }
-    if ((this.activeWorkspaceExecutions.get(key) ?? 0) > 0) {
-      if (pool) {
-        pool.targetDepth = MAX_WARM_DEPTH;
-      } else if (this.hasActiveCapabilityForWorkspace(key)) {
-        if (this.warmWorkers.size >= MAX_WARM_WORKERS) {
-          const oldest = this.warmWorkers.keys().next().value as string | undefined;
-          if (oldest !== undefined) {
-            for (const evicted of this.evictWarmWorker(oldest)) void this.trackTermination(terminateProcessTree(evicted, 0));
-          }
+      if (pool.slots.length > 0) {
+        let chosenIndex = 0;
+        for (let i = 1; i < pool.slots.length; i += 1) {
+          if (pool.slots[i]!.spawnedAt < pool.slots[chosenIndex]!.spawnedAt) chosenIndex = i;
         }
-        this.warmWorkers.set(key, { slots: [], targetDepth: MAX_WARM_DEPTH });
+        const [slot] = pool.slots.splice(chosenIndex, 1);
+        clearTimeout(slot!.timer);
+        slot!.detach();
+        return slot!.child;
       }
+    }
+    if (active > 0 && !pool && !this.server.disposed && this.limits.enabled && this.hasActiveCapabilityForWorkspace(key)) {
+      if (this.warmWorkers.size >= MAX_WARM_WORKERS) {
+        const oldest = this.warmWorkers.keys().next().value as string | undefined;
+        if (oldest !== undefined) {
+          for (const evicted of this.evictWarmWorker(oldest)) void this.trackTermination(terminateProcessTree(evicted, 0));
+        }
+      }
+      this.warmWorkers.set(key, { slots: [], targetDepth: burstTarget });
     }
     return undefined;
   }
@@ -2022,12 +2031,13 @@ export class CodeModeHost {
           for (const evicted of this.evictWarmWorker(oldest)) void this.trackTermination(terminateProcessTree(evicted, 0));
         }
       }
-      pool = { slots: [], targetDepth: targetDepth ?? 1 };
+      pool = { slots: [], targetDepth: Math.min(MAX_BURST_WARM_DEPTH, targetDepth ?? 1) };
       this.warmWorkers.set(key, pool);
     } else {
-      if (targetDepth !== undefined) pool.targetDepth = Math.max(pool.targetDepth, targetDepth);
+      if (targetDepth !== undefined) pool.targetDepth = Math.min(MAX_BURST_WARM_DEPTH, Math.max(pool.targetDepth, targetDepth));
       if (pool.slots.length > 0) this.refreshWarmWorkerPool(key, pool);
     }
+    if ((this.activeWorkspaceExecutions.get(key) ?? 0) > 1) return;
     while (pool.slots.length < pool.targetDepth) {
       let child: ChildProcessWithoutNullStreams;
       try { child = this.spawnWorkerProcess(nodeBinary, workspaceRoot); } catch { break; }
@@ -2042,7 +2052,7 @@ export class CodeModeHost {
         child.stdin.off("error", onStdinError);
       };
       const timer = this.createWarmWorkerTimer(key, child);
-      const slot: WarmWorkerSlot = { child, nodeBinary, timer, detach };
+      const slot: WarmWorkerSlot = { child, nodeBinary, spawnedAt: Date.now(), timer, detach };
       pool.slots.push(slot);
     }
   }
@@ -2076,7 +2086,24 @@ export class CodeModeHost {
       } catch (error) { this.releaseExecutionSlot(); throw error; }
     })();
     this.activeWorkspaceExecutions.set(workspaceKey, (this.activeWorkspaceExecutions.get(workspaceKey) ?? 0) + 1);
-    queueMicrotask(() => this.scheduleWarmWorker(workspaceRoot, nodeBinary, MAX_WARM_DEPTH));
+    const nextActive = this.activeWorkspaceExecutions.get(workspaceKey)!;
+    if (nextActive <= 1) {
+      queueMicrotask(() => this.scheduleWarmWorker(workspaceRoot, nodeBinary, MAX_WARM_DEPTH));
+    } else {
+      const burstTarget = Math.min(MAX_BURST_WARM_DEPTH, Math.max(MAX_WARM_DEPTH, nextActive));
+      const pool = this.warmWorkers.get(workspaceKey);
+      if (pool) {
+        pool.targetDepth = Math.min(MAX_BURST_WARM_DEPTH, Math.max(pool.targetDepth, burstTarget));
+      } else if (!this.server.disposed && this.limits.enabled && this.hasActiveCapabilityForWorkspace(workspaceKey)) {
+        if (this.warmWorkers.size >= MAX_WARM_WORKERS) {
+          const oldest = this.warmWorkers.keys().next().value as string | undefined;
+          if (oldest !== undefined) {
+            for (const evicted of this.evictWarmWorker(oldest)) void this.trackTermination(terminateProcessTree(evicted, 0));
+          }
+        }
+        this.warmWorkers.set(workspaceKey, { slots: [], targetDepth: burstTarget });
+      }
+    }
     child.stdin.on("error", () => {});
     const executionId = "exec-" + ++this.executionSeq, executionCalls = new Map<string, CodeModeToolCallRecord>(), startedAt = Date.now();
     this.activeCallsByExecution.set(executionId, executionCalls);
@@ -2115,8 +2142,14 @@ export class CodeModeHost {
         const remainingWs = (this.activeWorkspaceExecutions.get(workspaceKey) ?? 1) - 1;
         if (remainingWs <= 0) {
           this.activeWorkspaceExecutions.delete(workspaceKey);
-          const pool = this.warmWorkers.get(workspaceKey);
-          if (pool && pool.slots.length === 0) { pool.targetDepth = 1; this.warmWorkers.delete(workspaceKey); }
+          if (!this.server.disposed && this.limits.enabled && this.hasActiveCapabilityForWorkspace(workspaceKey)) {
+            const pool = this.warmWorkers.get(workspaceKey);
+            if (pool) pool.targetDepth = Math.min(MAX_BURST_WARM_DEPTH, Math.max(1, pool.targetDepth));
+            queueMicrotask(() => this.scheduleWarmWorker(workspaceRoot, nodeBinary));
+          } else {
+            const pool = this.warmWorkers.get(workspaceKey);
+            if (pool && pool.slots.length === 0) { pool.targetDepth = 1; this.warmWorkers.delete(workspaceKey); }
+          }
         } else {
           this.activeWorkspaceExecutions.set(workspaceKey, remainingWs);
         }

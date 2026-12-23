@@ -416,17 +416,18 @@ export default Plugin.define({
           if (input.model?.providerID !== ACP_PROVIDER_ID) { sanitizeForNonAcpModel(input.messages); return; }
           flagAcpToolErrors(input.messages);
           sanitizeForAcpModel(input.messages);
-          const sid = String(input.sessionID ?? ""), agentID = String(input.agent ?? "build"), cwd = sid ? bridge.getSessionCwd(sid) : undefined;
+          const sid = String(input.sessionID ?? ""), cwd = sid ? bridge.getSessionCwd(sid) : undefined;
+          const rawAgentID = typeof input.agent === "string" ? input.agent.trim() : "";
           const skills = extractOpenCodeSkillEntries(input.system, input.messages), date = extractOpenCodeDate(input.system);
           const [instructions, agentSystem] = await Promise.all([
             extractOpenCodeInstructionsAsync(input.system, { cwd, includeMcpGuidance: effectiveSettings.codeMode.enabled }),
-            resolveAgentSystem(ctx.agent, agentID, cwd),
+            rawAgentID ? resolveAgentSystem(ctx.agent, rawAgentID, cwd) : Promise.resolve(undefined),
           ]);
-          bridge.setSessionAgent(sid, agentID);
+          if (rawAgentID) bridge.setSessionAgent(sid, rawAgentID);
           bridge.setSessionInstructions(sid, instructions);
           bridge.setSessionSkills(sid, skills);
           bridge.setSessionDate(sid, date);
-          writeAcpTurnContext(input.options, { agent: agentID, agentSystem, instructions, skills, date });
+          writeAcpTurnContext(input.options, { ...(rawAgentID ? { agent: rawAgentID } : {}), agentSystem, instructions, skills, date });
           input.system = [];
           input.tools = {};
         }),

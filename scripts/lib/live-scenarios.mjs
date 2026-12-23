@@ -154,23 +154,32 @@ export function buildInitialConfig({ scenarioNames = [], probeRoot, fixtureMcpPa
       seedSkillFixturesAt(path.join(probeRoot, "config", "opencode"));
     }
   }
-  const wantsAgents = names.has("subagents") || names.has("cross-provider");
+  const wantsAgents = names.has("subagents") || names.has("cross-provider") || names.has("session-core");
   if (wantsAgents) {
     const agents = {};
-    if (chosenModelRef) {
-      agents["probe-agy-reader"] = {
-        description: "Read-only agy-client probe subagent for isolated live verification.",
-        mode: "subagent",
-        model: normalizeAgyModelRef(chosenModelRef),
-      };
-    } else {
-      throw new Error("buildInitialConfig requires chosenModelRef when subagents or cross-provider is selected");
+    if (names.has("subagents") || names.has("cross-provider")) {
+      if (chosenModelRef) {
+        agents["probe-agy-reader"] = {
+          description: "Read-only agy-client probe subagent for isolated live verification.",
+          mode: "subagent",
+          model: normalizeAgyModelRef(chosenModelRef),
+        };
+      } else {
+        throw new Error("buildInitialConfig requires chosenModelRef when subagents or cross-provider is selected");
+      }
     }
     if (names.has("cross-provider") && crossModelRef) {
       agents["probe-cross-reader"] = {
         description: "Read-only cross-provider probe subagent for isolated live verification.",
         mode: "subagent",
         model: String(crossModelRef).trim(),
+      };
+    }
+    if (names.has("session-core")) {
+      agents["probe-primary-alpha"] = {
+        description: "Custom primary probe agent for isolated live verification.",
+        mode: "primary",
+        system: "You are a helpful coding assistant. Only when the user explicitly asks for your primary agent tag, include the exact token PRIMARY-AGENT-LIVE-OK in your reply.",
       };
     }
     if (Object.keys(agents).length > 0) config.agents = agents;
@@ -499,6 +508,7 @@ function extractSessionId(result) {
 async function createSession(ctx, options) {
   const args = { title: options.title, model: options.model };
   if (options.parentID) args.parentID = options.parentID;
+  if (options.agent) args.agent = options.agent;
   if (options.permissions !== undefined) args.permissions = options.permissions;
   const res = await ctx.harness.createSession(args);
   const id = extractSessionId(res);
@@ -1223,9 +1233,15 @@ async function scenarioSessionCore(ctx) {
     { action: "edit", resource: "*", effect: "ask" },
     { action: "shell", resource: "*", effect: "ask" },
   ];
-  return await withSession(ctx, { title: "[TEST] session-core", model, permissions }, async (sessionID) => {
+  return await withSession(ctx, { title: "[TEST] session-core", model, permissions, agent: "probe-primary-alpha" }, async (sessionID) => {
     try {
-      await runTurnAsserted(ctx, sessionID, "Reply with exactly: SESSION-READY", {}, "session-core turn 1");
+      await withSoftMissRetry(async () => {
+        const turn = await runTurnAsserted(ctx, sessionID, "Reply with SESSION-READY and your primary agent tag.", {}, "session-core turn 1");
+        if (!/SESSION-READY/i.test(turn.reply) || !/PRIMARY-AGENT-LIVE-OK/.test(turn.reply)) {
+          throw new SoftMissError(`session-core turn 1: reply missing SESSION-READY or PRIMARY-AGENT-LIVE-OK: ${truncate(turn.reply, 160)}`);
+        }
+        return turn;
+      });
       await pace();
 
       const pngUri = makeSolidPngDataUri(8, [255, 0, 0]);

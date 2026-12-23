@@ -839,7 +839,7 @@ export class SubagentBroker {
   private readonly childRuns = new Map<string, SubagentRun>();
   private readonly settledChildren = new Map<string, number>();
   private readonly reloadCancelledChildren = new Map<string, number>();
-  private readonly pendingReloadRuns = new Map<string, { readonly parentSessionID: string; readonly sessionID: string; readonly agent: string; readonly description: string; readonly savedAt: number; readonly promptHash?: string }>();
+  private readonly pendingReloadRuns = new Map<string, { readonly parentSessionID: string; readonly sessionID: string; readonly agent: string; readonly description: string; readonly readOnly: boolean; readonly savedAt: number; readonly promptHash?: string }>();
   private readonly reconcileInFlight = new Map<string, Promise<{ readonly listed: any[]; readonly listAttempted: boolean }>>();
   private readonly completedRuns = new Map<string, { readonly parentSessionID: string; readonly status: "completed" | "failed" | "cancelled"; readonly finishedAt: number }>();
   private readonly agentCatalogCache = new Map<string, { expiresAt: number; data: { subagents: ReadonlyMap<string, SubagentTarget>; primaryAgents: ReadonlyMap<string, PrimaryAgentPolicy>; chatModels: readonly ChatModelInfo[] | undefined } }>();
@@ -1061,6 +1061,7 @@ export class SubagentBroker {
               sessionID: childID,
               agent,
               description: nonEmpty(item.description) || "Resumed subagent task",
+              readOnly: item.readOnly === true || agent === "explore",
               savedAt: now,
               ...(nonEmpty(item.promptHash) ? { promptHash: nonEmpty(item.promptHash) } : {}),
             });
@@ -1289,7 +1290,8 @@ export class SubagentBroker {
 
   isChildSession = (sessionID: string): boolean => Boolean(sessionID && (this.childRuns.has(sessionID) || this.pendingReloadRuns.has(sessionID)));
 
-  isReadOnlyChildSession = (sessionID: string): boolean => this.childRuns.get(sessionID)?.readOnly === true;
+  isReadOnlyChildSession = (sessionID: string): boolean =>
+    this.childRuns.get(sessionID)?.readOnly === true || this.pendingReloadRuns.get(sessionID)?.readOnly === true;
 
   private pruneMapByAge<V>(map: Map<string, V>, ttlMs: number, getTime: (val: V) => number = (v) => v as unknown as number): void {
     const now = Date.now();

@@ -11653,3 +11653,302 @@ describe("Track A startup and session performance", () => {
   });
 
 });
+
+describe("bridge interaction gaps: read-only child enforcement, retire hardening, cooldown identity", () => {
+  test("pending reload read-only children report read-only before restoreInterruptedRuns", async () => {
+    const storage = createReloadTestStorage();
+    await storage.set("opencode-agy-client:interrupted-subagents", {
+      savedAt: Date.now(),
+      reason: "reload",
+      runs: [
+        { parentSessionID: "p1", childSessionID: "child_explore", parentCwd: process.cwd(), agent: "explore", description: "look", model: { providerID: "openai", id: "gpt-5.4" }, readOnly: false },
+        { parentSessionID: "p1", childSessionID: "child_ro", parentCwd: process.cwd(), agent: "general", description: "audit", model: { providerID: "openai", id: "gpt-5.4" }, readOnly: true },
+        { parentSessionID: "p1", childSessionID: "child_rw", parentCwd: process.cwd(), agent: "general", description: "edit", model: { providerID: "openai", id: "gpt-5.4" }, readOnly: false },
+      ],
+    });
+    const broker = new SubagentBroker({
+      storage,
+      session: { hook: async () => ({ dispose() {} }), get: async () => undefined },
+      permission: { hook: async () => ({ dispose() {} }) },
+      tool: { hook: async () => ({ dispose() {} }) },
+    } as any, process.cwd());
+    try {
+      await broker.hydrateReloadCancelledChildren();
+      expect(broker.isReadOnlyChildSession("child_explore")).toBe(true);
+      expect(broker.isReadOnlyChildSession("child_ro")).toBe(true);
+      expect(broker.isReadOnlyChildSession("child_rw")).toBe(false);
+      expect(broker.isReadOnlyChildSession("child_unknown")).toBe(false);
+    } finally {
+      await broker.dispose();
+    }
+  });
+
+  test("restore-dropped read-only children stay read-only on turn prep (metadata and explore agent)", async () => {
+    const directory = process.cwd();
+    const procRecords: Array<{ servers: string[]; disposed: boolean }> = [];
+    const makeProc = (): any => {
+      const rec = { servers: [] as string[], disposed: false };
+      procRecords.push(rec);
+      const proc: any = {
+        isClosed: false,
+        agentVersion: "1.6.0",
+        supportsEmbeddedContext: () => false,
+        supportsImage: () => false,
+        supportsAudio: () => false,
+        supportsSystemPromptAppend: () => false,
+        supportsResumeSession: () => false,
+        supportsForkSession: () => false,
+        supportsCloseSession: () => false,
+        initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
+        authenticateIfConfigured: async () => true,
+        withAuthRetry: async (fn: () => Promise<any>) => await fn(),
+        newSession: async () => ({ sessionId: `acp_${procRecords.length}` }),
+        resumeSession: async (sid: string) => ({ sessionId: sid }),
+        forkSession: async () => ({ sessionId: "acp_fork" }),
+        setConfigOption: async () => ({ configOptions: [] }),
+        setModel: async () => ({}),
+        prompt: async () => ({ stopReason: "end_turn" }),
+        notifyCancel: () => {},
+        closeSession: async () => {},
+        rebindHandlers: () => {},
+        setMcpServers: (servers: any[]) => { rec.servers = servers.map((srv) => srv.name); },
+        dispose: async () => { rec.disposed = true; proc.isClosed = true; },
+      };
+      return proc;
+    };
+    const infos: Record<string, any> = {
+      ses_child_meta: { parentID: "p1", agent: "general", metadata: { opencodeAgyClientSubagent: { readOnly: true, agent: "general" } }, location: { directory } },
+      ses_child_explore: { parentID: "p1", agent: "explore", location: { directory } },
+      ses_plain: { agent: "build", location: { directory } },
+    };
+    const bridge = new AgySessionBridge({
+      location: { directory, project: { id: "proj_gap_child" } },
+      storage: createReloadTestStorage(),
+      permission: { assert: async () => {}, list: async () => [] },
+      provider: { reload: async () => {} },
+      session: { get: async ({ sessionID }: any) => infos[sessionID] },
+    } as any, directory, {
+      disableHandover: true,
+      codeMode: { enabled: false },
+      skills: false,
+      worktrees: false,
+      mcpForward: { enabled: true, allow: ["fwd-srv"] },
+      getOpenCodeMcpServers: () => [["fwd-srv", { type: "local", command: ["fwd-srv-bin"] }]],
+      subagentBroker: {
+        isEnabled: true,
+        isChildSession: () => false,
+        isReadOnlyChildSession: () => false,
+        hasActiveRuns: () => false,
+        buildMcpServer: async () => ({ type: "http", name: "opencode-subagent", url: "http://127.0.0.1:9/mcp", headers: [] }),
+        revokeSession: async () => {},
+        dispose: async () => {},
+      },
+      createProc: makeProc,
+    } as any);
+    try {
+      const sessions: Record<string, any> = {};
+      for (const sid of ["ses_child_meta", "ses_child_explore", "ses_plain"]) {
+        const s = (bridge as any).getOrCreateSession(sid);
+        await (bridge as any).ensureAcpSession(s, "gemini-4-neon");
+        sessions[sid] = s;
+      }
+      expect(sessions.ses_child_meta.isReadOnlySubagentChild).toBe(true);
+      expect(sessions.ses_child_explore.isReadOnlySubagentChild).toBe(true);
+      expect(sessions.ses_plain.isReadOnlySubagentChild).toBeFalsy();
+      expect(procRecords[0].servers).not.toContain("fwd-srv");
+      expect(procRecords[1].servers).not.toContain("fwd-srv");
+      expect(procRecords[2].servers).toContain("fwd-srv");
+      const host = (bridge as any).ensureCodeModeHost();
+      expect((host as any).isReadOnlySession("ses_child_meta")).toBe(true);
+      expect((host as any).isReadOnlySession("ses_child_explore")).toBe(true);
+      expect((host as any).isReadOnlySession("ses_plain")).toBe(false);
+    } finally {
+      await (bridge as any).codeModeHost?.dispose?.().catch(() => {});
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("retireIdleChildSession rejects busy sessions and clears idle ones", async () => {
+    const directory = process.cwd();
+    let revokeCalls = 0;
+    let getHook: (() => void) | undefined;
+    const bridge = new AgySessionBridge({
+      location: { directory, project: { id: "proj_gap_retire" } },
+      storage: createReloadTestStorage(),
+      permission: { assert: async () => {} },
+      provider: { reload: async () => {} },
+      session: {
+        get: async ({ sessionID }: any) => {
+          if (sessionID === "ses_race") getHook?.();
+          return { parentID: "p1" };
+        },
+      },
+    } as any, directory, {
+      disableHandover: true,
+      codeMode: { enabled: false },
+      skills: false,
+      worktrees: false,
+      subagentBroker: { hasActiveRuns: () => false, revokeSession: async () => { revokeCalls += 1; }, dispose: async () => {} },
+    } as any);
+    const timers: Array<ReturnType<typeof setTimeout>> = [];
+    try {
+      const makeSession = (sid: string) => {
+        const s = (bridge as any).getOrCreateSession(sid);
+        s.cwd = directory;
+        const proc: any = { isClosed: false, disposed: false, dispose: async () => { proc.disposed = true; proc.isClosed = true; } };
+        s.proc = proc;
+        return { s, proc };
+      };
+
+      const busyPrep = makeSession("ses_busy_prep");
+      busyPrep.s.preparingTurn = { cancelled: false };
+      expect(await bridge.retireIdleChildSession("ses_busy_prep")).toBe(false);
+      expect(busyPrep.s.proc).toBe(busyPrep.proc);
+      expect(busyPrep.proc.disposed).toBe(false);
+
+      const busyDeferred = makeSession("ses_busy_deferred");
+      busyDeferred.s.deferredRestartWaiting = true;
+      expect(await bridge.retireIdleChildSession("ses_busy_deferred")).toBe(false);
+      expect(busyDeferred.s.proc).toBe(busyDeferred.proc);
+      expect(busyDeferred.proc.disposed).toBe(false);
+
+      const busyBatch = makeSession("ses_busy_batch");
+      busyBatch.s.pendingBatchFlush = true;
+      expect(await bridge.retireIdleChildSession("ses_busy_batch")).toBe(false);
+      expect(busyBatch.proc.disposed).toBe(false);
+
+      const busyTimer = makeSession("ses_busy_timer");
+      busyTimer.s.batchFlushTimer = setTimeout(() => {}, 60_000);
+      (busyTimer.s.batchFlushTimer as any)?.unref?.();
+      timers.push(busyTimer.s.batchFlushTimer);
+      expect(await bridge.retireIdleChildSession("ses_busy_timer")).toBe(false);
+      expect(busyTimer.proc.disposed).toBe(false);
+      expect(revokeCalls).toBe(0);
+
+      const race = makeSession("ses_race");
+      getHook = () => { race.s.preparingTurn = { cancelled: false }; };
+      expect(await bridge.retireIdleChildSession("ses_race")).toBe(false);
+      expect(race.s.proc).toBe(race.proc);
+      expect(race.proc.disposed).toBe(false);
+      expect(revokeCalls).toBe(0);
+      getHook = undefined;
+
+      const idle = makeSession("ses_idle");
+      expect(await bridge.retireIdleChildSession("ses_idle")).toBe(true);
+      expect(idle.proc.disposed).toBe(true);
+      expect(idle.s.proc).toBeUndefined();
+      expect(revokeCalls).toBe(1);
+    } finally {
+      for (const t of timers) clearTimeout(t);
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  function makeCredBridge(options: { storedCooldowns?: unknown; storedCatalog?: unknown; connId: string; connMethod: string }) {
+    const directory = process.cwd();
+    const storage = createReloadTestStorage();
+    if (options.storedCooldowns !== undefined) void storage.set("opencode-agy-client:cooldowns:v1", options.storedCooldowns);
+    if (options.storedCatalog !== undefined) void storage.set("opencode-agy-client:catalog:v1", options.storedCatalog);
+    let active = true;
+    let probeCalls = 0;
+    const probeId = "gemini-probed";
+    const bridge = new AgySessionBridge({
+      location: { directory, project: { id: "proj_gap_cred" } },
+      storage,
+      provider: { reload: async () => {} },
+      integration: {
+        connection: {
+          active: async () => active ? { id: options.connId, label: options.connMethod } : undefined,
+          resolve: async () => ({ credential: { type: "external", methodID: options.connMethod } }),
+          status: async () => {},
+        },
+      },
+      session: { get: async () => ({}) },
+    } as any, directory, {
+      disableHandover: true,
+      codeMode: { enabled: false },
+      skills: false,
+      worktrees: false,
+      resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
+      probeRunner: async () => {
+        probeCalls += 1;
+        return {
+          models: {
+            currentModelId: `${probeId}-medium`,
+            availableModels: [
+              { modelId: `${probeId}-low`, name: "Gemini Probed" },
+              { modelId: `${probeId}-medium`, name: "Gemini Probed" },
+            ],
+          },
+          configOptions: [
+            { id: "model", currentValue: `${probeId}-medium`, options: [{ value: `${probeId}-medium`, name: "Gemini Probed" }] },
+            { id: "thought_level", currentValue: "medium", options: [{ value: "low", name: "Low" }, { value: "medium", name: "Medium" }] },
+          ],
+        };
+      },
+    } as any);
+    return {
+      bridge,
+      storage,
+      getProbeCalls: () => probeCalls,
+      setActive: (v: boolean) => { active = v; bridge.invalidateAuthCache(); },
+    };
+  }
+
+  test("first credential switch clears persisted cooldowns from the previous identity", async () => {
+    const storedCooldowns = {
+      identity: "conn:a:oauth-personal",
+      gemini: { until: Date.now() + 120_000, reason: "RESOURCE_EXHAUSTED test" },
+    };
+    const switched = makeCredBridge({ storedCooldowns, connId: "b", connMethod: "oauth-business" });
+    try {
+      await switched.bridge.handleCredentialChanged("agy-client");
+      await switched.bridge.waitForCatalogProbe();
+      await switched.bridge.checkGlobalBlockState();
+      expect(switched.bridge.getModelBlockReason("gemini-4-neon")).toBeUndefined();
+      const persisted = await switched.storage.get("opencode-agy-client:cooldowns:v1") as any;
+      expect(persisted?.gemini).toBeUndefined();
+    } finally {
+      await switched.bridge.disposeAll({ allowHandover: false });
+    }
+
+    const same = makeCredBridge({ storedCooldowns: { ...storedCooldowns, gemini: { until: Date.now() + 120_000, reason: "RESOURCE_EXHAUSTED test" } }, connId: "a", connMethod: "oauth-personal" });
+    try {
+      await same.bridge.handleCredentialChanged("agy-client");
+      await same.bridge.waitForCatalogProbe();
+      await same.bridge.checkGlobalBlockState();
+      expect(typeof same.bridge.getModelBlockReason("gemini-4-neon")).toBe("string");
+    } finally {
+      await same.bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("disconnecting the active connection clears the stale catalog", async () => {
+    const h = makeCredBridge({
+      connId: "a",
+      connMethod: "oauth-personal",
+      storedCatalog: {
+        version: 1,
+        models: [{ id: "gemini-old", name: "Gemini Old", family: "gemini-old", defaultAcpModelId: "gemini-old", variants: [] }],
+        probed: {},
+        contextLimits: {},
+        updatedAt: Date.now(),
+      },
+    });
+    try {
+      await h.bridge.hydrateCatalog();
+      await h.bridge.resolveAuth();
+      expect(h.bridge.hasHydratedCatalog()).toBe(true);
+      expect(h.bridge.getModels().some((m) => m.id === "gemini-old")).toBe(true);
+
+      h.setActive(false);
+      await h.bridge.handleCredentialChanged("agy-client");
+      await h.bridge.waitForCatalogProbe();
+      expect(h.getProbeCalls()).toBe(0);
+      expect(h.bridge.getModels()).toEqual([]);
+      expect(h.bridge.hasHydratedCatalog()).toBe(false);
+    } finally {
+      await h.bridge.disposeAll({ allowHandover: false });
+    }
+  });
+});

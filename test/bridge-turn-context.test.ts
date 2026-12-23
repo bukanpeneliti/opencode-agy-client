@@ -620,7 +620,8 @@ describe("turn context option helpers", () => {
         if (input.agentID === "no-mode") return { data: { system: "Ignored" } };
         if (input.agentID === "no-system") return { data: { mode: "primary" } };
         if (input.agentID === "blank") return { data: { mode: "primary", system: "   " } };
-        if (input.agentID === "huge") return { data: { mode: "primary", system: "x".repeat(20_000) } };
+        if (input.agentID === "huge") return { data: { mode: "primary", system: "x".repeat(70_000) } };
+        if (input.agentID === "large") return { data: { mode: "primary", system: "y".repeat(20_000) } };
         throw new Error("lookup failed");
       },
     };
@@ -630,7 +631,8 @@ describe("turn context option helpers", () => {
     expect(await resolveAgentSystem(api, "no-mode")).toBeUndefined();
     expect(await resolveAgentSystem(api, "no-system")).toBeUndefined();
     expect(await resolveAgentSystem(api, "blank")).toBeUndefined();
-    expect(await resolveAgentSystem(api, "huge")).toHaveLength(16_000);
+    expect(await resolveAgentSystem(api, "huge")).toHaveLength(64_000);
+    expect(await resolveAgentSystem(api, "large")).toHaveLength(20_000);
     expect(await resolveAgentSystem(api, "explodes")).toBeUndefined();
     expect(await resolveAgentSystem(undefined, "wrapped")).toBeUndefined();
     expect(await resolveAgentSystem({}, "wrapped")).toBeUndefined();
@@ -1850,6 +1852,241 @@ describe("agy 1.5.31 compatibility", () => {
         expect(firstPrompt).toContain("ALPHA CUSTOM SYSTEM");
         const s = (harness.bridge as any).sessions.get(sessionID);
         expect(s.systemPromptAppendedAgent).toBeUndefined();
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("compactSession when resume fails returns not-compacted, sends no /compact, preserves history, and the next turn delivers the handoff", async () => {
+    await withTempDir("agy-compact-fresh-", async (directory) => {
+      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+      const sessionID = "ses_compact_fresh_resume_fail";
+      const historyKey = `opencode-agy-client:history:${sessionID}`;
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const alphaOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: "SESSION INSTRUCTIONS" } };
+        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sessionID, "alpha"), providerOptions: alphaOptions } as any);
+        await drainStream(first.stream);
+        const s = (harness.bridge as any).sessions.get(sessionID);
+        const historyBefore = s.historyCheckpoints;
+        expect((harness.storage.data.get(historyKey) as any)?.checkpoints?.length).toBeGreaterThan(0);
+        await harness.bridge.disposeSessionProcess(sessionID);
+        let failResume = true;
+        const bridgeAny = harness.bridge as any;
+        const origCreate = bridgeAny.createProcFn.bind(bridgeAny);
+        bridgeAny.createProcFn = (opts: any) => {
+          const p = origCreate(opts);
+          const origResume = p.resumeSession.bind(p);
+          p.resumeSession = async (...args: any[]) => { if (failResume) throw new Error("resume unavailable"); return origResume(...args); };
+          return p;
+        };
+        const beforeCompact = harness.promptCalls.length;
+        const result = await harness.bridge.compactSession(sessionID);
+        expect(result).toEqual({ compacted: false, summary: "", reason: "Previous Antigravity session could not be resumed for native compaction." });
+        expect(harness.promptCalls.length).toBe(beforeCompact);
+        expect(promptText(harness.promptCalls.slice(beforeCompact))).not.toContain("/compact");
+        expect((harness.storage.data.get(historyKey) as any)?.checkpoints?.length).toBeGreaterThan(0);
+        expect(s.historyCheckpoints).toBe(historyBefore);
+        failResume = false;
+        const beforeNext = harness.promptCalls.length;
+        const secondPrompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next after failed compact" }] }];
+        const second = await model.doStream({ prompt: secondPrompt, headers: primaryHeaders(sessionID, "alpha"), providerOptions: alphaOptions } as any);
+        await drainStream(second.stream);
+        const nextText = promptText(harness.promptCalls.slice(beforeNext));
+        expect(nextText).toContain("Conversation handoff");
+        expect(nextText).toContain("Run the turn context test");
+        expect(nextText).toContain("next after failed compact");
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("unchanged resume after dispose restores the appended agent so compact does not duplicate it on the next turn", async () => {
+    await withTempDir("agy-agent-append-resume-compact-", async (directory) => {
+      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+      const sessionID = "ses_agent_append_resume_compact";
+      const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const alphaOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: "SESSION INSTRUCTIONS" } };
+        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sessionID, "alpha"), providerOptions: alphaOptions } as any);
+        await drainStream(first.stream);
+        await harness.bridge.disposeSessionProcess(sessionID);
+        const beforeResume = harness.promptCalls.length;
+        const secondPrompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
+        const second = await model.doStream({ prompt: secondPrompt, headers: primaryHeaders(sessionID, "alpha"), providerOptions: alphaOptions } as any);
+        await drainStream(second.stream);
+        expect(harness.resumeSessionCalls).toHaveLength(1);
+        expect(harness.resumeSessionCalls[0][2]?.antigravity?.systemPrompt).toBeUndefined();
+        const resumedText = promptText(harness.promptCalls.slice(beforeResume));
+        expect(resumedText).not.toContain("[Active OpenCode agent:");
+        expect(resumedText).not.toContain("ALPHA CUSTOM SYSTEM");
+        const s = (harness.bridge as any).sessions.get(sessionID);
+        expect(s.systemPromptAppendedAgent).toBe("alpha");
+        expect(s.systemPromptAppendedAgentHash).toBe(sha256("ALPHA CUSTOM SYSTEM"));
+        expect(harness.storage.data.get(`opencode-agy-client:system-prompt-agent:${sessionID}`)).toBe("alpha");
+        expect(harness.storage.data.get(`opencode-agy-client:agent-hash:${sessionID}`)).toBe(sha256("ALPHA CUSTOM SYSTEM"));
+        s.availableCommands = new Set(["compact"]);
+        expect((await harness.bridge.compactSession(sessionID)).compacted).toBe(true);
+        const beforeThird = harness.promptCalls.length;
+        const thirdPrompt = [...secondPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "again" }] }];
+        const third = await model.doStream({ prompt: thirdPrompt, headers: primaryHeaders(sessionID, "alpha"), providerOptions: alphaOptions } as any);
+        await drainStream(third.stream);
+        const thirdText = promptText(harness.promptCalls.slice(beforeThird));
+        expect(thirdText).not.toContain("[Active OpenCode agent:");
+        expect(thirdText).not.toContain("ALPHA CUSTOM SYSTEM");
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("forked child inherits the appended agent so compact does not duplicate it on the next turn", async () => {
+    await withTempDir("agy-agent-append-fork-compact-", async (directory) => {
+      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+      const parentID = "ses_agent_append_fork_parent";
+      const childID = "ses_agent_append_fork_child";
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const alphaOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: "SESSION INSTRUCTIONS" } };
+        const parentTurn = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(parentID, "alpha"), providerOptions: alphaOptions } as any);
+        await drainStream(parentTurn.stream);
+        await harness.bridge.handleSessionForked(childID, { parentID, boundary: { type: "through" } });
+        expect(harness.storage.data.get(`opencode-agy-client:system-prompt-agent:${childID}`)).toBe("alpha");
+        const beforeChild = harness.promptCalls.length;
+        const childTurn = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(childID, "alpha"), providerOptions: alphaOptions } as any);
+        await drainStream(childTurn.stream);
+        const childText = promptText(harness.promptCalls.slice(beforeChild));
+        expect(childText).not.toContain("[Active OpenCode agent:");
+        expect(childText).not.toContain("ALPHA CUSTOM SYSTEM");
+        const child = (harness.bridge as any).sessions.get(childID);
+        expect(child.systemPromptAppendedAgent).toBe("alpha");
+        child.availableCommands = new Set(["compact"]);
+        expect((await harness.bridge.compactSession(childID)).compacted).toBe(true);
+        const beforeNext = harness.promptCalls.length;
+        const nextPrompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
+        const next = await model.doStream({ prompt: nextPrompt, headers: primaryHeaders(childID, "alpha"), providerOptions: alphaOptions } as any);
+        await drainStream(next.stream);
+        const nextText = promptText(harness.promptCalls.slice(beforeNext));
+        expect(nextText).not.toContain("[Active OpenCode agent:");
+        expect(nextText).not.toContain("ALPHA CUSTOM SYSTEM");
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("edited custom agent prompt re-injects on a live turn and appends on resume when edited offline", async () => {
+    await withTempDir("agy-agent-prompt-edited-", async (directory) => {
+      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+      const sessionID = "ses_agent_prompt_edited";
+      const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const optionsFor = (system: string) => ({ [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: system, instructions: "SESSION INSTRUCTIONS" } });
+        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sessionID, "alpha"), providerOptions: optionsFor("ALPHA V1 SYSTEM") } as any);
+        await drainStream(first.stream);
+        const beforeLive = harness.promptCalls.length;
+        const livePrompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
+        const live = await model.doStream({ prompt: livePrompt, headers: primaryHeaders(sessionID, "alpha"), providerOptions: optionsFor("ALPHA V2 SYSTEM") } as any);
+        await drainStream(live.stream);
+        const liveText = promptText(harness.promptCalls.slice(beforeLive));
+        expect(liveText).toContain("[Active OpenCode agent: alpha]");
+        expect(liveText).toContain("ALPHA V2 SYSTEM");
+        expect(liveText).not.toContain("ALPHA V1 SYSTEM");
+        const s = (harness.bridge as any).sessions.get(sessionID);
+        expect(s.injectedAgentInstructionsHash).toBe(sha256("ALPHA V2 SYSTEM"));
+        await harness.bridge.disposeSessionProcess(sessionID);
+        const beforeResume = harness.promptCalls.length;
+        const resumePrompt = [...livePrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "again" }] }];
+        const resumed = await model.doStream({ prompt: resumePrompt, headers: primaryHeaders(sessionID, "alpha"), providerOptions: optionsFor("ALPHA V3 SYSTEM") } as any);
+        await drainStream(resumed.stream);
+        expect(harness.resumeSessionCalls).toHaveLength(1);
+        const resumeAppend = String(harness.resumeSessionCalls[0][2]?.antigravity?.systemPrompt?.append ?? "");
+        expect(resumeAppend).toContain("[Active OpenCode agent: alpha]");
+        expect(resumeAppend).toContain("ALPHA V3 SYSTEM");
+        const resumedText = promptText(harness.promptCalls.slice(beforeResume));
+        expect(resumedText).not.toContain("ALPHA V3 SYSTEM");
+        expect(resumedText).not.toContain("[Active OpenCode agent:");
+        expect(s.systemPromptAppendedAgentHash).toBe(sha256("ALPHA V3 SYSTEM"));
+        expect(harness.storage.data.get(`opencode-agy-client:agent-hash:${sessionID}`)).toBe(sha256("ALPHA V3 SYSTEM"));
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("moved session with identical skill entries re-resolves skills against the new workspace cwd", async () => {
+    await withTempDir("agy-skills-moved-", async (directory) => {
+      const workspaceB = path.join(directory, "workspace-b");
+      fs.mkdirSync(workspaceB, { recursive: true });
+      const writeMarkedSkill = (dir: string, marker: string) => {
+        writeSkill(dir, "move-skill");
+        fs.writeFileSync(path.join(dir, ".opencode", "skills", "move-skill", "SKILL.md"), `---\nname: move-skill\ndescription: move-skill description\n---\n\n# move-skill\n\n${marker}\n`);
+      };
+      writeMarkedSkill(directory, "SKILL BODY A");
+      writeMarkedSkill(workspaceB, "SKILL BODY B");
+      const harness = createBridgeHarness(directory);
+      const { bridge } = harness;
+      const sid = "ses_skills_moved";
+      const entry = [{ id: "move-skill", description: "move-skill description" }];
+      try {
+        (bridge as any).ctx.skill.list = async ({ location }: any) => ({ location, data: listSkillCatalog(location.directory) });
+        (bridge as any).skillBridgeHost = undefined;
+        const host = (bridge as any).ensureSkillBridgeHost();
+        const getSessionSkills = (host as any).getSessionSkills as (sessionID: string, cwd: string) => Promise<any>;
+        bridge.setSessionSkills(sid, entry);
+        const session = (bridge as any).getOrCreateSession(sid);
+        const inA = await getSessionSkills(sid, directory);
+        expect(inA).toHaveLength(1);
+        expect(inA[0].content ?? "").toContain("SKILL BODY A");
+        expect(session.resolvedOpenCodeSkillsCwd).toBe(directory);
+        bridge.setSessionSkills(sid, entry);
+        await bridge.handleSessionMoved(sid, workspaceB);
+        expect(session.cwd).toBe(workspaceB);
+        expect(session.resolvedOpenCodeSkills).toBeUndefined();
+        expect(session.resolvedOpenCodeSkillsCwd).toBeUndefined();
+        bridge.setSessionSkills(sid, entry);
+        const inB = await getSessionSkills(sid, workspaceB);
+        expect(inB).toHaveLength(1);
+        expect(inB[0].content ?? "").toContain("SKILL BODY B");
+        expect(session.resolvedOpenCodeSkillsCwd).toBe(workspaceB);
+        const backInA = await getSessionSkills(sid, directory);
+        expect(backInA[0].content ?? "").toContain("SKILL BODY A");
+        expect(session.resolvedOpenCodeSkillsCwd).toBe(directory);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("agent wrapper includes the subagent sentence only when subagents are attached", async () => {
+    await withTempDir("agy-agent-wrapper-subagent-", async (directory) => {
+      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true, builtins: true });
+      const rootID = "ses_agent_wrapper_root";
+      const childID = "ses_agent_wrapper_child";
+      const sentence = `When launching OpenCode subagents, call the opencode-subagent MCP "run" tool.`;
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const alphaOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM" } };
+        const rootTurn = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(rootID, "alpha"), providerOptions: alphaOptions } as any);
+        await drainStream(rootTurn.stream);
+        const rootAppend = String(harness.newSessionCalls[0][1]?.antigravity?.systemPrompt?.append ?? "");
+        expect(rootAppend).toContain("[Active OpenCode agent: alpha]");
+        expect(rootAppend).toContain(sentence);
+        expect((harness.bridge as any).sessions.get(rootID).subagentAttached).toBe(true);
+        (harness.bridge as any).ctx.session.get = async ({ sessionID }: any) => sessionID === childID
+          ? { id: childID, location: { directory }, parentID: rootID, agent: "alpha" }
+          : { id: sessionID, location: { directory } };
+        const childTurn = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(childID, "alpha"), providerOptions: alphaOptions } as any);
+        await drainStream(childTurn.stream);
+        const childAppend = String(harness.newSessionCalls[1][1]?.antigravity?.systemPrompt?.append ?? "");
+        expect(childAppend).toContain("[Active OpenCode agent: alpha]");
+        expect(childAppend).toContain("ALPHA CUSTOM SYSTEM");
+        expect(childAppend).not.toContain(sentence);
+        expect((harness.bridge as any).sessions.get(childID).subagentAttached).toBe(false);
       } finally {
         await harness.bridge.disposeAll({ allowHandover: false });
       }
@@ -6677,6 +6914,501 @@ describe("Code Mode live inner tool streaming", () => {
         session.activeTurn = undefined;
       } finally {
         await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+});
+
+describe("bridge interaction gaps: title races, deferred restart flush, append-true matrix", () => {
+  const tick = async () => { for (let i = 0; i < 5; i++) await new Promise<void>((resolve) => setImmediate(resolve)); };
+  const settle = async (ms = 10) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+  const countOccurrences = (text: string, needle: string) => text.split(needle).length - 1;
+
+  test("Item 9: forked child inherits parent ACP title as auto title and user-renamed title as user title", async () => {
+    await withTempDir("agy-item9-fork-title-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge, storage } = harness;
+      const updateCalls: string[] = [];
+      (bridge as any).ctx.session.update = async ({ title }: any) => { updateCalls.push(String(title)); };
+      try {
+        const parent = (bridge as any).getOrCreateSession("ses_title_parent");
+        parent.lastAcpTitle = "Parent ACP Title";
+        const child = (bridge as any).getOrCreateSession("ses_title_child");
+        await bridge.hydrateTitleState(child, "", "ses_title_parent");
+        expect(child.userRenamedTitle).toBeUndefined();
+        expect(child.lastAcpTitle).toBeUndefined();
+        expect(child.lastAutoTitle).toBe("Parent ACP Title");
+        expect(storage.data.get("opencode-agy-client:title:ses_title_child")).toEqual({ autoTitle: "Parent ACP Title" });
+        (bridge as any).handleAcpUpdate(child, { sessionUpdate: "session_info_update", title: "Child Diverged Title" });
+        expect(child.lastAcpTitle).toBe("Child Diverged Title");
+        expect(updateCalls).toContain("Child Diverged Title");
+        await tick();
+        expect(storage.data.get("opencode-agy-client:title:ses_title_child")).toEqual({ acpTitle: "Child Diverged Title", autoTitle: "Parent ACP Title" });
+
+        const renamedParent = (bridge as any).getOrCreateSession("ses_title_renamed_parent");
+        renamedParent.userRenamedTitle = "Parent User Title";
+        const renamedChild = (bridge as any).getOrCreateSession("ses_title_renamed_child");
+        await bridge.hydrateTitleState(renamedChild, "", "ses_title_renamed_parent");
+        expect(renamedChild.userRenamedTitle).toBe("Parent User Title");
+        expect(renamedChild.lastAutoTitle).toBeUndefined();
+        expect(storage.data.get("opencode-agy-client:title:ses_title_renamed_child")).toEqual({ userRenamed: "Parent User Title" });
+
+        await (bridge as any).inheritForkedSessionState("ses_title_eager_child", "ses_title_parent");
+        expect(storage.data.get("opencode-agy-client:title:ses_title_eager_child")).toEqual({ autoTitle: "Parent ACP Title" });
+        await (bridge as any).inheritForkedSessionState("ses_title_eager_renamed", "ses_title_renamed_parent");
+        expect(storage.data.get("opencode-agy-client:title:ses_title_eager_renamed")).toEqual({ userRenamed: "Parent User Title" });
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("Item 9: cross-session markAutoTitle does not discard a genuine rename in another session", async () => {
+    await withTempDir("agy-item9-auto-title-scope-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge } = harness;
+      try {
+        const other = (bridge as any).getOrCreateSession("ses_b");
+        bridge.markAutoTitle("ses_a", "Duplicate prompt");
+        expect((bridge as any).recentAutoTitles.has("Duplicate prompt")).toBe(false);
+        expect((bridge as any).recentAutoTitles.has("ses_a\0Duplicate prompt")).toBe(true);
+        bridge.handleSessionRenamed("ses_b", "Duplicate prompt");
+        expect(other.userRenamedTitle).toBe("Duplicate prompt");
+        expect((bridge as any).getOrCreateSession("ses_a").lastAutoTitle).toBe("Duplicate prompt");
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("Item 9: concurrent user rename during in-flight pushAcpTitle re-applies the user title", async () => {
+    await withTempDir("agy-item9-push-rename-race-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge, storage } = harness;
+      const updateCalls: string[] = [];
+      let releaseFirst: () => void = () => {};
+      const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+      (bridge as any).ctx.session.update = async ({ title }: any) => {
+        updateCalls.push(String(title));
+        if (updateCalls.length === 1) await firstGate;
+      };
+      const sid = "ses_push_rename_race";
+      try {
+        const s = (bridge as any).getOrCreateSession(sid);
+        (bridge as any).pushAcpTitle(s, "ACP Title In Flight", true);
+        expect(updateCalls).toEqual(["ACP Title In Flight"]);
+        bridge.handleSessionRenamed(sid, "User Chosen Title");
+        expect(s.userRenamedTitle).toBe("User Chosen Title");
+        releaseFirst();
+        await tick();
+        await settle(10);
+        expect(s.userRenamedTitle).toBe("User Chosen Title");
+        expect(s.lastTitleSent).toBeUndefined();
+        expect(updateCalls).toEqual(["ACP Title In Flight", "User Chosen Title"]);
+        expect(storage.data.get(`opencode-agy-client:title:${sid}`)).toEqual({ userRenamed: "User Chosen Title" });
+      } finally {
+        releaseFirst();
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("Item 9: deleteSession followed by late saveTitleState leaves no stored title", async () => {
+    await withTempDir("agy-item9-delete-title-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge, storage } = harness;
+      const sid = "ses_deleted_title";
+      try {
+        const s = (bridge as any).getOrCreateSession(sid);
+        s.lastAutoTitle = "Before Delete";
+        bridge.saveTitleState(sid, { autoTitle: "Before Delete" });
+        await tick();
+        expect(storage.data.get(`opencode-agy-client:title:${sid}`)).toEqual({ autoTitle: "Before Delete" });
+        await bridge.deleteSession(sid);
+        expect(storage.data.has(`opencode-agy-client:title:${sid}`)).toBe(false);
+        bridge.saveTitleState(sid, { acpTitle: "Late ACP Title", autoTitle: "Late Auto", userRenamed: "Late User" });
+        await tick();
+        expect(storage.data.has(`opencode-agy-client:title:${sid}`)).toBe(false);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("Item 10: deferred restart waiting plus buffered flush sends both notices in one turn", async () => {
+    await withTempDir("agy-item10-deferred-flush-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge } = harness;
+      const sid = "ses_deferred_flush";
+      const syntheticCalls: any[] = [];
+      (bridge as any).ctx.session.synthetic = async (input: any) => { syntheticCalls.push(input); };
+      (bridge as any).bridgeOptions.batchFlushGraceMs = 0;
+      try {
+        const s = (bridge as any).getOrCreateSession(sid);
+        s.deferredRestartWaiting = true;
+        s.deferredRestartNoticeText = "The server restarted while you were working. Continue from where you left off without repeating completed work.";
+        s.bufferedBackgroundResults = ['<background-result kind="subagent">buffered-result-xyz</background-result>'];
+        bridge.notifySubagentRunsDrained(sid);
+        expect(s.pendingBatchFlush).toBe(true);
+        expect(syntheticCalls).toHaveLength(1);
+        expect(syntheticCalls[0]?.text).toBe("[opencode-agy-client:batch-flush]");
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const { stream } = await model.doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "[opencode-agy-client:batch-flush]" }] }],
+          headers: primaryHeaders(sid, "build"),
+        } as any);
+        await drainStream(stream);
+        const text = promptText(harness.promptCalls);
+        expect(text).toContain("The server restarted while you were working");
+        expect(text).toContain("buffered-result-xyz");
+        expect(s.deferredRestartWaiting).toBeFalsy();
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+  test("Item 12: append-true handleSessionMoved inside and outside root fresh-appends once without prompt duplication", async () => {
+    await withTempDir("agy-item12-append-moved-", async (directory) => {
+      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+      const insideID = "ses_append_moved_inside";
+      const outsideID = "ses_append_moved_outside";
+      const alphaOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: "SESSION INSTRUCTIONS" } };
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const runTurn = async (sid: string) => {
+          const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "alpha"), providerOptions: alphaOptions } as any);
+          await drainStream(stream);
+        };
+        const assertFreshAppend = (promptSliceFrom: number) => {
+          const append = String(harness.newSessionCalls[harness.newSessionCalls.length - 1]?.[1]?.antigravity?.systemPrompt?.append ?? "");
+          expect(append).toContain("[Active OpenCode agent: alpha]");
+          expect(append).toContain("ALPHA CUSTOM SYSTEM");
+          expect(append).toContain("SESSION INSTRUCTIONS");
+          expect(countOccurrences(append, "[Active OpenCode agent: alpha]")).toBe(1);
+          expect(countOccurrences(append, "[OpenCode session instructions]")).toBe(1);
+          const text = promptText(harness.promptCalls.slice(promptSliceFrom));
+          expect(text).not.toContain("[Active OpenCode agent:");
+          expect(text).not.toContain("ALPHA CUSTOM SYSTEM");
+          expect(text).not.toContain("[OpenCode session instructions]");
+          expect(text).not.toContain("SESSION INSTRUCTIONS");
+        };
+        await runTurn(insideID);
+        expect(harness.newSessionCalls).toHaveLength(1);
+        assertFreshAppend(0);
+        const insideDir = path.join(directory, "nested-move");
+        fs.mkdirSync(insideDir, { recursive: true });
+        await harness.bridge.handleSessionMoved(insideID, insideDir);
+        expect((harness.bridge as any).sessions.get(insideID)?.cwd).toBe(insideDir);
+        const insidePromptFrom = harness.promptCalls.length;
+        const insideNewFrom = harness.newSessionCalls.length;
+        await runTurn(insideID);
+        expect(harness.newSessionCalls).toHaveLength(insideNewFrom + 1);
+        assertFreshAppend(insidePromptFrom);
+
+        await runTurn(outsideID);
+        const outsideDir = path.join(path.dirname(directory), "agy-item12-outside-move");
+        await harness.bridge.handleSessionMoved(outsideID, outsideDir);
+        expect((harness.bridge as any).sessions.has(outsideID)).toBe(false);
+        const outsidePromptFrom = harness.promptCalls.length;
+        const outsideNewFrom = harness.newSessionCalls.length;
+        await runTurn(outsideID);
+        expect(harness.newSessionCalls).toHaveLength(outsideNewFrom + 1);
+        assertFreshAppend(outsidePromptFrom);
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("Item 12: append-true two-bridge shared-storage reload resumes without duplicate append and survives compact", async () => {
+    await withTempDir("agy-item12-append-two-bridge-", async (directory) => {
+      const storage = createStorage();
+      const promptCalls: PromptCall[] = [];
+      const newSessionCalls: any[] = [];
+      const resumeSessionCalls: any[] = [];
+      let seq = 0;
+      const createProc = (procOptions: any): any => {
+        const handlers = { onUpdate: procOptions?.onUpdate, onExit: procOptions?.onExit };
+        const proc: any = {
+          isClosed: false,
+          agentVersion: "1.5.31",
+          supportsEmbeddedContext: () => true,
+          supportsImage: () => true,
+          supportsAudio: () => false,
+          supportsSystemPromptAppend: () => true,
+          supportsResumeSession: () => true,
+          supportsForkSession: () => true,
+          supportsCloseSession: () => true,
+          initialize: async () => ({ agentInfo: { version: "1.5.31" } }),
+          authenticateIfConfigured: async () => false,
+          withAuthRetry: async (fn: () => Promise<any>) => await fn(),
+          newSession: async (...args: any[]) => { newSessionCalls.push(args); return { sessionId: `acp-${++seq}`, models: { currentModelId: "gemini-4-neon" } }; },
+          resumeSession: async (...args: any[]) => { resumeSessionCalls.push(args); return { sessionId: args[0], models: { currentModelId: "gemini-4-neon" } }; },
+          forkSession: async () => ({ sessionId: `acp-fork-${++seq}`, models: { currentModelId: "gemini-4-neon" } }),
+          setConfigOption: async () => ({ configOptions: [] }),
+          setModel: async () => ({}),
+          prompt: async (sessionId: string, blocks: ReadonlyArray<any>) => {
+            promptCalls.push({ sessionId, blocks });
+            handlers.onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Completed" } });
+            return { stopReason: "end_turn" };
+          },
+          notifyCancel: () => {},
+          closeSession: async () => {},
+          rebindHandlers: (next: any) => Object.assign(handlers, next),
+          setMcpServers: () => {},
+          dispose: async () => { if (proc.isClosed) return; proc.isClosed = true; handlers.onExit?.(0, null, ""); },
+        };
+        return proc;
+      };
+      const makeBridge = () => new AgySessionBridge(
+        {
+          location: { directory, project: { id: "proj_item12_reload" } },
+          storage,
+          permission: { assert: async () => {} },
+          provider: { reload: async () => {} },
+          session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }), context: async () => [] },
+          skill: { list: async () => ({ location: { directory }, data: [] }) },
+        } as any,
+        directory,
+        { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true, createProc } as any,
+      );
+      const sid = "ses_two_bridge_append";
+      const alphaOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: "SESSION INSTRUCTIONS" } };
+      const bridge1 = makeBridge();
+      let bridge2: AgySessionBridge | undefined;
+      try {
+        const model1 = bridge1.createLanguageModel("gemini-4-neon");
+        const first = await model1.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "alpha"), providerOptions: alphaOptions } as any);
+        await drainStream(first.stream);
+        expect(newSessionCalls).toHaveLength(1);
+        const firstAppend = String(newSessionCalls[0][1]?.antigravity?.systemPrompt?.append ?? "");
+        expect(firstAppend).toContain("[Active OpenCode agent: alpha]");
+        expect(firstAppend).toContain("SESSION INSTRUCTIONS");
+        expect(promptText(promptCalls.slice(0, 1))).not.toContain("[Active OpenCode agent:");
+        await bridge1.disposeSessionProcess(sid);
+        await bridge1.disposeAll({ allowHandover: false });
+
+        bridge2 = makeBridge();
+        const model2 = bridge2.createLanguageModel("gemini-4-neon");
+        const secondPrompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
+        const beforeResume = promptCalls.length;
+        const second = await model2.doStream({ prompt: secondPrompt, headers: primaryHeaders(sid, "alpha"), providerOptions: alphaOptions } as any);
+        await drainStream(second.stream);
+        expect(resumeSessionCalls).toHaveLength(1);
+        expect(resumeSessionCalls[0][2]?.antigravity?.systemPrompt).toBeUndefined();
+        const resumedText = promptText(promptCalls.slice(beforeResume));
+        expect(resumedText).toContain("next");
+        expect(resumedText).not.toContain("[Active OpenCode agent:");
+        expect(resumedText).not.toContain("ALPHA CUSTOM SYSTEM");
+        expect(resumedText).not.toContain("[OpenCode session instructions]");
+        expect(resumedText).not.toContain("SESSION INSTRUCTIONS");
+
+        const s2 = (bridge2 as any).sessions.get(sid);
+        expect(s2.systemPromptAppendedAgent).toBe("alpha");
+        s2.availableCommands = new Set(["compact"]);
+        expect((await bridge2.compactSession(sid)).compacted).toBe(true);
+        const beforeThird = promptCalls.length;
+        const thirdPrompt = [...secondPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "again" }] }];
+        const third = await model2.doStream({ prompt: thirdPrompt, headers: primaryHeaders(sid, "alpha"), providerOptions: alphaOptions } as any);
+        await drainStream(third.stream);
+        const thirdText = promptText(promptCalls.slice(beforeThird));
+        expect(thirdText).not.toContain("[Active OpenCode agent:");
+        expect(thirdText).not.toContain("ALPHA CUSTOM SYSTEM");
+        expect(thirdText).not.toContain("[OpenCode session instructions]");
+        expect(thirdText).not.toContain("SESSION INSTRUCTIONS");
+      } finally {
+        await bridge2?.disposeAll({ allowHandover: false }).catch(() => {});
+        await bridge1.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    });
+  });
+  test("Item 12: append-true steer pivot under custom alpha does not duplicate agent or instruction blocks", async () => {
+    await withTempDir("agy-item12-append-steer-", async (directory) => {
+      let markFirstStarted: () => void = () => {};
+      const firstStarted = new Promise<void>((resolve) => { markFirstStarted = resolve; });
+      let releaseFirstTool: () => void = () => {};
+      const firstGate = new Promise<void>((resolve) => { releaseFirstTool = resolve; });
+      const harness = createBridgeHarness(directory, {
+        onPrompt: async ({ callIndex, sessionId, handlers, registerCancel }) => {
+          handlers.onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: callIndex === 1 ? "working" : "Completed" } });
+          if (callIndex !== 1) return { stopReason: "end_turn" };
+          const toolCallId = "tc_append_steer";
+          handlers.onUpdate?.(sessionId, { sessionUpdate: "tool_call", toolCallId, name: "read", title: "Read README.md", rawInput: { path: "README.md" } });
+          const cancelled = new Promise<any>((resolve) => { registerCancel(() => resolve({ stopReason: "cancelled" })); });
+          markFirstStarted();
+          await firstGate;
+          handlers.onUpdate?.(sessionId, { sessionUpdate: "tool_call_update", toolCallId, status: "completed", rawOutput: "done" });
+          return await cancelled;
+        },
+      });
+      const { bridge } = harness;
+      const sid = "ses_append_steer";
+      const bridgeAny = bridge as any;
+      const origCreate = bridgeAny.createProcFn.bind(bridge);
+      bridgeAny.createProcFn = (opts: any) => { const p = origCreate(opts); p.supportsSystemPromptAppend = () => true; return p; };
+      try {
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const alphaOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: "SESSION INSTRUCTIONS" } };
+        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "alpha"), providerOptions: alphaOptions } as any);
+        const drainFirst = drainStream(first.stream);
+        await firstStarted;
+        const s = bridgeAny.getOrCreateSession(sid);
+        expect(s.systemPromptAppendedAgent).toBe("alpha");
+        const firstText = promptText(harness.promptCalls.slice(0, 1));
+        expect(firstText).not.toContain("[Active OpenCode agent:");
+        expect(firstText).not.toContain("ALPHA CUSTOM SYSTEM");
+        expect(firstText).not.toContain("SESSION INSTRUCTIONS");
+        const turn1 = s.activeTurn;
+        bridge.handleInboxEvent({ type: "session.inbox.enqueued", data: { sessionID: sid, inboxID: "M-append-steer", item: { type: "user", delivery: "steer" } } });
+        await settle(5);
+        expect(turn1?.steerPivotFired).toBeUndefined();
+        releaseFirstTool();
+        await settle(25);
+        expect(turn1?.steerPivotFired).toBe(true);
+        await drainFirst;
+        const beforeSecond = harness.promptCalls.length;
+        const secondPrompt = [userPrompt[0], { role: "assistant", content: [{ type: "text", text: "working" }] }, { role: "user", content: [{ type: "text", text: "Steered prompt" }] }];
+        const second = await model.doStream({ prompt: secondPrompt, headers: primaryHeaders(sid, "alpha"), providerOptions: alphaOptions } as any);
+        await drainStream(second.stream);
+        const secondText = promptText(harness.promptCalls.slice(beforeSecond));
+        expect(secondText).toContain("Steered prompt");
+        expect(secondText).not.toContain("[Active OpenCode agent:");
+        expect(secondText).not.toContain("ALPHA CUSTOM SYSTEM");
+        expect(secondText).not.toContain("[OpenCode session instructions]");
+        expect(secondText).not.toContain("SESSION INSTRUCTIONS");
+      } finally {
+        releaseFirstTool();
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("Item 12: append-true external-history handoff on resume delivers trailing turns without duplication", async () => {
+    await withTempDir("agy-item12-append-external-", async (directory) => {
+      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+      const sid = "ses_append_external";
+      const alphaOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: "SESSION INSTRUCTIONS" } };
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "alpha"), providerOptions: alphaOptions } as any);
+        await drainStream(first.stream);
+        expect(harness.newSessionCalls).toHaveLength(1);
+        await harness.bridge.disposeSessionProcess(sid);
+        const beforeResume = harness.promptCalls.length;
+        const externalPrompt = [
+          ...userPrompt,
+          { role: "assistant", content: [{ type: "text", text: "Completed" }] },
+          { role: "assistant", content: [{ type: "text", text: "external reply" }] },
+          { role: "user", content: [{ type: "text", text: "next after external" }] },
+        ];
+        const second = await model.doStream({ prompt: externalPrompt, headers: primaryHeaders(sid, "alpha"), providerOptions: alphaOptions } as any);
+        await drainStream(second.stream);
+        expect(harness.resumeSessionCalls).toHaveLength(1);
+        expect(harness.resumeSessionCalls[0][2]?.antigravity?.systemPrompt).toBeUndefined();
+        const text = promptText(harness.promptCalls.slice(beforeResume));
+        expect(text).toContain("external reply");
+        expect(text).toContain("next after external");
+        expect(text).not.toContain("[Active OpenCode agent:");
+        expect(text).not.toContain("ALPHA CUSTOM SYSTEM");
+        expect(text).not.toContain("[OpenCode session instructions]");
+        expect(text).not.toContain("SESSION INSTRUCTIONS");
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("Item 12: append-true mid-session skill catalog change applies live and on resume append", async () => {
+    await withTempDir("agy-item12-append-skills-", async (directory) => {
+      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true, builtins: true });
+      const sid = "ses_append_skill_catalog";
+      const entry = (id: string) => ({ id, description: `${id} description` });
+      const optionsFor = (skills: ReturnType<typeof entry>[]) => ({ [ACP_PROVIDER_ID]: { instructions: "SESSION INSTRUCTIONS", skills } });
+      try {
+        (harness.bridge as any).ctx.skill.list = async ({ location }: any) => ({ location, data: listSkillCatalog(location.directory) });
+        (harness.bridge as any).skillBridgeHost.invalidateSkillCache = () => {};
+        writeSkill(directory, "skill-one");
+        harness.bridge.setSessionSkills(sid, [entry("skill-one")]);
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build"), providerOptions: optionsFor([entry("skill-one")]) } as any);
+        await drainStream(first.stream);
+        expect(harness.newSessionCalls).toHaveLength(1);
+        const firstAppend = String(harness.newSessionCalls[0][1]?.antigravity?.systemPrompt?.append ?? "");
+        expect(firstAppend).toContain("skill-one");
+        expect(firstAppend).toContain("SESSION INSTRUCTIONS");
+        expect(promptText(harness.promptCalls.slice(0, 1))).not.toContain("skill-one description");
+
+        writeSkill(directory, "skill-two");
+        harness.bridge.invalidateSkillCache();
+        harness.bridge.setSessionSkills(sid, [entry("skill-one"), entry("skill-two")]);
+        const beforeLive = harness.promptCalls.length;
+        const livePrompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
+        const live = await model.doStream({ prompt: livePrompt, headers: primaryHeaders(sid, "build"), providerOptions: optionsFor([entry("skill-one"), entry("skill-two")]) } as any);
+        await drainStream(live.stream);
+        const liveText = promptText(harness.promptCalls.slice(beforeLive));
+        expect(harness.resumeSessionCalls).toHaveLength(0);
+        expect(liveText).toContain("[OpenCode session instructions]");
+        expect(liveText).toContain("skill-two");
+        expect(liveText).not.toContain("SESSION INSTRUCTIONS");
+
+        await harness.bridge.disposeSessionProcess(sid);
+        writeSkill(directory, "skill-three");
+        harness.bridge.invalidateSkillCache();
+        harness.bridge.setSessionSkills(sid, [entry("skill-one"), entry("skill-two"), entry("skill-three")]);
+        const beforeResume = harness.promptCalls.length;
+        const resumePrompt = [...livePrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "again" }] }];
+        const resumed = await model.doStream({ prompt: resumePrompt, headers: primaryHeaders(sid, "build"), providerOptions: optionsFor([entry("skill-one"), entry("skill-two"), entry("skill-three")]) } as any);
+        await drainStream(resumed.stream);
+        expect(harness.resumeSessionCalls).toHaveLength(1);
+        const resumeAppend = String(harness.resumeSessionCalls[0][2]?.antigravity?.systemPrompt?.append ?? "");
+        expect(resumeAppend).toContain("skill-three");
+        const resumedText = promptText(harness.promptCalls.slice(beforeResume));
+        expect(resumedText).toContain("again");
+        expect(resumedText).not.toContain("[OpenCode session instructions]");
+        expect(resumedText).not.toContain("skill-three description");
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("Item 12: append-true custom primary via ctx.agent.get stored fallback without providerOptions.agentSystem", async () => {
+    await withTempDir("agy-item12-append-agent-fallback-", async (directory) => {
+      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+      const sid = "ses_append_agent_fallback";
+      try {
+        (harness.bridge as any).ctx.agent = {
+          get: async ({ agentID }: any) => agentID === "alpha" ? { data: { mode: "primary", system: "ALPHA FALLBACK SYSTEM" } } : undefined,
+        };
+        harness.bridge.setSessionAgent(sid, "alpha");
+        harness.bridge.setSessionInstructions(sid, "SESSION INSTRUCTIONS");
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "alpha") } as any);
+        await drainStream(first.stream);
+        expect(harness.newSessionCalls).toHaveLength(1);
+        const append = String(harness.newSessionCalls[0][1]?.antigravity?.systemPrompt?.append ?? "");
+        expect(append).toContain("[Active OpenCode agent: alpha]");
+        expect(append).toContain("ALPHA FALLBACK SYSTEM");
+        expect(append).toContain("SESSION INSTRUCTIONS");
+        const firstText = promptText(harness.promptCalls.slice(0, 1));
+        expect(firstText).not.toContain("[Active OpenCode agent:");
+        expect(firstText).not.toContain("ALPHA FALLBACK SYSTEM");
+        expect(firstText).not.toContain("SESSION INSTRUCTIONS");
+        expect((harness.bridge as any).sessions.get(sid).systemPromptAppendedAgent).toBe("alpha");
+
+        await harness.bridge.disposeSessionProcess(sid);
+        const beforeResume = harness.promptCalls.length;
+        const secondPrompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
+        const second = await model.doStream({ prompt: secondPrompt, headers: primaryHeaders(sid, "alpha") } as any);
+        await drainStream(second.stream);
+        expect(harness.resumeSessionCalls).toHaveLength(1);
+        expect(harness.resumeSessionCalls[0][2]?.antigravity?.systemPrompt).toBeUndefined();
+        const resumedText = promptText(harness.promptCalls.slice(beforeResume));
+        expect(resumedText).not.toContain("[Active OpenCode agent:");
+        expect(resumedText).not.toContain("ALPHA FALLBACK SYSTEM");
+        expect(resumedText).not.toContain("SESSION INSTRUCTIONS");
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
       }
     });
   });

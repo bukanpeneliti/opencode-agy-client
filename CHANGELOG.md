@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.12.0 - 2026-12-23
+
+### Highlights
+
+- **Code Mode Live Cards and Worker Reuse**: Reuses clean Code Mode workers across runs (up to 50 runs or 256 MB RSS), streams live inner tool cards under `execute` and `codemode_search`, formats MCP tools as dotted `server.tool` chips, and upgrades `psychoscript` to `0.21` with `fetch` `AbortSignal`. ([`0d60f1d`](https://github.com/bukanpeneliti/opencode-agy-client/commit/0d60f1d), [`6a7bbf1`](https://github.com/bukanpeneliti/opencode-agy-client/commit/6a7bbf1), [`75a0b31`](https://github.com/bukanpeneliti/opencode-agy-client/commit/75a0b31))
+- **Subagent Session Chips and Live Batch Progress**: Renders waiting, suppressed, and batch-flush notices as structured blockquotes with clickable `ses_...` session chips across Mobile, Web, Rune Desktop, and TUI, hides the internal batch-flush card, and reports exact finished and running counts. ([`c3bd29f`](https://github.com/bukanpeneliti/opencode-agy-client/commit/c3bd29f), [`2e696d3`](https://github.com/bukanpeneliti/opencode-agy-client/commit/2e696d3), [`4530db2`](https://github.com/bukanpeneliti/opencode-agy-client/commit/4530db2), [`97822f2`](https://github.com/bukanpeneliti/opencode-agy-client/commit/97822f2))
+- **Reload Stream Settling and Restart Continuity**: Settles active ACP streams with `AbortError` on `opencode reload`, reconciles live subagents across restarts, holds restart-resume turns while owned subagents finish, and aligns `delivery: "steer"` pivots to tool-batch boundaries. ([`94150d7`](https://github.com/bukanpeneliti/opencode-agy-client/commit/94150d7), [`8f46260`](https://github.com/bukanpeneliti/opencode-agy-client/commit/8f46260), [`f76601b`](https://github.com/bukanpeneliti/opencode-agy-client/commit/f76601b))
+- **OpenCode 2.6.7, Node 22+, and Faster Scrubbing**: Updates `@opencode/plugin` to `^2.6.7` for `agy` `1.6.2`, lowers `engines.node` to `>=22`, defers Rune cold-boot update checks, and speeds up Code Mode path scanning, globbing, and secret scrubbing. ([`59b0639`](https://github.com/bukanpeneliti/opencode-agy-client/commit/59b0639), [`fc2da86`](https://github.com/bukanpeneliti/opencode-agy-client/commit/fc2da86), [`923e95c`](https://github.com/bukanpeneliti/opencode-agy-client/commit/923e95c), [`e000bda`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e000bda))
+
 ### Provider
 
 #### Improvements
@@ -30,6 +39,11 @@
 - Reused warm Code Mode workers across clean foreground runs (up to 50 runs or 256 MB RSS, with burst pool depth up to 6 and fresh `psychoscript` `Runtime` per script), streamlined worker prewarm, added `glob` `sortBy: "none"` early-stop scanning, and recovered canonical parent paths on missing-file checks. ([`bd8bfa7`](https://github.com/bukanpeneliti/opencode-agy-client/commit/bd8bfa7), [`0d60f1d`](https://github.com/bukanpeneliti/opencode-agy-client/commit/0d60f1d))
 - Switched bridge Code Mode results to compact JSON (and raised the host MCP pretty-print threshold to `16_000` bytes), added TypeScript-style `signature` summaries to compact `search()` items, and enriched failure diagnostics with `failedCall` (`Failed call:`) and missing-global suggestions. ([`0d60f1d`](https://github.com/bukanpeneliti/opencode-agy-client/commit/0d60f1d))
 - Mapped outer Code Mode calls to `execute` (with scrubbed, 8 KB-capped `code` for the `</>` code viewer), streamed up to 10 live inner tool cards per foreground run, and mapped inner `search()` calls to `codemode_search` for native `Loaded <ns> tools` and `Searched tools <query>` rows. ([`0d60f1d`](https://github.com/bukanpeneliti/opencode-agy-client/commit/0d60f1d), [`6a7bbf1`](https://github.com/bukanpeneliti/opencode-agy-client/commit/6a7bbf1))
+- Upgraded `psychoscript` to `0.21` and added `AbortSignal` support to Code Mode's read-only `fetch(url, { signal })`. ([`75a0b31`](https://github.com/bukanpeneliti/opencode-agy-client/commit/75a0b31))
+
+#### Bug fixes
+
+- Surfaced the substantive Node.js `Error` line (scrubbed and capped) when Code Mode workers or stdio MCP proxies exit unexpectedly, and verified runtime dependency imports before syncing `src/` in `scripts/sync-live.mjs`. ([`e756ebc`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e756ebc))
 
 ### Subagents
 

@@ -1,6 +1,6 @@
 {
   "name": "opencode-agy-client",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Antigravity (agy acp) thin-client provider for OpenCode v2 with quota UI, Code Mode, skills, worktrees, and subagents",
   "license": "MIT",
   "type": "module",

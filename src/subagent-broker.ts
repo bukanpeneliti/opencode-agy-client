@@ -629,6 +629,8 @@ export function hasSensitiveShellToken(command: string, isAllowedPath?: (candida
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const nonEmpty = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
+const shouldDetachWithoutInterrupt = (r: SubagentRun, reason: "reload" | "shutdown"): boolean =>
+  r.awaitingBackground || (reason === "reload" && r.model.providerID.toLowerCase() !== ACP_PROVIDER_ID);
 function isChildSessionBusy(child: any): boolean {
   const busy = typeof child?.time?.busy === "number" && Number.isFinite(child.time.busy) ? child.time.busy : undefined;
   if (busy === undefined) return false;
@@ -1616,7 +1618,7 @@ export class SubagentBroker {
       }
     }
     for (const r of activeRuns) {
-      if (!r.awaitingBackground) this.reloadCancelledChildren.set(r.childSessionID!, now);
+      if (!shouldDetachWithoutInterrupt(r, reason)) this.reloadCancelledChildren.set(r.childSessionID!, now);
       let serializedBgJobs: Array<readonly [string, BackgroundJobEntry]> | undefined;
       if (r.awaitingBackground) {
         const entries: Array<readonly [string, BackgroundJobEntry]> = [];
@@ -1677,13 +1679,14 @@ export class SubagentBroker {
     this.disposePromise = (async () => {
       if (this.startPromise) await this.startPromise.catch(() => {});
       await this.persistInterruptedRuns(options);
+      const reason: "reload" | "shutdown" = options?.reason === "shutdown" || this.persistedInterruptedRunsReason === "shutdown" ? "shutdown" : "reload";
       for (const r of this.runs.values()) {
-        if (r.childSessionID && !r.awaitingBackground && !r.childSettled && !this.settledChildren.has(r.childSessionID)) this.reloadCancelledChildren.set(r.childSessionID, Date.now());
+        if (r.childSessionID && !shouldDetachWithoutInterrupt(r, reason) && !r.childSettled && !this.settledChildren.has(r.childSessionID)) this.reloadCancelledChildren.set(r.childSessionID, Date.now());
       }
       await this.persistReloadCancelledChildren();
       const jobs: Promise<unknown>[] = [];
       for (const r of this.runs.values()) {
-        if (r.awaitingBackground) {
+        if (shouldDetachWithoutInterrupt(r, reason)) {
           r.childSettled = true;
           if (!r.abortCode) { r.abortCode = "DISPOSED"; r.abortMessage = "Subagent broker has been shut down"; }
           if (!r.controller.signal.aborted) r.controller.abort();
@@ -1741,7 +1744,9 @@ export class SubagentBroker {
         if (!parent || !child || !childInWorkspace || child.time?.archived || child.parentID !== parentSessionID || this.detectChildDrift({ agent, model }, child) || (recordedAgent !== "" && recordedAgent !== agent)) { await dropItem(item); continue; }
         if (model.providerID.toLowerCase() === ACP_PROVIDER_ID && this.checkAgyModelBlocked?.(model.id)) { await dropItem(item); continue; }
 
-        await this.withTimeout(Promise.resolve(this.ctx.session.wait({ sessionID: childSessionID })), CHILD_SETTLE_MS).catch(() => {});
+        if (!isChildSessionBusy(child)) {
+          await this.withTimeout(Promise.resolve(this.ctx.session.wait({ sessionID: childSessionID })), CHILD_SETTLE_MS).catch(() => {});
+        }
         if (this.disposed) return;
         if (this.childRuns.has(childSessionID)) { await dropItem(item); continue; }
         const awaitingBackground = item.awaitingBackground === true;

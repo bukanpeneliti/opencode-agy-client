@@ -2638,6 +2638,197 @@ describe("SubagentBroker node tests", () => {
     }
   });
 
+  test("dispose reload detaches active non-agy-client child without interrupt and restore adopts it without wait stall", async () => {
+    const harness = createHarness();
+    const ctx: any = (harness.broker as any).ctx;
+    let releaseDisposeWait = () => {};
+    const disposeWaitGate = new Promise<void>((resolve) => {
+      releaseDisposeWait = resolve;
+    });
+    let waitStartedResolve = () => {};
+    const waitStarted = new Promise<void>((resolve) => {
+      waitStartedResolve = resolve;
+    });
+    let phase: "dispose" | "restore" = "dispose";
+    let restoreWaitCalls = 0;
+    let releaseRestoreWait = () => {};
+    const restoreWaitGate = new Promise<void>((resolve) => {
+      releaseRestoreWait = resolve;
+    });
+    let interruptCalls = 0;
+    const originalInterrupt = ctx.session.interrupt.bind(ctx.session);
+    ctx.session.interrupt = async (input: any) => {
+      interruptCalls += 1;
+      return originalInterrupt(input);
+    };
+    ctx.session.wait = async ({ sessionID }: { sessionID: string }) => {
+      const child = harness.sessions.get(sessionID) as ChildState | undefined;
+      if (!child) return;
+      if (phase === "dispose") {
+        if (child.outcome === "interrupted") return;
+        waitStartedResolve();
+        await disposeWaitGate;
+        return;
+      }
+      restoreWaitCalls += 1;
+      await restoreWaitGate;
+    };
+    let activeRun: Promise<ToolOutcome> | undefined;
+    let reloaded: SubagentBroker | undefined;
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+      activeRun = callTool(harness, "run", { description: "detached task", prompt: "work", agent: "explore" });
+      await waitStarted;
+      const childID = await activeChildID(harness);
+      const storageKey = (harness.broker as any).interruptedRunsStorageKey() as string;
+
+      await harness.broker.dispose({ reason: "reload" });
+      expect(interruptCalls).toBe(0);
+      const child = harness.sessions.get(childID) as ChildState;
+      expect(child.outcome).toBeUndefined();
+      expect((harness.broker as any).reloadCancelledChildren.has(childID)).toBe(false);
+      const stored = harness.store.get(storageKey) as any;
+      expect(stored?.reason).toBe("reload");
+      expect(stored?.runs.map((item: any) => item.childSessionID)).toEqual([childID]);
+      expect(stored?.runs[0]?.awaitingBackground).toBeUndefined();
+
+      const now = Date.now();
+      child.time = { created: now - 60_000, updated: now, busy: now - 100, idle: now - 5_000 };
+      phase = "restore";
+      const syntheticCalls: any[] = [];
+      ctx.session.synthetic = async (input: any) => {
+        syntheticCalls.push(input);
+      };
+      reloaded = new SubagentBroker(ctx, process.cwd());
+      const restoreStartedAt = Date.now();
+      await reloaded.restoreInterruptedRuns();
+      expect(Date.now() - restoreStartedAt).toBeLessThan(1_500);
+      expect(restoreWaitCalls).toBe(1);
+      expect(syntheticCalls).toEqual([]);
+      expect(reloaded.hasActiveRuns("p1")).toBe(true);
+      expect(harness.store.has(storageKey)).toBe(false);
+
+      const finishedAt = Date.now();
+      child.time = { created: now - 60_000, updated: finishedAt, busy: now - 100, idle: finishedAt };
+      releaseRestoreWait();
+      const deadline = Date.now() + 2_000;
+      while (reloaded.hasActiveRuns("p1") && Date.now() < deadline) await yieldTick();
+      expect(reloaded.hasActiveRuns("p1")).toBe(false);
+      expect((reloaded as any).completedRuns.get(childID)?.status).toBe("completed");
+    } finally {
+      releaseDisposeWait();
+      releaseRestoreWait();
+      await (activeRun ?? Promise.resolve()).catch(() => undefined);
+      await reloaded?.dispose().catch(() => undefined);
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("dispose shutdown interrupts active non-agy-client child and persists shutdown reason", async () => {
+    const harness = createHarness();
+    const ctx: any = (harness.broker as any).ctx;
+    let releaseDisposeWait = () => {};
+    const disposeWaitGate = new Promise<void>((resolve) => {
+      releaseDisposeWait = resolve;
+    });
+    let waitStartedResolve = () => {};
+    const waitStarted = new Promise<void>((resolve) => {
+      waitStartedResolve = resolve;
+    });
+    let interruptCalls = 0;
+    const originalInterrupt = ctx.session.interrupt.bind(ctx.session);
+    ctx.session.interrupt = async (input: any) => {
+      interruptCalls += 1;
+      return originalInterrupt(input);
+    };
+    ctx.session.wait = async ({ sessionID }: { sessionID: string }) => {
+      const child = harness.sessions.get(sessionID) as ChildState | undefined;
+      if (!child || child.outcome === "interrupted") return;
+      waitStartedResolve();
+      await disposeWaitGate;
+    };
+    let activeRun: Promise<ToolOutcome> | undefined;
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+      activeRun = callTool(harness, "run", { description: "shutdown task", prompt: "work", agent: "explore" });
+      await waitStarted;
+      const childID = await activeChildID(harness);
+      const storageKey = (harness.broker as any).interruptedRunsStorageKey() as string;
+
+      await harness.broker.dispose({ reason: "shutdown" });
+      expect(interruptCalls).toBe(1);
+      const child = harness.sessions.get(childID) as ChildState;
+      expect(child.outcome).toBe("interrupted");
+      expect((harness.broker as any).reloadCancelledChildren.has(childID)).toBe(true);
+      const stored = harness.store.get(storageKey) as any;
+      expect(stored?.reason).toBe("shutdown");
+      expect(stored?.runs.map((item: any) => item.childSessionID)).toEqual([childID]);
+    } finally {
+      releaseDisposeWait();
+      await (activeRun ?? Promise.resolve()).catch(() => undefined);
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("dispose reload interrupts active agy-client child and marks it reload-cancelled", async () => {
+    const harness = createHarness({
+      models: [{ providerID: "agy-client", id: "gemini-4-neon", type: "chat" }],
+    });
+    const ctx: any = (harness.broker as any).ctx;
+    let releaseDisposeWait = () => {};
+    const disposeWaitGate = new Promise<void>((resolve) => {
+      releaseDisposeWait = resolve;
+    });
+    let waitStartedResolve = () => {};
+    const waitStarted = new Promise<void>((resolve) => {
+      waitStartedResolve = resolve;
+    });
+    let interruptCalls = 0;
+    const originalInterrupt = ctx.session.interrupt.bind(ctx.session);
+    ctx.session.interrupt = async (input: any) => {
+      interruptCalls += 1;
+      return originalInterrupt(input);
+    };
+    ctx.session.wait = async ({ sessionID }: { sessionID: string }) => {
+      const child = harness.sessions.get(sessionID) as ChildState | undefined;
+      if (!child || child.outcome === "interrupted") return;
+      waitStartedResolve();
+      await disposeWaitGate;
+    };
+    let activeRun: Promise<ToolOutcome> | undefined;
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+      activeRun = callTool(harness, "run", {
+        description: "agy reload task",
+        prompt: "work",
+        agent: "explore",
+        model: "agy-client/gemini-4-neon",
+      });
+      await waitStarted;
+      const childID = await activeChildID(harness);
+      const storageKey = (harness.broker as any).interruptedRunsStorageKey() as string;
+
+      await harness.broker.dispose({ reason: "reload" });
+      expect(interruptCalls).toBe(1);
+      const child = harness.sessions.get(childID) as ChildState;
+      expect(child.outcome).toBe("interrupted");
+      expect((harness.broker as any).reloadCancelledChildren.has(childID)).toBe(true);
+      const stored = harness.store.get(storageKey) as any;
+      expect(stored?.reason).toBe("reload");
+      expect(stored?.runs.map((item: any) => item.childSessionID)).toEqual([childID]);
+    } finally {
+      releaseDisposeWait();
+      await (activeRun ?? Promise.resolve()).catch(() => undefined);
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
   test("cascading reloads preserve prior persisted runs both with 0 new runs and when merging a new active run", async () => {
     // Case 1: Broker B boots and disposes with 0 new active runs
     {

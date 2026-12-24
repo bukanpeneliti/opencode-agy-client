@@ -1436,7 +1436,13 @@ module.exports = plugin.defineWindow((ctx) => {
 
     trackTask(task.spawn(async () => {
         while (!disposed) {
-            await task.wait(QUOTA_REFRESH_SECONDS);
+            let waitSeconds = QUOTA_REFRESH_SECONDS;
+            const now = System.Now();
+            if (helpers.isBlockActive(state.block, now) && typeof state.block?.untilMs === "number" && Number.isFinite(state.block.untilMs)) {
+                const remainingSeconds = Math.ceil(Math.max(1000, state.block.untilMs - now + 250) / 1000);
+                waitSeconds = Math.min(QUOTA_REFRESH_SECONDS, remainingSeconds);
+            }
+            await task.wait(waitSeconds);
             if (!disposed && windowVisible === true && state.connected === true && !helpers.isBlockActive(state.block, System.Now())) await refreshQuota(false);
         }
     }));

@@ -3,11 +3,12 @@
 // Usage: node scripts/release-check.mjs [--skip-git] [--skip-pack] [--online]
 // Prints PASS/WARN/FAIL lines and a summary; exits 1 if any check FAILs.
 
-import { readFileSync, readdirSync, existsSync } from "node:fs";
+import { readFileSync, existsSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { extractReleaseNotes, validateReleaseNotes } from "./extract-release-notes.mjs";
+import { walkSrc } from "./lib/walk-src.mjs";
 
 const VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 
@@ -46,19 +47,6 @@ for (const a of args) {
   if (!known.has(a)) {
     fail(`unknown flag "${a}" (expected --skip-git, --skip-pack, --online)`);
   }
-}
-
-function walkSrc(dir) {
-  const out = [];
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const full = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      out.push(...walkSrc(full));
-    } else if (entry.isFile()) {
-      out.push(full);
-    }
-  }
-  return out.sort();
 }
 
 function readTomlString(text, key) {

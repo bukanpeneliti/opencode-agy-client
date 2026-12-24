@@ -2,9 +2,10 @@
 // Bump the package version everywhere it is duplicated.
 // Usage: node scripts/bump-version.mjs <version> [--dry-run]
 
-import { readFileSync, writeFileSync, readdirSync, existsSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
+import { walkSrc } from "./lib/walk-src.mjs";
 
 const VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 
@@ -13,19 +14,6 @@ const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 function fail(message) {
   console.error(`error: ${message}`);
   process.exit(1);
-}
-
-function walkSrc(dir) {
-  const out = [];
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const full = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      out.push(...walkSrc(full));
-    } else if (entry.isFile() && (entry.name.endsWith(".ts") || entry.name.endsWith(".mjs"))) {
-      out.push(full);
-    }
-  }
-  return out.sort();
 }
 
 function countOccurrences(text, needle) {
@@ -78,7 +66,7 @@ console.log(`New version:     ${newVersion}${dryRun ? "  (dry run, nothing will 
 const srcDir = join(repoRoot, "src");
 const targets = [];
 if (existsSync(srcDir)) {
-  targets.push(...walkSrc(srcDir));
+  targets.push(...walkSrc(srcDir, (name) => name.endsWith(".ts") || name.endsWith(".mjs")));
 }
 
 const planned = []; // { path, rel, count, nextText }

@@ -4,19 +4,35 @@
 
 ### Provider
 
-#### Features
+#### Improvements
 
 - Added OpenCode `/btw` side-question support through `session.generate`, running each side question in an isolated ephemeral `agy acp` process with idle fork reuse, bounded mid-turn handoff, queue and timeout limits, and permission cancellation. ([`734dcab`](https://github.com/bukanpeneliti/opencode-agy-client/commit/734dcab))
-
-#### Changes
-
 - Removed forwarded ACP slash commands so native Antigravity commands pass through as normal prompt text while OpenCode built-in commands stay native. ([`1a99c0a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/1a99c0a))
-
-### UI and Settings
-
-#### Changes
-
 - Redesigned Antigravity Settings in Rune Desktop and TUI with per-server MCP switches in Desktop, MCP toggle pickers in TUI, and streamlined settings rows. ([`4436fef`](https://github.com/bukanpeneliti/opencode-agy-client/commit/4436fef))
+- Added warm single-entry ACP process handoff from catalog probes (90-second idle TTL), asynchronous cached `agy` binary resolution (`.exe`-first PATH pass on Windows), and aligned inline media attachment limits (20 MiB per item, 30 MiB total). ([`9a52e60`](https://github.com/bukanpeneliti/opencode-agy-client/commit/9a52e60))
+- Added bounded `SKILL.md` body and companion-listing caches (128 entries, keyed by realpath, mtime, and size) and deduplicated `quota_updated` broadcasts by snapshot identity while keeping HTTP `200` responses intact. ([`53cb635`](https://github.com/bukanpeneliti/opencode-agy-client/commit/53cb635), [`c7f0033`](https://github.com/bukanpeneliti/opencode-agy-client/commit/c7f0033))
+
+#### Bug fixes
+
+- Advertised elicitation support on catalog probe processes so parked warm ACP sessions preserve interactive question forms after handoff. ([`3f07c0a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/3f07c0a))
+- Fixed the Rune Desktop Code Mode settings footer to state that changes apply to new sessions, removed unused UI and script helpers, and refreshed the TUI settings screenshot. ([`461b2a4`](https://github.com/bukanpeneliti/opencode-agy-client/commit/461b2a4))
+
+### Code Mode
+
+#### Improvements
+
+- Added static-prefix directory walks with compiled glob matchers in `code-mode-mcp`, memoized virtual tool definitions and search catalogs, raised MCP tool description limits to 4,096 characters, advertised `fetch` `signal` and `arrayBuffer()` support, and unified reserved MCP server name sets. ([`53cb635`](https://github.com/bukanpeneliti/opencode-agy-client/commit/53cb635))
+
+### Subagents
+
+#### Improvements
+
+- Switched `waitForChild` to sequential `session.get` with stamp-gated `session.context` fetches and a single-pass reverse assistant scan. ([`53cb635`](https://github.com/bukanpeneliti/opencode-agy-client/commit/53cb635))
+
+#### Bug fixes
+
+- Blocked flattened `opencode_session` and `opencode-session` tool names and prefixes inside subagent child runs. ([`53cb635`](https://github.com/bukanpeneliti/opencode-agy-client/commit/53cb635))
+- Reconciled busy child subagents across restarts using `time.busy`/`time.idle` without requiring `ctx.session.active`, awaited startup hydration before registering hooks, and serialized interrupted subagent restore ahead of parent turn resume. ([`066851c`](https://github.com/bukanpeneliti/opencode-agy-client/commit/066851c))
 
 ## 0.12.1 - 2026-12-23
 

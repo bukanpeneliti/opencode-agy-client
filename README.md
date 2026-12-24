@@ -60,7 +60,7 @@ Install and verify opencode-agy-client for me.
 
 ## What you get
 
-Everything works with zero configuration. New Antigravity models appear automatically from `agy` with reasoning effort levels, live tool progress, and support for image, PDF, audio, video, and file attachments.
+Everything works with zero configuration. New Antigravity models appear automatically from `agy` with reasoning effort levels, live tool progress, and support for image, PDF, audio, video, and file attachments (inline media up to 20 MiB per item and 30 MiB total per turn, with automatic link or file-notice fallback for larger files).
 
 ### OpenCode Desktop (Rune), Web, and TUI
 

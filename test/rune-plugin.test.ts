@@ -4790,4 +4790,54 @@ describe("Rune host runtime", () => {
     harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { quotaPill: "auto" } } }), "server-a");
     expect(pill.show({ sessionId: "s-other" })).toBeNull();
   });
+
+  test("quota poll timer aligns to cooldown expiry under 300s and stays at 300s when unblocked or blocked over 300s", async () => {
+    const harness = createRuneHarness({ hostServices: true, serverKey: "server-a" });
+    let quotaCalls = 0;
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", async () => {
+      quotaCalls += 1;
+      return rpcOutput({
+        entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }],
+        text: "",
+      });
+    });
+    harness.sessions.routed = { id: "s1", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s1", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+    expect(quotaCalls).toBe(1);
+    expect(harness.taskWaits).toEqual([300]);
+
+    // Active cooldown expiring in 65s: next wait is ~66s, no refresh while blocked.
+    harness.emit(
+      "rpc.agy-client.state_changed",
+      { kind: "cooldown", untilMs: NOW + 65_000, message: "Antigravity cooldown active." },
+      "server-a",
+    );
+    await harness.advancePoll();
+    await flushMicrotasks();
+    expect(quotaCalls).toBe(1);
+    expect(harness.taskWaits).toEqual([300, 66]);
+
+    // After expiry the poll fires refreshQuota(false) and returns to the 300s interval.
+    harness.setNow(NOW + 66_000);
+    await harness.advancePoll();
+    await flushMicrotasks();
+    expect(quotaCalls).toBe(2);
+    expect(harness.taskWaits).toEqual([300, 66, 300]);
+
+    // Long block (6h) keeps the 300s interval and suppresses refresh.
+    harness.emit(
+      "rpc.agy-client.state_changed",
+      { kind: "cooldown", untilMs: NOW + 66_000 + 6 * 60 * 60 * 1000, message: "Antigravity cooldown active." },
+      "server-a",
+    );
+    await harness.advancePoll();
+    await flushMicrotasks();
+    expect(quotaCalls).toBe(2);
+    expect(harness.taskWaits).toEqual([300, 66, 300, 300]);
+
+    harness.dispose();
+  });
 });

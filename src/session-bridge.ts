@@ -2144,7 +2144,7 @@ export class AgySessionBridge {
 
   private async runDefaultCatalogAndHealthProbe(input: AgyProbeInput): Promise<AgyProbeResult | undefined> {
     if (this.disposed || input.signal.aborted) return undefined;
-    const proc = this.createProcFn({ binaryPath: input.binaryPath, authMethod: input.auth.method, apiKey: input.auth.apiKey, mcpServers: [], onUpdate: () => {}, onPermissionRequest: async () => ({ outcome: "cancelled" }), onExit: () => {} });
+    const proc = this.createProcFn({ binaryPath: input.binaryPath, authMethod: input.auth.method, apiKey: input.auth.apiKey, mcpServers: [], onUpdate: () => {}, onPermissionRequest: async () => ({ outcome: "cancelled" }), onElicitationRequest: async () => ({ action: "cancel" }), onExit: () => {} });
     this.activeProcs.add(proc);
     const onAbort = () => void proc.dispose(0).catch(() => {});
     input.signal.addEventListener("abort", onAbort, { once: true });

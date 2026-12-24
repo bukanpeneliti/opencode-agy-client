@@ -8006,17 +8006,22 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
     const bridge: any = harness.bridge;
     const original = bridge.createProcFn.bind(bridge);
     const procs: any[] = [];
+    const createOpts: any[] = [];
+    const rebinds: any[] = [];
     const counts = { init: 0 };
     bridge.createProcFn = (opts: any) => {
+      createOpts.push(opts);
       const p = original(opts);
       procs.push(p);
       const origInit = p.initialize.bind(p);
       p.initialize = async (...args: any[]) => { counts.init += 1; return origInit(...args); };
       const origDispose = p.dispose.bind(p);
       p.dispose = async (...args: any[]) => { p.isClosed = true; return origDispose(...args); };
+      const origRebind = typeof p.rebindHandlers === "function" ? p.rebindHandlers.bind(p) : undefined;
+      if (origRebind) p.rebindHandlers = (next: any) => { rebinds.push(next); return origRebind(next); };
       return p;
     };
-    return { procs, counts };
+    return { procs, counts, createOpts, rebinds };
   }
 
   function patchBinary(bridge: any, extra?: Record<string, unknown>) {
@@ -8053,6 +8058,56 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
         expect(anyBridge.warmProc).toBeUndefined();
         expect(anyBridge.sessions.get(sid).proc).toBe(procs[0]);
         expect(harness.promptCalls).toHaveLength(1);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("catalog probe passes onElicitationRequest so the parked warm proc advertises elicitation and the claimed rebound handler routes to the live session", async () => {
+    await withTempDir("agy-warm-elicit-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge } = harness;
+      const anyBridge: any = bridge;
+      const { procs, counts, createOpts, rebinds } = instrumentProcs(harness);
+      patchBinary(anyBridge);
+      const sid = "ses_warm_elicit";
+      try {
+        expect(await bridge.probeCatalogAndHealth({ force: true })).toEqual({ status: "ok" });
+        expect(procs).toHaveLength(1);
+        expect(counts.init).toBe(1);
+        expect(anyBridge.warmProc?.proc).toBe(procs[0]);
+
+        const probeOpts = createOpts[0];
+        expect(typeof probeOpts?.onElicitationRequest).toBe("function");
+        expect(await probeOpts.onElicitationRequest({})).toEqual({ action: "cancel" });
+
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
+        await drainStream(stream);
+
+        expect(procs).toHaveLength(1);
+        expect(counts.init).toBe(1);
+        expect(anyBridge.warmProc).toBeUndefined();
+        expect(anyBridge.sessions.get(sid).proc).toBe(procs[0]);
+
+        const rebound = [...rebinds].reverse().find((entry) => typeof entry?.onElicitationRequest === "function");
+        expect(rebound?.onElicitationRequest).toBeDefined();
+        expect(rebound.onElicitationRequest).not.toBe(probeOpts.onElicitationRequest);
+
+        const formsBefore = harness.createdForms.length;
+        const pending = rebound.onElicitationRequest({
+          mode: "form",
+          message: "Pick an option",
+          requestedSchema: { type: "object", properties: { choice: { type: "string", title: "Choice" } } },
+        });
+        await sleep(10);
+        expect(harness.createdForms.length).toBe(formsBefore + 1);
+        expect(anyBridge.pendingForms.size).toBe(1);
+        const formID = harness.createdForms[harness.createdForms.length - 1];
+        bridge.handleFormEvent({ type: "form.replied", data: { id: formID, answer: { choice: "A" } } });
+        expect(await pending).toEqual({ action: "accept", content: { choice: "A" } });
+        expect(anyBridge.pendingForms.size).toBe(0);
       } finally {
         await bridge.disposeAll({ allowHandover: false });
       }

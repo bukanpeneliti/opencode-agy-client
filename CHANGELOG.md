@@ -11,6 +11,8 @@
 - Redesigned Antigravity Settings in Rune Desktop and TUI with per-server MCP switches in Desktop, MCP toggle pickers in TUI, and streamlined settings rows. ([`4436fef`](https://github.com/bukanpeneliti/opencode-agy-client/commit/4436fef))
 - Added warm single-entry ACP process handoff from catalog probes (90-second idle TTL), asynchronous cached `agy` binary resolution (`.exe`-first PATH pass on Windows), and aligned inline media attachment limits (20 MiB per item, 30 MiB total). ([`9a52e60`](https://github.com/bukanpeneliti/opencode-agy-client/commit/9a52e60))
 - Added bounded `SKILL.md` body and companion-listing caches (128 entries, keyed by realpath, mtime, and size) and deduplicated `quota_updated` broadcasts by snapshot identity while keeping HTTP `200` responses intact. ([`53cb635`](https://github.com/bukanpeneliti/opencode-agy-client/commit/53cb635), [`c7f0033`](https://github.com/bukanpeneliti/opencode-agy-client/commit/c7f0033))
+- Parked clean `/btw` `agy acp` processes in a single-entry 90-second warm slot keyed by session, workspace, and auth identity, and memoized prompt fingerprinting across prior and effective passes with guarded WeakMaps. ([`7ece429`](https://github.com/bukanpeneliti/opencode-agy-client/commit/7ece429))
+- Aligned Rune Desktop periodic quota sleep to active cooldown expiry (250 ms buffer, 1-second floor, capped at 300 seconds) while keeping polling paused during active blocks. ([`b6eb935`](https://github.com/bukanpeneliti/opencode-agy-client/commit/b6eb935))
 
 #### Bug fixes
 
@@ -22,12 +24,15 @@
 #### Improvements
 
 - Added static-prefix directory walks with compiled glob matchers in `code-mode-mcp`, memoized virtual tool definitions and search catalogs, raised MCP tool description limits to 4,096 characters, advertised `fetch` `signal` and `arrayBuffer()` support, and unified reserved MCP server name sets. ([`53cb635`](https://github.com/bukanpeneliti/opencode-agy-client/commit/53cb635))
+- Switched TTL-expired OpenCode tool-list refreshes to stale-while-revalidate and re-armed active-workspace warm-worker idle timers on proxied MCP refreshes. ([`97484de`](https://github.com/bukanpeneliti/opencode-agy-client/commit/97484de))
+- Extended the Code Mode warm-worker idle TTL from 60 seconds to 300 seconds to preserve warm hits across multi-minute turns and subagent waits.
 
 ### Subagents
 
 #### Improvements
 
 - Switched `waitForChild` to sequential `session.get` with stamp-gated `session.context` fetches and a single-pass reverse assistant scan. ([`53cb635`](https://github.com/bukanpeneliti/opencode-agy-client/commit/53cb635))
+- Parallelized startup hydration storage reads across reload-cancelled, workspace, and legacy interrupted-run records and removed the unused `ctx.session.active` reconciliation branch. ([`97484de`](https://github.com/bukanpeneliti/opencode-agy-client/commit/97484de))
 
 #### Bug fixes
 

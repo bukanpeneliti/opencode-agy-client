@@ -20,13 +20,16 @@ import {
 import { AcpProcess } from "../src/acp-client.js";
 import { canonicalizePluginMcpToolName, isCodeModeToolName, resolveWorktreeToolKind } from "../src/session-permissions.js";
 import {
+  deriveToolTitle,
   extractEditPermissionMetadata,
   extractToolContentText,
   formatCodeModeToolOutput,
   mapCodeModeInnerToolName,
+  normalizeToolDisplayName,
   normalizeToolInput,
   serializeCappedToolInput,
   truncateToolOutput,
+  unwrapLazyMcpToolCall,
 } from "../src/session-tools.js";
 import { scrubSecrets } from "../src/security.mjs";
 import {
@@ -39,15 +42,10 @@ import {
   OPENCODE_INSTRUCTIONS_MAX_CHARS,
   clearDeferredShutdownTurns,
   clearReloadHandoverRegistry,
-  createAcpApiCallError,
-  deriveToolTitle,
   extractOpenCodeInstructionsAsync,
-  formatStatusMarkdown,
-  formatStatusPlain,
-  normalizeToolDisplayName,
-  unwrapLazyMcpToolCall,
-  type AgyStatusSnapshot,
 } from "../src/session-bridge.js";
+import { createAcpApiCallError } from "../src/session-errors.js";
+import { formatStatusMarkdown, formatStatusPlain, type AgyStatusSnapshot } from "../src/session-status.js";
 import { isOpenCodeSkillToolName } from "../src/skill-bridge.js";
 import { SubagentBroker, hasSensitiveShellToken, isAgyCommand, isBlockedSubagentName } from "../src/subagent-broker.js";
 import { isOpenCodeWorktreeToolName } from "../src/worktree-bridge.js";

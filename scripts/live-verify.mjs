@@ -20,8 +20,6 @@ import {
   runScenario,
 } from "./lib/live-scenarios.mjs";
 
-export { findOpenCodeExeOnWindows };
-
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PACE_MS = 2000;
 

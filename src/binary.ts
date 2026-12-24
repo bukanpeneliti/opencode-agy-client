@@ -53,7 +53,7 @@ function findExecutableInPath(candidates: readonly string[], env: NodeJS.Process
   return undefined;
 }
 
-async function isExecutableFileAsync(filePath: string, isWin = process.platform === "win32"): Promise<boolean> {
+export async function isExecutableFileAsync(filePath: string, isWin = process.platform === "win32"): Promise<boolean> {
   try {
     if (!(await fs.promises.stat(filePath)).isFile()) return false;
     if (!isWin) await fs.promises.access(filePath, fs.constants.X_OK);

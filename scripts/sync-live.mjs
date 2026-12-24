@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { findOpenCodeExeOnWindows } from "./live-verify.mjs";
+import { findOpenCodeExeOnWindows } from "./lib/isolated-opencode.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 

@@ -2,7 +2,7 @@ import { execFile, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { isExecutableFile, isVersionAtLeast, parseSemver } from "./binary.js";
+import { isExecutableFile, isExecutableFileAsync, isVersionAtLeast, parseSemver } from "./binary.js";
 import { isSensitiveRelativePath, isSensitiveResource } from "./security.mjs";
 
 export const CODE_MODE_SERVER_NAME = "code";
@@ -290,16 +290,6 @@ function rememberRuntimeDiagnostic(probeFn: object, key: string, diagnostic: Cod
     ...(mtimeMs !== undefined ? { mtimeMs } : {}),
     ...(size !== undefined ? { size } : {}),
   });
-}
-
-async function isExecutableFileAsync(filePath: string, isWin = process.platform === "win32"): Promise<boolean> {
-  try {
-    if (!(await fs.promises.stat(filePath)).isFile()) return false;
-    if (!isWin) await fs.promises.access(filePath, fs.constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 function collectRuntimeCandidatePaths(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {

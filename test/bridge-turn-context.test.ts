@@ -5,7 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { ACP_PROVIDER_ID, buildHistoryCheckpointWindow, fingerprintPromptGroups } from "../src/prompt-guard.js";
 import { buildModelCatalog, resolveAcpModelTarget } from "../src/acp-client.js";
-import { joinHeadTailWithCap, scrubUnknownValueBounded, TOOL_OUTPUT_MAX_CHARS, toOpenCodeTodos, type NormalizedStep } from "../src/session-tools.js";
+import { joinHeadTailWithCap, normalizeToolDisplayName, scrubUnknownValueBounded, TOOL_OUTPUT_MAX_CHARS, toOpenCodeTodos, type NormalizedStep } from "../src/session-tools.js";
+import { formatStatusMarkdown, formatStatusPlain } from "../src/session-status.js";
 import {
   ACP_TURN_CONTEXT_KEYS,
   AgySessionBridge,
@@ -13,11 +14,8 @@ import {
   buildUsage,
   clearInstructionRuleCache,
   extractOpenCodeInstructionsAsync,
-  formatStatusMarkdown,
-  formatStatusPlain,
   invalidateAgentSystemCache,
   isPromptTextAlreadyContained,
-  normalizeToolDisplayName,
   parseHistoryCheckpoints,
   readAcpTurnContext,
   resolveAgentSystem,

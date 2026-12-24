@@ -47,11 +47,6 @@ import {
 } from "./session-forms.js";
 import { formatStatusMarkdown, formatStatusPlain, type AgyStatusFormatOptions, type AgyStatusSnapshot } from "./session-status.js";
 
-export {
-  createAcpApiCallError, deriveToolTitle, formatStatusMarkdown, formatStatusPlain, normalizeToolDisplayName,
-  unwrapLazyMcpToolCall, type AgyStatusSnapshot,
-};
-
 export type BridgeContext = Pick<Plugin.Context, "location" | "session" | "permission" | "provider" | "model" | "worktree" | "integration" | "agent" | "websearch" | "skill" | "tool" | "vcs" | "reference"> & {
   readonly storage: {
     get(key: string): Promise<any>; set(key: string, value: unknown): Promise<void>; remove(key: string): Promise<void>;

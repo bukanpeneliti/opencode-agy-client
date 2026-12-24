@@ -14,19 +14,15 @@ import {
   isMcpServerEnabled,
   normalizeGuiQuotaPillSetting,
   quotaLevel,
-  removeMcpServerFromLists,
   resolveActiveBlockForBadge,
   resolveQuotaBridgePortState,
   resolveQuotaBridgeTokenState,
   selectLowestQuotaEntry,
-  toggleMcpServerAccess,
   type AgyBlockState,
   type QuotaBadgeView,
   type QuotaEntryLike,
   type QuotaModelClass,
 } from "./tui-helpers.js";
-
-export { normalizeGuiQuotaPillSetting, removeMcpServerFromLists, toggleMcpServerAccess };
 
 type ComposerPillTone = "success" | "warning" | "danger" | "accent";
 export type IconName = string;

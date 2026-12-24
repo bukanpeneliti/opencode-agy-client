@@ -6,7 +6,8 @@ import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
 import { buildForwardedMcpServers, resolveCodeModeMcpTargets } from "../src/code-mode-config.js";
 import { ACP_PROVIDER_ID } from "../src/prompt-guard.js";
-import { AgySessionBridge, readAcpTurnContext, unwrapLazyMcpToolCall, writeAcpTurnContext } from "../src/session-bridge.js";
+import { AgySessionBridge, readAcpTurnContext, writeAcpTurnContext } from "../src/session-bridge.js";
+import { unwrapLazyMcpToolCall } from "../src/session-tools.js";
 import {
   SkillBridgeHost,
   buildOpenCodeSkillsInstructionBlockAsync,

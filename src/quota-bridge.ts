@@ -132,6 +132,7 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
   };
 
   let closed = false;
+  let lastEmittedSnapshot: unknown;
   const fireCallback = <T>(cb: ((arg: T) => void | Promise<void>) | undefined, arg: T) => {
     if (typeof cb !== "function" || closed) return;
     void (async () => {
@@ -194,9 +195,13 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
         });
         if (snapshot.buckets.length === 0) return send(503, { error: "No quota buckets returned by agy usage" });
         const payload = toQuotaV1Payload(snapshot.buckets);
-        fireCallback(options.onQuotaFetched, { entries: payload.entries, text: snapshot.text ?? formatAgyQuotaBuckets(snapshot.buckets), updatedAt: Date.now() });
+        if (snapshot !== lastEmittedSnapshot) {
+          lastEmittedSnapshot = snapshot;
+          fireCallback(options.onQuotaFetched, { entries: payload.entries, text: snapshot.text ?? formatAgyQuotaBuckets(snapshot.buckets), updatedAt: Date.now() });
+        }
         return send(200, payload);
       } catch (err) {
+        lastEmittedSnapshot = undefined;
         fireCallback(options.onQuotaError, err);
         return send(502, { error: scrubSecrets(err instanceof Error ? err.message : String(err), apiKey ? [apiKey] : undefined) });
       }

@@ -1973,6 +1973,76 @@ describe("AgyQuotaBridge pause gate, error callback, and closed suppression", ()
   });
 });
 
+describe("startAgyQuotaBridge dedupe", () => {
+  const TOKEN = "d".repeat(40);
+
+  test("fires onQuotaFetched once for cached snapshot hits and again for a fresh snapshot", async () => {
+    const tempDir = createTempWorkspace();
+    const usageScript = [
+      'const payload = JSON.stringify({ command: { data: { groups: [{ name: "Gemini", buckets: [{ name: "5 Hour Remaining", remaining_fraction: 0.75, reset_time: "2026-12-12T05:00:00Z" }] }] } } });',
+      "process.stdout.write(payload);",
+    ].join("\n");
+    fs.writeFileSync(path.join(tempDir, "usage"), usageScript, "utf8");
+    const previousAgyBin = process.env.AGY_BIN;
+    let fetched = 0;
+    let handle: Awaited<ReturnType<typeof startAgyQuotaBridge>> | undefined;
+    const waitForFetched = async (expected: number) => {
+      for (let i = 0; i < 200 && fetched < expected; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    };
+    try {
+      clearAgyQuotaCache();
+      process.env.AGY_BIN = process.execPath;
+      handle = await startAgyQuotaBridge({
+        getAgyVersion: () => "1.6.0",
+        getAuthMethod: () => "gemini-api-key",
+        getQuotaPauseReason: () => undefined,
+        onQuotaFetched: () => {
+          fetched += 1;
+        },
+        cwd: tempDir,
+        token: TOKEN,
+        port: 0,
+        timeoutMs: 1500,
+        cacheTtlMs: 60_000,
+      });
+      const authorize = { headers: { Authorization: `Bearer ${TOKEN}` } };
+
+      const first = await fetch(handle.url, authorize);
+      const firstBody = (await first.json()) as { version?: string; entries?: unknown[] };
+      expect(first.status).toBe(200);
+      expect(firstBody.version).toBe("quota-v1");
+      expect(firstBody.entries).toHaveLength(1);
+      await waitForFetched(1);
+      expect(fetched).toBe(1);
+
+      const second = await fetch(handle.url, authorize);
+      const secondBody = (await second.json()) as { version?: string; entries?: unknown[] };
+      expect(second.status).toBe(200);
+      expect(secondBody.version).toBe("quota-v1");
+      expect(secondBody.entries).toHaveLength(1);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(fetched).toBe(1);
+
+      clearAgyQuotaCache();
+      const third = await fetch(handle.url, authorize);
+      expect(third.status).toBe(200);
+      await waitForFetched(2);
+      expect(fetched).toBe(2);
+    } finally {
+      if (handle) await handle.close().catch(() => {});
+      clearAgyQuotaCache();
+      if (previousAgyBin === undefined) {
+        delete process.env.AGY_BIN;
+      } else {
+        process.env.AGY_BIN = previousAgyBin;
+      }
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("TOS-5: agy usage failures trip the server breaker", () => {
   const QUOTA_429_FAILURE = "RESOURCE_EXHAUSTED (code 429) Individual quota reached";
   const TOS_403_FAILURE = "PERMISSION_DENIED (code 403): account disabled in this account for violation of Terms of Service";

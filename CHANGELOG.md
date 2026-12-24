@@ -25,7 +25,7 @@
 
 - Added static-prefix directory walks with compiled glob matchers in `code-mode-mcp`, memoized virtual tool definitions and search catalogs, raised MCP tool description limits to 4,096 characters, advertised `fetch` `signal` and `arrayBuffer()` support, and unified reserved MCP server name sets. ([`53cb635`](https://github.com/bukanpeneliti/opencode-agy-client/commit/53cb635))
 - Switched TTL-expired OpenCode tool-list refreshes to stale-while-revalidate and re-armed active-workspace warm-worker idle timers on proxied MCP refreshes. ([`97484de`](https://github.com/bukanpeneliti/opencode-agy-client/commit/97484de))
-- Extended the Code Mode warm-worker idle TTL from 60 seconds to 300 seconds to preserve warm hits across multi-minute turns and subagent waits.
+- Extended the Code Mode warm-worker idle TTL from 60 seconds to 300 seconds to preserve warm hits across multi-minute turns and subagent waits. ([`89a5cbd`](https://github.com/bukanpeneliti/opencode-agy-client/commit/89a5cbd))
 
 ### Subagents
 

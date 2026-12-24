@@ -8,14 +8,15 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { errorMessage, samePath, sleep } from "./isolated-opencode.mjs";
 
-const USAGE = `Usage: node scripts/lib/tui-verify.mjs --help
+const USAGE = `Usage: node scripts/lib/tui-verify.mjs [--help | --run-json <config>]
 
 Library module for isolated ConPTY TUI verification with @microsoft/tui-test.
 runTuiVerification() installs the package under <probeRoot>/tui-runner at
 runtime and never modifies the repository's package.json or node_modules.
 
 Options:
-  --help, -h   Print this usage and exit`;
+  --run-json <config>  Run verification using a JSON options file and print JSON result
+  --help, -h           Print this usage and exit`;
 
 const POLL_INTERVAL_MS = 150;
 const INSTALL_TIMEOUT_MS = 180000;

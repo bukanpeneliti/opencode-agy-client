@@ -2538,6 +2538,357 @@ describe("agy 1.5.31 compatibility", () => {
     });
   });
 
+  test("mid-session base chunk delta is re-injected after manual compact rolls back to the appended baseline", async () => {
+    await withTempDir("agy-compact-ins-delta-", async (directory) => {
+      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+      const sessionID = "ses_compact_ins_delta";
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const insA = "CHUNK_A_CORE\n\nInstructions from: /path/AGENTS.md\nCHUNK_A_FILE_RULE";
+        const insAB = "CHUNK_A_CORE\n\nInstructions from: /path/AGENTS.md\nCHUNK_A_FILE_RULE\n\nInstructions from: /path/OTHER.md\nCHUNK_B_FILE_RULE";
+        const first = await model.doStream({
+          prompt: userPrompt,
+          headers: primaryHeaders(sessionID, "build"),
+          providerOptions: { [ACP_PROVIDER_ID]: { instructions: insA } },
+        } as any);
+        await drainStream(first.stream);
+        expect(harness.newSessionCalls).toHaveLength(1);
+        const append = String(harness.newSessionCalls[0][1]?.antigravity?.systemPrompt?.append ?? "");
+        expect(append).toContain("CHUNK_A_CORE");
+        expect(append).toContain("CHUNK_A_FILE_RULE");
+        expect(append).not.toContain("CHUNK_B_FILE_RULE");
+        expect(promptText(harness.promptCalls.slice(0, 1))).not.toContain("CHUNK_A_CORE");
+
+        const s = (harness.bridge as any).sessions.get(sessionID);
+        const baselineHash = s.systemPromptAppendedHash;
+        const baselineChunks = [...s.systemPromptAppendedBaseChunkHashes];
+        expect(baselineHash).toBeTruthy();
+        expect(baselineChunks).toHaveLength(2);
+        expect(s.injectedOpenCodeInstructionsHash).toBe(baselineHash);
+        expect((harness.storage.data.get(`opencode-agy-client:system-prompt-instructions:${sessionID}`) as any)?.hash).toBe(baselineHash);
+
+        const beforeSecondTurn = harness.promptCalls.length;
+        const secondPrompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
+        const second = await model.doStream({
+          prompt: secondPrompt,
+          headers: primaryHeaders(sessionID, "build"),
+          providerOptions: { [ACP_PROVIDER_ID]: { instructions: insAB } },
+        } as any);
+        await drainStream(second.stream);
+        const secondText = promptText(harness.promptCalls.slice(beforeSecondTurn));
+        expect(secondText).toContain("[OpenCode session instructions]");
+        expect(secondText).toContain("CHUNK_B_FILE_RULE");
+        expect(secondText).not.toContain("CHUNK_A_CORE");
+        expect(secondText).not.toContain("CHUNK_A_FILE_RULE");
+        expect(s.systemPromptAppendedHash).toBe(baselineHash);
+        expect(s.injectedOpenCodeInstructionsHash).not.toBe(baselineHash);
+        expect(s.injectedBaseChunkHashes).toHaveLength(3);
+
+        s.availableCommands = new Set(["compact"]);
+        const compacted = await harness.bridge.compactSession(sessionID);
+        expect(compacted.compacted).toBe(true);
+        expect(s.injectedOpenCodeInstructionsHash).toBe(baselineHash);
+        expect(s.systemPromptAppendedHash).toBe(baselineHash);
+        expect([...s.injectedBaseChunkHashes]).toEqual(baselineChunks);
+        expect(harness.storage.data.get(`opencode-agy-client:instructions:${sessionID}`)).toBe(baselineHash);
+        expect(harness.storage.data.has(`opencode-agy-client:history:${sessionID}`)).toBe(false);
+
+        const beforeThirdTurn = harness.promptCalls.length;
+        const thirdPrompt = [...secondPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "again" }] }];
+        const third = await model.doStream({
+          prompt: thirdPrompt,
+          headers: primaryHeaders(sessionID, "build"),
+          providerOptions: { [ACP_PROVIDER_ID]: { instructions: insAB } },
+        } as any);
+        await drainStream(third.stream);
+        const thirdText = promptText(harness.promptCalls.slice(beforeThirdTurn));
+        expect(thirdText).toContain("[OpenCode session instructions]");
+        expect(thirdText).toContain("CHUNK_B_FILE_RULE");
+        expect(thirdText).not.toContain("CHUNK_A_CORE");
+        expect(thirdText).not.toContain("CHUNK_A_FILE_RULE");
+        expect(s.systemPromptAppendedHash).toBe(baselineHash);
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("restart resume preserves the appended baseline after a mid-session delta so compact re-injects only the delta", async () => {
+    await withTempDir("agy-compact-ins-resume-", async (directory) => {
+      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+      const sessionID = "ses_compact_ins_resume";
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const insA = "CHUNK_A_CORE\n\nInstructions from: /path/AGENTS.md\nCHUNK_A_FILE_RULE";
+        const insAB = "CHUNK_A_CORE\n\nInstructions from: /path/AGENTS.md\nCHUNK_A_FILE_RULE\n\nInstructions from: /path/OTHER.md\nCHUNK_B_FILE_RULE";
+        const first = await model.doStream({
+          prompt: userPrompt,
+          headers: primaryHeaders(sessionID, "build"),
+          providerOptions: { [ACP_PROVIDER_ID]: { instructions: insA } },
+        } as any);
+        await drainStream(first.stream);
+        const s = (harness.bridge as any).sessions.get(sessionID);
+        const baselineHash = s.systemPromptAppendedHash;
+        const baselineChunks = [...s.systemPromptAppendedBaseChunkHashes];
+        expect(baselineHash).toBeTruthy();
+
+        const secondPrompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
+        const second = await model.doStream({
+          prompt: secondPrompt,
+          headers: primaryHeaders(sessionID, "build"),
+          providerOptions: { [ACP_PROVIDER_ID]: { instructions: insAB } },
+        } as any);
+        await drainStream(second.stream);
+        const deltaHash = s.injectedOpenCodeInstructionsHash;
+        expect(deltaHash).not.toBe(baselineHash);
+        expect(s.systemPromptAppendedHash).toBe(baselineHash);
+
+        await harness.bridge.disposeSessionProcess(sessionID);
+        const beforeResumeTurn = harness.promptCalls.length;
+        const thirdPrompt = [...secondPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "again" }] }];
+        const third = await model.doStream({
+          prompt: thirdPrompt,
+          headers: primaryHeaders(sessionID, "build"),
+          providerOptions: { [ACP_PROVIDER_ID]: { instructions: insAB } },
+        } as any);
+        await drainStream(third.stream);
+        expect(harness.resumeSessionCalls).toHaveLength(1);
+        const resumeAppend = String(harness.resumeSessionCalls[0][2]?.antigravity?.systemPrompt?.append ?? "");
+        expect(resumeAppend).toBe("");
+        const resumedText = promptText(harness.promptCalls.slice(beforeResumeTurn));
+        expect(resumedText).not.toContain("[OpenCode session instructions]");
+        expect(resumedText).not.toContain("CHUNK_B_FILE_RULE");
+        expect(s.systemPromptAppendedHash).toBe(baselineHash);
+        expect([...s.systemPromptAppendedBaseChunkHashes]).toEqual(baselineChunks);
+        expect(s.injectedOpenCodeInstructionsHash).toBe(deltaHash);
+        expect((harness.storage.data.get(`opencode-agy-client:system-prompt-instructions:${sessionID}`) as any)?.hash).toBe(baselineHash);
+
+        s.availableCommands = new Set(["compact"]);
+        const compacted = await harness.bridge.compactSession(sessionID);
+        expect(compacted.compacted).toBe(true);
+        expect(s.injectedOpenCodeInstructionsHash).toBe(baselineHash);
+        expect([...s.injectedBaseChunkHashes]).toEqual(baselineChunks);
+        expect(harness.storage.data.get(`opencode-agy-client:instructions:${sessionID}`)).toBe(baselineHash);
+
+        const beforeFourthTurn = harness.promptCalls.length;
+        const fourthPrompt = [...thirdPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "fourth" }] }];
+        const fourth = await model.doStream({
+          prompt: fourthPrompt,
+          headers: primaryHeaders(sessionID, "build"),
+          providerOptions: { [ACP_PROVIDER_ID]: { instructions: insAB } },
+        } as any);
+        await drainStream(fourth.stream);
+        const fourthText = promptText(harness.promptCalls.slice(beforeFourthTurn));
+        expect(fourthText).toContain("[OpenCode session instructions]");
+        expect(fourthText).toContain("CHUNK_B_FILE_RULE");
+        expect(fourthText).not.toContain("CHUNK_A_CORE");
+        expect(fourthText).not.toContain("CHUNK_A_FILE_RULE");
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("silent compaction_update completed rolls back agent and instruction deltas before the next turn", async () => {
+    await withTempDir("agy-compact-ins-silent-update-", async (directory) => {
+      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+      const sessionID = "ses_compact_ins_silent_update";
+      const settle = async () => { await new Promise<void>((resolve) => setTimeout(resolve, 10)); };
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const insA = "CHUNK_A_CORE\n\nInstructions from: /path/AGENTS.md\nCHUNK_A_FILE_RULE";
+        const insAB = "CHUNK_A_CORE\n\nInstructions from: /path/AGENTS.md\nCHUNK_A_FILE_RULE\n\nInstructions from: /path/OTHER.md\nCHUNK_B_FILE_RULE";
+        const first = await model.doStream({
+          prompt: userPrompt,
+          headers: primaryHeaders(sessionID, "build"),
+          providerOptions: { [ACP_PROVIDER_ID]: { agent: "build", instructions: insA } },
+        } as any);
+        await drainStream(first.stream);
+        const s = (harness.bridge as any).sessions.get(sessionID);
+        const baselineHash = s.systemPromptAppendedHash;
+        const baselineChunks = [...s.systemPromptAppendedBaseChunkHashes];
+        expect(baselineHash).toBeTruthy();
+
+        const alphaOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: insAB } };
+        const beforeSecondTurn = harness.promptCalls.length;
+        const secondPrompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
+        const second = await model.doStream({
+          prompt: secondPrompt,
+          headers: primaryHeaders(sessionID, "alpha"),
+          providerOptions: alphaOptions,
+        } as any);
+        await drainStream(second.stream);
+        const secondText = promptText(harness.promptCalls.slice(beforeSecondTurn));
+        expect(secondText).toContain("[Active OpenCode agent: alpha]");
+        expect(secondText).toContain("CHUNK_B_FILE_RULE");
+        expect(s.injectedAgentInstructions).toBe("alpha");
+        const deltaHash = s.injectedOpenCodeInstructionsHash;
+        expect(deltaHash).not.toBe(baselineHash);
+
+        const emitUpdate = (payload: any) => (harness.bridge as any).handleAcpUpdate(s, payload);
+        emitUpdate({ sessionUpdate: "compaction_update", status: "in_progress" });
+        expect(s.injectedAgentInstructions).toBe("alpha");
+        expect(s.injectedOpenCodeInstructionsHash).toBe(deltaHash);
+
+        emitUpdate({ sessionUpdate: "compaction_update", status: "completed" });
+        expect(s.injectedAgentInstructions).toBeUndefined();
+        expect(s.injectedOpenCodeInstructionsHash).toBe(baselineHash);
+        expect([...s.injectedBaseChunkHashes]).toEqual(baselineChunks);
+        expect(s.lastPositiveContextUsed).toBeUndefined();
+        await settle();
+        expect(harness.storage.data.get(`opencode-agy-client:instructions:${sessionID}`)).toBe(baselineHash);
+
+        const beforeThirdTurn = harness.promptCalls.length;
+        const thirdPrompt = [...secondPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "again" }] }];
+        const third = await model.doStream({
+          prompt: thirdPrompt,
+          headers: primaryHeaders(sessionID, "alpha"),
+          providerOptions: alphaOptions,
+        } as any);
+        await drainStream(third.stream);
+        const thirdText = promptText(harness.promptCalls.slice(beforeThirdTurn));
+        expect(thirdText).toContain("[Active OpenCode agent: alpha]");
+        expect(thirdText).toContain("ALPHA CUSTOM SYSTEM");
+        expect(thirdText).toContain("CHUNK_B_FILE_RULE");
+        expect(thirdText).not.toContain("CHUNK_A_CORE");
+        expect(thirdText).not.toContain("CHUNK_A_FILE_RULE");
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("silent usage_update drop rolls back only on a same-model large drop", async () => {
+    await withTempDir("agy-compact-ins-silent-usage-", async (directory) => {
+      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+      const sessionID = "ses_compact_ins_silent_usage";
+      const settle = async () => { await new Promise<void>((resolve) => setTimeout(resolve, 10)); };
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const insA = "CHUNK_A_CORE\n\nInstructions from: /path/AGENTS.md\nCHUNK_A_FILE_RULE";
+        const insAB = "CHUNK_A_CORE\n\nInstructions from: /path/AGENTS.md\nCHUNK_A_FILE_RULE\n\nInstructions from: /path/OTHER.md\nCHUNK_B_FILE_RULE";
+        const first = await model.doStream({
+          prompt: userPrompt,
+          headers: primaryHeaders(sessionID, "build"),
+          providerOptions: { [ACP_PROVIDER_ID]: { agent: "build", instructions: insA } },
+        } as any);
+        await drainStream(first.stream);
+        const s = (harness.bridge as any).sessions.get(sessionID);
+        const baselineHash = s.systemPromptAppendedHash;
+        const baselineChunks = [...s.systemPromptAppendedBaseChunkHashes];
+        expect(baselineHash).toBeTruthy();
+
+        const alphaOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: insAB } };
+        const secondPrompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
+        const second = await model.doStream({
+          prompt: secondPrompt,
+          headers: primaryHeaders(sessionID, "alpha"),
+          providerOptions: alphaOptions,
+        } as any);
+        await drainStream(second.stream);
+        const deltaHash = s.injectedOpenCodeInstructionsHash;
+        expect(s.injectedAgentInstructions).toBe("alpha");
+        expect(deltaHash).not.toBe(baselineHash);
+
+        const emitUpdate = (payload: any) => (harness.bridge as any).handleAcpUpdate(s, payload);
+        emitUpdate({ sessionUpdate: "usage_update", used: 0 });
+        expect(s.lastContextUsed).toBe(0);
+        expect(s.lastPositiveContextUsed).toBeUndefined();
+        expect(s.injectedOpenCodeInstructionsHash).toBe(deltaHash);
+
+        emitUpdate({ sessionUpdate: "usage_update", used: 120_000 });
+        expect(s.lastPositiveContextUsed).toBe(120_000);
+        expect(s.injectedOpenCodeInstructionsHash).toBe(deltaHash);
+
+        emitUpdate({ sessionUpdate: "usage_update", used: 100_000 });
+        expect(s.injectedAgentInstructions).toBe("alpha");
+        expect(s.injectedOpenCodeInstructionsHash).toBe(deltaHash);
+
+        emitUpdate({ sessionUpdate: "usage_update", used: 120_000 });
+        s.pendingModelId = "gemini-4-carbon";
+        emitUpdate({ sessionUpdate: "usage_update", used: 40_000 });
+        expect(s.injectedAgentInstructions).toBe("alpha");
+        expect(s.injectedOpenCodeInstructionsHash).toBe(deltaHash);
+        expect(s.lastPositiveContextUsed).toBe(40_000);
+        expect(s.lastPositiveContextModelId).toBe("gemini-4-carbon");
+
+        emitUpdate({ sessionUpdate: "usage_update", used: 120_000 });
+        expect(s.injectedOpenCodeInstructionsHash).toBe(deltaHash);
+        emitUpdate({ sessionUpdate: "usage_update", used: 45_000 });
+        expect(s.injectedAgentInstructions).toBeUndefined();
+        expect(s.injectedOpenCodeInstructionsHash).toBe(baselineHash);
+        expect([...s.injectedBaseChunkHashes]).toEqual(baselineChunks);
+        expect(s.lastPositiveContextUsed).toBe(45_000);
+        await settle();
+        expect(harness.storage.data.get(`opencode-agy-client:instructions:${sessionID}`)).toBe(baselineHash);
+        s.pendingModelId = undefined;
+
+        const beforeThirdTurn = harness.promptCalls.length;
+        const thirdPrompt = [...secondPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "again" }] }];
+        const third = await model.doStream({
+          prompt: thirdPrompt,
+          headers: primaryHeaders(sessionID, "alpha"),
+          providerOptions: alphaOptions,
+        } as any);
+        await drainStream(third.stream);
+        const thirdText = promptText(harness.promptCalls.slice(beforeThirdTurn));
+        expect(thirdText).toContain("[Active OpenCode agent: alpha]");
+        expect(thirdText).toContain("ALPHA CUSTOM SYSTEM");
+        expect(thirdText).toContain("CHUNK_B_FILE_RULE");
+        expect(thirdText).not.toContain("CHUNK_A_CORE");
+        expect(thirdText).not.toContain("CHUNK_A_FILE_RULE");
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("silent usage_update drop on an unchanged appended session injects no blocks on the next turn", async () => {
+    await withTempDir("agy-compact-ins-silent-usage-unchanged-", async (directory) => {
+      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+      const sessionID = "ses_compact_ins_silent_usage_unchanged";
+      const settle = async () => { await new Promise<void>((resolve) => setTimeout(resolve, 10)); };
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const insA = "CHUNK_A_CORE\n\nInstructions from: /path/AGENTS.md\nCHUNK_A_FILE_RULE";
+        const first = await model.doStream({
+          prompt: userPrompt,
+          headers: primaryHeaders(sessionID, "build"),
+          providerOptions: { [ACP_PROVIDER_ID]: { agent: "build", instructions: insA } },
+        } as any);
+        await drainStream(first.stream);
+        const s = (harness.bridge as any).sessions.get(sessionID);
+        const baselineHash = s.systemPromptAppendedHash;
+        expect(baselineHash).toBeTruthy();
+        expect(s.injectedOpenCodeInstructionsHash).toBe(baselineHash);
+
+        const emitUpdate = (payload: any) => (harness.bridge as any).handleAcpUpdate(s, payload);
+        emitUpdate({ sessionUpdate: "usage_update", used: 120_000 });
+        emitUpdate({ sessionUpdate: "usage_update", used: 45_000 });
+        expect(s.injectedOpenCodeInstructionsHash).toBe(baselineHash);
+        expect(s.systemPromptAppendedHash).toBe(baselineHash);
+        await settle();
+        expect(harness.storage.data.get(`opencode-agy-client:instructions:${sessionID}`)).toBe(baselineHash);
+
+        const beforeSecondTurn = harness.promptCalls.length;
+        const secondPrompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
+        const second = await model.doStream({
+          prompt: secondPrompt,
+          headers: primaryHeaders(sessionID, "build"),
+          providerOptions: { [ACP_PROVIDER_ID]: { agent: "build", instructions: insA } },
+        } as any);
+        await drainStream(second.stream);
+        const secondText = promptText(harness.promptCalls.slice(beforeSecondTurn));
+        expect(secondText).not.toContain("[OpenCode session instructions]");
+        expect(secondText).not.toContain("[Active OpenCode agent:");
+        expect(secondText).not.toContain("CHUNK_A_CORE");
+        expect(secondText).not.toContain("CHUNK_A_FILE_RULE");
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
   test("session/resume appends active agent instructions after an agent switch while the process is down", async () => {
     await withTempDir("agy-agent-append-resume-switch-", async (directory) => {
       const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });

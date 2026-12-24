@@ -351,9 +351,11 @@ export default Plugin.define({
       forkSessionIdCache.set(sid, forkID);
     };
 
+    await (subagentBroker ? subagentBroker.hydrateReloadCancelledChildren().catch(() => {}) : Promise.resolve());
+
     const [
       mcpReg, websearchReg, toolReg,
-      , ,
+      ,
       shellHookReg, integrationReg, initialActiveConnection,
       hookRegs, commandReg,
     ] = await Promise.all([
@@ -370,7 +372,6 @@ export default Plugin.define({
         if (bridgeReady && bridgeRef && !stopped) bridgeRef.invalidateCodeModeMcpTools();
       }),
       bridge.hydrateCatalog().catch((err) => bridge.addStartupWarning("model catalog", errStr(err))),
-      subagentBroker ? subagentBroker.hydrateReloadCancelledChildren().catch(() => {}) : Promise.resolve(),
       (async () => {
         try {
           return await ctx.shell?.hook?.("create.before", async (invocation) => {
@@ -770,7 +771,13 @@ export default Plugin.define({
       }
     })();
 
-    resumeTimer = setTimeout(() => { if (!stopped) void Promise.allSettled([subagentBroker?.restoreInterruptedRuns(), bridge.scheduleResumeInterruptedTurns()]); }, 300);
+    resumeTimer = setTimeout(() => {
+      if (stopped) return;
+      void (async () => {
+        await subagentBroker?.restoreInterruptedRuns().catch(() => {});
+        if (!stopped) await bridge.scheduleResumeInterruptedTurns().catch(() => {});
+      })();
+    }, 300);
     resumeTimer.unref?.();
     await resolveAgyBinaryDiagnosticAsync().catch(() => undefined);
     if (bridge.canStartEmptyCatalogProbe()) {

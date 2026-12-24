@@ -8830,6 +8830,136 @@ describe("subagent restored context and suppressed background counts", () => {
     }
   });
 
+  test("real broker without session.active gates restart-resume prompt for a reused running child, then one background-result turn runs", async () => {
+    const directory = process.cwd();
+    const parentID = "ses_restart_real_broker";
+    const childID = "ses_d5ac4c363ffeRawyg873Al17Vs";
+    const now = Date.now();
+    let releaseWait: (() => void) | undefined;
+    const waitGate = new Promise<void>((resolve) => {
+      releaseWait = resolve;
+    });
+    let childDone = false;
+    const child: any = {
+      id: childID,
+      parentID,
+      agent: "explore",
+      title: "Reused running task",
+      model: { providerID: "openai", id: "gpt-5.4" },
+      location: { directory },
+      metadata: { opencodeAgyClientSubagent: { parentSessionID: parentID, agent: "explore", description: "Reused running task", model: "openai/gpt-5.4" } },
+      time: { created: now - 300_000, updated: now, busy: now - 5_000, idle: now - 260_000 },
+      permissions: [],
+    };
+    const sessions = new Map<string, any>([
+      [parentID, { id: parentID, agent: "build", model: { providerID: "agy-client", id: "gemini-3-pro" }, location: { directory }, permissions: [] }],
+      [childID, child],
+    ]);
+    const brokerCtx: any = {
+      storage: createReloadTestStorage(),
+      session: {
+        get: async ({ sessionID }: any) => sessions.get(sessionID),
+        list: async () => ({ data: [child] }),
+        context: async ({ sessionID }: any) => (sessionID === parentID ? [] : childDone ? [{ type: "assistant", finish: "stop", content: [{ type: "text", text: "done" }] }] : []),
+        wait: async ({ sessionID }: any) => {
+          if (sessionID === childID && !childDone) await waitGate;
+        },
+        prompt: async () => {},
+        synthetic: async () => {},
+        interrupt: async () => {},
+        remove: async () => {},
+        hook: async () => ({ dispose() {} }),
+        // Deliberately no `active` method: production @opencode/plugin v2.6.7 does not provide one.
+      },
+      permission: { assert: async () => {}, list: async () => [], reply: async () => {}, hook: async () => ({ dispose() {} }) },
+      tool: { hook: async () => ({ dispose() {} }) },
+      agent: {
+        list: async () => ({
+          data: [
+            { id: "build", mode: "primary", model: { providerID: "openai", id: "gpt-5.4" }, permissions: [] },
+            { id: "explore", mode: "subagent", model: { providerID: "openai", id: "gpt-5.4" }, permissions: [{ action: "edit", resource: "*", effect: "deny" }] },
+          ],
+        }),
+      },
+      model: { list: async () => ({ data: [{ providerID: "openai", id: "gpt-5.4", type: "chat" }] }), default: async () => ({ data: { providerID: "openai", id: "gpt-5.4" } }) },
+    };
+    const broker = new SubagentBroker(brokerCtx, directory);
+    const sentPrompts: any[][] = [];
+    const syntheticCalls: any[] = [];
+    const bridge = new AgySessionBridge(
+      {
+        location: { directory, project: { id: "proj_restart_real_broker" } },
+        storage: createReloadTestStorage(),
+        session: {
+          synthetic: async (input: any) => {
+            syntheticCalls.push(input);
+          },
+        },
+      } as any,
+      directory,
+      { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false, subagentBroker: broker } as any,
+    );
+    const fakeProc: any = {
+      alive: true,
+      isClosed: false,
+      supportsCloseSession: () => false,
+      stop: async () => {},
+      dispose: async () => {},
+      prompt: async (_acpId: string, blocks: any[]) => {
+        sentPrompts.push(blocks);
+        return { stopReason: "end_turn" };
+      },
+    };
+    let ensureCalls = 0;
+    (bridge as any).ensureAcpSession = async (s: any, modelId: string) => {
+      ensureCalls += 1;
+      s.proc = fakeProc;
+      s.acpSessionId = "acp-restart-real-1";
+      s.lastModelId = modelId;
+      return { proc: fakeProc, acpSessionId: "acp-restart-real-1", sessionState: "live" };
+    };
+    (bridge as any).inspectExternalHistory = async () => ({ hasExternalHistory: false, trailingExternalAssistantCount: 0, contextList: [] });
+    const model = bridge.createLanguageModel("gemini-4-neon");
+    const headersFor = (sessionID: string) => ({ "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID });
+    const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
+    try {
+      const waiting = await drainStream(
+        (await model.doStream({
+          prompt: [userMsg("The server restarted while you were working. Continue from where you left off without repeating completed work.")],
+          headers: headersFor(parentID),
+        } as any)).stream,
+      );
+      expect(waiting.rawFinish).toBe("subagent_restart_waiting");
+      expect(ensureCalls).toBe(0);
+      expect(sentPrompts.length).toBe(0);
+      expect(broker.hasActiveRuns(parentID)).toBe(true);
+
+      const settledAt = Date.now();
+      child.time = { created: now - 300_000, updated: settledAt, busy: settledAt - 20_000, idle: settledAt - 1_000 };
+      childDone = true;
+      releaseWait?.();
+      const deadline = Date.now() + 2_000;
+      while (broker.hasActiveRuns(parentID) && Date.now() < deadline) await delay(5);
+      expect(broker.hasActiveRuns(parentID)).toBe(false);
+
+      const bgBlock = `<background-result kind="subagent" sessionID="${childID}" state="completed">Result ${childID}</background-result>`;
+      const second = await drainStream(
+        (await model.doStream({
+          prompt: [userMsg(bgBlock)],
+          headers: headersFor(parentID),
+        } as any)).stream,
+      );
+      expect(second.rawFinish).toBe("end_turn");
+      expect(ensureCalls).toBe(1);
+      expect(sentPrompts.length).toBe(1);
+    } finally {
+      childDone = true;
+      releaseWait?.();
+      await broker.dispose().catch(() => {});
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
   test("resumeInterruptedTurns skips the premature synthetic while subagents are active, arms the deferred wait, and falls back cleanly on drain without a background-result", async () => {
     const storage = createReloadTestStorage();
     const syntheticCalls: any[] = [];

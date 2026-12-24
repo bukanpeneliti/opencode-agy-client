@@ -629,6 +629,12 @@ export function hasSensitiveShellToken(command: string, isAllowedPath?: (candida
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const nonEmpty = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
+function isChildSessionBusy(child: any): boolean {
+  const busy = typeof child?.time?.busy === "number" && Number.isFinite(child.time.busy) ? child.time.busy : undefined;
+  if (busy === undefined) return false;
+  const idle = typeof child?.time?.idle === "number" && Number.isFinite(child.time.idle) ? child.time.idle : undefined;
+  return idle === undefined || busy > idle;
+}
 function normalizeRunDescription(description: string): string { return description.trim().replace(/\s+/g, " ").toLowerCase(); }
 function hashSubagentPrompt(prompt: string): string { return crypto.createHash("sha256").update(prompt.trim()).digest("hex").slice(0, 24); }
 const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -866,6 +872,7 @@ export class SubagentBroker {
   private readonly reloadCancelledChildren = new Map<string, number>();
   private readonly pendingReloadRuns = new Map<string, { readonly parentSessionID: string; readonly sessionID: string; readonly agent: string; readonly description: string; readonly readOnly: boolean; readonly savedAt: number; readonly promptHash?: string }>();
   private readonly reconcileInFlight = new Map<string, Promise<{ readonly listed: any[]; readonly listAttempted: boolean }>>();
+  private hydrationPromise?: Promise<void>;
   private readonly completedRuns = new Map<string, { readonly parentSessionID: string; readonly status: "completed" | "failed" | "cancelled"; readonly finishedAt: number }>();
   private readonly agentCatalogCache = new Map<string, { expiresAt: number; data: { subagents: ReadonlyMap<string, SubagentTarget>; primaryAgents: ReadonlyMap<string, PrimaryAgentPolicy>; chatModels: readonly ChatModelInfo[] | undefined } }>();
   private readonly agentCatalogInFlight = new Map<string, Promise<{ subagents: ReadonlyMap<string, SubagentTarget>; primaryAgents: ReadonlyMap<string, PrimaryAgentPolicy>; chatModels: readonly ChatModelInfo[] | undefined }>>();
@@ -1053,7 +1060,17 @@ export class SubagentBroker {
     }
   }
 
-  async hydrateReloadCancelledChildren(): Promise<void> {
+  hydrateReloadCancelledChildren(): Promise<void> {
+    if (this.hydrationPromise) return this.hydrationPromise;
+    const task = this.hydrateReloadCancelledChildrenInternal().catch(() => {});
+    this.hydrationPromise = task;
+    void task.finally(() => {
+      if (this.hydrationPromise === task) this.hydrationPromise = undefined;
+    });
+    return task;
+  }
+
+  private async hydrateReloadCancelledChildrenInternal(): Promise<void> {
     if (this.ctx.storage && !this.disposed) {
       try {
         const raw: unknown = await this.ctx.storage.get(this.reloadCancelledStorageKey());
@@ -1146,22 +1163,27 @@ export class SubagentBroker {
   private async reconcileActiveRunsWithListed(parentSessionID: string): Promise<{ readonly listed: any[]; readonly listAttempted: boolean }> {
     if (this.disposed || !parentSessionID) return { listed: [], listAttempted: false };
     const sessionApi = this.ctx.session as any;
-    if (typeof sessionApi.active !== "function" || typeof sessionApi.list !== "function") return { listed: [], listAttempted: false };
+    if (typeof sessionApi.list !== "function") return { listed: [], listAttempted: false };
     const inflight = this.reconcileInFlight.get(parentSessionID);
     if (inflight) return inflight;
     let task: Promise<{ readonly listed: any[]; readonly listAttempted: boolean }>;
     task = (async () => {
+      await this.hydrationPromise?.catch(() => {});
+      const hasActiveApi = typeof sessionApi.active === "function";
       const [activeMap, listed] = await Promise.all([
-        this.withTimeout(Promise.resolve(sessionApi.active()), 2_000).catch(() => undefined),
+        hasActiveApi ? this.withTimeout(Promise.resolve(sessionApi.active()), 2_000).catch(() => undefined) : Promise.resolve(undefined),
         this.withTimeout(Promise.resolve(sessionApi.list({ parentID: parentSessionID, archived: false, limit: 50 })), 2_000).catch(() => undefined),
       ]);
       const sessions = Array.isArray(listed) ? listed : Array.isArray((listed as any)?.data) ? (listed as any).data : [];
-      if (!isRecord(activeMap)) return { listed: sessions, listAttempted: true };
+      const useActiveMap = isRecord(activeMap);
       let parentInfoPromise: Promise<unknown> | undefined;
       for (const child of sessions) {
         if (typeof child?.id !== "string" || !child.id || child.parentID !== parentSessionID || child.time?.archived) continue;
-        const activeEntry = activeMap[child.id];
-        if (!isRecord(activeEntry) || activeEntry.type !== "running") continue;
+        const activeEntry = activeMap?.[child.id];
+        const isRunning = useActiveMap
+          ? (isRecord(activeEntry) && activeEntry.type === "running")
+          : isChildSessionBusy(child);
+        if (!isRunning) continue;
         if (this.childRuns.has(child.id)) continue;
         const subMeta = isRecord(child.metadata?.opencodeAgyClientSubagent) ? child.metadata.opencodeAgyClientSubagent : undefined;
         if (!subMeta || (subMeta.parentSessionID && subMeta.parentSessionID !== parentSessionID)) continue;
@@ -1201,6 +1223,7 @@ export class SubagentBroker {
     options?: { readonly prompt?: readonly any[]; readonly sinceMs?: number },
   ): Promise<ReadonlyArray<{ readonly sessionID: string; readonly agent: string; readonly description: string }>> {
     if (this.disposed || !parentSessionID) return [];
+    await this.hydrationPromise?.catch(() => {});
     const reconciled = await this.reconcileActiveRunsWithListed(parentSessionID).catch(() => ({ listed: [] as any[], listAttempted: false }));
     const out: Array<{ readonly sessionID: string; readonly agent: string; readonly description: string }> = [...this.listActiveRuns(parentSessionID)];
     const seen = new Set(out.map((r) => r.sessionID));
@@ -1273,6 +1296,13 @@ export class SubagentBroker {
       const subMeta = isRecord(child.metadata?.opencodeAgyClientSubagent) ? child.metadata.opencodeAgyClientSubagent : undefined;
       if (!subMeta || (subMeta.parentSessionID && subMeta.parentSessionID !== parentSessionID)) continue;
       if (typeof child.location?.directory === "string" && !isPathInsideRoot(this.workspaceRoot, await canonicalizePathAsync(child.location.directory))) continue;
+      if (isChildSessionBusy(child)) {
+        const busyAgent = nonEmpty(subMeta.agent) || nonEmpty(child.agent) || "subagent";
+        const busyDescription = nonEmpty(subMeta.description) || nonEmpty(child.title) || "Background task";
+        out.push({ sessionID: child.id, agent: busyAgent, description: busyDescription });
+        seen.add(child.id);
+        continue;
+      }
       const childFinishedAt = typeof child.time?.idle === "number" && Number.isFinite(child.time.idle) ? child.time.idle : (typeof child.time?.updated === "number" && Number.isFinite(child.time.updated) ? child.time.updated : undefined);
       if (childFinishedAt === undefined) continue;
       if (now - childFinishedAt > RECENT_UNDELIVERED_RESULT_WINDOW_MS) continue;
@@ -1712,6 +1742,7 @@ export class SubagentBroker {
 
         await this.withTimeout(Promise.resolve(this.ctx.session.wait({ sessionID: childSessionID })), CHILD_SETTLE_MS).catch(() => {});
         if (this.disposed) return;
+        if (this.childRuns.has(childSessionID)) { await dropItem(item); continue; }
         const awaitingBackground = item.awaitingBackground === true;
         const existingMessages = (await this.ctx.session.context({ sessionID: childSessionID }).catch(() => [])) as any[];
         const assistantMessages = Array.isArray(existingMessages) ? existingMessages.filter((m) => m?.type === "assistant") : [];
@@ -1748,6 +1779,17 @@ export class SubagentBroker {
           }
           await dropItem(item);
           run.completionPromise = this.completeBackgroundRun(run, childSessionID, priorCount, "", priorLastText);
+          continue;
+        }
+        const latestChild = await this.ctx.session.get({ sessionID: childSessionID }).catch(() => child);
+        if (isChildSessionBusy(latestChild)) {
+          await dropItem(item);
+          run.completionPromise = this.completeBackgroundRun(run, childSessionID, 0, "");
+          continue;
+        }
+        if (typeof latestChild?.time?.idle === "number" && Number.isFinite(latestChild.time.idle) && latestChild.time.idle > rec.savedAt && (latestChild as any)?.outcome === "succeeded") {
+          this.finishRun(run);
+          await dropItem(item);
           continue;
         }
         this.reloadCancelledChildren.set(childSessionID, Date.now());

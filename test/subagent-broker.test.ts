@@ -4499,6 +4499,223 @@ describe("SubagentBroker regression: dispose race, settled cancel, and reload re
       expect(harness.activeHooks).toBe(0);
     }
   });
+
+  test("reconcileActiveRuns adopts busy children without session.active (fresh, reused, settled)", async () => {
+    await withTempDir("agy-subagent-no-active-", async (root) => {
+      const storage = createReloadTestStorage();
+      const parentID = "p1";
+      const freshID = "child-no-active-fresh";
+      const reusedID = "ses_d5ac4c363ffeRawyg873Al17Vs";
+      const settledID = "child-no-active-settled";
+      const now = Date.now();
+      const makeChild = (id: string, description: string, time: Record<string, number>) => ({
+        id,
+        parentID,
+        agent: "reviewer",
+        title: description,
+        model: { providerID: "openai", id: "gpt-5.4" },
+        location: { directory: root },
+        metadata: { opencodeAgyClientSubagent: { parentSessionID: parentID, agent: "reviewer", description, model: "openai/gpt-5.4" } },
+        time: { created: now - 300_000, updated: now, ...time },
+        permissions: [],
+      });
+      const fresh = makeChild(freshID, "Fresh busy task", { busy: now - 5_000 });
+      const reused = makeChild(reusedID, "Reused busy task", { busy: now - 5_000, idle: now - 260_000 });
+      const settled = makeChild(settledID, "Settled idle task", { busy: now - 200_000, idle: now - 180_000 });
+      const children = [fresh, reused, settled];
+      const sessions = new Map<string, any>([
+        [parentID, { id: parentID, agent: "build", model: { providerID: "agy-client", id: "gemini-3-pro" }, location: { directory: root }, permissions: [] }],
+        ...children.map((child) => [child.id, child] as const),
+      ]);
+      let releaseWait: (() => void) | undefined;
+      const waitGate = new Promise<void>((resolve) => {
+        releaseWait = resolve;
+      });
+      let childDone = false;
+      const ctx = createBrokerContext({
+        root,
+        storage,
+        sessions,
+        nextChildID: () => "unused-child",
+        wait: async ({ sessionID }) => {
+          if (sessionID !== parentID && !childDone) await waitGate;
+        },
+        context: async ({ sessionID }) => (sessionID === parentID ? [] : childDone ? [{ type: "assistant", finish: "stop", content: [{ type: "text", text: "done" }] }] : []),
+      });
+      ctx.session.list = async () => ({ data: children });
+      // Production plugin API (@opencode/plugin v2.6.7) has no session.active method.
+      expect(typeof (ctx.session as any).active).not.toBe("function");
+      const broker = new SubagentBroker(ctx, root);
+      try {
+        await broker.reconcileActiveRuns(parentID);
+        const expected = [
+          { sessionID: freshID, agent: "reviewer", description: "Fresh busy task" },
+          { sessionID: reusedID, agent: "reviewer", description: "Reused busy task" },
+        ];
+        expect(broker.listActiveRuns(parentID)).toEqual(expected);
+        expect(await broker.findPendingParentSubagentWork(parentID)).toEqual(expected);
+        childDone = true;
+        releaseWait?.();
+        await waitUntil(() => !broker.hasActiveRuns(parentID));
+        expect(broker.hasActiveRuns(parentID)).toBe(false);
+      } finally {
+        childDone = true;
+        releaseWait?.();
+        await broker.dispose();
+      }
+    });
+  });
+
+  test("findPendingParentSubagentWork awaits in-flight hydration so stored pending runs are visible", async () => {
+    await withTempDir("agy-subagent-hydrate-await-", async (root) => {
+      const storage = createReloadTestStorage();
+      const parentID = "p1";
+      const childID = "child-hydrate-pending";
+      const sessions = new Map<string, any>([
+        [parentID, { id: parentID, agent: "build", model: { providerID: "agy-client", id: "gemini-3-pro" }, location: { directory: root }, permissions: [] }],
+      ]);
+      const ctx = createBrokerContext({
+        root,
+        storage,
+        sessions,
+        nextChildID: () => "unused-child",
+        wait: async () => {},
+        context: async () => [],
+      });
+      ctx.session.list = async () => ({ data: [] });
+      const broker = new SubagentBroker(ctx, root);
+      try {
+        const storageKey = (broker as any).interruptedRunsStorageKey() as string;
+        await storage.set(storageKey, {
+          savedAt: Date.now(),
+          runs: [
+            {
+              parentSessionID: parentID,
+              childSessionID: childID,
+              parentCwd: root,
+              agent: "explore",
+              description: "Hydrated task",
+              model: { providerID: "openai", id: "gpt-5.4" },
+              readOnly: true,
+            },
+          ],
+        });
+        const originalGet = storage.get.bind(storage);
+        storage.get = async (key: string) => {
+          await delay(30);
+          return originalGet(key);
+        };
+        const hydratePromise = broker.hydrateReloadCancelledChildren();
+        const pending = await broker.findPendingParentSubagentWork(parentID);
+        await hydratePromise;
+        expect(pending).toEqual([{ sessionID: childID, agent: "explore", description: "Hydrated task" }]);
+      } finally {
+        await broker.dispose();
+      }
+    });
+  });
+
+  test("restoreInterruptedRuns adopts an already-running child without a reload synthetic", async () => {
+    const harness = createHarness();
+    const ctx: any = (harness.broker as any).ctx;
+    const syntheticCalls: any[] = [];
+    ctx.session.synthetic = async (input: any) => {
+      syntheticCalls.push(input);
+    };
+    ctx.session.wait = async () => {};
+    try {
+      const childSessionID = "resume-already-running";
+      const now = Date.now();
+      harness.sessions.set(childSessionID, {
+        id: childSessionID,
+        parentID: "p1",
+        agent: "explore",
+        model: { providerID: "openai", id: "gpt-5.4" },
+        location: { directory: process.cwd() },
+        metadata: { opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "explore", runID: "resume-already-running-run" } },
+        permissions: [],
+        messages: [{ type: "assistant", finish: "stop", content: [{ type: "text", text: "done" }] }],
+        waiters: [],
+        inFlightPrompts: 0,
+        time: { created: now - 300_000, updated: now, busy: now - 5_000, idle: now - 260_000 },
+      });
+      const storageKey = (harness.broker as any).interruptedRunsStorageKey() as string;
+      harness.store.set(storageKey, {
+        savedAt: now - 10_000,
+        runs: [
+          {
+            runID: "resume-already-running-run",
+            parentSessionID: "p1",
+            childSessionID,
+            parentCwd: process.cwd(),
+            description: "already running task",
+            agent: "explore",
+            model: { providerID: "openai", id: "gpt-5.4" },
+            readOnly: true,
+          },
+        ],
+      });
+      await harness.broker.restoreInterruptedRuns();
+      expect(syntheticCalls).toEqual([]);
+      expect(harness.store.has(storageKey)).toBe(false);
+      await waitUntil(() => !harness.broker.hasActiveRuns("p1"));
+      expect(harness.broker.hasActiveRuns("p1")).toBe(false);
+    } finally {
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("restoreInterruptedRuns skips the reload synthetic when the child already succeeded after savedAt", async () => {
+    const harness = createHarness();
+    const ctx: any = (harness.broker as any).ctx;
+    const syntheticCalls: any[] = [];
+    ctx.session.synthetic = async (input: any) => {
+      syntheticCalls.push(input);
+    };
+    ctx.session.wait = async () => {};
+    try {
+      const childSessionID = "resume-already-succeeded";
+      const now = Date.now();
+      harness.sessions.set(childSessionID, {
+        id: childSessionID,
+        parentID: "p1",
+        agent: "explore",
+        model: { providerID: "openai", id: "gpt-5.4" },
+        location: { directory: process.cwd() },
+        metadata: { opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "explore", runID: "resume-already-succeeded-run" } },
+        permissions: [],
+        messages: [{ type: "assistant", finish: "stop", content: [{ type: "text", text: "done" }] }],
+        waiters: [],
+        inFlightPrompts: 0,
+        outcome: "succeeded",
+        time: { created: now - 300_000, updated: now, busy: now - 20_000, idle: now - 5_000 },
+      });
+      const storageKey = (harness.broker as any).interruptedRunsStorageKey() as string;
+      harness.store.set(storageKey, {
+        savedAt: now - 10_000,
+        runs: [
+          {
+            runID: "resume-already-succeeded-run",
+            parentSessionID: "p1",
+            childSessionID,
+            parentCwd: process.cwd(),
+            description: "already succeeded task",
+            agent: "explore",
+            model: { providerID: "openai", id: "gpt-5.4" },
+            readOnly: true,
+          },
+        ],
+      });
+      await harness.broker.restoreInterruptedRuns();
+      expect(syntheticCalls).toEqual([]);
+      expect(harness.store.has(storageKey)).toBe(false);
+      expect(harness.broker.hasActiveRuns("p1")).toBe(false);
+    } finally {
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
 });
 
 describe("SubagentBroker parent drain notifications", () => {

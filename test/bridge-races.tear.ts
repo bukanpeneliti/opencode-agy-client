@@ -388,9 +388,14 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
       }
       const prevConn = app.activeConnId;
       app.activeConnId = action.target;
+      if (action.target !== prevConn) {
+        app.tosLatchedForConn = null;
+        app.activeCooldownBucket = "none";
+        app.quota429Bucket = "none";
+      }
       await app.bridge.handleCredentialChanged("agy-client");
       const block = app.bridge.getGlobalBlockState();
-      if (action.target !== prevConn || block.kind === "none") {
+      if (block.kind === "none") {
         app.tosLatchedForConn = null;
         app.activeCooldownBucket = "none";
         app.quota429Bucket = "none";

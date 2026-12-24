@@ -1974,6 +1974,40 @@ test("buildThinPromptBlocks caps cumulative inline media at the total ACP budget
   expect(blocks[2]).toEqual({ type: "text", text: "[Attached file: three.png (image/png)]" });
 });
 
+test("buildThinPromptBlocks places attached <skill_content> blocks after non-skill user text while preserving non-skill ordering", () => {
+  const skill1 = '<skill_content name="alpha">\n# Alpha\nInstructions\n</skill_content>';
+  const skill2 = '  <skill_content name="beta">\n# Beta\nMore\n</skill_content>  ';
+  const userText = { type: "text", text: "Fix the session title bug" };
+  const filePart = { type: "file", mediaType: "text/plain", filename: "note.txt", data: "hello" };
+  const inlineMention = { type: "text", text: 'Explain how <skill_content name="alpha">body</skill_content> tags work' };
+
+  expect(buildThinPromptBlocks([{ role: "user", content: [{ type: "text", text: skill1 }, userText] }])).toEqual([
+    { type: "text", text: "Fix the session title bug" },
+    { type: "text", text: skill1 },
+  ]);
+
+  expect(buildThinPromptBlocks([{ role: "user", content: [{ type: "text", text: skill1 }, { type: "text", text: skill2 }, userText, filePart] }])).toEqual([
+    { type: "text", text: "Fix the session title bug" },
+    { type: "text", text: skill1 },
+    { type: "text", text: skill2 },
+    { type: "resource", resource: { uri: "file:///note.txt", mimeType: "text/plain", text: "hello" } },
+  ]);
+
+  expect(buildThinPromptBlocks([{ role: "user", content: [{ type: "text", text: skill1 }] }])).toEqual([
+    { type: "text", text: skill1 },
+  ]);
+
+  expect(buildThinPromptBlocks([{ role: "user", content: [filePart, userText] }])).toEqual([
+    { type: "resource", resource: { uri: "file:///note.txt", mimeType: "text/plain", text: "hello" } },
+    { type: "text", text: "Fix the session title bug" },
+  ]);
+
+  expect(buildThinPromptBlocks([{ role: "user", content: [inlineMention, { type: "text", text: skill1 }] }])).toEqual([
+    { type: "text", text: inlineMention.text },
+    { type: "text", text: skill1 },
+  ]);
+});
+
 test("native localStatus assistant messages are excluded from non-ACP history and delta slicing", () => {
   const localNative = {
     role: "assistant",
@@ -3981,6 +4015,80 @@ describe("summarizeTitleFromMessages local title extraction", () => {
     expect(longTitle!.endsWith("...")).toBe(true);
     expect(longTitle).not.toContain("Here is the conversation so far");
     expect(longTitle).not.toContain("<conversation>");
+  });
+
+  test("ignores attached <skill_content> blocks in multi-part and single-string messages while keeping skill-only fallbacks", () => {
+    const skill1 = '<skill_content name="docx">\n# DOCX skill\nLong guide\n</skill_content>';
+    const skill2 = '<skill_content name="xlsx">\n# XLSX skill\nTable guide\n</skill_content>';
+
+    // Multi-part: non-skill text wins over attached skill blocks.
+    expect(
+      summarizeTitleFromMessages([
+        {
+          role: "user",
+          content: [
+            { type: "text", text: skill1 },
+            { type: "text", text: "Summarize Q4 budget report" },
+          ],
+        },
+      ]),
+    ).toBe("Summarize Q4 budget report");
+
+    // Multi-part: skill-only message still yields a non-empty fallback.
+    const skillOnlyMulti = summarizeTitleFromMessages([
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "   " },
+          { type: "text", text: skill1 },
+          { type: "text", text: skill2 },
+        ],
+      },
+    ]);
+    expect(skillOnlyMulti).toBeDefined();
+    expect(skillOnlyMulti!.length).toBeGreaterThan(0);
+    expect(skillOnlyMulti!.length).toBeLessThanOrEqual(60);
+
+    // Single-string <message> wrapping embedded <skill_content> + request.
+    expect(
+      summarizeTitleFromMessages([
+        {
+          role: "user",
+          content: `Here is the first message of the conversation:\n<message>\n${skill1}\nDraft release notes\n</message>`,
+        },
+      ]),
+    ).toBe("Draft release notes");
+
+    // Single-string <conversation> wrapping embedded <skill_content> in Original request.
+    expect(
+      summarizeTitleFromMessages([
+        {
+          role: "user",
+          content: `Here is the conversation so far:\n<conversation>\nOriginal request:\n${skill1}\nAudit auth callback flow\n\nRecent conversation:\nUser: Audit auth callback flow\n</conversation>`,
+        },
+      ]),
+    ).toBe("Audit auth callback flow");
+
+    // Single-string raw text with embedded <skill_content> + request.
+    expect(
+      summarizeTitleFromMessages([
+        {
+          role: "user",
+          content: `${skill1}\nFix Windows path escaping`,
+        },
+      ]),
+    ).toBe("Fix Windows path escaping");
+
+    // Single-string skill-only message keeps a non-empty fallback.
+    const skillOnlySingle = summarizeTitleFromMessages([
+      {
+        role: "user",
+        content: skill1,
+      },
+    ]);
+    expect(skillOnlySingle).toBeDefined();
+    expect(skillOnlySingle!.length).toBeGreaterThan(0);
+    expect(skillOnlySingle!.length).toBeLessThanOrEqual(60);
   });
 });
 

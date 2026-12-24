@@ -313,6 +313,9 @@ export function annotateRunningSubagentResults(text: string): string {
   });
 }
 
+const ATTACHED_SKILL_CONTENT_RE = /^\s*<skill_content\b[^>]*>[\s\S]*<\/skill_content>\s*$/i;
+const INLINE_SKILL_CONTENT_RE = /<skill_content\b[^>]*>[\s\S]*?<\/skill_content>/gi;
+
 /** Extracts trailing user messages' text, images, audio, video, and optional embedded resources; excludes system/prior turns. */
 export function buildThinPromptBlocks(prompt: readonly any[], options?: { readonly embeddedContext?: boolean; readonly image?: boolean; readonly audio?: boolean }): AcpContentBlock[] {
   const allowEmbedded = options?.embeddedContext !== false, allowImage = options?.image !== false;
@@ -320,9 +323,18 @@ export function buildThinPromptBlocks(prompt: readonly any[], options?: { readon
   let totalInlineMediaBase64Chars = 0;
   for (const userMsg of extractTrailingUserMessages(prompt)) {
     if (!Array.isArray(userMsg?.content)) continue;
+    const msgBlocks: AcpContentBlock[] = [];
+    const deferredSkillBlocks: AcpContentBlock[] = [];
+    let lastNonSkillTextIdx = -1;
     for (const part of userMsg.content) {
       if (part?.type === "text" && typeof part.text === "string" && part.text.length > 0) {
-        blocks.push({ type: "text", text: annotateRunningSubagentResults(capSubagentBackgroundResults(part.text)) });
+        const text = annotateRunningSubagentResults(capSubagentBackgroundResults(part.text));
+        if (ATTACHED_SKILL_CONTENT_RE.test(text)) {
+          deferredSkillBlocks.push({ type: "text", text });
+        } else {
+          lastNonSkillTextIdx = msgBlocks.length;
+          msgBlocks.push({ type: "text", text });
+        }
         continue;
       }
       if (part?.type !== "file") continue;
@@ -334,25 +346,29 @@ export function buildThinPromptBlocks(prompt: readonly any[], options?: { readon
       const inlineFits = b64 !== undefined && b64.length <= MAX_EMBEDDED_MEDIA_BASE64_CHARS && totalInlineMediaBase64Chars + b64.length <= MAX_TOTAL_INLINE_MEDIA_BASE64_CHARS;
       if (allowImage && typeof part.mediaType === "string" && part.mediaType.startsWith("image/") && b64 && inlineFits) {
         totalInlineMediaBase64Chars += b64.length;
-        blocks.push({ type: "image", data: b64, mimeType: part.mediaType });
+        msgBlocks.push({ type: "image", data: b64, mimeType: part.mediaType });
       } else if (rawMime.startsWith("audio/") && b64 && inlineFits) {
-        if (options?.audio === true) { totalInlineMediaBase64Chars += b64.length; blocks.push({ type: "audio", data: b64, mimeType: part.mediaType }); }
-        else if (allowEmbedded) { totalInlineMediaBase64Chars += b64.length; blocks.push({ type: "resource", resource: { uri: `file:///${encodeURIComponent(String(part.filename ?? "audio"))}`, mimeType: part.mediaType, blob: b64 } }); }
-        else blocks.push({ type: "text", text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType ?? "unknown"})]` });
+        if (options?.audio === true) { totalInlineMediaBase64Chars += b64.length; msgBlocks.push({ type: "audio", data: b64, mimeType: part.mediaType }); }
+        else if (allowEmbedded) { totalInlineMediaBase64Chars += b64.length; msgBlocks.push({ type: "resource", resource: { uri: `file:///${encodeURIComponent(String(part.filename ?? "audio"))}`, mimeType: part.mediaType, blob: b64 } }); }
+        else msgBlocks.push({ type: "text", text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType ?? "unknown"})]` });
       } else if (rawMime.startsWith("video/") && allowEmbedded && b64 && inlineFits) {
         totalInlineMediaBase64Chars += b64.length;
-        blocks.push({ type: "resource", resource: { uri: `file:///${encodeURIComponent(String(part.filename ?? "video"))}`, mimeType: part.mediaType, blob: b64 } });
+        msgBlocks.push({ type: "resource", resource: { uri: `file:///${encodeURIComponent(String(part.filename ?? "video"))}`, mimeType: part.mediaType, blob: b64 } });
       } else if (allowEmbedded && rawUri) {
-        blocks.push({ type: "resource_link", uri: rawUri, ...(typeof part.filename === "string" ? { name: part.filename } : {}), ...(typeof part.mediaType === "string" ? { mimeType: part.mediaType } : {}) });
+        msgBlocks.push({ type: "resource_link", uri: rawUri, ...(typeof part.filename === "string" ? { name: part.filename } : {}), ...(typeof part.mediaType === "string" ? { mimeType: part.mediaType } : {}) });
       } else if (allowEmbedded && rawMime === "application/pdf" && b64 && inlineFits) {
         totalInlineMediaBase64Chars += b64.length;
-        blocks.push({ type: "resource", resource: { uri: `file:///${encodeURIComponent(String(part.filename ?? "document.pdf"))}`, mimeType: "application/pdf", blob: b64 } });
+        msgBlocks.push({ type: "resource", resource: { uri: `file:///${encodeURIComponent(String(part.filename ?? "document.pdf"))}`, mimeType: "application/pdf", blob: b64 } });
       } else {
         const text = allowEmbedded && isTextLikeMediaType(part.mediaType) ? fileDataToText(part.data) : undefined;
-        if (text) blocks.push({ type: "resource", resource: { uri: `file:///${encodeURIComponent(String(part.filename ?? "attachment"))}`, mimeType: part.mediaType, text } });
-        else blocks.push({ type: "text", text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType ?? "unknown"})]` });
+        if (text) msgBlocks.push({ type: "resource", resource: { uri: `file:///${encodeURIComponent(String(part.filename ?? "attachment"))}`, mimeType: part.mediaType, text } });
+        else msgBlocks.push({ type: "text", text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType ?? "unknown"})]` });
       }
     }
+    if (deferredSkillBlocks.length > 0) {
+      msgBlocks.splice(lastNonSkillTextIdx + 1, 0, ...deferredSkillBlocks);
+    }
+    blocks.push(...msgBlocks);
   }
   return blocks.length > 0 ? blocks : [{ type: "text", text: "Continue." }];
 }
@@ -1114,8 +1130,16 @@ function extractConversationTitleSource(body: string): string {
 export function summarizeTitleFromMessages(messages: readonly any[]): string | undefined {
   for (const msg of messages) {
     if (msg?.role !== "user") continue;
-    let text = typeof msg.content === "string" ? msg.content
-      : Array.isArray(msg.content) ? msg.content.filter((p: any) => p?.type === "text" && typeof p.text === "string").map((p: any) => p.text).join(" ") : "";
+    let text = "";
+    if (typeof msg.content === "string") {
+      text = msg.content;
+    } else if (Array.isArray(msg.content)) {
+      const textParts = msg.content
+        .filter((p: any) => p?.type === "text" && typeof p.text === "string" && p.text.trim().length > 0)
+        .map((p: any) => p.text as string);
+      const nonSkillParts = textParts.filter((part) => !ATTACHED_SKILL_CONTENT_RE.test(part));
+      text = (nonSkillParts.length > 0 ? nonSkillParts : textParts).join(" ");
+    }
     if (!text) continue;
     const msgIdx = text.search(/<message>/i), convIdx = text.search(/<conversation>/i);
     if (/^\s*Here is the conversation so far:/i.test(text) || (convIdx !== -1 && !/^\s*Here is the first message of the conversation:/i.test(text) && (msgIdx === -1 || convIdx < msgIdx))) {
@@ -1123,6 +1147,10 @@ export function summarizeTitleFromMessages(messages: readonly any[]): string | u
       text = extractConversationTitleSource(wrapped ?? text.replace(/^\s*Here is the conversation so far:\s*(?:<conversation>\s*)?/i, "").replace(/<\/conversation>\s*$/i, ""));
     } else {
       text = /<message>([\s\S]*?)<\/message>/i.exec(text)?.[1] ?? text.replace(/^\s*Here is the first message of the conversation:\s*(?:<message>\s*)?/i, "").replace(/<\/message>\s*$/i, "");
+    }
+    if (/<skill_content\b/i.test(text)) {
+      const withoutSkill = text.replace(INLINE_SKILL_CONTENT_RE, " ").replace(/\s+/g, " ").trim();
+      if (withoutSkill) text = withoutSkill;
     }
     text = text.replace(/\s+/g, " ").trim();
     if (!text) continue;

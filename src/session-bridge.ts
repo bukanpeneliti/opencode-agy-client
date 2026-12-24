@@ -124,6 +124,7 @@ interface BridgeSession {
   capturedPriorGroups?: { readonly prompt: readonly any[]; readonly groups: readonly PromptGroupFingerprint[]; readonly summarized?: boolean; readonly prefixLength?: number };
   suppressedBackgroundCounts?: ReadonlyMap<string, number>;
   compactCapture?: string[]; activeTurn?: ActiveTurn;
+  pendingSilentCompactionInstructionReplay?: boolean;
   preparingTurn?: { readonly abortSignal?: AbortSignal; cancelled: boolean; cleanup?: () => void };
   startLock?: Promise<void>; cancelWaitLock?: Promise<void>;
   pendingSteerInboxIds?: Set<string>; queuedPromptInboxIds?: Set<string>; ignoredInboxIds?: Set<string>;
@@ -148,13 +149,13 @@ const SILENT_COMPACTION_MIN_DROP_TOKENS = 32_000;
 const SILENT_COMPACTION_MAX_RATIO = 0.7;
 
 const KEY_PREFIX = {
-  session: "opencode-agy-client:session:", title: "opencode-agy-client:title:", agent: "opencode-agy-client:agent:", agentHash: "opencode-agy-client:agent-hash:", systemPromptAgent: "opencode-agy-client:system-prompt-agent:",
+  session: "opencode-agy-client:session:", title: "opencode-agy-client:title:", agent: "opencode-agy-client:agent:", agentHash: "opencode-agy-client:agent-hash:", systemPromptAgent: "opencode-agy-client:system-prompt-agent:", systemPromptAgentHash: "opencode-agy-client:system-prompt-agent-hash:",
   instructions: "opencode-agy-client:instructions:", instructionsBase: "opencode-agy-client:instructions-base:", instructionsBridge: "opencode-agy-client:instructions-bridge:", instructionsBaseChunks: "opencode-agy-client:instructions-base-chunks:", systemPromptInstructions: "opencode-agy-client:system-prompt-instructions:", date: "opencode-agy-client:date:", history: "opencode-agy-client:history:",
   suppressedBg: "opencode-agy-client:suppressed-bg:",
   permWait: "opencode-agy-client:permission-waits:", catalogConn: "opencode-agy-client:catalog-connection:v1:",
 } as const;
-const SESSION_STRING_FIELDS = [["injectedAgentInstructions", KEY_PREFIX.agent], ["injectedAgentInstructionsHash", KEY_PREFIX.agentHash], ["systemPromptAppendedAgent", KEY_PREFIX.systemPromptAgent], ["injectedOpenCodeInstructionsHash", KEY_PREFIX.instructions], ["injectedBaseInstructionsHash", KEY_PREFIX.instructionsBase], ["injectedBridgeInstructionsHash", KEY_PREFIX.instructionsBridge], ["lastOpenCodeDate", KEY_PREFIX.date]] as const;
-const SESSION_KEY_PREFIXES: readonly string[] = [KEY_PREFIX.session, KEY_PREFIX.title, KEY_PREFIX.agent, KEY_PREFIX.agentHash, KEY_PREFIX.systemPromptAgent, KEY_PREFIX.instructions, KEY_PREFIX.instructionsBase, KEY_PREFIX.instructionsBridge, KEY_PREFIX.instructionsBaseChunks, KEY_PREFIX.systemPromptInstructions, KEY_PREFIX.date, KEY_PREFIX.history, KEY_PREFIX.suppressedBg, KEY_PREFIX.permWait];
+const SESSION_STRING_FIELDS = [["injectedAgentInstructions", KEY_PREFIX.agent], ["injectedAgentInstructionsHash", KEY_PREFIX.agentHash], ["systemPromptAppendedAgent", KEY_PREFIX.systemPromptAgent], ["systemPromptAppendedAgentHash", KEY_PREFIX.systemPromptAgentHash], ["injectedOpenCodeInstructionsHash", KEY_PREFIX.instructions], ["injectedBaseInstructionsHash", KEY_PREFIX.instructionsBase], ["injectedBridgeInstructionsHash", KEY_PREFIX.instructionsBridge], ["lastOpenCodeDate", KEY_PREFIX.date]] as const;
+const SESSION_KEY_PREFIXES: readonly string[] = [KEY_PREFIX.session, KEY_PREFIX.title, KEY_PREFIX.agent, KEY_PREFIX.agentHash, KEY_PREFIX.systemPromptAgent, KEY_PREFIX.systemPromptAgentHash, KEY_PREFIX.instructions, KEY_PREFIX.instructionsBase, KEY_PREFIX.instructionsBridge, KEY_PREFIX.instructionsBaseChunks, KEY_PREFIX.systemPromptInstructions, KEY_PREFIX.date, KEY_PREFIX.history, KEY_PREFIX.suppressedBg, KEY_PREFIX.permWait];
 const ORPHAN_SWEEP_MAX_PAGES = 20, ORPHAN_SWEEP_PAGE_SIZE = 1000, ORPHAN_SWEEP_DEFER_MS = 5_000, ORPHAN_SWEEP_CONCURRENCY = 4, AUTH_CACHE_TTL_MS = 60_000;
 const CATALOG_STORAGE_KEY = "opencode-agy-client:catalog:v1", INTEGRATION_MIGRATED_STORAGE_KEY = "opencode-agy-client:integration-migrated:v1";
 export const CATALOG_REFRESH_TTL_MS = 6 * 60 * 60 * 1000;
@@ -694,6 +695,297 @@ async function deduplicateFileBackedInstructionsAsync(
     }
   }
   return kept.join("\n\n").trim();
+}
+
+const SYSTEM_UPDATE_CONTENT_RE = /<system-update>\r?\n([\s\S]*?)\r?\n<\/system-update>/g;
+const LATE_INSTRUCTION_SPLIT_RE = /\r?\n\r?\n(?=Instructions from: )/;
+const unescapeSystemUpdate = (text: string): string =>
+  text.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+
+const NON_FILE_SYSTEM_UPDATE_HEADER_PATTERNS: readonly RegExp[] = [
+  /^Today's date\b/,
+  /^Here is some useful information about the environment\b/,
+  /^The environment you are running in is now:/,
+  /^Prefer .+ over generic system temporary directories\b/,
+  /^The server temporary directory\b.*no longer applies\b/,
+  /^No Code Mode tools\b/,
+  /^Code Mode catalog updated\./,
+  /^The `execute` tool is no longer available\./,
+  /^agent\(\) and agent\.start\(\) are no longer available\b/,
+  /^<mcp_instructions>/,
+  /^The available MCP server instructions\b/,
+  /^New MCP server instructions\b/,
+  /^The following MCP server instructions\b/,
+  /^Instructions for the following MCP servers are no longer available:/,
+  /^MCP server instructions are no longer available\./,
+  /^Project references provide\b/,
+  /^Project reference guidance is no longer available\./,
+  /^The available references\b/,
+  /^New references\b/,
+  /^The following references\b/,
+  /^Skills provide specialized instructions\b/,
+  /^Skill guidance is no longer available\./,
+  /^The available skills\b/,
+  /^New skills\b/,
+  /^The following skills\b/,
+  /^The following skill IDs are no longer available\b/,
+  /^Other machines are available:/,
+  /^These machines can't be used\b/,
+  /^Other machines are no longer available\./,
+  /^The available machines\b/,
+  /^<context key="/,
+  /^The context under "/,
+  /^You are the .+ agent\./,
+  /^Your instructions as the .+ agent changed\b/,
+  /^You are no longer the .+ agent\b/,
+];
+
+const isNonFileSystemUpdateHeader = (line: string): boolean =>
+  NON_FILE_SYSTEM_UPDATE_HEADER_PATTERNS.some((re) => re.test(line));
+
+type ParsedFileInstructionEvent =
+  | { readonly kind: "replace"; readonly rawPath: string; readonly header?: string; readonly body: string; readonly isCwd?: boolean }
+  | { readonly kind: "diff"; readonly rawPath: string; readonly body: string }
+  | { readonly kind: "remove"; readonly rawPath: string }
+  | { readonly kind: "clear-all" }
+  | { readonly kind: "clear-cwd" };
+
+type FoldedInstructionEntry =
+  | { readonly kind: "replace"; readonly rawPath: string; readonly header?: string; readonly body: string; readonly diffs: string[] }
+  | { readonly kind: "diff"; readonly rawPath: string; readonly diffs: string[] }
+  | { readonly kind: "remove"; readonly rawPath: string };
+
+function parseSystemUpdateFileInstructionEvents(rawBody: string): ParsedFileInstructionEvent[] {
+  const lines = rawBody.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").split("\n");
+  const events: ParsedFileInstructionEvent[] = [];
+  let fenceChar: string | undefined;
+  let fenceLen = 0;
+  let atBoundary = true;
+  type OpenSection =
+    | { readonly kind: "replace"; readonly rawPath: string; readonly header?: string; readonly isCwd?: boolean; readonly lines: string[] }
+    | { readonly kind: "diff"; readonly rawPath: string; readonly lines: string[] };
+  let open: OpenSection | undefined;
+
+  const flushOpen = () => {
+    if (!open) return;
+    const body = open.lines.join("\n").replace(/\n+$/, "");
+    if (open.kind === "replace") {
+      events.push({ kind: "replace", rawPath: open.rawPath, ...(open.header ? { header: open.header } : {}), body, ...(open.isCwd ? { isCwd: true } : {}) });
+    } else if (body.trim()) {
+      events.push({ kind: "diff", rawPath: open.rawPath, body });
+    }
+    open = undefined;
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const trimmed = line.trim();
+    if (!fenceChar && atBoundary && trimmed !== "") {
+      const next = lines[i + 1];
+      const nextInsMatch = next !== undefined ? /^Instructions from:[ \t]+(.+)$/.exec(next) : null;
+      if (/^New instructions apply from:[ \t]*$/.test(line) && nextInsMatch) {
+        flushOpen();
+        open = { kind: "replace", rawPath: nextInsMatch[1]!.trim(), header: "New instructions apply from:", lines: [] };
+        i += 1;
+        atBoundary = false;
+        continue;
+      }
+      if (/^The instructions changed:[ \t]*$/.test(line) && nextInsMatch) {
+        flushOpen();
+        open = { kind: "replace", rawPath: nextInsMatch[1]!.trim(), header: "The instructions changed:", lines: [] };
+        i += 1;
+        atBoundary = false;
+        continue;
+      }
+      const diffMatch = /^The instructions from (.+) changed\. Here's the diff:[ \t]*$/.exec(line);
+      if (diffMatch) {
+        flushOpen();
+        open = { kind: "diff", rawPath: diffMatch[1]!.trim(), lines: [] };
+        atBoundary = false;
+        continue;
+      }
+      const removeMatch = /^The instructions from (.+) no longer apply\.[ \t]*$/.exec(line);
+      if (removeMatch) {
+        flushOpen();
+        events.push({ kind: "remove", rawPath: removeMatch[1]!.trim() });
+        atBoundary = false;
+        continue;
+      }
+      if (/^Previously loaded instructions no longer apply\.[ \t]*$/.test(line)) {
+        flushOpen();
+        events.push({ kind: "clear-all" });
+        atBoundary = false;
+        continue;
+      }
+      if (/^The previous working directory instructions no longer apply\.[ \t]*$/.test(line)) {
+        flushOpen();
+        events.push({ kind: "clear-cwd" });
+        atBoundary = false;
+        continue;
+      }
+      const bareInsMatch = /^Instructions from:[ \t]+(.+)$/.exec(line);
+      if (bareInsMatch) {
+        flushOpen();
+        open = { kind: "replace", rawPath: bareInsMatch[1]!.trim(), isCwd: true, lines: [] };
+        atBoundary = false;
+        continue;
+      }
+      if (isNonFileSystemUpdateHeader(line)) {
+        flushOpen();
+        atBoundary = false;
+        continue;
+      }
+    }
+
+    const fence = /^\s*(`{3,}|~{3,})/.exec(line);
+    if (fence) {
+      const marker = fence[1]!;
+      if (!fenceChar) {
+        fenceChar = marker[0];
+        fenceLen = marker.length;
+      } else if (marker[0] === fenceChar && marker.length >= fenceLen) {
+        fenceChar = undefined;
+        fenceLen = 0;
+      }
+    }
+    if (open) open.lines.push(line);
+    atBoundary = !fenceChar && trimmed === "";
+  }
+  flushOpen();
+  return events;
+}
+
+function parsePromptFileInstructionEvents(msgs: readonly any[]): ParsedFileInstructionEvent[] {
+  const events: ParsedFileInstructionEvent[] = [];
+  for (const msg of msgs) {
+    if (msg?.role !== "user") continue;
+    const texts: string[] = [];
+    if (typeof msg.content === "string") texts.push(msg.content);
+    else if (Array.isArray(msg.content)) {
+      for (const part of msg.content) {
+        if (part?.type === "text" && typeof part.text === "string") texts.push(part.text);
+      }
+    }
+    for (const text of texts) {
+      let matchedSystemUpdate = false;
+      SYSTEM_UPDATE_CONTENT_RE.lastIndex = 0;
+      for (const match of text.matchAll(SYSTEM_UPDATE_CONTENT_RE)) {
+        matchedSystemUpdate = true;
+        events.push(...parseSystemUpdateFileInstructionEvents(unescapeSystemUpdate(match[1]!)));
+      }
+      if (matchedSystemUpdate) continue;
+      const trimmed = text.trim();
+      if (!trimmed.startsWith("Instructions from: ") || trimmed.startsWith("[OpenCode session instructions]")) continue;
+      for (const chunk of trimmed.split(LATE_INSTRUCTION_SPLIT_RE)) {
+        const clean = chunk.trim();
+        if (!clean) continue;
+        const nl = clean.indexOf("\n");
+        const firstLine = nl === -1 ? clean : clean.slice(0, nl);
+        if (!firstLine.startsWith("Instructions from: ")) continue;
+        const rawPath = firstLine.slice(19).trim();
+        if (!rawPath) continue;
+        events.push({ kind: "replace", rawPath, body: nl === -1 ? "" : clean.slice(nl + 1).replace(/\r\n/g, "\n") });
+      }
+    }
+  }
+  return events;
+}
+
+async function instructionKeyForPathAsync(rawPath: string, cwd: string | undefined, homeDir: string): Promise<string> {
+  if (/^https?:\/\//i.test(rawPath)) return rawPath;
+  return canonicalPathForCompareAsync(resolveInstructionChunkPath(rawPath, cwd, homeDir));
+}
+
+async function extractSilentCompactionFileInstructionReplayAsync(
+  priorPrompt: readonly any[],
+  trailingPrompt: readonly any[],
+  cwd: string | undefined,
+  homeDir: string,
+): Promise<string | undefined> {
+  const priorEvents = parsePromptFileInstructionEvents(priorPrompt);
+  if (priorEvents.length === 0) return undefined;
+
+  const entries = new Map<string, FoldedInstructionEntry>();
+  let clearAllNotice = false;
+  let clearCwdNotice = false;
+  for (const ev of priorEvents) {
+    if (ev.kind === "clear-all") {
+      entries.clear();
+      clearAllNotice = true;
+      continue;
+    }
+    if (ev.kind === "clear-cwd") {
+      clearCwdNotice = true;
+      continue;
+    }
+    const key = await instructionKeyForPathAsync(ev.rawPath, cwd, homeDir);
+    if (ev.kind === "replace") {
+      entries.delete(key);
+      entries.set(key, { kind: "replace", rawPath: ev.rawPath, ...(ev.header ? { header: ev.header } : {}), body: ev.body, diffs: [] });
+      clearAllNotice = false;
+      if (ev.isCwd) clearCwdNotice = false;
+    } else if (ev.kind === "remove") {
+      entries.delete(key);
+      entries.set(key, { kind: "remove", rawPath: ev.rawPath });
+    } else if (ev.kind === "diff") {
+      const existing = entries.get(key);
+      if (existing && existing.kind !== "remove") {
+        existing.diffs.push(ev.body);
+      } else {
+        entries.delete(key);
+        entries.set(key, { kind: "diff", rawPath: ev.rawPath, diffs: [ev.body] });
+      }
+    }
+  }
+
+  for (const ev of parsePromptFileInstructionEvents(extractTrailingUserMessages(trailingPrompt))) {
+    if (ev.kind === "replace" || ev.kind === "remove") {
+      const key = await instructionKeyForPathAsync(ev.rawPath, cwd, homeDir);
+      entries.delete(key);
+    }
+  }
+
+  const nativeEntry = await getNativeRuleCacheEntryAsync(cwd, homeDir);
+  const parts: string[] = [];
+  if (clearAllNotice) parts.push("Previously loaded instructions no longer apply.");
+  if (clearCwdNotice) parts.push("The previous working directory instructions no longer apply.");
+
+  for (const [key, entry] of entries) {
+    const isNative = nativeEntry.paths.has(key);
+    if (entry.kind === "remove") {
+      if (!isNative) parts.push(`The instructions from ${entry.rawPath} no longer apply.`);
+      continue;
+    }
+    if (entry.kind === "replace") {
+      if (isNative) {
+        const continuation = entry.body ? extractNativeRuleTailContinuation(entry.body, entry.rawPath) : undefined;
+        if (continuation) parts.push(entry.header ? `${entry.header}\n${continuation}` : continuation);
+      } else {
+        const deduped = entry.body
+          ? deduplicateMarkdownSections(entry.body, entry.rawPath, await getNativeRuleSectionHashesAsync(nativeEntry))
+          : `Instructions from: ${entry.rawPath}`;
+        if (deduped) parts.push(entry.header ? `${entry.header}\n${deduped}` : deduped);
+      }
+    }
+    if (entry.diffs.length > 0) {
+      let dropDiff = false;
+      if (isNative && !/^https?:\/\//i.test(entry.rawPath)) {
+        try {
+          const stat = await fs.promises.stat(resolveInstructionChunkPath(entry.rawPath, cwd, homeDir));
+          if (stat.isFile() && stat.size <= ANTIGRAVITY_NATIVE_RULE_MAX_BYTES) dropDiff = true;
+        } catch {}
+      }
+      if (!dropDiff) {
+        for (const diff of entry.diffs) {
+          parts.push(`The instructions from ${entry.rawPath} changed. Here's the diff:\n${diff}`);
+        }
+      }
+    }
+  }
+
+  const formatted = formatOpenCodeInstructions(parts);
+  if (!formatted) return undefined;
+  return `[OpenCode instruction updates re-applied after compaction]\n${formatted}\n[End OpenCode instruction updates]`;
 }
 
 interface ParsedOpenCodeInstructions {
@@ -3015,7 +3307,7 @@ export class AgySessionBridge {
           const hashSourceId = typeof storedId === "string" && storedId ? s.sessionID : forkParentId;
           const prefetchOwnResumeKeys = typeof storedId === "string" && Boolean(storedId);
           const hashSourceSess = hashSourceId ? this.sessions.get(hashSourceId) : undefined;
-          const [storedFullInsHash, storedBaseInsHash, storedBridgeInsHash, storedBaseChunkHashes, storedSourceAgent, prefetchedDate, storedSourceAgentHash, storedSourceSysPromptAgent] = hashSourceId
+          const [storedFullInsHash, storedBaseInsHash, storedBridgeInsHash, storedBaseChunkHashes, storedSourceAgent, prefetchedDate, storedSourceAgentHash, storedSourceSysPromptAgent, storedSourceSysPromptAgentHash] = hashSourceId
             ? await Promise.all([
                 this.resolveStoredSessionString(hashSourceId, KEY_PREFIX.instructions),
                 this.resolveStoredSessionString(hashSourceId, KEY_PREFIX.instructionsBase),
@@ -3025,12 +3317,13 @@ export class AgySessionBridge {
                 prefetchOwnResumeKeys ? this.resolveStoredSessionString(s.sessionID, KEY_PREFIX.date) : Promise.resolve(undefined),
                 this.resolveStoredSessionString(hashSourceId, KEY_PREFIX.agentHash, hashSourceSess?.injectedAgentInstructionsHash),
                 this.resolveStoredSessionString(hashSourceId, KEY_PREFIX.systemPromptAgent, hashSourceSess?.systemPromptAppendedAgent),
+                this.resolveStoredSessionString(hashSourceId, KEY_PREFIX.systemPromptAgentHash, hashSourceSess?.systemPromptAppendedAgentHash),
               ])
-            : [undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined];
+            : [undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined];
           const storedSourceSysPromptIns = hashSourceId ? await this.resolveStoredSystemPromptInstructions(hashSourceId, hashSourceSess?.systemPromptAppendedHash ? { hash: hashSourceSess.systemPromptAppendedHash, baseHash: hashSourceSess.systemPromptAppendedBaseHash, bridgeHash: hashSourceSess.systemPromptAppendedBridgeHash, baseChunkHashes: hashSourceSess.systemPromptAppendedBaseChunkHashes } : undefined) : undefined;
           const prefetchedAgent = prefetchOwnResumeKeys ? storedSourceAgent : undefined;
           const prefetchedAgentHash = prefetchOwnResumeKeys ? storedSourceAgentHash : undefined;
-          return { mcp, storedId, storedFullInsHash, storedBaseInsHash, storedBridgeInsHash, storedBaseChunkHashes, prefetchOwnResumeKeys, prefetchedAgent, prefetchedAgentHash, prefetchedDate, ins, activeAgent, baseIns, storedSourceAgent, storedSourceAgentHash, storedSourceSysPromptAgent, storedSourceSysPromptIns };
+          return { mcp, storedId, storedFullInsHash, storedBaseInsHash, storedBridgeInsHash, storedBaseChunkHashes, prefetchOwnResumeKeys, prefetchedAgent, prefetchedAgentHash, prefetchedDate, ins, activeAgent, baseIns, storedSourceAgent, storedSourceAgentHash, storedSourceSysPromptAgent, storedSourceSysPromptAgentHash, storedSourceSysPromptIns };
         };
 
         try {
@@ -3093,7 +3386,7 @@ export class AgySessionBridge {
             }
           }
           if (!proc) throw new Error("Failed to establish Antigravity ACP process");
-          const { storedId, storedFullInsHash, storedBaseInsHash, storedBridgeInsHash, storedBaseChunkHashes, prefetchOwnResumeKeys, prefetchedAgent, prefetchedAgentHash, prefetchedDate, ins, activeAgent, baseIns, storedSourceAgent, storedSourceAgentHash, storedSourceSysPromptAgent, storedSourceSysPromptIns } = prepRes;
+          const { storedId, storedFullInsHash, storedBaseInsHash, storedBridgeInsHash, storedBaseChunkHashes, prefetchOwnResumeKeys, prefetchedAgent, prefetchedAgentHash, prefetchedDate, ins, activeAgent, baseIns, storedSourceAgent, storedSourceAgentHash, storedSourceSysPromptAgent, storedSourceSysPromptAgentHash, storedSourceSysPromptIns } = prepRes;
           computedInstructions = ins;
           let agentAppendBlock: string | undefined;
           let nextAgentHash: string | undefined;
@@ -3205,21 +3498,20 @@ export class AgySessionBridge {
             if (nextAgentHash) void this.storeSet(`${KEY_PREFIX.agentHash}${s.sessionID}`, nextAgentHash);
             else void this.storeDel(`${KEY_PREFIX.agentHash}${s.sessionID}`);
             void this.storeSet(`${KEY_PREFIX.systemPromptAgent}${s.sessionID}`, activeAgent);
+            if (nextAgentHash) void this.storeSet(`${KEY_PREFIX.systemPromptAgentHash}${s.sessionID}`, nextAgentHash);
+            else void this.storeDel(`${KEY_PREFIX.systemPromptAgentHash}${s.sessionID}`);
           } else if (sessionState === "resumed" && s.supportsSystemPromptAppend && storedSourceSysPromptAgent) {
             s.systemPromptAppendedAgent = storedSourceSysPromptAgent;
-            if (storedSourceSysPromptAgent === activeAgent) {
-              s.systemPromptAppendedAgentHash = storedSourceAgentHash ?? nextAgentHash;
-              if (s.injectedAgentInstructionsHash === undefined && (storedSourceAgentHash ?? nextAgentHash)) {
-                s.injectedAgentInstructionsHash = storedSourceAgentHash ?? nextAgentHash;
-              }
-            } else {
-              s.systemPromptAppendedAgentHash = undefined;
+            s.systemPromptAppendedAgentHash = storedSourceSysPromptAgentHash ?? (storedSourceSysPromptAgent === activeAgent ? (storedSourceAgentHash ?? nextAgentHash) : undefined);
+            if (storedSourceSysPromptAgent === activeAgent && s.injectedAgentInstructionsHash === undefined && (storedSourceAgentHash ?? nextAgentHash)) {
+              s.injectedAgentInstructionsHash = storedSourceAgentHash ?? nextAgentHash;
             }
           } else {
             s.systemPromptAppendedAgent = undefined;
             s.systemPromptAppendedAgentHash = undefined;
             if (sessionState === "fresh") {
               void this.storeDel(`${KEY_PREFIX.systemPromptAgent}${s.sessionID}`);
+              void this.storeDel(`${KEY_PREFIX.systemPromptAgentHash}${s.sessionID}`);
             }
           }
           if (s.supportsSystemPromptAppend && ins.text) {
@@ -3648,7 +3940,7 @@ export class AgySessionBridge {
     if (!agentInSystemPrompt) {
       s.injectedAgentInstructions = s.systemPromptAppendedAgent;
       s.injectedAgentInstructionsHash = s.systemPromptAppendedAgent ? s.systemPromptAppendedAgentHash : undefined;
-      if (!s.systemPromptAppendedAgent) keysToClear.push(KEY_PREFIX.agent, KEY_PREFIX.agentHash, KEY_PREFIX.systemPromptAgent);
+      if (!s.systemPromptAppendedAgent) keysToClear.push(KEY_PREFIX.agent, KEY_PREFIX.agentHash, KEY_PREFIX.systemPromptAgent, KEY_PREFIX.systemPromptAgentHash);
     }
     if (!instructionsInSystemPrompt) {
       if (!s.systemPromptAppendedHash) {
@@ -3734,6 +4026,7 @@ export class AgySessionBridge {
         return { compacted: false, summary: "" };
       }
       await this.rollbackPostCompactionState(s);
+      s.pendingSilentCompactionInstructionReplay = undefined;
       s.lastPositiveContextUsed = undefined;
       s.lastPositiveContextModelId = undefined;
       const tokens = buildTokenUsage(promptResult?.usage);
@@ -3842,7 +4135,7 @@ export class AgySessionBridge {
       }
       Object.assign(s, {
         availableCommands: undefined, resumeFallbackWarning: undefined, subagentOmittedForCatalog: undefined, subagentAgent: undefined,
-        injectedAgentInstructions: undefined, injectedAgentInstructionsHash: undefined, injectedOpenCodeInstructionsHash: undefined, injectedBaseInstructionsHash: undefined, injectedBridgeInstructionsHash: undefined, injectedBaseChunkHashes: undefined, systemPromptAppendedHash: undefined, systemPromptAppendedBaseHash: undefined, systemPromptAppendedBridgeHash: undefined, systemPromptAppendedBaseChunkHashes: undefined, systemPromptAppendedAgent: undefined, systemPromptAppendedAgentHash: undefined, lastPositiveContextUsed: undefined, lastPositiveContextModelId: undefined, resolvedOpenCodeSkills: undefined, resolvedOpenCodeSkillsGeneration: undefined, resolvedOpenCodeSkillsCwd: undefined, lastOpenCodeDate: undefined, compactCapture: undefined,
+        injectedAgentInstructions: undefined, injectedAgentInstructionsHash: undefined, injectedOpenCodeInstructionsHash: undefined, injectedBaseInstructionsHash: undefined, injectedBridgeInstructionsHash: undefined, injectedBaseChunkHashes: undefined, systemPromptAppendedHash: undefined, systemPromptAppendedBaseHash: undefined, systemPromptAppendedBridgeHash: undefined, systemPromptAppendedBaseChunkHashes: undefined, systemPromptAppendedAgent: undefined, systemPromptAppendedAgentHash: undefined, lastPositiveContextUsed: undefined, lastPositiveContextModelId: undefined, pendingSilentCompactionInstructionReplay: undefined, resolvedOpenCodeSkills: undefined, resolvedOpenCodeSkillsGeneration: undefined, resolvedOpenCodeSkillsCwd: undefined, lastOpenCodeDate: undefined, compactCapture: undefined,
         revertStaged: false, historyCheckpoints: undefined, historyInterrupted: undefined, historyPrefix: undefined, capturedPriorGroups: undefined,
         lastContextUsed: undefined, lastContextSize: undefined, lastSteps: undefined, lastStepsSignature: undefined, permissionAutoContinuesInUserTurn: 0, lastError: null,
         ...(!options?.preserveRevertCommitAck ? { pendingRevertCommitAck: false } : {}),
@@ -3850,7 +4143,7 @@ export class AgySessionBridge {
         ...(options?.clearTitle ? { lastTitleSent: undefined, lastAcpTitle: undefined, pendingTitleUpdate: undefined, lastAutoTitle: undefined, userRenamedTitle: undefined } : {}),
       });
     }
-    await this.clearSessionKeys(sessionID, [KEY_PREFIX.session, ...(options?.clearTitle ? [KEY_PREFIX.title] : []), ...(options?.clearTitle || options?.clearSuppressedBg ? [KEY_PREFIX.suppressedBg] : []), KEY_PREFIX.agent, KEY_PREFIX.agentHash, KEY_PREFIX.systemPromptAgent, KEY_PREFIX.instructions, KEY_PREFIX.instructionsBase, KEY_PREFIX.instructionsBridge, KEY_PREFIX.instructionsBaseChunks, KEY_PREFIX.systemPromptInstructions, KEY_PREFIX.date, KEY_PREFIX.history, ...(options?.clearTitle ? [KEY_PREFIX.permWait] : [])]);
+    await this.clearSessionKeys(sessionID, [KEY_PREFIX.session, ...(options?.clearTitle ? [KEY_PREFIX.title] : []), ...(options?.clearTitle || options?.clearSuppressedBg ? [KEY_PREFIX.suppressedBg] : []), KEY_PREFIX.agent, KEY_PREFIX.agentHash, KEY_PREFIX.systemPromptAgent, KEY_PREFIX.systemPromptAgentHash, KEY_PREFIX.instructions, KEY_PREFIX.instructionsBase, KEY_PREFIX.instructionsBridge, KEY_PREFIX.instructionsBaseChunks, KEY_PREFIX.systemPromptInstructions, KEY_PREFIX.date, KEY_PREFIX.history, ...(options?.clearTitle ? [KEY_PREFIX.permWait] : [])]);
   }
 
   async disposeSessionProcess(sessionID: string, options?: { readonly guard?: () => boolean }): Promise<void> {
@@ -4749,6 +5042,7 @@ export class AgySessionBridge {
       if (update.status === "completed") {
         s.lastPositiveContextUsed = undefined;
         s.lastPositiveContextModelId = undefined;
+        s.pendingSilentCompactionInstructionReplay = true;
         void this.rollbackPostCompactionState(s).catch(() => {});
       }
       return;
@@ -4763,6 +5057,7 @@ export class AgySessionBridge {
           const prev = s.lastPositiveContextUsed;
           const drop = prev - update.used;
           if (prev >= SILENT_COMPACTION_MIN_PREV_TOKENS && drop >= SILENT_COMPACTION_MIN_DROP_TOKENS && update.used <= prev * SILENT_COMPACTION_MAX_RATIO) {
+            s.pendingSilentCompactionInstructionReplay = true;
             void this.rollbackPostCompactionState(s).catch(() => {});
           }
         }
@@ -5094,11 +5389,15 @@ export class AgySessionBridge {
       }
     }
 
+    const shouldReplaySilentCompaction = Boolean(s.pendingSilentCompactionInstructionReplay);
     if (sessionState === "fresh") {
+      s.pendingSilentCompactionInstructionReplay = undefined;
       s.injectedAgentInstructions = s.systemPromptAppendedAgent;
       s.injectedAgentInstructionsHash = s.systemPromptAppendedAgent ? s.systemPromptAppendedAgentHash : undefined;
       s.lastOpenCodeDate = undefined;
       if (!s.systemPromptAppendedHash) s.injectedOpenCodeInstructionsHash = s.injectedBaseInstructionsHash = s.injectedBridgeInstructionsHash = s.injectedBaseChunkHashes = undefined;
+    } else if (shouldReplaySilentCompaction && !flushBufferedOnly) {
+      s.pendingSilentCompactionInstructionReplay = undefined;
     }
     const baseIns = (turnCtx.instructions ?? storedCtx.instructions)?.trim() || undefined;
     const needAgentCheck = s.injectedAgentInstructions !== agentForTurn || turnCtx.agentSystem !== undefined || s.injectedAgentInstructionsHash !== undefined;
@@ -5169,6 +5468,10 @@ export class AgySessionBridge {
     if (nextDate) {
       if (s.lastOpenCodeDate && s.lastOpenCodeDate !== nextDate) blocks = [{ type: "text", text: `[Current date updated: ${nextDate}]` }, ...blocks];
       if (s.lastOpenCodeDate !== nextDate) { s.lastOpenCodeDate = nextDate; void this.storeSet(`${KEY_PREFIX.date}${sessionID}`, nextDate); }
+    }
+    if (shouldReplaySilentCompaction && sessionState !== "fresh" && !flushBufferedOnly) {
+      const replayBlock = await extractSilentCompactionFileInstructionReplayAsync(priorPrompt, effectivePrompt, s.cwd, os.homedir());
+      if (replayBlock) blocks = [{ type: "text", text: replayBlock }, ...blocks];
     }
     return blocks;
   }

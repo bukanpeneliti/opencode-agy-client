@@ -2889,6 +2889,434 @@ describe("agy 1.5.31 compatibility", () => {
     });
   });
 
+  test("Gap 2: editing active custom agent prompt mid-session persists systemPromptAgentHash across resume and re-injects H2 after manual and silent compaction", async () => {
+    await withTempDir("agy-gap2-edit-resume-compact-", async (directory) => {
+      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+      const sessionID = "ses_gap2_edit_resume_compact";
+      const settle = async () => { await new Promise<void>((resolve) => setTimeout(resolve, 10)); };
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const h1Opts = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA PROMPT V1", instructions: "SESSION INS" } };
+        const h2Opts = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA PROMPT V2", instructions: "SESSION INS" } };
+
+        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sessionID, "alpha"), providerOptions: h1Opts } as any);
+        await drainStream(first.stream);
+        const h1Hash = createHash("sha256").update("ALPHA PROMPT V1").digest("hex");
+        const h2Hash = createHash("sha256").update("ALPHA PROMPT V2").digest("hex");
+        await settle();
+        expect(harness.storage.data.get(`opencode-agy-client:system-prompt-agent:${sessionID}`)).toBe("alpha");
+        expect(harness.storage.data.get(`opencode-agy-client:system-prompt-agent-hash:${sessionID}`)).toBe(h1Hash);
+        expect(harness.storage.data.get(`opencode-agy-client:agent-hash:${sessionID}`)).toBe(h1Hash);
+
+        const beforeEdit = harness.promptCalls.length;
+        const secondPrompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "edit" }] }];
+        const second = await model.doStream({ prompt: secondPrompt, headers: primaryHeaders(sessionID, "alpha"), providerOptions: h2Opts } as any);
+        await drainStream(second.stream);
+        const editText = promptText(harness.promptCalls.slice(beforeEdit));
+        expect(editText).toContain("ALPHA PROMPT V2");
+        await settle();
+        expect(harness.storage.data.get(`opencode-agy-client:system-prompt-agent-hash:${sessionID}`)).toBe(h1Hash);
+        expect(harness.storage.data.get(`opencode-agy-client:agent-hash:${sessionID}`)).toBe(h2Hash);
+
+        // Reload / restart with no new edit (session/resume)
+        await harness.bridge.disposeSessionProcess(sessionID);
+        const beforeResume = harness.promptCalls.length;
+        const thirdPrompt = [...secondPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "resumed" }] }];
+        const third = await model.doStream({ prompt: thirdPrompt, headers: primaryHeaders(sessionID, "alpha"), providerOptions: h2Opts } as any);
+        await drainStream(third.stream);
+        expect(harness.resumeSessionCalls).toHaveLength(1);
+        expect(promptText(harness.promptCalls.slice(beforeResume))).not.toContain("ALPHA PROMPT V2");
+        const s = (harness.bridge as any).sessions.get(sessionID);
+        expect(s.systemPromptAppendedAgent).toBe("alpha");
+        expect(s.systemPromptAppendedAgentHash).toBe(h1Hash);
+        expect(s.injectedAgentInstructionsHash).toBe(h2Hash);
+
+        // Manual /compact rolls back to H1 so next turn re-injects H2
+        s.availableCommands = new Set(["compact"]);
+        const compacted = await harness.bridge.compactSession(sessionID);
+        expect(compacted.compacted).toBe(true);
+        expect(s.injectedAgentInstructionsHash).toBe(h1Hash);
+
+        const beforeAfterManual = harness.promptCalls.length;
+        const fourthPrompt = [...thirdPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "after manual" }] }];
+        const fourth = await model.doStream({ prompt: fourthPrompt, headers: primaryHeaders(sessionID, "alpha"), providerOptions: h2Opts } as any);
+        await drainStream(fourth.stream);
+        expect(promptText(harness.promptCalls.slice(beforeAfterManual))).toContain("ALPHA PROMPT V2");
+        expect(s.injectedAgentInstructionsHash).toBe(h2Hash);
+
+        // Silent compaction_update also rolls back to H1 so next turn re-injects H2
+        (harness.bridge as any).handleAcpUpdate(s, { sessionUpdate: "compaction_update", status: "completed" });
+        await settle();
+        expect(s.injectedAgentInstructionsHash).toBe(h1Hash);
+
+        const beforeAfterSilent = harness.promptCalls.length;
+        const fifthPrompt = [...fourthPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "after silent" }] }];
+        const fifth = await model.doStream({ prompt: fifthPrompt, headers: primaryHeaders(sessionID, "alpha"), providerOptions: h2Opts } as any);
+        await drainStream(fifth.stream);
+        expect(promptText(harness.promptCalls.slice(beforeAfterSilent))).toContain("ALPHA PROMPT V2");
+        expect(s.injectedAgentInstructionsHash).toBe(h2Hash);
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("Gap 2: backward compat without systemPromptAgentHash, agent switch alpha(H1)->build->reload->alpha(H2), and fork inheritance", async () => {
+    await withTempDir("agy-gap2-compat-switch-fork-", async (directory) => {
+      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+      const settle = async () => { await new Promise<void>((resolve) => setTimeout(resolve, 10)); };
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const h1Hash = createHash("sha256").update("ALPHA PROMPT V1").digest("hex");
+        const h2Hash = createHash("sha256").update("ALPHA PROMPT V2").digest("hex");
+
+        // 1. Backward compat: pre-existing session without system-prompt-agent-hash restores cleanly
+        const legacyId = "ses_gap2_legacy";
+        harness.storage.data.set(`opencode-agy-client:session:${legacyId}`, "acp-legacy-1");
+        harness.storage.data.set(`opencode-agy-client:agent:${legacyId}`, "alpha");
+        harness.storage.data.set(`opencode-agy-client:agent-hash:${legacyId}`, h1Hash);
+        harness.storage.data.set(`opencode-agy-client:system-prompt-agent:${legacyId}`, "alpha");
+        const legacyTurn = await model.doStream({
+          prompt: userPrompt,
+          headers: primaryHeaders(legacyId, "alpha"),
+          providerOptions: { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA PROMPT V1" } },
+        } as any);
+        await drainStream(legacyTurn.stream);
+        const legacySess = (harness.bridge as any).sessions.get(legacyId);
+        expect(legacySess.systemPromptAppendedAgent).toBe("alpha");
+        expect(legacySess.systemPromptAppendedAgentHash).toBe(h1Hash);
+
+        // 2. Agent switch alpha(H1) -> build -> reload -> alpha(H2) -> compact re-injects H2
+        const switchId = "ses_gap2_switch";
+        const alpha1 = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA PROMPT V1", instructions: "SESSION INS" } };
+        const buildOpts = { [ACP_PROVIDER_ID]: { agent: "build", instructions: "SESSION INS" } };
+        const alpha2 = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA PROMPT V2", instructions: "SESSION INS" } };
+
+        await drainStream((await model.doStream({ prompt: userPrompt, headers: primaryHeaders(switchId, "alpha"), providerOptions: alpha1 } as any)).stream);
+        await settle();
+        expect(harness.storage.data.get(`opencode-agy-client:system-prompt-agent-hash:${switchId}`)).toBe(h1Hash);
+
+        const p2 = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "to build" }] }];
+        await drainStream((await model.doStream({ prompt: p2, headers: primaryHeaders(switchId, "build"), providerOptions: buildOpts } as any)).stream);
+
+        await harness.bridge.disposeSessionProcess(switchId);
+        const p3 = [...p2, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "back to alpha v2" }] }];
+        await drainStream((await model.doStream({ prompt: p3, headers: primaryHeaders(switchId, "alpha"), providerOptions: alpha2 } as any)).stream);
+        await settle();
+        const switchSess = (harness.bridge as any).sessions.get(switchId);
+        expect(switchSess.systemPromptAppendedAgentHash).toBe(h2Hash);
+        expect(harness.storage.data.get(`opencode-agy-client:system-prompt-agent-hash:${switchId}`)).toBe(h2Hash);
+
+        // Edit to H3, compact rolls back to H2, next turn re-injects H3
+        const alpha3 = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA PROMPT V3", instructions: "SESSION INS" } };
+        const p4 = [...p3, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "to v3" }] }];
+        await drainStream((await model.doStream({ prompt: p4, headers: primaryHeaders(switchId, "alpha"), providerOptions: alpha3 } as any)).stream);
+        switchSess.availableCommands = new Set(["compact"]);
+        expect((await harness.bridge.compactSession(switchId)).compacted).toBe(true);
+        expect(switchSess.injectedAgentInstructionsHash).toBe(h2Hash);
+        const beforeP5 = harness.promptCalls.length;
+        const p5 = [...p4, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "after compact" }] }];
+        await drainStream((await model.doStream({ prompt: p5, headers: primaryHeaders(switchId, "alpha"), providerOptions: alpha3 } as any)).stream);
+        expect(promptText(harness.promptCalls.slice(beforeP5))).toContain("ALPHA PROMPT V3");
+
+        // 3. Fork inherits systemPromptAppendedAgentHash
+        const forkChildId = "ses_gap2_fork_child";
+        await (harness.bridge as any).inheritForkedSessionState(forkChildId, switchId);
+        expect(harness.storage.data.get(`opencode-agy-client:system-prompt-agent-hash:${forkChildId}`)).toBe(h2Hash);
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("Gap 1: silent compaction_update and usage_update drop replay folded file-instruction updates and skip non-file noise", async () => {
+    await withTempDir("agy-gap1-replay-folding-", async (directory) => {
+      clearInstructionRuleCache();
+      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+      const sessionID = "ses_gap1_replay_folding";
+      const fileA = path.join(directory, "docs", "rule-a.md");
+      const fileB = path.join(directory, "docs", "rule-b.md");
+      const fileC = path.join(directory, "docs", "rule-c.md");
+      const fileLate = path.join(directory, "nested", "EXTRA.md");
+      const assistantOk = { role: "assistant", content: [{ type: "text", text: "Completed" }] };
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const opts = { [ACP_PROVIDER_ID]: { agent: "build", instructions: "BASE INS" } };
+        const runTurn = async (prompt: readonly any[]) => {
+          const before = harness.promptCalls.length;
+          await drainStream((await model.doStream({ prompt, headers: primaryHeaders(sessionID, "build"), providerOptions: opts } as any)).stream);
+          return promptText(harness.promptCalls.slice(before));
+        };
+
+        await runTurn(userPrompt);
+        const s = (harness.bridge as any).sessions.get(sessionID);
+
+        let history: any[] = [
+          ...userPrompt,
+          assistantOk,
+          {
+            role: "user",
+            content: [{
+              type: "text",
+              text: [
+                "<system-update>",
+                "Today's date is now: 2026-12-25",
+                "",
+                "New instructions apply from:",
+                `Instructions from: ${fileA}`,
+                "OLD RULE A",
+                "",
+                "Code Mode catalog updated.",
+                "- tools.foo",
+                "",
+                "New instructions apply from:",
+                `Instructions from: ${fileC}`,
+                "RULE C TO REMOVE",
+                "</system-update>",
+              ].join("\n"),
+            }],
+          },
+        ];
+        await runTurn(history);
+
+        history = [
+          ...history,
+          assistantOk,
+          {
+            role: "user",
+            content: [{
+              type: "text",
+              text: [
+                "<system-update>",
+                "The instructions changed:",
+                `Instructions from: ${fileA}`,
+                "NEW RULE A &lt;strict&gt; &amp; exact",
+                "",
+                "```markdown",
+                "Today's date is now: 2099-01-01",
+                "",
+                `The instructions from ${fileA} no longer apply.`,
+                "```",
+                "",
+                "Still inside rule A.",
+                "",
+                `The instructions from ${fileC} no longer apply.`,
+                "",
+                `The instructions from ${fileB} changed. Here's the diff:`,
+                "@@ -1 +1 @@\n-old1\n+new1",
+                "</system-update>",
+              ].join("\n"),
+            }],
+          },
+        ];
+        await runTurn(history);
+
+        history = [
+          ...history,
+          assistantOk,
+          {
+            role: "user",
+            content: [{
+              type: "text",
+              text: `<system-update>\nThe instructions from ${fileB} changed. Here's the diff:\n@@ -2 +2 @@\n-old2\n+new2\n</system-update>`,
+            }],
+          },
+        ];
+        await runTurn(history);
+
+        history = [
+          ...history,
+          assistantOk,
+          {
+            role: "user",
+            content: [{ type: "text", text: `Instructions from: ${fileLate}\nLATE WALK BODY` }],
+          },
+        ];
+        await runTurn(history);
+
+        const extractReplayBlock = (text: string): string => {
+          const start = text.indexOf("[OpenCode instruction updates re-applied after compaction]");
+          if (start === -1) return "";
+          const endTag = "[End OpenCode instruction updates]";
+          const end = text.indexOf(endTag, start);
+          return end === -1 ? text.slice(start) : text.slice(start, end + endTag.length);
+        };
+
+        // Trigger silent compaction_update completed
+        (harness.bridge as any).handleAcpUpdate(s, { sessionUpdate: "compaction_update", status: "completed" });
+        expect(s.pendingSilentCompactionInstructionReplay).toBe(true);
+
+        history = [...history, assistantOk, { role: "user", content: [{ type: "text", text: "continue after silent compaction_update" }] }];
+        const replayed = extractReplayBlock(await runTurn(history));
+        expect(replayed).toContain("[OpenCode instruction updates re-applied after compaction]");
+        expect(replayed).toContain("[End OpenCode instruction updates]");
+        expect(replayed).toContain("NEW RULE A <strict> & exact");
+        expect(replayed).toContain("Still inside rule A.");
+        expect(replayed).not.toContain("OLD RULE A");
+        expect(replayed).toContain("@@ -1 +1 @@\n-old1\n+new1");
+        expect(replayed).toContain("@@ -2 +2 @@\n-old2\n+new2");
+        expect(replayed).toContain(`The instructions from ${fileC} no longer apply.`);
+        expect(replayed).not.toContain("RULE C TO REMOVE");
+        expect(replayed).toContain("LATE WALK BODY");
+        expect(replayed).not.toContain("Today's date is now: 2026-12-25");
+        expect(replayed).not.toContain("Code Mode catalog updated.");
+        expect(s.pendingSilentCompactionInstructionReplay).toBeUndefined();
+
+        // Replay fires once only (not repeated on turn +2)
+        history = [...history, assistantOk, { role: "user", content: [{ type: "text", text: "turn plus two" }] }];
+        const plusTwo = await runTurn(history);
+        expect(plusTwo).not.toContain("[OpenCode instruction updates re-applied after compaction]");
+
+        // Silent usage_update drop also triggers replay
+        (harness.bridge as any).handleAcpUpdate(s, { sessionUpdate: "usage_update", used: 120_000 });
+        (harness.bridge as any).handleAcpUpdate(s, { sessionUpdate: "usage_update", used: 40_000 });
+        expect(s.pendingSilentCompactionInstructionReplay).toBe(true);
+        history = [...history, assistantOk, { role: "user", content: [{ type: "text", text: "after usage drop" }] }];
+        const usageReplayed = extractReplayBlock(await runTurn(history));
+        expect(usageReplayed).toContain("[OpenCode instruction updates re-applied after compaction]");
+        expect(usageReplayed).toContain("NEW RULE A <strict> & exact");
+        expect(usageReplayed).toContain("LATE WALK BODY");
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("Gap 1: native AGENTS.md dedup, manual compact exclusion, and trailing-turn suppression", async () => {
+    await withTempDir("agy-gap1-native-suppress-", async (directory) => {
+      clearInstructionRuleCache();
+      const smallAgents = path.join(directory, "AGENTS.md");
+      const smallBody = "SMALL NATIVE RULE";
+      fs.writeFileSync(smallAgents, smallBody, "utf8");
+      const largeDir = path.join(directory, "large");
+      fs.mkdirSync(largeDir, { recursive: true });
+      const largeAgents = path.join(largeDir, "AGENTS.md");
+      const largePrefix = "A".repeat(24_500) + "\n";
+      const largeTail = "UNIQUE_LARGE_TAIL_MARKER";
+      const largeBody = largePrefix + largeTail;
+      fs.writeFileSync(largeAgents, largeBody, "utf8");
+      const nonNativeFile = path.join(directory, "docs", "custom.md");
+      const assistantOk = { role: "assistant", content: [{ type: "text", text: "Completed" }] };
+      const extractReplayBlock = (text: string): string => {
+        const start = text.indexOf("[OpenCode instruction updates re-applied after compaction]");
+        if (start === -1) return "";
+        const endTag = "[End OpenCode instruction updates]";
+        const end = text.indexOf(endTag, start);
+        return end === -1 ? text.slice(start) : text.slice(start, end + endTag.length);
+      };
+
+      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+      const sessionID = "ses_gap1_native_suppress";
+      const largeSessionID = "ses_gap1_native_large";
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const opts = { [ACP_PROVIDER_ID]: { agent: "build", instructions: "BASE INS" } };
+        const runTurn = async (sid: string, prompt: readonly any[]) => {
+          const before = harness.promptCalls.length;
+          await drainStream((await model.doStream({ prompt, headers: primaryHeaders(sid, "build"), providerOptions: opts } as any)).stream);
+          return promptText(harness.promptCalls.slice(before));
+        };
+
+        await runTurn(sessionID, userPrompt);
+        const s = (harness.bridge as any).sessions.get(sessionID);
+
+        // 1. Small native AGENTS.md (<= 24 KB) replace + diff + remove are skipped (zero replay block)
+        let smallHistory: any[] = [
+          ...userPrompt,
+          assistantOk,
+          {
+            role: "user",
+            content: [{
+              type: "text",
+              text: [
+                "<system-update>",
+                "The instructions changed:",
+                `Instructions from: ${smallAgents}`,
+                smallBody,
+                "",
+                `The instructions from ${smallAgents} changed. Here's the diff:`,
+                "@@ -1 +1 @@\n-old\n+new",
+                "</system-update>",
+              ].join("\n"),
+            }],
+          },
+        ];
+        await runTurn(sessionID, smallHistory);
+        (harness.bridge as any).handleAcpUpdate(s, { sessionUpdate: "compaction_update", status: "completed" });
+        smallHistory = [...smallHistory, assistantOk, { role: "user", content: [{ type: "text", text: "after small native" }] }];
+        expect(await runTurn(sessionID, smallHistory)).not.toContain("[OpenCode instruction updates re-applied after compaction]");
+
+        // 2. Large native AGENTS.md (> 24 KB) replays only tail continuation and keeps diff
+        clearInstructionRuleCache();
+        await runTurn(largeSessionID, userPrompt);
+        const largeSess = (harness.bridge as any).sessions.get(largeSessionID);
+        largeSess.cwd = largeDir;
+        let largeHistory: any[] = [
+          ...userPrompt,
+          assistantOk,
+          {
+            role: "user",
+            content: [{
+              type: "text",
+              text: [
+                "<system-update>",
+                "The instructions changed:",
+                `Instructions from: ${largeAgents}`,
+                largeBody,
+                "",
+                `The instructions from ${largeAgents} changed. Here's the diff:`,
+                "@@ -99 +99 @@\n-oldtail\n+newtail",
+                "</system-update>",
+              ].join("\n"),
+            }],
+          },
+        ];
+        await runTurn(largeSessionID, largeHistory);
+        (harness.bridge as any).handleAcpUpdate(largeSess, { sessionUpdate: "compaction_update", status: "completed" });
+        largeHistory = [...largeHistory, assistantOk, { role: "user", content: [{ type: "text", text: "after large native" }] }];
+        const largeReplay = extractReplayBlock(await runTurn(largeSessionID, largeHistory));
+        expect(largeReplay).toContain("[OpenCode instruction updates re-applied after compaction]");
+        expect(largeReplay).toContain(`Continuation of ${largeAgents}`);
+        expect(largeReplay).toContain(largeTail);
+        expect(largeReplay).not.toContain("A".repeat(5_000));
+        expect(largeReplay).toContain("@@ -99 +99 @@\n-oldtail\n+newtail");
+
+        // 3. Manual /compact does NOT trigger Gap 1 replay
+        let nonNativeHistory: any[] = [
+          ...userPrompt,
+          assistantOk,
+          {
+            role: "user",
+            content: [{ type: "text", text: `<system-update>\nNew instructions apply from:\nInstructions from: ${nonNativeFile}\nCUSTOM STALE\n</system-update>` }],
+          },
+        ];
+        await runTurn(sessionID, nonNativeHistory);
+        s.pendingSilentCompactionInstructionReplay = true;
+        s.availableCommands = new Set(["compact"]);
+        expect((await harness.bridge.compactSession(sessionID)).compacted).toBe(true);
+        expect(s.pendingSilentCompactionInstructionReplay).toBeUndefined();
+        nonNativeHistory = [...nonNativeHistory, assistantOk, { role: "user", content: [{ type: "text", text: "after manual compact" }] }];
+        expect(await runTurn(sessionID, nonNativeHistory)).not.toContain("[OpenCode instruction updates re-applied after compaction]");
+
+        // 4. Trailing-turn replacement suppresses older prior replay for the same path
+        const trailingReplacePrompt = [
+          ...nonNativeHistory.slice(0, -1),
+          {
+            role: "user",
+            content: [{ type: "text", text: `<system-update>\nThe instructions changed:\nInstructions from: ${nonNativeFile}\nCUSTOM FRESH\n</system-update>\n\ncontinue` }],
+          },
+        ];
+        (harness.bridge as any).handleAcpUpdate(s, { sessionUpdate: "compaction_update", status: "completed" });
+        const trailingText = await runTurn(sessionID, trailingReplacePrompt);
+        expect(extractReplayBlock(trailingText)).toBe("");
+        expect(trailingText).toContain("CUSTOM FRESH");
+      } finally {
+        clearInstructionRuleCache();
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
   test("session/resume appends active agent instructions after an agent switch while the process is down", async () => {
     await withTempDir("agy-agent-append-resume-switch-", async (directory) => {
       const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });

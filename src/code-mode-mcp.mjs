@@ -159,6 +159,7 @@ async function resolveExistingPath(root, candidate) {
 
 // Path.matchesGlob dot-segment behavior differs between Node and Bun, so calibrate it once at module load.
 const STAR_GLOB_MATCHES_DOT = path.matchesGlob(".hidden", "**/*") && path.matchesGlob("a/.hidden", "**/*");
+const GLOB_CASE_VARIANT_MATCHES = (() => { try { return path.matchesGlob("AbC", "a?c") || path.matchesGlob("AbC", "abc"); } catch { return false; } })();
 const DOT_SEGMENT_RE = /(?:^|\/)\./;
 
 export function normalizeGlobPattern(pattern) {
@@ -190,6 +191,125 @@ export function createGlobPrecheck(pattern) {
     return (name) => name.toLowerCase() === baseLower;
   }
   return undefined;
+}
+
+export function extractStaticGlobPrefix(pattern) {
+  if (typeof pattern !== "string" || !pattern) return "";
+  const segments = pattern.split("/");
+  const prefix = [];
+  for (let index = 0; index < segments.length - 1; index += 1) {
+    const segment = segments[index];
+    if (!segment || segment === "." || segment === "..") break;
+    if (/[*?\[{!]/.test(segment)) break;
+    prefix.push(segment);
+  }
+  return prefix.join("/");
+}
+
+function expandSimpleGlobBraces(pattern) {
+  let inClass = false;
+  let start = -1;
+  for (let index = 0; index < pattern.length; index += 1) {
+    const ch = pattern[index];
+    if (ch === "\\") { index += 1; continue; }
+    if (inClass) { if (ch === "]") inClass = false; continue; }
+    if (ch === "[") { inClass = true; continue; }
+    if (ch === "{") { start = index; break; }
+    if (ch === "}") return null;
+  }
+  if (start === -1) return inClass ? null : [pattern];
+  let inClassInner = false;
+  let end = -1;
+  for (let index = start + 1; index < pattern.length; index += 1) {
+    const ch = pattern[index];
+    if (ch === "\\") { index += 1; continue; }
+    if (inClassInner) { if (ch === "]") inClassInner = false; continue; }
+    if (ch === "[") { inClassInner = true; continue; }
+    if (ch === "{") return null;
+    if (ch === "}") { end = index; break; }
+  }
+  if (end === -1) return null;
+  const inner = pattern.slice(start + 1, end);
+  if (!inner.includes(",")) return null;
+  const alternatives = inner.split(",");
+  if (alternatives.some((alt) => alt.includes("{") || alt.includes("}"))) return null;
+  const head = pattern.slice(0, start);
+  const tail = pattern.slice(end + 1);
+  const expanded = [];
+  for (const alt of alternatives) {
+    const rest = expandSimpleGlobBraces(`${head}${alt}${tail}`);
+    if (rest === null) return null;
+    expanded.push(...rest);
+    if (expanded.length > 32) return null;
+  }
+  return expanded;
+}
+
+function globPatternToRegExpSource(pattern) {
+  if (!pattern || pattern.includes("//") || pattern.endsWith("/") || pattern.includes("\\") || pattern.includes("***")) return null;
+  let source = "^";
+  let index = 0;
+  while (index < pattern.length) {
+    if (pattern.startsWith("/**/", index)) { source += "(?:/[^/]+)*/"; index += 4; continue; }
+    if (index === 0 && pattern.startsWith("**/", index)) { source += "(?:[^/]+/)*"; index += 3; continue; }
+    if (pattern.startsWith("/**", index) && index + 3 === pattern.length) { source += "(?:/.*)?"; index += 3; continue; }
+    const ch = pattern[index];
+    if (ch === "*") {
+      if (pattern[index + 1] === "(") return null;
+      if (index === 0 && pattern.startsWith("**", index) && index + 2 === pattern.length) { source += ".*"; index += 2; continue; }
+      while (index < pattern.length && pattern[index] === "*") index += 1;
+      source += "[^/]*";
+      continue;
+    }
+    if (ch === "?") {
+      if (pattern[index + 1] === "(") return null;
+      source += "[^/]";
+      index += 1;
+      continue;
+    }
+    if (ch === "[") {
+      let close = index + 1;
+      if (pattern[close] === "!" || pattern[close] === "^") close += 1;
+      if (pattern[close] === "]") close += 1;
+      while (close < pattern.length && pattern[close] !== "]") close += 1;
+      if (close >= pattern.length) return null;
+      let body = pattern.slice(index + 1, close);
+      let negated = false;
+      if (body.startsWith("!")) { negated = true; body = body.slice(1); }
+      else if (body.startsWith("^")) return null;
+      if (!body || body.includes("/") || body.includes("\\") || body.includes("[") || body.includes("]")) return null;
+      source += negated ? `[^${body}/]` : `[${body}]`;
+      index = close + 1;
+      continue;
+    }
+    if (ch === "{" || ch === "}" || ch === "(" || ch === ")" || ch === "|") return null;
+    if ((ch === "+" || ch === "@" || ch === "!") && pattern[index + 1] === "(") return null;
+    source += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+    index += 1;
+  }
+  return `${source}$`;
+}
+
+export function compileGlobMatcher(pattern) {
+  if (typeof pattern !== "string" || !pattern) return null;
+  const expanded = expandSimpleGlobBraces(pattern);
+  if (expanded === null || expanded.length === 0) return null;
+  const regexes = [];
+  const insensitiveRegexes = [];
+  for (const item of expanded) {
+    const source = globPatternToRegExpSource(item);
+    if (source === null) return null;
+    try {
+      regexes.push(new RegExp(source));
+      if (GLOB_CASE_VARIANT_MATCHES) insensitiveRegexes.push(new RegExp(source, "i"));
+    } catch { return null; }
+  }
+  return (relToStart) => {
+    if (DOT_SEGMENT_RE.test(relToStart)) return path.matchesGlob(relToStart, pattern);
+    if (regexes.some((regex) => regex.test(relToStart))) return true;
+    if (insensitiveRegexes.length > 0 && insensitiveRegexes.some((regex) => regex.test(relToStart))) return path.matchesGlob(relToStart, pattern);
+    return false;
+  };
 }
 
 async function* iterateSafeFiles(root, start, pattern, options) {
@@ -228,7 +348,28 @@ async function* iterateSafeFiles(root, start, pattern, options) {
   };
   const startRel = path.relative(root, start);
   const startPrefixPosix = startRel ? `${startRel.split(path.sep).join("/")}/` : "";
-  const queue = [start];
+  const compiledGlobMatcher = compileGlobMatcher(pattern);
+  let walkStart = start;
+  const staticPrefix = extractStaticGlobPrefix(pattern);
+  if (staticPrefix) {
+    const prefixSegments = staticPrefix.split("/");
+    if (prefixSegments.some((segment) => IGNORED_BASENAMES.has(segment))) return;
+    let cumulative = start;
+    let prefixIsDirectory = true;
+    for (const segment of prefixSegments) {
+      cumulative = path.join(cumulative, segment);
+      let segmentStat;
+      try { segmentStat = await fs.lstat(cumulative); } catch { return; }
+      if (segmentStat.isSymbolicLink() || !segmentStat.isDirectory()) { prefixIsDirectory = false; break; }
+    }
+    if (!prefixIsDirectory) return;
+    let prefixReal;
+    try { prefixReal = await fs.realpath(cumulative); } catch { return; }
+    if (!isPathInsideRoot(root, prefixReal)) return;
+    if (isSensitiveRelativePath(path.relative(root, prefixReal), { blockGitDir: true })) return;
+    walkStart = cumulative;
+  }
+  const queue = [walkStart];
   while (queue.length > 0) {
     const batchDirs = queue.splice(0, WALK_CONCURRENCY);
     const batchResults = await Promise.all(batchDirs.map(async (dir) => {
@@ -272,6 +413,8 @@ async function* iterateSafeFiles(root, start, pattern, options) {
           const slash = relToStart.lastIndexOf("/");
           const dirPart = slash >= 0 ? relToStart.slice(0, slash) : "";
           globMatched = !dirPart.startsWith(".") && !dirPart.includes("/.") ? true : path.matchesGlob(relToStart, pattern);
+        } else if (compiledGlobMatcher) {
+          globMatched = compiledGlobMatcher(relToStart);
         } else {
           globMatched = path.matchesGlob(relToStart, pattern);
         }
@@ -557,7 +700,7 @@ async function globTool(input, root) {
     if (sortBy === "none" && entries.length > resultLimit) { hitScanLimit = true; break; }
     if (entries.length >= MAX_GLOB_SCAN) { hitScanLimit = true; break; }
   }
-  if (sortBy !== "none" && entries.length > 1) entries.sort(sortBy === "mtime" ? (a, b) => b.mtimeMs - a.mtimeMs || a.path.localeCompare(b.path) : (a, b) => a.path.localeCompare(b.path));
+  if (sortBy !== "none" && entries.length > 1) entries.sort(sortBy === "mtime" ? (a, b) => b.mtimeMs - a.mtimeMs || a.path.localeCompare(b.path) : (a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   const truncated = entries.length > resultLimit || hitScanLimit;
   const files = entries.slice(0, resultLimit);
   return { files: includeStats ? files : files.map((e) => e.path), truncated };

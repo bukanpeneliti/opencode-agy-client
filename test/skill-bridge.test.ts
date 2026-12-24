@@ -1710,6 +1710,71 @@ describe("skill bridge perf caches and async companion walk", () => {
     });
   });
 
+  test("caches disk skill bodies by mtime/size and companion listings by directory mtime until invalidation", async () => {
+    await withTempDir("agy-skill-body-listing-cache-", async (root) => {
+      clearNativeSkillCaches();
+      const skillDir = path.join(root, ".opencode", "skills", "cached-body-skill");
+      const refsDir = path.join(skillDir, "references");
+      fs.mkdirSync(refsDir, { recursive: true });
+      const skillMd = path.join(skillDir, "SKILL.md");
+      fs.writeFileSync(skillMd, "# Cached Body V1\n", "utf8");
+      fs.writeFileSync(path.join(refsDir, "guide.md"), "guide\n", "utf8");
+      const t0 = new Date("2024-01-01T00:00:00Z");
+      const t1 = new Date("2024-01-01T00:00:10Z");
+      fs.utimesSync(skillMd, t0, t0);
+      fs.utimesSync(skillDir, t0, t0);
+
+      const host = new SkillBridgeHost(() => [{ id: "cached-body-skill", description: "Cached body skill", path: skillMd }]);
+      try {
+        const server = await host.buildMcpServer("ses_body_cache", root);
+        const token = server!.headers[0].value.replace(/^Bearer /, "");
+        const load = async () => {
+          const res = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "cached-body-skill" } });
+          expect(res.status).toBe(200);
+          return res.body.result.content[0].text as string;
+        };
+
+        const first = await load();
+        expect(first).toContain("# Cached Body V1");
+        expect(first).toContain("<file>references/guide.md</file>");
+        expect(skillBridgeCacheSizesForTests().skillBodies).toBeGreaterThanOrEqual(1);
+        expect(skillBridgeCacheSizesForTests().companionListings).toBeGreaterThanOrEqual(1);
+
+        // Same-size body rewrite with the cached mtime, plus a new root companion
+        // with the cached directory mtime: both caches must still hit.
+        fs.writeFileSync(skillMd, "# Cached Body V2\n", "utf8");
+        fs.utimesSync(skillMd, t0, t0);
+        fs.writeFileSync(path.join(skillDir, "extra.md"), "extra\n", "utf8");
+        fs.utimesSync(skillDir, t0, t0);
+        const second = await load();
+        expect(second).toContain("# Cached Body V1");
+        expect(second).not.toContain("# Cached Body V2");
+        expect(second).not.toContain("<file>extra.md</file>");
+
+        // Changed mtimes invalidate both caches.
+        fs.utimesSync(skillMd, t1, t1);
+        fs.utimesSync(skillDir, t1, t1);
+        const third = await load();
+        expect(third).toContain("# Cached Body V2");
+        expect(third).toContain("<file>extra.md</file>");
+
+        // invalidateSkillCache clears the new caches even at a cached mtime/size.
+        fs.writeFileSync(skillMd, "# Cached Body V3\n", "utf8");
+        fs.utimesSync(skillMd, t1, t1);
+        const fourth = await load();
+        expect(fourth).toContain("# Cached Body V2");
+        host.invalidateSkillCache();
+        expect(skillBridgeCacheSizesForTests().skillBodies).toBe(0);
+        expect(skillBridgeCacheSizesForTests().companionListings).toBe(0);
+        const fifth = await load();
+        expect(fifth).toContain("# Cached Body V3");
+      } finally {
+        await host.dispose();
+        clearNativeSkillCaches();
+      }
+    });
+  });
+
   test("async companion walk respects depth limit, skips node_modules, and follows in-tree symlinks", async () => {
     await withTempDir("agy-skill-async-walk-", async (root) => {
       const skillDir = path.join(root, ".opencode", "skills", "walk-skill");

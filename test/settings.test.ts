@@ -14,6 +14,7 @@ import {
   QUOTA_BRIDGE_TOKEN_ENV,
   startAgyQuotaBridge,
 } from "../src/quota-bridge.js";
+import { RESERVED_MCP_NAMES } from "../src/code-mode-config.js";
 import { AGY_RPC_EVENT_TYPES, AGY_RPC_ID, AgyRpc, QUOTA_BRIDGE_TOKEN_MIN_LENGTH } from "../src/rpc.js";
 import { AgySessionBridge, formatDuplicateConnectionsWarning } from "../src/session-bridge.js";
 import {
@@ -300,6 +301,17 @@ afterEach(() => {
   } else {
     process.env[QUOTA_BRIDGE_PORT_ENV] = originalQuotaEnvPort;
   }
+});
+
+describe("reserved MCP server names shared between code-mode config and settings store", () => {
+  test("RESERVED_MCP_NAMES holds the canonical 7 entries and settings filtering excludes each one", () => {
+    expect(RESERVED_MCP_NAMES.size).toBe(7);
+    expect([...RESERVED_MCP_NAMES].sort()).toEqual(["code", "opencode", "opencode-code-mode", "opencode-delegate", "opencode-skill", "opencode-subagent", "opencode-worktree"]);
+    const entries = [...RESERVED_MCP_NAMES].map((name) => [name.toUpperCase(), { type: "local", command: ["node", "srv.js"] }] as const);
+    entries.push(["realsrv", { type: "local", command: ["node", "srv.js"] }] as const);
+    const result = buildAvailableMcpServers(entries as any, []);
+    expect(result.map((server) => server.name)).toEqual(["realsrv"]);
+  });
 });
 
 describe("server settings persistence and RPC handlers", () => {

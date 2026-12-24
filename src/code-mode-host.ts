@@ -104,6 +104,7 @@ type RegisteredOpenCodeTool = Awaited<ReturnType<Plugin.Context["tool"]["list"]>
 interface SessionCapability extends McpSessionCapability { cwd: string; }
 interface McpToolAnnotations { readonly readOnlyHint?: boolean; readonly destructiveHint?: boolean; readonly idempotentHint?: boolean; readonly openWorldHint?: boolean; }
 interface McpToolRecord { readonly name: string; readonly description: string; readonly inputSchema: Record<string, unknown>; readonly title?: string; readonly annotations?: McpToolAnnotations; }
+interface CodeModeToolDefinitionRecord { readonly name: string; readonly title: string; readonly description: string; readonly inputSchema: Record<string, unknown>; readonly annotations: Readonly<Record<string, boolean>>; readonly [key: string]: unknown; }
 interface OpenCodeMcpToolMatch {
   readonly hasRegisteredTools: boolean;
   readonly tools: readonly McpToolRecord[];
@@ -687,7 +688,7 @@ class StdioMcpProxyClient {
         delete inputSchema.$schema;
         const title = typeof (item as any).title === "string" && (item as any).title.trim() ? scrubSecrets((item as any).title, this.envSecrets).slice(0, 1_500) : undefined;
         const annotations = sanitizeMcpAnnotations((item as any).annotations);
-        tools.push({ name, description: typeof (item as any).description === "string" ? scrubSecrets((item as any).description, this.envSecrets).slice(0, 1_500) : "", inputSchema, ...(title ? { title } : {}), ...(annotations ? { annotations } : {}) });
+        tools.push({ name, description: typeof (item as any).description === "string" ? scrubSecrets((item as any).description, this.envSecrets).slice(0, 4_096) : "", inputSchema, ...(title ? { title } : {}), ...(annotations ? { annotations } : {}) });
       } catch { continue; }
     }
     tools.sort((a, b) => a.name.localeCompare(b.name));
@@ -888,7 +889,7 @@ export class CodeModeHost {
     },
     {
       name: "fetch",
-      description: "Read-only global fetch(url, init?) for SSRF-blocked GET or HEAD HTTP requests with redirects, headers, timeoutMs, truncated flag, and response text()/json().",
+      description: "Read-only global fetch(url, init?) for SSRF-blocked GET or HEAD HTTP requests with redirects, headers, timeoutMs, signal (AbortSignal | null, optional), truncated flag, and response text()/json()/arrayBuffer().",
       inputSchema: mcpObjectSchema({
         url: strProp("http or https URL to fetch."),
         init: {
@@ -898,6 +899,7 @@ export class CodeModeHost {
             headers: { type: "object", additionalProperties: { type: "string" }, description: "Request headers as a plain object of string values." },
             timeoutMs: intProp(1_000, 120_000, "Request timeout in milliseconds. Defaults to 30000."),
             redirect: strProp("Redirect behavior. Defaults to follow.", { enum: ["follow", "manual", "error"] }),
+            signal: { type: ["object", "null"], description: "Optional AbortSignal or null to abort the request (signal?: AbortSignal | null)." },
           },
           additionalProperties: false,
         },
@@ -933,6 +935,13 @@ export class CodeModeHost {
   private readonly openCodeAgentsListCache = new Map<string, { expiresAt: number; promise: Promise<unknown> }>();
   private reaperTimer?: ReturnType<typeof setInterval>; private lastResolvedNodeBinary?: string; private disposePromise?: Promise<void>;
   private websearchStateInitialized = false; private websearchEnabled = false; private websearchProviders: Array<{ readonly id: string; readonly name: string }> = []; private websearchRefreshSeq = 0; private websearchRefreshPromise?: Promise<boolean>;
+  private openCodeVirtualToolsCache?: { readonly key: string; readonly tools: McpToolRecord[] };
+  private toolDefinitionCache?: { readonly key: string; readonly definition: CodeModeToolDefinitionRecord };
+  private waitToolDefinitionCache?: { readonly definition: CodeModeToolDefinitionRecord };
+  private cancelToolDefinitionCache?: { readonly definition: CodeModeToolDefinitionRecord };
+  private instructionBlockCache?: { readonly key: string; readonly block: string };
+  private readonly searchCatalogIdentityIds = new WeakMap<object, number>();
+  private searchCatalogIdentitySeq = 0;
 
   constructor(
     private readonly defaultCwd: string, rawOptions: CodeModeOptions | undefined, private readonly getOpenCodeMcpServers: () => ReadonlyArray<readonly [string, any]>,
@@ -962,6 +971,9 @@ export class CodeModeHost {
     this.proxiedTargetsCache = undefined;
     this.registeredMcpToolsCache.clear();
     this.searchCatalogCache.clear();
+    this.openCodeVirtualToolsCache = undefined;
+    this.toolDefinitionCache = undefined;
+    this.instructionBlockCache = undefined;
     this.clearOpenCodeListCaches();
     if (!this.limits.enabled) {
       for (const w of this.evictAllWarmWorkers()) void this.trackTermination(terminateProcessTree(w, 0));
@@ -1050,7 +1062,25 @@ export class CodeModeHost {
   }
 
   private getOpenCodeVirtualTools(): McpToolRecord[] {
-    const tools: McpToolRecord[] = [], ctx = this.openCodeCtx, add = (name: string, description: string, inputSchema: Record<string, unknown>) => { tools.push({ name, description, inputSchema }); };
+    const ctx = this.openCodeCtx;
+    const vcsActions = this.getVcsActions();
+    const websearchEnabledNow = this.isWebsearchEnabledNow();
+    const cacheKey = [
+      this.searchCatalogOptionsVersion,
+      this.openCodeToolListVersion,
+      typeof ctx?.model?.list === "function",
+      typeof ctx?.model?.default === "function",
+      typeof ctx?.worktree?.list === "function" && nonEmptyStr(ctx.projectID) ? ctx.projectID : "",
+      vcsActions.join(","),
+      typeof ctx?.reference?.list === "function",
+      typeof ctx?.skill?.list === "function",
+      typeof ctx?.agent?.list === "function",
+      websearchEnabledNow,
+      websearchEnabledNow ? this.websearchProviders.map((p) => p.id).join(",") : "",
+    ].join("|");
+    const cachedVirtualTools = this.openCodeVirtualToolsCache;
+    if (cachedVirtualTools && cachedVirtualTools.key === cacheKey) return cachedVirtualTools.tools;
+    const tools: McpToolRecord[] = [], add = (name: string, description: string, inputSchema: Record<string, unknown>) => { tools.push({ name, description, inputSchema }); };
     if (typeof ctx?.model?.list === "function") add("models", "Search the models available to use. Use this to turn a model name the user mentions into an exact reference (providerID/modelID and optional #variant) for a tool that takes a model. Check your own provider first. Prefer the standard offering unless the user explicitly requests another tier. Use the listed pricing to compare costs when available; missing pricing does not mean free.", mcpObjectSchema({
       query: strProp("Text to search for in model names and IDs."), provider: strProp("Provider ID or name to filter by."),
       type: strProp('Which kind of model to list. Defaults to "chat".', { enum: ALLOWED_MODEL_TYPES }),
@@ -1059,7 +1089,6 @@ export class CodeModeHost {
     }));
     if (typeof ctx?.model?.default === "function") add("model_default", "Return the workspace default model as { model: { id, providerID, modelID, name, family?, status, variants, cost } | null }. Use this to resolve the active default model before passing it to another tool.", mcpObjectSchema({}));
     if (typeof ctx?.worktree?.list === "function" && nonEmptyStr(ctx.projectID)) add("worktree_list", "List a repository's worktrees.", mcpObjectSchema({}));
-    const vcsActions = this.getVcsActions();
     if (vcsActions.length > 0) add("vcs", 'Read-only OpenCode VCS inspection. Actions: "get" (provider and branch), "base" (base commit), "status" (working tree changes), "branches" (list with search/limit), "diff" (mode/base/context/untracked).', mcpObjectSchema({
       action: strProp("VCS action to run.", { enum: vcsActions }), search: strProp('Optional substring filter for branch names (action "branches").'),
       limit: intProp(1, 500, 'Maximum number of branches to return (action "branches"). Defaults to 100.'),
@@ -1070,15 +1099,35 @@ export class CodeModeHost {
     if (typeof ctx?.reference?.list === "function") add("references", "List workspace references as { references: [{ name, path, description?, source }] }.", mcpObjectSchema({ includeHidden: boolProp("Include hidden references. Defaults to false.") }));
     if (typeof ctx?.skill?.list === "function") add("skills", "List available OpenCode skills as metadata only ({ skills: [{ id, name, description? }] }).", mcpObjectSchema({}));
     if (typeof ctx?.agent?.list === "function") add("agents", "List available OpenCode agents as safe discovery metadata ({ agents: [{ id, name, mode, description?, model?: { providerID, id, variant? } }] }).", mcpObjectSchema({ includeHidden: boolProp("Include hidden agents. Defaults to false.") }));
-    if (this.isWebsearchEnabledNow()) {
+    if (websearchEnabledNow) {
       const hint = this.websearchProviders.length > 0 ? ` Available providers: ${this.websearchProviders.map((p) => p.id).join(", ")}.` : "";
       add("websearch", `Search the web via OpenCode's configured websearch provider and return structured results ({ providerID, results: [{ url, title?, content?, published?, truncated? }] }). Use inside execute for multi-query or search-then-fetch scripts; use native search_web for quick single lookups.${hint}`, mcpObjectSchema({
         query: strProp("Web search query text."), providerID: strProp("Optional OpenCode websearch provider ID override."),
         limit: intProp(1, 20, "Maximum number of results to return. Defaults to 10."), maxContentChars: intProp(100, 20000, "Maximum characters per result content snippet. Defaults to 4000."),
       }, ["query"]));
     }
+    this.openCodeVirtualToolsCache = { key: cacheKey, tools };
     return tools;
   }
+
+  private catalogIdentityId = (identity: object): number => {
+    const existing = this.searchCatalogIdentityIds.get(identity);
+    if (existing !== undefined) return existing;
+    const created = ++this.searchCatalogIdentitySeq;
+    this.searchCatalogIdentityIds.set(identity, created);
+    return created;
+  };
+
+  private getMemoizedInstructionBlock = (): string => {
+    const proxiedNames = this.getProxiedMcpNames();
+    const openCodeNames = this.getOpenCodeToolNames();
+    const key = [proxiedNames.join("\0"), openCodeNames.join("\0"), this.searchCatalogOptionsVersion, this.openCodeToolListVersion, this.isWebsearchEnabledNow() ? this.websearchProviders.map((p) => p.id).join(",") : ""].join("|");
+    const cached = this.instructionBlockCache;
+    if (cached && cached.key === key) return cached.block;
+    const block = buildCodeModeInstructionBlock(proxiedNames, openCodeNames);
+    this.instructionBlockCache = { key, block };
+    return block;
+  };
 
   async buildMcpServer(sessionID: string, cwd: string): Promise<AcpHttpMcpServer | undefined> {
     if (!this.limits.enabled) return undefined;
@@ -1166,13 +1215,18 @@ export class CodeModeHost {
     return this.disposePromise;
   }
 
-  private getNamespaceDescription(proxiedNames: readonly string[]): string {
-    const oc = this.getOpenCodeToolNames(), ocList = oc.map((t) => `tools.opencode.${t}`).join(", ");
+  private getNamespaceDescription(proxiedNames: readonly string[], openCodeNames?: readonly string[]): string {
+    const oc = openCodeNames ?? this.getOpenCodeToolNames(), ocList = oc.map((t) => `tools.opencode.${t}`).join(", ");
     return (oc.length > 0 ? ` Read-only OpenCode namespace (${OPENCODE_NAMESPACE}): ${ocList} (discoverable via search({ namespace: "opencode" })).` : "") +
-      (proxiedNames.length > 0 ? ` Proxied read-only MCP namespaces: ${proxiedNames.join(", ")}. Call await search({ query?, server?, namespace?, tool?, includeSchema?, offset?, limit? }) (compact params by default; pass tool or includeSchema: true for full JSON Schema), then await tools.<server>.<tool>(input) (use bracket notation for hyphens, e.g. tools["osm-mcp-server"]).` : "");
+      (proxiedNames.length > 0 ? ` Proxied OpenCode MCP namespaces: ${proxiedNames.join(", ")}. Built-in tools are read-only; non-read-only OpenCode MCP tools require permission. Call await search({ query?, server?, namespace?, tool?, includeSchema?, offset?, limit? }) (compact params by default; pass tool or includeSchema: true for full JSON Schema), then await tools.<server>.<tool>(input) (use bracket notation for hyphens, e.g. tools["osm-mcp-server"]).` : "");
   }
 
-  private buildToolDefinition = (proxiedNames: readonly string[]) => ({
+  private buildToolDefinition = (proxiedNames: readonly string[]): CodeModeToolDefinitionRecord => {
+    const openCodeNames = this.getOpenCodeToolNames();
+    const cacheKey = [proxiedNames.join("\0"), openCodeNames.join("\0"), this.searchCatalogOptionsVersion, this.openCodeToolListVersion, this.isWebsearchEnabledNow() ? this.websearchProviders.map((p) => p.id).join(",") : ""].join("|");
+    const cachedDefinition = this.toolDefinitionCache;
+    if (cachedDefinition && cachedDefinition.key === cacheKey) return cachedDefinition.definition;
+    const definition = {
     name: CODE_MODE_TOOL_NAME, title: "Code Mode", description:
       "Execute read-only JavaScript for batched exploration and lookup. Use `return` or a final expression for a compact JSON-serializable value. Send plain JavaScript without markdown code fences or JSON wrappers; erasable TypeScript syntax is accepted. `sessionID` is a read-only global. " +
       "No timers (setTimeout), eval, or Node globals; use tool wait_for/timeout options. " +
@@ -1182,7 +1236,7 @@ export class CodeModeHost {
       `await tools.webfetch({ url, timeoutMs?, format?: "markdown" | "text" | "raw" | "json", maxChars? }) -> { url, status, contentType, content | json, truncated }; ` +
       "read-only global fetch(url, init?) supports GET and HEAD (init: { method?, headers?, timeoutMs?, redirect?: \"follow\" | \"manual\" | \"error\", signal?: AbortSignal | null }) and returns { ok, status, statusText, url, redirected, headers, truncated, text(), json(), arrayBuffer() }. " +
       "Use await search({ query?, server?, namespace?, tool?, includeSchema?, offset?, limit? }) to discover built-in tools (namespace \"builtin\"), read-only OpenCode tools (namespace \"opencode\"), and proxied MCP tools." +
-      `${this.getNamespaceDescription(proxiedNames)} File access stays inside the workspace; shell, edit, write, process, credential, and session administration access are unavailable. ` +
+      `${this.getNamespaceDescription(proxiedNames, openCodeNames)} File access stays inside the workspace; shell, edit, write, process, credential, and session administration access are unavailable. ` +
       "By default execute blocks up to 2 minutes (120000 ms) in the foreground; if still running, it continues in the background and later notifies via <background-result kind=\"codemode\">. " +
       "Pass timeout (positive integer milliseconds, clamped to 1000-170000) to change the foreground wait, or background: true to return a running job immediately. " +
       "Await background jobs with wait({ jobId?, timeoutMs? }) (claims the result without a duplicate notice) or stop them with cancel({ jobId }). Do not poll, sleep, or re-run a background job.",
@@ -1192,16 +1246,26 @@ export class CodeModeHost {
       background: boolProp("Start the script in the background and return a running job ID immediately. Defaults to false."),
     }, ["code"]) },
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
-  });
+    };
+    this.toolDefinitionCache = { key: cacheKey, definition };
+    return definition;
+  };
 
-  private buildCancelToolDefinition = () => ({
+  private buildCancelToolDefinition = (): CodeModeToolDefinitionRecord => {
+    if (this.cancelToolDefinitionCache) return this.cancelToolDefinitionCache.definition;
+    const definition = {
     name: CODE_MODE_CANCEL_TOOL_NAME, title: "Cancel Code Mode Job",
     description: "Cancel an active background Code Mode job belonging to this session. Terminates the job and suppresses its background completion notice.",
     inputSchema: { $schema: "https://json-schema.org/draft/2020-12/schema", ...mcpObjectSchema({ jobId: strProp("Background Code Mode job ID returned by execute, for example cm-1.") }, ["jobId"]) },
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
-  });
+    };
+    this.cancelToolDefinitionCache = { definition };
+    return definition;
+  };
 
-  private buildWaitToolDefinition = () => ({
+  private buildWaitToolDefinition = (): CodeModeToolDefinitionRecord => {
+    if (this.waitToolDefinitionCache) return this.waitToolDefinitionCache.definition;
+    const definition = {
     name: CODE_MODE_WAIT_TOOL_NAME, title: "Wait for Code Mode Job",
     description: "Wait for a background Code Mode job belonging to this session to finish and return its result in-turn without a duplicate <background-result> notification. Omit jobId to wait for the next active background Code Mode job in this session.",
     inputSchema: { $schema: "https://json-schema.org/draft/2020-12/schema", ...mcpObjectSchema({
@@ -1209,7 +1273,10 @@ export class CodeModeHost {
       timeoutMs: intProp(1, CODE_MODE_MAX_WAIT_MS, "Maximum wait time in milliseconds (default 120000, max 270000)."),
     }) },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-  });
+    };
+    this.waitToolDefinitionCache = { definition };
+    return definition;
+  };
 
   private formatCompletedJobResult(completed: CompletedCodeModeJob) {
     if (completed.cancelled) return this.formatToolResult({ status: "cancelled", jobId: completed.jobId, message: "Code Mode background job was cancelled", ...(completed.notified ? { alreadyNotified: true } : {}) });
@@ -1292,6 +1359,9 @@ export class CodeModeHost {
     this.proxiedTargetsCache = undefined;
     this.registeredMcpToolsCache.clear();
     this.searchCatalogCache.clear();
+    this.openCodeVirtualToolsCache = undefined;
+    this.toolDefinitionCache = undefined;
+    this.instructionBlockCache = undefined;
   }
 
   private getOpenCodeRegisteredTools(): Promise<readonly RegisteredOpenCodeTool[]> {
@@ -1320,6 +1390,9 @@ export class CodeModeHost {
           this.proxiedTargetsCache = undefined;
           this.registeredMcpToolsCache.clear();
           this.searchCatalogCache.clear();
+          this.openCodeVirtualToolsCache = undefined;
+          this.toolDefinitionCache = undefined;
+          this.instructionBlockCache = undefined;
           this.clearOpenCodeListCaches();
         }
         return tools;
@@ -1367,7 +1440,7 @@ export class CodeModeHost {
       delete inputSchema.$schema;
       const description = cmOpts && typeof cmOpts.description === "string" ? cmOpts.description : tool.description;
       const title = typeof titleRaw === "string" && titleRaw.trim() ? scrubSecrets(titleRaw, resolvedSecrets).slice(0, 1_500) : undefined;
-      tools.push({ name, description: typeof description === "string" ? scrubSecrets(description, resolvedSecrets).slice(0, 1_500) : "", inputSchema, ...(title ? { title } : {}), ...(annotations ? { annotations } : {}) });
+      tools.push({ name, description: typeof description === "string" ? scrubSecrets(description, resolvedSecrets).slice(0, 4_096) : "", inputSchema, ...(title ? { title } : {}), ...(annotations ? { annotations } : {}) });
     }
     tools.sort((a, b) => a.name.localeCompare(b.name));
     return { hasRegisteredTools: rawMatched.length > 0, tools, handlers, readOnlyNames };
@@ -1673,14 +1746,14 @@ export class CodeModeHost {
       }
     }
     if (serverFilter && !includeBuiltin && !includeOpenCode && selected.length === 0) throw new Error("Unknown or disallowed MCP server: " + serverFilter);
-    const resolved: Array<{ readonly server: string; readonly tools: readonly McpToolRecord[] }> = [
-      ...(includeBuiltin ? [{ server: BUILTIN_NAMESPACE, tools: CodeModeHost.BUILTIN_TOOL_RECORDS }] : []), ...(includeOpenCode ? [{ server: OPENCODE_NAMESPACE, tools: openCodeTools }] : []),
+    const resolved: Array<{ readonly server: string; readonly tools: readonly McpToolRecord[]; readonly identity: object }> = [
+      ...(includeBuiltin ? [{ server: BUILTIN_NAMESPACE, tools: CodeModeHost.BUILTIN_TOOL_RECORDS, identity: CodeModeHost.BUILTIN_TOOL_RECORDS }] : []), ...(includeOpenCode ? [{ server: OPENCODE_NAMESPACE, tools: openCodeTools, identity: openCodeTools }] : []),
     ];
     const settled = await Promise.allSettled(selected.map(async (t) => {
       const match = await this.getRegisteredMcpToolsForTarget(t, secrets);
       if (match?.hasRegisteredTools) {
         const filtered = match.tools.filter((tool) => (!readOnlyOnly || match.readOnlyNames.has(tool.name)) && (!toolSubPrefix || tool.name.startsWith(toolSubPrefix)));
-        return { server: t.name, tools: filtered };
+        return { server: t.name, tools: filtered, identity: match };
       }
       if (t.type === "registered") throw new Error(`Registered MCP server "${t.name}" is not connected or has no registered tools in OpenCode`);
       if (t.type === "remote") throw new Error(`Remote MCP server "${t.name}" is not connected or has no registered tools in OpenCode`);
@@ -1688,12 +1761,12 @@ export class CodeModeHost {
         const c = await this.getOrConnectProxiedClient(t);
         await c.ensureToolsFresh(Math.max(1_000, deadlineMs - Date.now()));
         this.proxiedCatalogCache.set(t.name, c.tools);
-        return { server: t.name, tools: c.tools };
+        return { server: t.name, tools: c.tools, identity: c.tools };
       } catch (error) {
         const cached = this.proxiedCatalogCache.get(t.name);
         const clientTools = this.proxiedClients.get(t.name)?.tools;
         const fallback = cached && cached.length > 0 ? cached : clientTools && clientTools.length > 0 ? clientTools : undefined;
-        if (fallback) return { server: t.name, tools: fallback };
+        if (fallback) return { server: t.name, tools: fallback, identity: fallback };
         throw error;
       }
     }));
@@ -1707,7 +1780,8 @@ export class CodeModeHost {
       String(this.isWebsearchEnabledNow()),
       this.websearchProviders.map((p) => p.id).join(","),
       String(this.searchCatalogOptionsVersion),
-      ...resolved.map(({ server, tools }) => `${server}:${tools.length}:${tools.map((t) => `${t.name}\0${t.description.length}`).join(",")}`),
+      String(toolSubPrefix),
+      ...resolved.map(({ server, tools, identity }) => `${server}:${this.catalogIdentityId(identity)}:${tools.length}`),
     ].join("|");
     let indexedCatalog = this.searchCatalogCache.get(catalogSignature);
     if (indexedCatalog) {
@@ -1759,7 +1833,7 @@ export class CodeModeHost {
           return (subwords.length > 0 ? subwords : [rawToken.toLowerCase()]).map((subword) => ({ subword, stem: stemToolWord(subword) }));
         })
       : [];
-    const scored: Array<{ readonly score: number; readonly server: string; readonly tool: string; readonly item: Record<string, unknown> }> = [];
+    const scored: Array<{ readonly score: number; readonly server: string; readonly tool: string; readonly entry: IndexedSearchTool }> = [];
     for (const entry of indexedCatalog) {
       if (toolFilter && !entry.nameLc.includes(toolFilter)) continue;
       let score = 0;
@@ -1786,10 +1860,10 @@ export class CodeModeHost {
         score *= 1 + 0.5 / Math.max(1, entry.tool.name.length);
         if (score <= 0) continue;
       }
-      scored.push({ score, server: entry.server, tool: entry.tool.name, item: wantFullSchema ? entry.fullItem : copyCompactSearchItem(entry.compactItem) });
+      scored.push({ score, server: entry.server, tool: entry.tool.name, entry });
     }
     if (queryFilter) scored.sort((a, b) => b.score - a.score || a.server.localeCompare(b.server) || a.tool.localeCompare(b.tool));
-    const results = scored.slice(offset, offset + maxResults).map((e) => e.item);
+    const results = scored.slice(offset, offset + maxResults).map((e) => wantFullSchema ? e.entry.fullItem : copyCompactSearchItem(e.entry.compactItem));
     for (const f of failures) {
       if (results.length >= maxResults) break;
       results.push({ server: f.server, tool: "__error__", description: "Connection failed: " + f.error, ...(wantFullSchema ? { inputSchema: {} } : { params: {} }) });
@@ -2483,7 +2557,7 @@ export class CodeModeHost {
   private async handleRpc(cap: SessionCapability, message: any, abortSignal: AbortSignal): Promise<unknown> {
     return dispatchMcpRpc({
       serverName: CODE_MODE_SERVER_NAME, message,
-      getInstructions: () => buildCodeModeInstructionBlock(this.getProxiedMcpNames(), this.getOpenCodeToolNames()),
+      getInstructions: () => this.getMemoizedInstructionBlock(),
       listTools: () => [this.buildToolDefinition(this.getProxiedMcpNames()), this.buildWaitToolDefinition(), this.buildCancelToolDefinition()],
       callTool: async (toolName, args) => {
         if (toolName === CODE_MODE_CANCEL_TOOL_NAME) {

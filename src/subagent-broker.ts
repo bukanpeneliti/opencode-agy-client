@@ -26,7 +26,7 @@ interface SessionInfo {
   readonly model?: SubagentModel & { readonly modelID?: string };
   readonly location?: { readonly directory: string }; readonly metadata?: Record<string, unknown>;
   readonly permissions?: ReadonlyArray<any>; readonly outcome?: "succeeded" | "failed" | "interrupted";
-  readonly error?: unknown; readonly time?: { readonly archived?: number };
+  readonly error?: unknown; readonly time?: { readonly archived?: number; readonly updated?: number; readonly idle?: number; readonly created?: number };
 }
 type SubagentContext = Pick<Plugin.Context, "session" | "permission" | "tool" | "agent" | "model"> & {
   readonly storage?: { get(key: string): Promise<unknown>; set(key: string, value: unknown): Promise<void>; remove(key: string): Promise<void> };
@@ -74,7 +74,7 @@ const BLOCKED_SUBAGENT_NAMES = new Set([
   "opencode-delegate", "opencode_delegate", "opencode-worktree", "opencode_worktree", "opencode_agy_client.delegate",
   "mcp_opencode-delegate_run", "mcp_opencode-delegate_status", "mcp_opencode-delegate_cancel",
 ]);
-const BLOCKED_SUBAGENT_NAMESPACES = new Set(["opencode-subagent", "opencode_subagent", "opencode-delegate", "opencode_delegate", "opencode-agy-client", "agy-client", "subagent", "opencode-worktree", "opencode_worktree", "opencode.session"]);
+const BLOCKED_SUBAGENT_NAMESPACES = new Set(["opencode-subagent", "opencode_subagent", "opencode-delegate", "opencode_delegate", "opencode-agy-client", "agy-client", "subagent", "opencode-worktree", "opencode_worktree", "opencode.session", "opencode_session", "opencode-session"]);
 const BLOCKED_PREFIXES = [
   "mcp_opencode-subagent_", "mcp_opencode_subagent_", "opencode-subagent_", "opencode_subagent_",
   "mcp_opencode-delegate_", "mcp_opencode_delegate_", "opencode-delegate_", "opencode_delegate_",
@@ -84,6 +84,8 @@ const BLOCKED_PREFIXES = [
   "opencode-delegate:", "opencode-delegate/", "opencode_delegate:", "opencode_delegate/",
   "opencode-worktree:", "opencode-worktree/", "opencode_worktree:", "opencode_worktree/",
   "opencode.session.", "antigravity.",
+  "opencode_session_", "mcp_opencode_session_", "opencode-session_", "mcp_opencode-session_",
+  "opencode_session:", "opencode_session/", "opencode-session:", "opencode-session/",
 ];
 const BLOCKED_HASH_SUFFIX_RE = /^((?:mcp_)?(?:opencode[-_]subagent|opencode[-_]delegate|opencode[-_]worktree))_[0-9a-f]{8}(?=$|[_:/])/i;
 const BLOCKED_AGY_CHILD_ANTIGRAVITY_ACTIONS = new Set([
@@ -119,6 +121,29 @@ export function isBlockedSubagentName(name: string, namespace?: string): boolean
   if (ns && BLOCKED_SUBAGENT_NAMESPACES.has(ns)) return true;
   const lower = name.trim().toLowerCase().replace(BLOCKED_HASH_SUFFIX_RE, "$1");
   return BLOCKED_SUBAGENT_NAMES.has(lower) || BLOCKED_PREFIXES.some((p) => lower.startsWith(p));
+}
+
+interface LatestAssistantScan {
+  readonly assistant: any | undefined;
+  readonly assistantCount: number;
+}
+
+function scanLatestAssistant(messages: readonly any[], priorAssistantCount: number): LatestAssistantScan {
+  let assistantCount = 0;
+  let latest: any | undefined;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i];
+    if (message?.type === "assistant") {
+      assistantCount += 1;
+      latest ??= message;
+    }
+  }
+  return { assistant: assistantCount > priorAssistantCount ? latest : undefined, assistantCount };
+}
+
+function sessionContextStamp(info: SessionInfo): string {
+  const updated = [info.time?.updated, info.time?.idle, info.time?.created].find((v): v is number => typeof v === "number" && Number.isFinite(v));
+  return `${info.outcome ?? ""}\0${updated ?? ""}`;
 }
 
 type ShellQuoteChar = "'" | '"';
@@ -1882,7 +1907,7 @@ export class SubagentBroker {
       let child: SessionInfo, priorAssistantCount = 0;
       if (run.continueSessionID) {
         child = await this.verifyOwnedChildSession(run.parentSessionID, run.continueSessionID, run);
-        priorAssistantCount = ((await this.ctx.session.context({ sessionID: child.id }).catch(() => [])) as any[]).filter((m) => m?.type === "assistant").length;
+        priorAssistantCount = scanLatestAssistant((await this.ctx.session.context({ sessionID: child.id }).catch(() => [])) as any[], 0).assistantCount;
       } else {
         const rawPerms = Array.isArray(parent.permissions) ? parent.permissions : [];
         const childPermissions = run.readOnly ? rawPerms : rawPerms.filter((p: any) => !(nonEmpty(p?.effect).toLowerCase() === "deny" && ["edit", "subagent"].includes(nonEmpty(p?.action).toLowerCase())));
@@ -2090,46 +2115,52 @@ export class SubagentBroker {
       const maxWaitBudgetMs = (maxAttempts - 1) * 150;
       let elapsedWaitMs = 0;
       let nextDelayMs = 150;
+      let lastContextStamp: string | undefined;
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         this.throwIfAborted(run);
         await this.waitWithAbort(Promise.resolve(this.ctx.session.wait({ sessionID: childSessionID })), run);
         this.throwIfAborted(run);
-        const [info, messagesResult] = await Promise.all([
-          this.ctx.session.get({ sessionID: childSessionID }).catch(() => undefined),
-          this.ctx.session.context({ sessionID: childSessionID }).then(
-            (value) => ({ ok: true as const, value }),
-            () => ({ ok: false as const, value: [] as any[] }),
-          ),
-        ]);
+        const info = await this.ctx.session.get({ sessionID: childSessionID }).catch(() => undefined);
         if (!info) throw new SubagentFailure("CHILD_FAILED", "OpenCode subagent child session was not found");
         this.checkChildModel(run, info);
-        if (info.outcome === "failed" || info.outcome === "interrupted") {
-          const outcomeMessages = messagesResult.value;
-          const lastAssistant = Array.isArray(outcomeMessages) ? outcomeMessages.filter((m) => m?.type === "assistant").at(-1) : undefined;
-          const contextError = lastAssistant?.error !== undefined ? sanitizeText(errorText(lastAssistant.error)) : "";
-          const infoError = info.error !== undefined ? sanitizeText(errorText(info.error)) : "";
-          const detail = contextError || infoError;
-          throw new SubagentFailure(info.outcome === "interrupted" ? "CHILD_INTERRUPTED" : "CHILD_FAILED", detail || `OpenCode subagent child ${info.outcome === "interrupted" ? "was interrupted" : "failed"}`);
-        }
-        if (!messagesResult.ok) throw new SubagentFailure("CHILD_FAILED", "Could not read the OpenCode subagent child context");
-        const messages = messagesResult.value;
-        const allAssistant = messages.filter((m) => m?.type === "assistant");
-        const assistant = allAssistant.slice(turnPriorCount).at(-1);
-        if (assistant) {
-          if (assistant.error !== undefined) throw new SubagentFailure("CHILD_FAILED", sanitizeText(errorText(assistant.error)) || "OpenCode subagent child failed");
-          if (assistant.finish !== "tool-calls") {
-            const text = (Array.isArray(assistant.content) ? assistant.content : []).filter((p: any) => p?.type === "text" && typeof p.text === "string" && p.text).map((p: any) => p.text).join("\n");
-            if (text.trim()) {
-              this.throwIfAborted(run);
-              roundText = text;
-              lastText = text;
-              turnPriorCount = allAssistant.length;
-              run.lastAssistantCount = allAssistant.length;
-              break;
-            }
-            if (assistant.time?.completed !== undefined || assistant.finish !== undefined) {
-              roundEmpty = true;
-              break;
+        const contextStamp = sessionContextStamp(info);
+        const isFinalAttempt = attempt === maxAttempts - 1;
+        const isErrorOutcome = info.outcome === "failed" || info.outcome === "interrupted";
+        const shouldFetchContext = isErrorOutcome || isFinalAttempt || lastContextStamp === undefined || contextStamp !== lastContextStamp;
+        if (shouldFetchContext) {
+          const messagesResult = await this.ctx.session.context({ sessionID: childSessionID }).then(
+            (value) => ({ ok: true as const, value }),
+            () => ({ ok: false as const, value: [] as any[] }),
+          );
+          lastContextStamp = contextStamp;
+          if (isErrorOutcome) {
+            const outcomeMessages = messagesResult.value;
+            const lastAssistant = Array.isArray(outcomeMessages) ? scanLatestAssistant(outcomeMessages, 0).assistant : undefined;
+            const contextError = lastAssistant?.error !== undefined ? sanitizeText(errorText(lastAssistant.error)) : "";
+            const infoError = info.error !== undefined ? sanitizeText(errorText(info.error)) : "";
+            const detail = contextError || infoError;
+            throw new SubagentFailure(info.outcome === "interrupted" ? "CHILD_INTERRUPTED" : "CHILD_FAILED", detail || `OpenCode subagent child ${info.outcome === "interrupted" ? "was interrupted" : "failed"}`);
+          }
+          if (!messagesResult.ok) throw new SubagentFailure("CHILD_FAILED", "Could not read the OpenCode subagent child context");
+          const messages = messagesResult.value;
+          const scan = scanLatestAssistant(messages, turnPriorCount);
+          const assistant = scan.assistant;
+          if (assistant) {
+            if (assistant.error !== undefined) throw new SubagentFailure("CHILD_FAILED", sanitizeText(errorText(assistant.error)) || "OpenCode subagent child failed");
+            if (assistant.finish !== "tool-calls") {
+              const text = (Array.isArray(assistant.content) ? assistant.content : []).filter((p: any) => p?.type === "text" && typeof p.text === "string" && p.text).map((p: any) => p.text).join("\n");
+              if (text.trim()) {
+                this.throwIfAborted(run);
+                roundText = text;
+                lastText = text;
+                turnPriorCount = scan.assistantCount;
+                run.lastAssistantCount = scan.assistantCount;
+                break;
+              }
+              if (assistant.time?.completed !== undefined || assistant.finish !== undefined) {
+                roundEmpty = true;
+                break;
+              }
             }
           }
         }

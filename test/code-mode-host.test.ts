@@ -3023,6 +3023,139 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
     }
   });
 
+  test("memoized Code Mode tool definitions invalidate cleanly on websearch, ctx, options, and tool changes", async () => {
+    const cwd = process.cwd();
+    let registeredTools: any[] = [{
+      name: "alpha_lookup",
+      description: "Alpha lookup tool",
+      options: { namespace: "reg" },
+      input: { type: "object", properties: { q: { type: "string" } } },
+      execute: async () => ({ output: { ok: true } }),
+    }];
+    const ctx: any = {
+      model: { list: async () => ({ data: [] }), default: async () => ({ data: null }) },
+      tool: { list: async () => registeredTools },
+      websearch: {
+        query: async () => ({ data: null }),
+        providers: async () => ({ data: [{ id: "brave", name: "Brave" }] }),
+      },
+      permission: { assert: async () => {} },
+    };
+    const host = new CodeModeHost(cwd, { enabled: true, mcpAllow: ["reg"] }, () => [["reg", { type: "remote", url: "https://mcp.example.com" }]], ctx, () => "build");
+    try {
+      const hostAny = host as any;
+      const def1 = hostAny.buildToolDefinition(["reg"]);
+      expect(hostAny.buildToolDefinition(["reg"])).toBe(def1);
+      expect(hostAny.buildWaitToolDefinition()).toBe(hostAny.buildWaitToolDefinition());
+      expect(hostAny.buildCancelToolDefinition()).toBe(hostAny.buildCancelToolDefinition());
+      const virtual1 = hostAny.getOpenCodeVirtualTools();
+      expect(hostAny.getOpenCodeVirtualTools()).toBe(virtual1);
+      expect(virtual1.map((t: any) => t.name)).toContain("models");
+      expect(virtual1.map((t: any) => t.name)).not.toContain("websearch");
+      const instruction1 = hostAny.getMemoizedInstructionBlock();
+      const instructionCache1 = hostAny.instructionBlockCache;
+      expect(instructionCache1).toBeDefined();
+      expect(hostAny.getMemoizedInstructionBlock()).toBe(instruction1);
+      expect(hostAny.instructionBlockCache).toBe(instructionCache1);
+      expect(def1.description).toContain("Proxied OpenCode MCP namespaces: reg");
+      expect(def1.description).toContain("non-read-only OpenCode MCP tools require permission");
+      expect(def1.description).not.toContain("Proxied read-only MCP namespaces");
+
+      await host.refreshWebsearchState(cwd);
+      expect(hostAny.websearchProviders).toEqual([{ id: "brave", name: "Brave" }]);
+      const virtualAfterWebsearch = hostAny.getOpenCodeVirtualTools();
+      expect(virtualAfterWebsearch).not.toBe(virtual1);
+      expect(virtualAfterWebsearch.map((t: any) => t.name)).toContain("websearch");
+      const defAfterWebsearch = hostAny.buildToolDefinition(["reg"]);
+      expect(defAfterWebsearch).not.toBe(def1);
+      expect(defAfterWebsearch.description).toContain("tools.opencode.websearch");
+      expect(hostAny.getMemoizedInstructionBlock()).not.toBe(instruction1);
+
+      ctx.model = {};
+      const virtualNoModels = hostAny.getOpenCodeVirtualTools();
+      expect(virtualNoModels).not.toBe(virtualAfterWebsearch);
+      expect(virtualNoModels.map((t: any) => t.name)).not.toContain("models");
+      expect(hostAny.buildToolDefinition(["reg"])).not.toBe(defAfterWebsearch);
+
+      const defBeforeUpdate = hostAny.buildToolDefinition(["reg"]);
+      const virtualBeforeUpdate = hostAny.getOpenCodeVirtualTools();
+      host.updateOptions({ enabled: true, mcpAllow: ["reg"] });
+      expect(hostAny.searchCatalogCache.size).toBe(0);
+      expect(hostAny.buildToolDefinition(["reg"])).not.toBe(defBeforeUpdate);
+      expect(hostAny.getOpenCodeVirtualTools()).not.toBe(virtualBeforeUpdate);
+
+      registeredTools = [...registeredTools, {
+        name: "beta_lookup",
+        description: "Beta lookup tool",
+        options: { namespace: "reg" },
+        input: { type: "object", properties: { q: { type: "string" } } },
+        execute: async () => ({ output: { ok: true } }),
+      }];
+      host.invalidateProxiedToolList("reg");
+      const deadline = Date.now() + 10_000;
+      const found = await hostAny.handleProxiedSearch({ query: "beta", server: "reg" }, deadline);
+      expect(found.map((item: any) => item.tool)).toEqual(["beta_lookup"]);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("full proxied descriptions preserve 4096 chars via schema queries, search slices before cloning, and fetch advertises signal and arrayBuffer", async () => {
+    const cwd = process.cwd();
+    const makeTool = (name: string, description: string) => ({
+      name,
+      description,
+      options: { namespace: "reg" },
+      input: { type: "object", properties: { q: { type: "string" } } },
+      execute: async () => ({ output: { ok: true } }),
+    });
+    const tools = [
+      makeTool("huge_lookup", "H".repeat(5_000)),
+      makeTool("long_lookup", "L".repeat(4_096)),
+      ...Array.from({ length: 60 }, (_, i) => makeTool(`lookup_${String(i).padStart(2, "0")}`, `Lookup tool ${i}`)),
+    ];
+    const host = new CodeModeHost(cwd, { enabled: true, mcpAllow: ["reg"] }, () => [["reg", { type: "remote", url: "https://mcp.example.com" }]], { tool: { list: async () => tools } } as any, () => "build");
+    try {
+      const hostAny = host as any;
+      const deadline = Date.now() + 10_000;
+      const search = async (input: Record<string, unknown>) => hostAny.handleProxiedSearch(input, deadline) as Promise<Array<Record<string, any>>>;
+
+      const fullFirstPage = await search({ server: "reg", includeSchema: true, limit: 5 });
+      expect(fullFirstPage.map((item) => item.tool)).toEqual(["huge_lookup", "long_lookup", "lookup_00", "lookup_01", "lookup_02"]);
+      expect(fullFirstPage[0].description).toHaveLength(4_096);
+      expect(fullFirstPage[1].description).toBe("L".repeat(4_096));
+      expect(fullFirstPage[1].inputSchema).toBeDefined();
+
+      const toolQuery = await search({ server: "reg", tool: "long_lookup" });
+      expect(toolQuery).toHaveLength(1);
+      expect(toolQuery[0].description).toBe("L".repeat(4_096));
+      expect(toolQuery[0].inputSchema).toBeDefined();
+
+      const slice1 = await search({ server: "reg", limit: 3, offset: 2 });
+      expect(slice1.map((item) => item.tool)).toEqual(["lookup_00", "lookup_01", "lookup_02"]);
+      expect(slice1[0].inputSchema).toBeUndefined();
+      expect(slice1[0].params).toBeDefined();
+      const slice2 = await search({ server: "reg", limit: 3, offset: 2 });
+      expect(slice2.map((item) => item.tool)).toEqual(["lookup_00", "lookup_01", "lookup_02"]);
+      expect(slice2[0]).not.toBe(slice1[0]);
+      expect(slice2[0]).toEqual(slice1[0]);
+      slice1[0].tool = "mutated_lookup";
+      const slice3 = await search({ server: "reg", limit: 3, offset: 2 });
+      expect(slice3[0].tool).toBe("lookup_00");
+
+      const builtinFetchItems = await search({ namespace: "builtin", tool: "fetch", includeSchema: true });
+      const fetchItem = builtinFetchItems.find((item) => item.tool === "fetch");
+      expect(fetchItem).toBeDefined();
+      expect(fetchItem.description).toContain("arrayBuffer()");
+      expect(fetchItem.description).toContain("signal");
+      const signalSchema = fetchItem.inputSchema.properties.init.properties.signal;
+      expect(signalSchema).toBeDefined();
+      expect(JSON.stringify(signalSchema)).toContain("AbortSignal");
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
   test("burst-adaptive standby pool scales depth from 1 to 2 on concurrent burst and terminates all standby workers on dispose", async () => {
     const cwd = process.cwd();
     const host = new CodeModeHost(cwd, { enabled: true }, () => [], undefined, () => "build");

@@ -165,6 +165,18 @@ const MAX_STRIPPED_SKILL_FILE_CACHE = 128;
 const MAX_SKILL_DIR_CACHE = 128;
 const MAX_NATIVE_SKILL_DIR_CACHE = 64;
 const MAX_SKILL_INSTRUCTION_BLOCK_CACHE = 64;
+const MAX_SKILL_BODY_CACHE = 128;
+const MAX_COMPANION_LISTING_CACHE = 128;
+interface SkillBodyCacheEntry {
+  readonly mtimeMs: number;
+  readonly size: number;
+  readonly content: string;
+}
+interface CompanionListingCacheEntry {
+  readonly mtimeMs: number;
+  readonly files: readonly string[];
+  readonly truncated: boolean;
+}
 interface StrippedSkillFileCacheEntry {
   readonly mtimeMs: number;
   readonly size: number;
@@ -178,6 +190,8 @@ const nativeSkillDirScanInFlight = new Map<string, Promise<ReadonlyMap<string, s
 const strippedSkillFileCache = new Map<string, StrippedSkillFileCacheEntry>();
 const skillDirCache = new Map<string, { readonly mtimeMs: number; readonly dir: string | undefined }>();
 const skillInstructionBlockCache = new Map<string, { readonly expiresAt: number; readonly value: string | undefined }>();
+const skillBodyCache = new Map<string, SkillBodyCacheEntry>();
+const companionListingCache = new Map<string, CompanionListingCacheEntry>();
 
 export function clearNativeSkillCaches(): void {
   nativeSkillCacheGeneration += 1;
@@ -187,6 +201,8 @@ export function clearNativeSkillCaches(): void {
   strippedSkillFileCache.clear();
   skillDirCache.clear();
   skillInstructionBlockCache.clear();
+  skillBodyCache.clear();
+  companionListingCache.clear();
 }
 
 export function skillBridgeCacheSizesForTests(): {
@@ -194,12 +210,16 @@ export function skillBridgeCacheSizesForTests(): {
   readonly skillDirectories: number;
   readonly instructionBlocks: number;
   readonly nativeSkillDirs: number;
+  readonly skillBodies: number;
+  readonly companionListings: number;
 } {
   return {
     strippedSkillFiles: strippedSkillFileCache.size,
     skillDirectories: skillDirCache.size,
     instructionBlocks: skillInstructionBlockCache.size,
     nativeSkillDirs: nativeSkillDirCache.size,
+    skillBodies: skillBodyCache.size,
+    companionListings: companionListingCache.size,
   };
 }
 
@@ -620,6 +640,20 @@ async function resolveSkillDirectory(skill: ResolvedOpenCodeSkill): Promise<stri
 }
 
 async function listCompanionFiles(realDir: string): Promise<{ readonly files: string[]; readonly truncated: boolean }> {
+  const cacheKey = normalizePathKey(realDir);
+  let dirMtimeMs: number | undefined;
+  try {
+    const dirStat = await fs.promises.stat(realDir);
+    if (dirStat.isDirectory()) dirMtimeMs = dirStat.mtimeMs;
+  } catch {}
+  if (dirMtimeMs !== undefined) {
+    const cached = companionListingCache.get(cacheKey);
+    if (cached && cached.mtimeMs === dirMtimeMs) {
+      companionListingCache.delete(cacheKey);
+      companionListingCache.set(cacheKey, cached);
+      return { files: [...cached.files], truncated: cached.truncated };
+    }
+  }
   const files: string[] = [];
   let scanCapped = false;
   const visited = new Set<string>([normalizePathKey(realDir)]);
@@ -657,7 +691,11 @@ async function listCompanionFiles(realDir: string): Promise<{ readonly files: st
   await walk(realDir, "", 0);
   files.sort((a, b) => a.localeCompare(b));
   const truncated = scanCapped || files.length > MAX_COMPANION_FILES;
-  return { files: files.slice(0, MAX_COMPANION_FILES), truncated };
+  const resultFiles = files.slice(0, MAX_COMPANION_FILES);
+  if (dirMtimeMs !== undefined) {
+    setBoundedCache(companionListingCache, cacheKey, { mtimeMs: dirMtimeMs, files: [...resultFiles], truncated }, MAX_COMPANION_LISTING_CACHE);
+  }
+  return { files: resultFiles, truncated };
 }
 
 async function readCompanionFile(
@@ -689,7 +727,25 @@ async function readSkillBody(skill: ResolvedOpenCodeSkill): Promise<{ readonly c
   const baseDir = await resolveSkillDirectory(skill);
   const fromInlineContent = skill.content !== undefined;
   let rawContent = skill.content;
+  let bodyCacheKey: string | undefined;
+  let bodyCacheStat: fs.Stats | undefined;
   if (rawContent === undefined && skill.path) {
+    let fileStat: fs.Stats | undefined;
+    try { fileStat = await fs.promises.stat(skill.path); } catch {}
+    if (fileStat?.isFile() && fileStat.size <= MAX_SKILL_CONTENT_BYTES) {
+      let realpathKey: string | undefined;
+      try { realpathKey = normalizePathKey(await fs.promises.realpath(skill.path)); } catch {}
+      if (realpathKey !== undefined) {
+        const cached = skillBodyCache.get(realpathKey);
+        if (cached && cached.mtimeMs === fileStat.mtimeMs && cached.size === fileStat.size) {
+          skillBodyCache.delete(realpathKey);
+          skillBodyCache.set(realpathKey, cached);
+          return { content: cached.content, ...(baseDir ? { baseDir } : {}) };
+        }
+        bodyCacheKey = realpathKey;
+        bodyCacheStat = fileStat;
+      }
+    }
     const read = await readValidatedUtf8File(skill.path);
     if ("errorCode" in read) return formatFileReadError(read.errorCode, "skill", skill.id);
     rawContent = read.content;
@@ -703,7 +759,11 @@ async function readSkillBody(skill: ResolvedOpenCodeSkill): Promise<{ readonly c
       : `This skill comes from an external source, not from this machine.\n\n`
     : undefined;
   const scrubbed = scrubSecrets(rawContent);
-  return { content: capUtf8Output(banner ? `${banner}${scrubbed}` : scrubbed), ...(baseDir ? { baseDir } : {}) };
+  const content = capUtf8Output(banner ? `${banner}${scrubbed}` : scrubbed);
+  if (bodyCacheKey !== undefined && bodyCacheStat !== undefined) {
+    setBoundedCache(skillBodyCache, bodyCacheKey, { mtimeMs: bodyCacheStat.mtimeMs, size: bodyCacheStat.size, content }, MAX_SKILL_BODY_CACHE);
+  }
+  return { content, ...(baseDir ? { baseDir } : {}) };
 }
 
 interface SkillSessionCapability extends McpSessionCapability { cwd: string; }

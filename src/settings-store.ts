@@ -1,6 +1,6 @@
 import { isKnownAcpAuthMethod } from "./binary.js";
 import { AUTH_METHODS } from "./rpc.js";
-import { buildForwardedMcpServers, getRootMcpNamespace, isReservedOrBuiltinMcpName, isSafeMcpIdentifier, resolveCodeModeMcpTargets, type CodeModeOptions, type McpForwardOptions } from "./code-mode-config.js";
+import { buildForwardedMcpServers, getRootMcpNamespace, isReservedOrBuiltinMcpName, isSafeMcpIdentifier, RESERVED_MCP_NAMES, resolveCodeModeMcpTargets, type CodeModeOptions, type McpForwardOptions } from "./code-mode-config.js";
 import { isValidQuotaBridgePort, isValidQuotaBridgeToken, QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV } from "./quota-bridge.js";
 import type {
   AgyAuthMethodSetting,
@@ -22,7 +22,7 @@ import { QUOTA_BRIDGE_TOKEN_MIN_LENGTH } from "./rpc-events.js";
 export const SETTINGS_STORAGE_KEY = "opencode-agy-client:settings:v1";
 export const SETTINGS_MIGRATED_STORAGE_KEY = "opencode-agy-client:settings-migrated:v1";
 
-const INTERNAL_MCP_SERVER_NAMES = new Set(["code", "opencode", "opencode-code-mode", "opencode-skill", "opencode-subagent", "opencode-delegate", "opencode-worktree"]);
+const INTERNAL_MCP_SERVER_NAMES: ReadonlySet<string> = RESERVED_MCP_NAMES;
 const MCP_STATUS_VALUES = new Set<AgyAvailableMcpServerStatus>(["connected", "pending", "disabled", "failed", "needs_auth"]);
 
 type SettingFieldKind = "boolean" | "quotaIndicator" | "guiQuotaPill" | "stringList" | "authMethod" | "port";

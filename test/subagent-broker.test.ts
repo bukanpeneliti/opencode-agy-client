@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { SubagentBroker, clearResolveResourcePathCache, hasSensitiveShellToken, isAgyCommand, isChildStepOutputPath, resolveResourcePath, resolveResourcePathCacheSize, type SubagentCapability } from "../src/subagent-broker.js";
+import { SubagentBroker, clearResolveResourcePathCache, hasSensitiveShellToken, isAgyCommand, isBlockedSubagentName, isChildStepOutputPath, resolveResourcePath, resolveResourcePathCacheSize, type SubagentCapability } from "../src/subagent-broker.js";
 import plugin from "../src/index.js";
 
 function withPluginServices(ctx: any) {
@@ -938,6 +938,77 @@ describe("SubagentBroker node tests", () => {
     try {
       const run = { agent: "explore", model: { providerID: "openai", id: "gpt-5.4" }, controller: new AbortController() };
       await expect((harness.broker as any).waitForChild(run, childID, 0)).rejects.toThrow("assistant failure detail");
+    } finally {
+      await harness.broker.dispose();
+    }
+  });
+
+  test("isBlockedSubagentName blocks flattened opencode_session prefixes and preserves allowed tools", () => {
+    for (const name of [
+      "opencode_session_create",
+      "mcp_opencode_session_prompt",
+      "opencode_session_get",
+      "opencode-session_create",
+      "mcp_opencode-session_prompt",
+      "opencode_session:create",
+      "opencode_session/create",
+      "opencode-session:create",
+      "opencode-session/create",
+    ]) {
+      expect(isBlockedSubagentName(name)).toBe(true);
+    }
+    expect(isBlockedSubagentName("create", "opencode_session")).toBe(true);
+    expect(isBlockedSubagentName("create", "opencode-session")).toBe(true);
+    for (const allowed of ["code", "skill", "read", "grep", "glob", "list", "search", "find", "edit", "write"]) {
+      expect(isBlockedSubagentName(allowed)).toBe(false);
+    }
+  });
+
+  test("waitForChild skips session.context while session.get stamp is unchanged and fetches again after it changes", async () => {
+    const harness = createHarness();
+    const ctx: any = (harness.broker as any).ctx;
+    const childID = "poll-child";
+    let getCalls = 0;
+    let contextCalls = 0;
+    let stamp = 1000;
+    let messages: any[] = [{ type: "assistant", finish: "tool-calls", content: [{ type: "text", text: "partial" }] }];
+    harness.sessions.set(childID, {
+      id: childID,
+      parentID: "p1",
+      agent: "explore",
+      model: { providerID: "openai", id: "gpt-5.4" },
+      location: { directory: process.cwd() },
+      metadata: {},
+      permissions: [],
+      time: { updated: stamp },
+    });
+    ctx.session.wait = async () => {};
+    ctx.session.get = async () => {
+      getCalls += 1;
+      if (getCalls >= 4) {
+        stamp = 2000;
+        messages = [{ type: "assistant", finish: "stop", content: [{ type: "text", text: "done-text" }] }];
+      }
+      return { ...harness.sessions.get(childID), time: { updated: stamp } };
+    };
+    ctx.session.context = async () => {
+      contextCalls += 1;
+      return messages;
+    };
+    try {
+      const run: any = {
+        agent: "explore",
+        model: { providerID: "openai", id: "gpt-5.4" },
+        controller: new AbortController(),
+        backgroundJobs: new Map(),
+        activeJobs: new Map(),
+        persistentShellIds: new Set(),
+        awaitingBackground: false,
+      };
+      const text = await (harness.broker as any).waitForChild(run, childID, 0);
+      expect(text).toBe("done-text");
+      expect(getCalls).toBe(4);
+      expect(contextCalls).toBe(2);
     } finally {
       await harness.broker.dispose();
     }

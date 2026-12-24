@@ -2455,6 +2455,92 @@ describe("iterateSafeFiles fast path parity for glob and grep", () => {
     },
     WORKER_TEST_TIMEOUT_MS,
   );
+
+  test(
+    "prefix-rooted glob and grep honor static prefixes, braces, missing dirs, symlinks, sensitive and ignored dirs",
+    async () => {
+      await withWorkerFixture(
+        async (worker, root) => {
+          const write = (rel: string, content: string) => {
+            const target = path.join(root, ...rel.split("/"));
+            fs.mkdirSync(path.dirname(target), { recursive: true });
+            fs.writeFileSync(target, content, "utf8");
+          };
+          write("src/a.ts", "needle a\n");
+          write("src/b.mjs", "needle b\n");
+          write("src/nested/c.ts", "needle c\n");
+          write("src/nested/d.txt", "needle d\n");
+          write("other/e.ts", "needle e\n");
+          write("src/.env.ts", "needle envts\n");
+          write("src/.git/hidden.ts", "needle githidden\n");
+          write("node_modules/pkg/index.ts", "needle pkg\n");
+          const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "code-mode-prefix-link-"));
+          let linked = false;
+          const linkPath = path.join(root, "src", "linkout");
+          try {
+            fs.writeFileSync(path.join(outsideDir, "escape.ts"), "needle escape\n", "utf8");
+            try { fs.symlinkSync(outsideDir, linkPath, "junction"); linked = true; } catch { linked = false; }
+            try {
+              const code = [
+                'const paths = (r) => r.files.map((f) => (typeof f === "string" ? f : f.path)).sort();',
+                'const mpaths = (r) => r.matches.map((m) => m.path).sort();',
+                "return {",
+                '  srcTs: paths(await tools.glob({ pattern: "src/**/*.ts" })),',
+                '  srcTopTs: paths(await tools.glob({ pattern: "src/*.ts" })),',
+                '  srcBrace: paths(await tools.glob({ pattern: "src/**/*.{ts,mjs}" })),',
+                '  braceAll: paths(await tools.glob({ pattern: "**/*.{ts,mjs}" })),',
+                '  nestedFromSrcPath: paths(await tools.glob({ pattern: "nested/**/*.ts", path: "src" })),',
+                '  missingPrefix: await tools.glob({ pattern: "missing/**/*.ts" }),',
+                '  gitPrefix: paths(await tools.glob({ pattern: ".git/**/*.ts" })),',
+                '  srcGitPrefix: paths(await tools.glob({ pattern: "src/.git/**/*.ts" })),',
+                '  ignoredPrefix: paths(await tools.glob({ pattern: "node_modules/**/*.ts" })),',
+                '  linkPrefix: paths(await tools.glob({ pattern: "src/linkout/**/*.ts" })),',
+                '  grepSrcTs: mpaths(await tools.grep({ pattern: "needle", include: "src/**/*.ts" })),',
+                '  grepMissing: await tools.grep({ pattern: "needle", include: "missing/**/*.ts" }),',
+                '  grepBrace: mpaths(await tools.grep({ pattern: "needle", include: "src/**/*.{ts,mjs}" })),',
+                "};",
+              ].join("\n");
+              worker.send({ type: "run", code });
+              const done = await worker.next((message) => message.type === "done");
+              const exit = await worker.exited;
+              expect(exit.timedOut).toBe(false);
+              expect(exit.code).toBe(0);
+              expect(done.ok).toBe(true);
+              const result = done.output.result;
+              expect(result.srcTs).toEqual(["src/a.ts", "src/nested/c.ts"]);
+              expect(result.srcTopTs).toEqual(["src/a.ts"]);
+              expect(result.srcBrace).toEqual(["src/a.ts", "src/b.mjs", "src/nested/c.ts"]);
+              expect(result.braceAll).toEqual(["other/e.ts", "src/a.ts", "src/b.mjs", "src/nested/c.ts"]);
+              expect(result.nestedFromSrcPath).toEqual(["src/nested/c.ts"]);
+              expect(result.missingPrefix).toEqual({ files: [], truncated: false });
+              expect(result.gitPrefix).toEqual([]);
+              expect(result.srcGitPrefix).toEqual([]);
+              expect(result.ignoredPrefix).toEqual([]);
+              expect(result.linkPrefix).toEqual([]);
+              expect(result.grepSrcTs).toEqual(["src/a.ts", "src/nested/c.ts"]);
+              expect(result.grepMissing).toEqual({ matches: [], truncated: false, skippedFiles: 0 });
+              expect(result.grepBrace).toEqual(["src/a.ts", "src/b.mjs", "src/nested/c.ts"]);
+              if (linked) {
+                expect(result.srcTs.some((p: string) => p.includes("linkout"))).toBe(false);
+                expect(result.braceAll.some((p: string) => p.includes("linkout"))).toBe(false);
+              }
+            } finally {
+              if (linked) {
+                try { fs.unlinkSync(linkPath); } catch { try { fs.rmdirSync(linkPath); } catch {} }
+              }
+            }
+          } finally {
+            fs.rmSync(outsideDir, { recursive: true, force: true });
+          }
+        },
+        {
+          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: "65536",
+          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "4096",
+        },
+      );
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
 });
 
 describe("code-mode-mcp polish: search shorthand, read/glob/grep, and warnings", () => {

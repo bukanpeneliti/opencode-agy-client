@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.12.2 - 2026-12-24
+
+### Highlights
+
+- **OpenCode /btw Side Questions and Warm ACP Slots**: Adds OpenCode `/btw` side-question support through `session.generate` in isolated `agy acp` processes, parks clean catalog probes and `/btw` processes in 90-second warm slots, and preserves elicitation question forms across warm handoffs. ([`734dcab`](https://github.com/bukanpeneliti/opencode-agy-client/commit/734dcab), [`9a52e60`](https://github.com/bukanpeneliti/opencode-agy-client/commit/9a52e60), [`3f07c0a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/3f07c0a), [`7ece429`](https://github.com/bukanpeneliti/opencode-agy-client/commit/7ece429))
+- **Redesigned Antigravity Settings UI**: Redesigns Antigravity Settings in Rune Desktop and TUI with per-server MCP switches in Desktop, MCP toggle pickers in TUI, streamlined settings rows, and cooldown-aligned Rune quota polling sleep. ([`4436fef`](https://github.com/bukanpeneliti/opencode-agy-client/commit/4436fef), [`461b2a4`](https://github.com/bukanpeneliti/opencode-agy-client/commit/461b2a4), [`b6eb935`](https://github.com/bukanpeneliti/opencode-agy-client/commit/b6eb935))
+- **Faster Code Mode Workers and Tool Discovery**: Extends Code Mode warm-worker idle TTL to 300 seconds, switches TTL-expired OpenCode tool-list refreshes to stale-while-revalidate, adds static-prefix glob walks, memoizes virtual tool catalogs, and raises MCP tool descriptions to 4,096 characters. ([`53cb635`](https://github.com/bukanpeneliti/opencode-agy-client/commit/53cb635), [`97484de`](https://github.com/bukanpeneliti/opencode-agy-client/commit/97484de), [`89a5cbd`](https://github.com/bukanpeneliti/opencode-agy-client/commit/89a5cbd))
+- **Restart-Safe Subagent Reconciliation and Guardrails**: Reconciles busy child subagents across restarts via `time.busy`/`time.idle`, parallelizes startup hydration before hook registration, blocks flattened `opencode_session`/`opencode-session` child tools, and removes forwarded ACP slash commands. ([`066851c`](https://github.com/bukanpeneliti/opencode-agy-client/commit/066851c), [`53cb635`](https://github.com/bukanpeneliti/opencode-agy-client/commit/53cb635), [`97484de`](https://github.com/bukanpeneliti/opencode-agy-client/commit/97484de), [`1a99c0a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/1a99c0a))
+
 ### Provider
 
 #### Improvements

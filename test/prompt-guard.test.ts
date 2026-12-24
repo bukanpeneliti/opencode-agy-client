@@ -41,7 +41,9 @@ import {
   fetchAgyQuotaStructured,
   getLastSeenAgyQuota,
   resolveAgyBinary,
+  resolveAgyBinaryAsync,
   resolveAgyBinaryDiagnostic,
+  resolveAgyBinaryDiagnosticAsync,
   shouldFallbackToPlainAgyUsage,
 } from "../src/binary.js";
 import {
@@ -1921,7 +1923,7 @@ test("buildThinPromptBlocks supports inline audio, embedded audio/video resource
     },
   ]);
 
-  const oversized = `data:audio/mpeg;base64,${"A".repeat(14_000_004)}`;
+  const oversized = `data:audio/mpeg;base64,${"A".repeat(28_000_004)}`;
   const oversizedPrompt = [
     {
       role: "user",
@@ -1931,6 +1933,45 @@ test("buildThinPromptBlocks supports inline audio, embedded audio/video resource
   expect(buildThinPromptBlocks(oversizedPrompt, { audio: true })).toEqual([
     { type: "text", text: "[Attached file: large.mp3 (audio/mpeg)]" },
   ]);
+});
+
+test("buildThinPromptBlocks accepts 15 MiB inline PDF, audio, and video under ACP media caps", () => {
+  const payload = "A".repeat(20_971_520);
+  const pdfBlocks = buildThinPromptBlocks([{ role: "user", content: [{ type: "file", mediaType: "application/pdf", filename: "big.pdf", data: `data:application/pdf;base64,${payload}` }] }]);
+  expect(pdfBlocks).toHaveLength(1);
+  expect(pdfBlocks[0]?.type).toBe("resource");
+  const pdfBlob = (pdfBlocks[0] as { resource: { blob?: string } }).resource.blob;
+  expect(pdfBlob?.length).toBe(20_971_520);
+
+  const audioBlocks = buildThinPromptBlocks([{ role: "user", content: [{ type: "file", mediaType: "audio/mpeg", filename: "big.mp3", data: `data:audio/mpeg;base64,${payload}` }] }], { audio: true });
+  expect(audioBlocks).toHaveLength(1);
+  expect(audioBlocks[0]?.type).toBe("audio");
+  expect((audioBlocks[0] as { data?: string }).data?.length).toBe(20_971_520);
+
+  const videoBlocks = buildThinPromptBlocks([{ role: "user", content: [{ type: "file", mediaType: "video/mp4", filename: "big.mp4", data: `data:video/mp4;base64,${payload}` }] }]);
+  expect(videoBlocks).toHaveLength(1);
+  expect(videoBlocks[0]?.type).toBe("resource");
+  expect((videoBlocks[0] as { resource: { blob?: string } }).resource.blob?.length).toBe(20_971_520);
+});
+
+test("buildThinPromptBlocks rejects single inline image and PDF over the per-item ACP cap with a notice", () => {
+  const payload = "A".repeat(28_000_004);
+  expect(buildThinPromptBlocks([{ role: "user", content: [{ type: "file", mediaType: "image/png", filename: "big.png", data: `data:image/png;base64,${payload}` }] }])).toEqual([
+    { type: "text", text: "[Attached file: big.png (image/png)]" },
+  ]);
+  expect(buildThinPromptBlocks([{ role: "user", content: [{ type: "file", mediaType: "application/pdf", filename: "big.pdf", data: `data:application/pdf;base64,${payload}` }] }])).toEqual([
+    { type: "text", text: "[Attached file: big.pdf (application/pdf)]" },
+  ]);
+});
+
+test("buildThinPromptBlocks caps cumulative inline media at the total ACP budget with a notice", () => {
+  const payload = "A".repeat(20_971_520);
+  const imagePart = (filename: string) => ({ type: "file", mediaType: "image/png", filename, data: `data:image/png;base64,${payload}` });
+  const blocks = buildThinPromptBlocks([{ role: "user", content: [imagePart("one.png"), imagePart("two.png"), imagePart("three.png")] }]);
+  expect(blocks).toHaveLength(3);
+  expect(blocks[0]?.type).toBe("image");
+  expect(blocks[1]?.type).toBe("image");
+  expect(blocks[2]).toEqual({ type: "text", text: "[Attached file: three.png (image/png)]" });
 });
 
 test("native localStatus assistant messages are excluded from non-ACP history and delta slicing", () => {
@@ -2625,6 +2666,105 @@ describe("resolveAgyBinary memoization and Windows early exit", () => {
       fs.writeFileSync(exe, "");
       now += 5_000;
       expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: exe, error: null });
+    } finally {
+      Date.now = realNow;
+      clearAgyBinaryCache();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("resolveAgyBinaryDiagnosticAsync memoization, in-flight dedupe, and Windows .exe precedence", () => {
+  test("resolves async, reuses the shared cache, dedupes in-flight calls, and clears caches and in-flight entries", async () => {
+    clearAgyBinaryCache();
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-bin-async-"));
+    try {
+      const dir1 = path.join(root, "dir1");
+      const dir2 = path.join(root, "dir2");
+      fs.mkdirSync(dir1, { recursive: true });
+      fs.mkdirSync(dir2, { recursive: true });
+      const exe1 = path.join(dir1, "agy.exe");
+      const exe2 = path.join(dir2, "agy.exe");
+      fs.writeFileSync(exe1, "");
+      fs.writeFileSync(exe2, "");
+      const env: NodeJS.ProcessEnv = { PATH: `${dir1}${path.delimiter}${dir2}`, PATHEXT: ".EXE;.CMD" };
+
+      const first = resolveAgyBinaryDiagnosticAsync(env, "win32");
+      const second = resolveAgyBinaryDiagnosticAsync(env, "win32");
+      expect(second).toBe(first);
+      await expect(first).resolves.toEqual({ path: exe1, error: null });
+      await expect(resolveAgyBinaryAsync(env, "win32")).resolves.toBe(exe1);
+
+      fs.unlinkSync(exe1);
+      await expect(resolveAgyBinaryDiagnosticAsync(env, "win32")).resolves.toEqual({ path: exe1, error: null });
+      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: exe1, error: null });
+
+      clearAgyBinaryCache();
+      await expect(resolveAgyBinaryAsync(env, "win32")).resolves.toBe(exe2);
+    } finally {
+      clearAgyBinaryCache();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("clearAgyBinaryCache drops an in-flight async lookup so a new lookup starts fresh", async () => {
+    clearAgyBinaryCache();
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-bin-async-clear-"));
+    try {
+      const binDir = path.join(root, "bin");
+      fs.mkdirSync(binDir, { recursive: true });
+      const env: NodeJS.ProcessEnv = {
+        PATH: binDir,
+        PATHEXT: ".EXE",
+        LOCALAPPDATA: path.join(root, "empty-local"),
+        USERPROFILE: path.join(root, "empty-home"),
+        HOME: path.join(root, "empty-home"),
+      };
+      const staleLookup = resolveAgyBinaryDiagnosticAsync(env, "win32");
+      clearAgyBinaryCache();
+      const freshLookup = resolveAgyBinaryDiagnosticAsync(env, "win32");
+      expect(freshLookup).not.toBe(staleLookup);
+      await expect(freshLookup).resolves.toEqual({ path: null, error: null });
+      await staleLookup;
+    } finally {
+      clearAgyBinaryCache();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("prefers a later Windows agy.exe over an earlier shim, and caches negative async lookups", async () => {
+    clearAgyBinaryCache();
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-bin-async-exe-"));
+    const realNow = Date.now;
+    try {
+      const shimDir = path.join(root, "shim");
+      const binDir = path.join(root, "bin");
+      fs.mkdirSync(shimDir, { recursive: true });
+      fs.mkdirSync(binDir, { recursive: true });
+      fs.writeFileSync(path.join(shimDir, "agy.cmd"), "@echo off\r\n");
+      const exe = path.join(binDir, "agy.exe");
+      fs.writeFileSync(exe, "");
+      const env: NodeJS.ProcessEnv = {
+        PATH: `${shimDir}${path.delimiter}${binDir}`,
+        PATHEXT: ".EXE;.CMD",
+        LOCALAPPDATA: path.join(root, "empty-local"),
+        USERPROFILE: path.join(root, "empty-home"),
+        HOME: path.join(root, "empty-home"),
+      };
+      await expect(resolveAgyBinaryDiagnosticAsync(env, "win32")).resolves.toEqual({ path: exe, error: null });
+      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: exe, error: null });
+
+      let now = 2_000_000;
+      Date.now = () => now;
+      clearAgyBinaryCache();
+      fs.unlinkSync(exe);
+      const negativeEnv: NodeJS.ProcessEnv = { ...env, PATH: binDir };
+      await expect(resolveAgyBinaryDiagnosticAsync(negativeEnv, "win32")).resolves.toEqual({ path: null, error: null });
+      fs.writeFileSync(exe, "");
+      now += 4_999;
+      await expect(resolveAgyBinaryDiagnosticAsync(negativeEnv, "win32")).resolves.toEqual({ path: null, error: null });
+      now += 1;
+      await expect(resolveAgyBinaryDiagnosticAsync(negativeEnv, "win32")).resolves.toEqual({ path: exe, error: null });
     } finally {
       Date.now = realNow;
       clearAgyBinaryCache();

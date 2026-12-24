@@ -7998,3 +7998,219 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
     });
   });
 });
+
+describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing", () => {
+  const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+  function instrumentProcs(harness: ReturnType<typeof createBridgeHarness>) {
+    const bridge: any = harness.bridge;
+    const original = bridge.createProcFn.bind(bridge);
+    const procs: any[] = [];
+    const counts = { init: 0 };
+    bridge.createProcFn = (opts: any) => {
+      const p = original(opts);
+      procs.push(p);
+      const origInit = p.initialize.bind(p);
+      p.initialize = async (...args: any[]) => { counts.init += 1; return origInit(...args); };
+      const origDispose = p.dispose.bind(p);
+      p.dispose = async (...args: any[]) => { p.isClosed = true; return origDispose(...args); };
+      return p;
+    };
+    return { procs, counts };
+  }
+
+  function patchBinary(bridge: any, extra?: Record<string, unknown>) {
+    bridge.bridgeOptions = {
+      ...(bridge.bridgeOptions ?? {}),
+      resolveBinaryDiagnostic: () => ({ path: "C:\\tools\\agy.exe", error: null }),
+      ...(extra ?? {}),
+    };
+    bridge.cachedBinaryDiagnostic = undefined;
+    bridge.binaryDiagnosticPromise = undefined;
+  }
+
+  test("catalog probe parks a warm proc and the first turn claims it without a second spawn or initialize", async () => {
+    await withTempDir("agy-warm-handoff-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge } = harness;
+      const anyBridge: any = bridge;
+      const { procs, counts } = instrumentProcs(harness);
+      patchBinary(anyBridge);
+      const sid = "ses_warm_handoff";
+      try {
+        expect(await bridge.probeCatalogAndHealth({ force: true })).toEqual({ status: "ok" });
+        expect(procs).toHaveLength(1);
+        expect(counts.init).toBe(1);
+        expect(procs[0].isClosed).toBe(false);
+        expect(anyBridge.warmProc?.proc).toBe(procs[0]);
+
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
+        await drainStream(stream);
+
+        expect(procs).toHaveLength(1);
+        expect(counts.init).toBe(1);
+        expect(anyBridge.warmProc).toBeUndefined();
+        expect(anyBridge.sessions.get(sid).proc).toBe(procs[0]);
+        expect(harness.promptCalls).toHaveLength(1);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("auth mismatch discards the parked warm proc and spawns a fresh proc for the first turn", async () => {
+    await withTempDir("agy-warm-auth-mismatch-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge } = harness;
+      const anyBridge: any = bridge;
+      const { procs, counts } = instrumentProcs(harness);
+      patchBinary(anyBridge);
+      const sid = "ses_warm_auth_mismatch";
+      try {
+        expect(await bridge.probeCatalogAndHealth({ force: true })).toEqual({ status: "ok" });
+        expect(anyBridge.warmProc?.proc).toBe(procs[0]);
+
+        anyBridge.bridgeOptions = { ...anyBridge.bridgeOptions, authMethod: "oauth-business" };
+        anyBridge.invalidateAuthCache();
+
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
+        await drainStream(stream);
+
+        expect(procs).toHaveLength(2);
+        expect(counts.init).toBe(2);
+        expect(procs[0].isClosed).toBe(true);
+        expect(anyBridge.warmProc).toBeUndefined();
+        expect(anyBridge.sessions.get(sid).proc).toBe(procs[1]);
+        expect(harness.promptCalls).toHaveLength(1);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("disposeAll disposes the parked warm proc", async () => {
+    await withTempDir("agy-warm-dispose-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge } = harness;
+      const anyBridge: any = bridge;
+      const { procs } = instrumentProcs(harness);
+      patchBinary(anyBridge);
+      try {
+        expect(await bridge.probeCatalogAndHealth({ force: true })).toEqual({ status: "ok" });
+        expect(anyBridge.warmProc?.proc).toBe(procs[0]);
+        await bridge.disposeAll({ allowHandover: false });
+        expect(anyBridge.warmProc).toBeUndefined();
+        expect(procs[0].isClosed).toBe(true);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("parked warm proc is disposed when its idle timer expires", async () => {
+    await withTempDir("agy-warm-idle-timer-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge } = harness;
+      const anyBridge: any = bridge;
+      const { procs } = instrumentProcs(harness);
+      patchBinary(anyBridge, { warmProcIdleMs: 20 });
+      try {
+        expect(await bridge.probeCatalogAndHealth({ force: true })).toEqual({ status: "ok" });
+        expect(anyBridge.warmProc?.proc).toBe(procs[0]);
+        expect(procs[0].isClosed).toBe(false);
+        await sleep(80);
+        expect(anyBridge.warmProc).toBeUndefined();
+        expect(procs[0].isClosed).toBe(true);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("retireIdleChildSession fast-path skips session lookup for roots and still retires children and undefined handover children", async () => {
+    await withTempDir("agy-retire-fast-path-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge } = harness;
+      const anyBridge: any = bridge;
+      let getCalls = 0;
+      anyBridge.ctx.session.get = async ({ sessionID }: any) => {
+        getCalls += 1;
+        return sessionID === "ses_undef_child"
+          ? { id: sessionID, parentID: "ses_parent", location: { directory: process.cwd() } }
+          : { id: sessionID, location: { directory: process.cwd() } };
+      };
+      const mk = (sid: string, child: boolean | undefined, cwd: string) => {
+        const s = anyBridge.getOrCreateSession(sid);
+        s.cwd = cwd;
+        s.isChildSession = child;
+        const proc: any = { isClosed: false, disposed: false, dispose: async () => { proc.disposed = true; proc.isClosed = true; } };
+        s.proc = proc;
+        return { s, proc };
+      };
+      try {
+        const root = mk("ses_root_fast", false, process.cwd());
+        expect(await bridge.retireIdleChildSession("ses_root_fast", 0)).toBe(false);
+        expect(getCalls).toBe(0);
+        expect(root.proc.disposed).toBe(false);
+        expect(root.s.proc).toBe(root.proc);
+
+        const undef = mk("ses_undef_child", undefined, process.cwd());
+        expect(await bridge.retireIdleChildSession("ses_undef_child", 0)).toBe(true);
+        expect(getCalls).toBe(1);
+        expect(undef.proc.disposed).toBe(true);
+        expect(undef.s.proc).toBeUndefined();
+
+        const child = mk("ses_child_fast", true, directory);
+        const beforeChild = getCalls;
+        expect(await bridge.retireIdleChildSession("ses_child_fast", 0)).toBe(true);
+        expect(getCalls).toBe(beforeChild);
+        expect(child.proc.disposed).toBe(true);
+        expect(child.s.proc).toBeUndefined();
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("reapIdleSessions clears capturedPriorGroups after idle disposal while disposeSessionProcess alone retains caches", async () => {
+    await withTempDir("agy-reap-clears-cache-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge } = harness;
+      const anyBridge: any = bridge;
+      const sid1 = "ses_reap_retain";
+      const sid2 = "ses_reap_clear";
+      try {
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        for (const sid of [sid1, sid2]) {
+          const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
+          await drainStream(stream);
+        }
+        const s1 = anyBridge.sessions.get(sid1);
+        const s2 = anyBridge.sessions.get(sid2);
+        await anyBridge.loadHistoryCheckpoints(s1);
+        await anyBridge.loadHistoryCheckpoints(s2);
+        expect(s1.capturedPriorGroups).toBeDefined();
+        expect(s2.capturedPriorGroups).toBeDefined();
+        const hist1 = s1.historyCheckpoints;
+        const hist2 = s2.historyCheckpoints;
+        expect(hist1).toBeDefined();
+        expect(hist2).toBeDefined();
+
+        await bridge.disposeSessionProcess(sid1);
+        expect(s1.proc).toBeUndefined();
+        expect(s1.capturedPriorGroups).toBeDefined();
+        expect(s1.historyCheckpoints).toBe(hist1);
+
+        s2.lastActivityAt = Date.now() - 16 * 60_000;
+        await anyBridge.reapIdleSessions();
+        expect(s2.proc).toBeUndefined();
+        expect(s2.capturedPriorGroups).toBeUndefined();
+        expect(s2.historyCheckpoints).toBe(hist2);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+});

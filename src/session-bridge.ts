@@ -9,7 +9,7 @@ import {
   type AcpDiscoveredModel, type AcpElicitationOutcome, type AcpElicitationRequestParams, type AcpPermissionOutcome,
   type AcpPermissionRequestParams, type AcpProcessOptions, type AcpPromptResult, type AcpSessionUpdate,
 } from "./acp-client.js";
-import { AgyNotFoundError, getLastSeenAgyQuota, hasEnvGeminiApiKey, isKnownAcpAuthMethod, resolveAgyBinaryDiagnostic, resolveAuthMethodDetailed, scrubSecrets, type AgyBinaryDiagnostic } from "./binary.js";
+import { AgyNotFoundError, getLastSeenAgyQuota, hasEnvGeminiApiKey, isKnownAcpAuthMethod, resolveAgyBinaryDiagnostic, resolveAgyBinaryDiagnosticAsync, resolveAuthMethodDetailed, scrubSecrets, type AgyBinaryDiagnostic } from "./binary.js";
 import { buildForwardedMcpServers, normalizeCodeModeOptions, resolveCodeModeRuntimeDiagnostic, resolveCodeModeRuntimeDiagnosticAsync, type AcpMcpServer, type CodeModeOptions, type CodeModeRuntimeDiagnostic, type McpForwardOptions } from "./code-mode-config.js";
 import { CodeModeHost, type CodeModeLiveToolEvent } from "./code-mode-host.js";
 import { normalizePathKey } from "./mcp-http.js";
@@ -76,7 +76,8 @@ interface AgyBridgeOptions {
   readonly deferredShutdownCloseMs?: number;
   readonly resolveSessionProviderID?: (sessionID: string) => Promise<string | undefined>;
   readonly probeRunner?: (input: AgyProbeInput) => Promise<AgyProbeResult | undefined>;
-  readonly resolveBinaryDiagnostic?: () => AgyBinaryDiagnostic;
+  readonly resolveBinaryDiagnostic?: () => AgyBinaryDiagnostic | Promise<AgyBinaryDiagnostic>;
+  readonly warmProcIdleMs?: number;
   readonly resolveCodeModeRuntimeDiagnostic?: () => CodeModeRuntimeDiagnostic;
   readonly onBlockStateChanged?: (state: AgyBlockState) => void;
   readonly btwTimeoutMs?: number;
@@ -161,7 +162,7 @@ const DEFAULT_RESUME_RETRY_DELAYS_MS = [500, 1_500, 3_000, 5_000] as const;
 const BATCH_IDLE_FLUSH_GRACE_MS = 1_500, BATCH_FLUSH_MARKER = "[opencode-agy-client:batch-flush]";
 const REVERSE_REQUEST_TIMEOUT_MS = 5 * 60_000, TOOL_HEARTBEAT_FIRST_MS = 60_000, TOOL_HEARTBEAT_INTERVAL_MS = 60_000;
 const TOOL_HEARTBEAT_CHECK_MS = 15_000, PERMISSION_WAIT_LOG_MAX = 50, RELOAD_HANDOVER_MS = 10_000, DEFERRED_SHUTDOWN_CLOSE_MS = 5_000, SESSION_IDLE_TIMEOUT_MS = 15 * 60_000;
-const FORM_FALLBACK_POLL_MS = 15_000, COMPACT_TIMEOUT_MS = 90_000;
+const FORM_FALLBACK_POLL_MS = 15_000, COMPACT_TIMEOUT_MS = 90_000, WARM_PROC_IDLE_MS = 90_000, BINARY_DIAGNOSTIC_CACHE_TTL_MS = 30_000;
 const BTW_MAX_QUEUED_PER_SESSION = 3;
 const DEFAULT_BTW_TIMEOUT_MS = 120_000;
 const COOLDOWN_BUCKETS: readonly CooldownBucket[] = ["global", "claude-gpt", "gemini", "other"];
@@ -240,7 +241,16 @@ const canonicalTmpDir = (): string => {
   }
   return cachedTmpDirCanonical;
 };
-export const isTempDirectory = (dir?: string) => typeof dir === "string" && Boolean(dir.trim()) && isPathInsideRoot(canonicalTmpDir(), canonicalPathForCompare(dir.trim()));
+const tempDirectoryCache = new Map<string, boolean>();
+export const isTempDirectory = (dir?: string) => {
+  if (typeof dir !== "string" || !dir.trim()) return false;
+  const key = dir.trim(), cached = tempDirectoryCache.get(key);
+  if (cached !== undefined) return cached;
+  const result = isPathInsideRoot(canonicalTmpDir(), canonicalPathForCompare(key));
+  tempDirectoryCache.set(key, result);
+  if (tempDirectoryCache.size > 128) tempDirectoryCache.delete(tempDirectoryCache.keys().next().value as string);
+  return result;
+};
 
 function registerHandover(locationKey: string, entries: ParkedProcessEntry[]): void {
   const prior = handoverRegistry.get(locationKey);
@@ -1510,6 +1520,9 @@ export class AgySessionBridge {
   private catalogProbeConnectionKey?: string;
   private staleCatalogProbeTimer?: ReturnType<typeof setTimeout>;
   private pendingCatalogReprobe = false;
+  private warmProc?: { proc: AcpProcess; cwd: string; authKey: string; createdAt: number; timer?: ReturnType<typeof setTimeout> };
+  private cachedBinaryDiagnostic?: { diagnostic: AgyBinaryDiagnostic; at: number };
+  private binaryDiagnosticPromise?: Promise<AgyBinaryDiagnostic>;
   private skillCatalogGeneration = 0;
   private readonly pendingTeardowns = new Set<Promise<void>>();
   private readonly teardownProcs = new Set<AcpProcess>();
@@ -1576,7 +1589,8 @@ export class AgySessionBridge {
     if (this.worktreesEnabled) this.ensureWorktreeBridgeHost();
     this.subagentWarning = options?.subagentWarning;
     this.createProcFn = options?.createProc ?? ((opts) => new AcpProcess(opts));
-    this.resolveBinaryDiagnosticFn = options?.resolveBinaryDiagnostic ?? (() => resolveAgyBinaryDiagnostic());
+    this.resolveBinaryDiagnosticFn = () => resolveAgyBinaryDiagnostic();
+    if (!options?.resolveBinaryDiagnostic) void this.resolveBinaryDiagnosticAsync().catch(() => {});
     this.resolveCodeModeRuntimeFn = options?.resolveCodeModeRuntimeDiagnostic ?? (() => resolveCodeModeRuntimeDiagnostic());
     this.hasInjectedResolveCodeModeRuntimeDiagnostic = options?.resolveCodeModeRuntimeDiagnostic !== undefined;
     this.reaperTimer = setInterval(() => void this.reapIdleSessions(), Math.min(SESSION_IDLE_TIMEOUT_MS, 60_000));
@@ -1622,7 +1636,7 @@ export class AgySessionBridge {
   }
 
   async updateRuntimeConfig(next: { readonly authMethod?: string; readonly codeMode?: CodeModeOptions; readonly mcpForward?: McpForwardOptions; readonly skills?: boolean; readonly worktrees?: boolean }): Promise<void> {
-    if (this.bridgeOptions.authMethod !== next.authMethod) { this.lastAuthSummary = undefined; this.lastKnownAccountTier = undefined; this.invalidateAuthCache(); }
+    if (this.bridgeOptions.authMethod !== next.authMethod) { this.lastAuthSummary = undefined; this.lastKnownAccountTier = undefined; this.invalidateAuthCache(); void this.disposeWarmProc(); }
     if (JSON.stringify(this.bridgeOptions.mcpForward ?? null) !== JSON.stringify(next.mcpForward ?? null)) this.forwardedMcpNames = [];
     this.bridgeOptions = { ...this.bridgeOptions, ...next };
     this.codeModeEnabled = normalizeCodeModeOptions(next.codeMode).enabled;
@@ -1849,8 +1863,33 @@ export class AgySessionBridge {
     } catch {}
   }
 
+  private resolveBinaryDiagnosticSync(): AgyBinaryDiagnostic {
+    const injected = this.bridgeOptions.resolveBinaryDiagnostic;
+    if (injected) {
+      const res = injected();
+      return res instanceof Promise ? (this.cachedBinaryDiagnostic?.diagnostic ?? { path: null, error: null }) : res;
+    }
+    const cached = this.cachedBinaryDiagnostic;
+    if (cached && Date.now() - cached.at < BINARY_DIAGNOSTIC_CACHE_TTL_MS) return cached.diagnostic;
+    return this.resolveBinaryDiagnosticFn();
+  }
+
+  private resolveBinaryDiagnosticAsync(): Promise<AgyBinaryDiagnostic> {
+    if (this.binaryDiagnosticPromise) return this.binaryDiagnosticPromise;
+    const injected = this.bridgeOptions.resolveBinaryDiagnostic;
+    const run = (async (): Promise<AgyBinaryDiagnostic> => {
+      const diagnostic = injected ? await injected() : await resolveAgyBinaryDiagnosticAsync();
+      this.cachedBinaryDiagnostic = { diagnostic, at: Date.now() };
+      return diagnostic;
+    })();
+    let tracked: Promise<AgyBinaryDiagnostic>;
+    tracked = run.finally(() => { if (this.binaryDiagnosticPromise === tracked) this.binaryDiagnosticPromise = undefined; });
+    this.binaryDiagnosticPromise = tracked;
+    return tracked;
+  }
+
   async syncConnectionHealth(options?: { readonly activeConnection?: any }): Promise<void> {
-    const diag = this.resolveBinaryDiagnosticFn();
+    const diag = await this.resolveBinaryDiagnosticAsync();
     if (diag.error) { await this.publishConnectionStatus({ message: diag.error, url: ANTIGRAVITY_DOCS_URL }, undefined, options); return; }
     if (!diag.path) { await this.publishConnectionStatus({ message: 'Antigravity CLI ("agy") was not found. Install it, sign in with "agy", and add "agy" to PATH, set AGY_BIN, or run "opencode service set env AGY_BIN <path>".', url: ANTIGRAVITY_DOCS_URL }, undefined, options); return; }
     const auth = await this.resolveAuth(options);
@@ -1868,6 +1907,7 @@ export class AgySessionBridge {
     await this.loadPersistedCooldown();
     const prevId = this.lastAuthIdentity, prevKey = this.activeConnectionKey(), hadBlock = this.getGlobalBlockState(prevId).kind !== "none";
     const auth = await this.resolveAuth({ bypassCache: true });
+    if (this.warmProc && this.warmProc.authKey !== this.warmProcAuthKey(auth, this.resolveBinaryDiagnosticSync().path ?? undefined)) void this.disposeWarmProc();
     await this.refreshDuplicateConnectionWarning().catch(() => {});
     this.tosDisabledState = undefined;
     const effectivePrevId = prevId ?? this.persistedCooldownIdentity;
@@ -1955,13 +1995,13 @@ export class AgySessionBridge {
 
   hasHydratedCatalog = () => this.catalogHydratedFromSource;
   isCatalogStale = (now = Date.now()) => !this.catalogHydratedFromSource || this.catalogUpdatedAt === undefined || (now - this.catalogUpdatedAt) >= CATALOG_REFRESH_TTL_MS;
-  canStartEmptyCatalogProbe = () => !this.disposed && (!this.catalogHydratedFromSource || this.isCatalogStale()) && !this.isDefaultCwdTemp && (Boolean(this.activeSourceConnection) || this.hasExplicitFallbackAuth()) && Boolean((() => { const d = this.resolveBinaryDiagnosticFn(); return d.path && !d.error; })());
+  canStartEmptyCatalogProbe = () => !this.disposed && (!this.catalogHydratedFromSource || this.isCatalogStale()) && !this.isDefaultCwdTemp && (Boolean(this.activeSourceConnection) || this.hasExplicitFallbackAuth()) && Boolean((() => { const d = this.resolveBinaryDiagnosticSync(); return d.path && !d.error; })());
 
   async maybeStartEmptyCatalogProbe(): Promise<AgyProbeOutcome> {
     if (this.disposed) return { status: "skipped", reason: "disposed" };
     if (this.catalogHydratedFromSource && !this.isCatalogStale()) return { status: "skipped", reason: "catalog-hydrated" };
     if (this.isDefaultCwdTemp) return { status: "skipped", reason: "temp-directory" };
-    const diag = this.resolveBinaryDiagnosticFn();
+    const diag = await this.resolveBinaryDiagnosticAsync();
     if (diag.error || !diag.path) return { status: "skipped", reason: diag.error ? "binary-invalid" : "binary-missing" };
     const activeConn = this.activeSourceConnection ?? (await this.ctx.integration?.connection?.active?.(ACP_PROVIDER_ID).catch(() => undefined));
     return (activeConn || this.hasExplicitFallbackAuth()) ? this.probeCatalogAndHealth({ force: this.catalogHydratedFromSource }) : { status: "skipped", reason: "no-active-connection" };
@@ -2014,7 +2054,7 @@ export class AgySessionBridge {
     const skipped = (): AgyProbeOutcome => ({ status: "skipped", reason: this.disposed ? "disposed" : "aborted" });
     if (this.disposed || signal.aborted) return skipped();
     if (!options?.force && this.catalogHydratedFromSource) return { status: "skipped", reason: "catalog-hydrated" };
-    const diag = this.resolveBinaryDiagnosticFn();
+    const diag = await this.resolveBinaryDiagnosticAsync();
     if (diag.error || !diag.path) return { status: "skipped", reason: diag.error ? "binary-invalid" : "binary-missing" };
     const auth = await this.resolveAuth();
     if (this.disposed || signal.aborted) return skipped();
@@ -2051,13 +2091,64 @@ export class AgySessionBridge {
     }
   }
 
+  private warmProcAuthKey(auth: ResolvedBridgeAuth, binaryPath?: string): string {
+    const fp = auth.apiKey ? createHash("sha256").update(auth.apiKey).digest("hex").slice(0, 16) : "";
+    return [auth.identity, auth.method ?? "", fp, binaryPath ?? ""].join("\0");
+  }
+
+  private warmProcEligible(proc: AcpProcess): boolean {
+    const p = proc as unknown as Record<string, unknown>;
+    return !proc.isClosed && ["rebindHandlers", "setMcpServers", "supportsEmbeddedContext", "supportsImage", "supportsAudio", "supportsSystemPromptAppend", "authenticateIfConfigured", "newSession", "dispose"].every((k) => typeof p[k] === "function");
+  }
+
+  private disposeWarmProc(graceMs = 0): Promise<void> {
+    const warm = this.warmProc;
+    if (!warm) return Promise.resolve();
+    this.warmProc = undefined;
+    if (warm.timer) clearTimeout(warm.timer);
+    this.intentionallyDisposed.add(warm.proc);
+    this.activeProcs.delete(warm.proc);
+    return warm.proc.dispose(graceMs).catch(() => {});
+  }
+
+  private parkWarmProc(proc: AcpProcess, cwd: string, authKey: string): void {
+    if (this.warmProc) void this.disposeWarmProc();
+    const entry: NonNullable<AgySessionBridge["warmProc"]> = { proc, cwd: canonicalPathForCompare(cwd), authKey, createdAt: Date.now() };
+    const idleMs = this.bridgeOptions.warmProcIdleMs ?? WARM_PROC_IDLE_MS;
+    if (idleMs > 0) {
+      entry.timer = setTimeout(() => { if (this.warmProc === entry) void this.disposeWarmProc(); }, idleMs);
+      entry.timer.unref?.();
+    }
+    try {
+      proc.rebindHandlers({
+        onUpdate: () => {}, onPermissionRequest: async () => ({ outcome: "cancelled" }), onElicitationRequest: undefined,
+        onExit: () => { if (this.warmProc === entry) void this.disposeWarmProc(); },
+      });
+    } catch {}
+    this.warmProc = entry;
+  }
+
+  private claimWarmProc(auth: ResolvedBridgeAuth, cwd: string): AcpProcess | undefined {
+    const warm = this.warmProc;
+    if (!warm) return undefined;
+    const binaryPath = this.resolveBinaryDiagnosticSync().path ?? undefined;
+    if (warm.proc.isClosed || warm.cwd !== canonicalPathForCompare(cwd) || warm.authKey !== this.warmProcAuthKey(auth, binaryPath)) {
+      void this.disposeWarmProc();
+      return undefined;
+    }
+    this.warmProc = undefined;
+    if (warm.timer) clearTimeout(warm.timer);
+    this.intentionallyDisposed.delete(warm.proc);
+    return warm.proc;
+  }
+
   private async runDefaultCatalogAndHealthProbe(input: AgyProbeInput): Promise<AgyProbeResult | undefined> {
     if (this.disposed || input.signal.aborted) return undefined;
     const proc = this.createProcFn({ binaryPath: input.binaryPath, authMethod: input.auth.method, apiKey: input.auth.apiKey, mcpServers: [], onUpdate: () => {}, onPermissionRequest: async () => ({ outcome: "cancelled" }), onExit: () => {} });
     this.activeProcs.add(proc);
     const onAbort = () => void proc.dispose(0).catch(() => {});
     input.signal.addEventListener("abort", onAbort, { once: true });
-    let acpSid: string | undefined;
+    let acpSid: string | undefined, probeOk = false;
     try {
       if (this.disposed || input.signal.aborted) return undefined;
       const initRes: any = await proc.initialize(), ver = proc.agentVersion ?? (typeof initRes?.agentInfo?.version === "string" ? initRes.agentInfo.version.trim() : undefined);
@@ -2067,15 +2158,26 @@ export class AgySessionBridge {
       const res: any = await proc.withAuthRetry(() => proc.newSession(input.cwd), authed);
       acpSid = typeof res?.sessionId === "string" && res.sessionId.trim() ? res.sessionId.trim() : undefined;
       const tier = extractAccountTier(res);
+      probeOk = true;
       return { ...(ver ? { agentVersion: ver } : {}), ...(res?.models !== undefined ? { models: res.models } : {}), ...(res?.configOptions !== undefined ? { configOptions: res.configOptions } : {}), ...(tier ? { tier } : {}) };
     } catch (err) {
       if (!this.disposed && !input.signal.aborted && typeof proc.agentVersion === "string" && proc.agentVersion.trim()) this.lastKnownAgyVersion = proc.agentVersion.trim();
       throw err;
     } finally {
       input.signal.removeEventListener("abort", onAbort);
-      if (acpSid && !proc.isClosed && proc.supportsCloseSession() && !this.disposed && !input.signal.aborted) await proc.closeSession(acpSid, TEARDOWN_CLOSE_SESSION_TIMEOUT_MS).catch(() => {});
-      this.intentionallyDisposed.add(proc); this.activeProcs.delete(proc);
-      await proc.dispose(this.disposed || input.signal.aborted ? 0 : 1500).catch(() => {});
+      let closeOk = !acpSid;
+      if (acpSid && !proc.isClosed && proc.supportsCloseSession() && !this.disposed && !input.signal.aborted) {
+        await proc.closeSession(acpSid, TEARDOWN_CLOSE_SESSION_TIMEOUT_MS).catch(() => {});
+        closeOk = !proc.isClosed;
+      }
+      const canPark = probeOk && closeOk && !this.disposed && !input.signal.aborted && !proc.isClosed && this.getGlobalBlockState(input.auth.identity).kind === "none" && this.warmProcEligible(proc);
+      if (canPark) {
+        this.activeProcs.delete(proc);
+        this.parkWarmProc(proc, input.cwd, this.warmProcAuthKey(input.auth, input.binaryPath));
+      } else {
+        this.intentionallyDisposed.add(proc); this.activeProcs.delete(proc);
+        await proc.dispose(this.disposed || input.signal.aborted ? 0 : 1500).catch(() => {});
+      }
     }
   }
 
@@ -2536,7 +2638,7 @@ export class AgySessionBridge {
             state: "enabled", openCodeTools: this.codeModeHost.getOpenCodeToolNames(), proxiedMcps: this.codeModeHost.getProxiedMcpNames(),
             connectedMcps: diag?.connectedMcps ?? [], activeExecutions: diag?.activeExecutions ?? 0,
             ...(diag?.activeCalls?.length ? { activeCalls: diag.activeCalls.slice(0, 10).map((call) => ({ tool: call.tool, status: call.status, ...(call.durationMs !== undefined ? { durationMs: call.durationMs } : {}) })) } : {}),
-            ...(diag?.recentExecutions?.length ? { recentExecutions: diag.recentExecutions.slice(-5).map((r) => ({ ok: r.ok, durationMs: r.durationMs, toolCount: r.toolCalls.length, tools: [...new Set(r.toolCalls.map((c) => c.tool))].slice(0, 6), ...(r.error ? { error: r.error.slice(0, 120) } : {}) })) } : {}),
+            ...(diag?.recentExecutions?.length ? { recentExecutions: diag.recentExecutions.slice(-5).map((r) => ({ ok: r.ok, durationMs: r.durationMs, tools: [...new Set(r.toolCalls.map((c) => c.tool))].slice(0, 6), ...(r.error ? { error: r.error.slice(0, 120) } : {}) })) } : {}),
             ...(this.codeModeHost.nodeBinary ? { workerNode: this.codeModeHost.nodeBinary } : {}), ...(this.codeModeHost.workerPath ? { workerPath: this.codeModeHost.workerPath } : {}),
           };
     }
@@ -2548,7 +2650,7 @@ export class AgySessionBridge {
     const forwardedMcp = this.forwardedMcpNames.length > 0 ? [...this.forwardedMcpNames] : this.bridgeOptions.getOpenCodeMcpServers ? buildForwardedMcpServers(this.bridgeOptions.getOpenCodeMcpServers(), this.bridgeOptions.mcpForward).names : [];
 
     let agyBinaryPath: string | undefined, agyBinaryError: string | undefined;
-    try { const d = this.resolveBinaryDiagnosticFn(); if (d.error) agyBinaryError = scrubSecrets(d.error); else if (d.path) agyBinaryPath = d.path; }
+    try { const d = this.resolveBinaryDiagnosticSync(); if (d.error) agyBinaryError = scrubSecrets(d.error); else if (d.path) agyBinaryPath = d.path; }
     catch (err) { agyBinaryError = scrubSecrets(err instanceof Error ? err.message : String(err)); }
 
     let authSummary = this.lastAuthSummary;
@@ -2648,13 +2750,13 @@ export class AgySessionBridge {
     const durationMs = Math.min(COOLDOWN_MAX_MS, Math.max(COOLDOWN_MIN_MS, parsedMs)), existing = this.cooldownsByBucket.get(bucket);
     const entry: CooldownEntry = { until: existing && existing.until > now ? Math.max(existing.until, now + durationMs) : now + durationMs, reason: reason.trim().slice(0, 180), ...(c ? { kind: c.kind } : {}), ...(c?.retrySeconds !== undefined ? { retrySeconds: c.retrySeconds } : {}) };
     this.cooldownsByBucket.set(bucket, entry); this.persistCooldowns(now);
-    if (bucket === "global") this.notifyBlockStateChanged();
+    if (bucket === "global") { void this.disposeWarmProc(); this.notifyBlockStateChanged(); }
     return entry;
   }
 
   private latchTosDisabled(identity: string | undefined, reason: string): string {
     const trimmed = scrubSecrets(reason.trim().slice(0, 180)), resolvedId = identity ?? this.lastAuthIdentity ?? "default";
-    this.tosDisabledState = { identity: resolvedId, reason: trimmed }; this.notifyBlockStateChanged({ identity: resolvedId });
+    this.tosDisabledState = { identity: resolvedId, reason: trimmed }; void this.disposeWarmProc(); this.notifyBlockStateChanged({ identity: resolvedId });
     return trimmed;
   }
 
@@ -2788,6 +2890,9 @@ export class AgySessionBridge {
         if (s.proc && !warmProc) await this.disposeSessionProcess(s.sessionID).catch(() => {});
 
         let disposedByBridge = false, skillAttached = false, worktreeAttached = false, hasPluginMcp = false, nextMcpSig = "", proc: AcpProcess | undefined = warmProc, eagerServerNames: readonly string[] = [];
+        const claimedWarmProc = !warmProc && !s.proc ? this.claimWarmProc(auth, s.cwd) : undefined;
+        const claimedWarmCwd = claimedWarmProc ? canonicalPathForCompare(s.cwd) : undefined;
+        if (claimedWarmProc) proc = claimedWarmProc;
         let includeSub = false, includeSk = false;
 
         const spawnAndInit = (initialMcpServers: readonly AcpMcpServer[]) => {
@@ -2883,7 +2988,7 @@ export class AgySessionBridge {
           assertActive();
           let authed: boolean;
           let prepRes: Awaited<ReturnType<typeof runPrep>>;
-          if (!warmProc) {
+          if (!warmProc && !claimedWarmProc) {
             const coldStartPromise = spawnAndInit([]);
             const prepPromise = runPrep();
             const [coldRes, pRes] = await Promise.allSettled([coldStartPromise, prepPromise]);
@@ -2893,6 +2998,29 @@ export class AgySessionBridge {
             prepRes = pRes.value;
             authed = coldRes.value.authed;
             proc!.setMcpServers(prepRes.mcp.servers);
+          } else if (claimedWarmProc) {
+            prepRes = await runPrep();
+            assertActive();
+            if (canonicalPathForCompare(s.cwd) !== claimedWarmCwd) {
+              const stale = claimedWarmProc;
+              proc = undefined;
+              this.intentionallyDisposed.add(stale); this.activeProcs.delete(stale);
+              void stale.dispose(0).catch(() => {});
+              assertActive();
+              authed = (await spawnAndInit(prepRes.mcp.servers)).authed;
+            } else {
+              claimedWarmProc.rebindHandlers({
+                onUpdate: (_sid, u) => this.handleAcpUpdate(s, u), onPermissionRequest: (req) => this.handlePermissionRequest(s, req),
+                onElicitationRequest: (req) => this.handleElicitationRequest(s, req), onExit: (code, sig, tail) => this.handleProcExit(s, claimedWarmProc, code, sig, tail, disposedByBridge),
+              });
+              claimedWarmProc.setMcpServers(prepRes.mcp.servers);
+              this.activeProcs.add(claimedWarmProc);
+              const agyVer = claimedWarmProc.agentVersion;
+              if (agyVer) this.lastKnownAgyVersion = agyVer;
+              s.supportsEmbeddedContext = claimedWarmProc.supportsEmbeddedContext(); s.supportsImage = claimedWarmProc.supportsImage();
+              s.supportsAudio = claimedWarmProc.supportsAudio(); s.supportsSystemPromptAppend = claimedWarmProc.supportsSystemPromptAppend();
+              authed = true;
+            }
           } else {
             prepRes = await runPrep();
             assertActive();
@@ -3669,6 +3797,7 @@ export class AgySessionBridge {
       s?.proc && !s.deleted && !s.activeTurn && !s.preparingTurn && !s.startLock && !s.deferredRestartWaiting && !s.pendingBatchFlush && !s.batchFlushTimer && !s.bufferedBackgroundResults?.length && !this.bridgeOptions.subagentBroker?.hasActiveRuns(sessionID),
     );
     const s = this.sessions.get(sessionID);
+    if (s?.isChildSession === false) return false;
     if (!canRetire(s)) return false;
     if (!isTempDirectory(s!.cwd)) {
       const info = await Promise.resolve(this.ctx.session.get({ sessionID }, { signal: this.disposeAbort.signal })).catch(() => undefined);
@@ -3686,7 +3815,12 @@ export class AgySessionBridge {
 
   private async reapIdleSessions(): Promise<void> {
     if (this.disposed) return;
-    for (const s of [...this.sessions.values()]) if (this.isSessionIdle(s.sessionID) && !s.startLock) await this.disposeSessionProcessLocked(s.sessionID, () => this.isSessionIdle(s.sessionID)).catch(() => {});
+    for (const s of [...this.sessions.values()]) {
+      if (!this.isSessionIdle(s.sessionID) || s!.startLock) continue;
+      const reaped = await this.disposeSessionProcessLocked(s.sessionID, () => this.isSessionIdle(s.sessionID)).catch(() => false);
+      const after = this.sessions.get(s.sessionID);
+      if (reaped && after && !after.proc && !after.activeTurn) after.capturedPriorGroups = undefined;
+    }
   }
 
   private async resolveParentTitleState(parentID: string): Promise<{ readonly acpTitle?: string; readonly autoTitle?: string; readonly userRenamed?: string } | undefined> {
@@ -4071,9 +4205,11 @@ export class AgySessionBridge {
     if (this.orphanSweepTimer) { clearTimeout(this.orphanSweepTimer); this.orphanSweepTimer = undefined; }
     this.cancelStaleCatalogProbeTimer();
     this.invalidateAuthCache();
+    const warmDispose = this.disposeWarmProc();
     this.disposePromise = (async () => {
       await this.persistInterruptedTurns({ reason: isShutdown ? "shutdown" : "reload" });
       const jobs: Promise<void>[] = this.catalogProbePromise ? [this.catalogProbePromise.then(() => undefined, () => undefined)] : [];
+      jobs.push(warmDispose);
       for (const sid of pendingPermissionSessionIds) jobs.push(this.rejectPendingPermissions(sid, "opencode-agy-client plugin was disposed").catch(() => {}));
       const parked: ParkedProcessEntry[] = [];
       for (const s of this.sessions.values()) {

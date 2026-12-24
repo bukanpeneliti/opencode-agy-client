@@ -53,11 +53,35 @@ function findExecutableInPath(candidates: readonly string[], env: NodeJS.Process
   return undefined;
 }
 
+async function isExecutableFileAsync(filePath: string, isWin = process.platform === "win32"): Promise<boolean> {
+  try {
+    if (!(await fs.promises.stat(filePath)).isFile()) return false;
+    if (!isWin) await fs.promises.access(filePath, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function findExecutableInPathAsync(candidates: readonly string[], env: NodeJS.ProcessEnv = process.env, isWin = process.platform === "win32"): Promise<string | undefined> {
+  for (const dirEntry of (env.PATH ?? env.Path ?? "").split(path.delimiter)) {
+    const dir = dirEntry.trim().replace(/^"(.*)"$/, "$1");
+    if (!dir) continue;
+    for (const name of candidates) {
+      const candidate = path.join(dir, name);
+      if (await isExecutableFileAsync(candidate, isWin)) return candidate;
+    }
+  }
+  return undefined;
+}
+
 const MAX_BINARY_CACHE_ENTRIES = 16;
 const AGY_BINARY_CACHE_TTL_MS = 30_000;
 const AGY_BINARY_NEGATIVE_CACHE_TTL_MS = 5_000;
 const agyBinaryCache = new Map<string, { readonly path: string; checkedAt: number }>();
 const agyBinaryNegativeCache = new Map<string, number>();
+const agyBinaryInFlight = new Map<string, Promise<AgyBinaryDiagnostic>>();
+let agyBinaryCacheGeneration = 0;
 
 /** Drops cached `agy` resolutions pointing at `binaryPath`, after a spawn ENOENT for that path. */
 function invalidateAgyBinaryCacheForPath(binaryPath: string): void {
@@ -76,6 +100,8 @@ const binaryCacheKey = (env: NodeJS.ProcessEnv, platform: NodeJS.Platform): stri
 export function clearAgyBinaryCache(): void {
   agyBinaryCache.clear();
   agyBinaryNegativeCache.clear();
+  agyBinaryInFlight.clear();
+  agyBinaryCacheGeneration += 1;
 }
 
 function cacheResolvedAgyBinary(key: string, resolvedPath: string): void {
@@ -95,11 +121,8 @@ function cacheMissingAgyBinary(key: string): void {
   agyBinaryNegativeCache.set(key, Date.now());
 }
 
-function searchWindowsPathForAgy(env: NodeJS.ProcessEnv) {
-  const rawExt = findEnvValue(env, "PATHEXT", true);
-  const parts = (typeof rawExt === "string" && rawExt.trim() ? rawExt : ".EXE;.CMD;.BAT;.COM").split(";").map((p) => p.trim().toLowerCase()).filter(Boolean).map((p) => (p.startsWith(".") ? p : `.${p}`));
-  const exts = [...new Set([...parts, ".ps1"])];
-  let exe: string | undefined, other: string | undefined, extensionless: string | undefined, shim: string | undefined;
+function windowsPathDirs(env: NodeJS.ProcessEnv): string[] {
+  const dirs: string[] = [];
   const seenDirs = new Set<string>();
   for (const dirEntry of (env.PATH ?? env.Path ?? "").split(path.delimiter)) {
     const dir = dirEntry.trim().replace(/^"(.*)"$/, "$1");
@@ -108,17 +131,63 @@ function searchWindowsPathForAgy(env: NodeJS.ProcessEnv) {
     const dedupKey = (normalized.replace(/[\\/]+$/, "") || normalized).toLowerCase();
     if (seenDirs.has(dedupKey)) continue;
     seenDirs.add(dedupKey);
+    dirs.push(dir);
+  }
+  return dirs;
+}
+
+function windowsAgyExtensions(env: NodeJS.ProcessEnv): string[] {
+  const rawExt = findEnvValue(env, "PATHEXT", true);
+  const parts = (typeof rawExt === "string" && rawExt.trim() ? rawExt : ".EXE;.CMD;.BAT;.COM").split(";").map((p) => p.trim().toLowerCase()).filter(Boolean).map((p) => (p.startsWith(".") ? p : `.${p}`));
+  return [...new Set([...parts, ".ps1"])];
+}
+
+function searchWindowsPathForAgy(env: NodeJS.ProcessEnv) {
+  const exts = windowsAgyExtensions(env);
+  const dirs = windowsPathDirs(env);
+  let other: string | undefined, extensionless: string | undefined, shim: string | undefined;
+  if (exts.includes(".exe")) {
+    for (const dir of dirs) {
+      const candidate = path.join(dir, "agy.exe");
+      if (isExecutableFile(candidate, true)) return { exe: candidate, other, extensionless, shim };
+    }
+  }
+  for (const dir of dirs) {
     for (const ext of exts) {
+      if (ext === ".exe") continue;
       const candidate = path.join(dir, `agy${ext}`);
       if (!isExecutableFile(candidate, true)) continue;
-      if (ext === ".exe") return { exe: candidate, other, extensionless, shim };
       if (ext === ".cmd" || ext === ".bat" || ext === ".ps1") shim ??= candidate;
       else other ??= candidate;
     }
     const bare = path.join(dir, "agy");
     if (!extensionless && isExecutableFile(bare, true)) extensionless = bare;
   }
-  return { exe, other, extensionless, shim };
+  return { exe: undefined, other, extensionless, shim };
+}
+
+async function searchWindowsPathForAgyAsync(env: NodeJS.ProcessEnv) {
+  const exts = windowsAgyExtensions(env);
+  const dirs = windowsPathDirs(env);
+  let other: string | undefined, extensionless: string | undefined, shim: string | undefined;
+  if (exts.includes(".exe")) {
+    for (const dir of dirs) {
+      const candidate = path.join(dir, "agy.exe");
+      if (await isExecutableFileAsync(candidate, true)) return { exe: candidate, other, extensionless, shim };
+    }
+  }
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      if (ext === ".exe") continue;
+      const candidate = path.join(dir, `agy${ext}`);
+      if (!(await isExecutableFileAsync(candidate, true))) continue;
+      if (ext === ".cmd" || ext === ".bat" || ext === ".ps1") shim ??= candidate;
+      else other ??= candidate;
+    }
+    const bare = path.join(dir, "agy");
+    if (!extensionless && (await isExecutableFileAsync(bare, true))) extensionless = bare;
+  }
+  return { exe: undefined, other, extensionless, shim };
 }
 
 /** Resolves the `agy` binary without throwing for AGY_BIN or Windows shim problems, for status display. */
@@ -201,6 +270,110 @@ export function resolveAgyBinaryDiagnostic(env: NodeJS.ProcessEnv = process.env,
 /** Resolves the Antigravity CLI binary path from AGY_BIN, PATH, or standard install locations. */
 export function resolveAgyBinary(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {
   const diagnostic = resolveAgyBinaryDiagnostic(env, platform);
+  if (diagnostic.error) throw new Error(diagnostic.error);
+  return diagnostic.path ?? "agy";
+}
+
+/** Resolves the `agy` binary without blocking the event loop, sharing caches with the sync resolver. */
+export function resolveAgyBinaryDiagnosticAsync(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): Promise<AgyBinaryDiagnostic> {
+  const cacheKey = binaryCacheKey(env, platform);
+  const cached = agyBinaryCache.get(cacheKey);
+  if (cached !== undefined && Date.now() - cached.checkedAt < AGY_BINARY_CACHE_TTL_MS) {
+    return Promise.resolve({ path: cached.path, error: null });
+  }
+  const negativeCheckedAt = agyBinaryNegativeCache.get(cacheKey);
+  if (negativeCheckedAt !== undefined && Date.now() - negativeCheckedAt < AGY_BINARY_NEGATIVE_CACHE_TTL_MS) {
+    return Promise.resolve({ path: null, error: null });
+  }
+  const inFlight = agyBinaryInFlight.get(cacheKey);
+  if (inFlight) return inFlight;
+
+  const generation = agyBinaryCacheGeneration;
+  const isCurrent = () => generation === agyBinaryCacheGeneration;
+  const promise = (async (): Promise<AgyBinaryDiagnostic> => {
+    try {
+      const isWin = platform === "win32";
+      const stale = agyBinaryCache.get(cacheKey);
+      if (stale !== undefined) {
+        if (Date.now() - stale.checkedAt < AGY_BINARY_CACHE_TTL_MS) return { path: stale.path, error: null };
+        if (await isExecutableFileAsync(stale.path, isWin)) {
+          if (isCurrent()) stale.checkedAt = Date.now();
+          return { path: stale.path, error: null };
+        }
+        if (isCurrent()) agyBinaryCache.delete(cacheKey);
+      }
+      const negative = agyBinaryNegativeCache.get(cacheKey);
+      if (negative !== undefined) {
+        if (Date.now() - negative < AGY_BINARY_NEGATIVE_CACHE_TTL_MS) return { path: null, error: null };
+        if (isCurrent()) agyBinaryNegativeCache.delete(cacheKey);
+      }
+
+      const rawOverride = typeof env.AGY_BIN === "string" ? env.AGY_BIN.trim() : "";
+      if (rawOverride) {
+        const override = rawOverride.length >= 2 && (rawOverride[0] === '"' || rawOverride[0] === "'") && rawOverride[0] === rawOverride[rawOverride.length - 1]
+          ? rawOverride.slice(1, -1)
+          : rawOverride;
+        if (override && (await isExecutableFileAsync(override, isWin))) {
+          if (isCurrent()) cacheResolvedAgyBinary(cacheKey, override);
+          return { path: override, error: null };
+        }
+        return { path: null, error: `AGY_BIN is not an executable file: ${override}. Set AGY_BIN to the agy program path or remove it.` };
+      }
+
+      let shimPath: string | undefined;
+      if (isWin) {
+        const found = await searchWindowsPathForAgyAsync(env);
+        const native = found.exe ?? found.other ?? found.extensionless;
+        if (native) {
+          if (isCurrent()) cacheResolvedAgyBinary(cacheKey, native);
+          return { path: native, error: null };
+        }
+        shimPath = found.shim;
+      } else {
+        const inPath = await findExecutableInPathAsync(["agy"], env, isWin);
+        if (inPath) {
+          if (isCurrent()) cacheResolvedAgyBinary(cacheKey, inPath);
+          return { path: inPath, error: null };
+        }
+      }
+
+      const home = env.HOME || env.USERPROFILE || os.homedir();
+      const homebrewPrefix = typeof env.HOMEBREW_PREFIX === "string" ? env.HOMEBREW_PREFIX.trim() : "";
+      const fallbacks = isWin
+        ? [
+            ...(env.LOCALAPPDATA ? [path.join(env.LOCALAPPDATA, "agy", "bin", "agy.exe"), path.join(env.LOCALAPPDATA, "Programs", "Antigravity", "bin", "agy.exe")] : []),
+            ...(home ? [path.join(home, ".local", "bin", "agy.exe")] : []),
+          ]
+        : [...new Set([
+            ...(home ? [path.join(home, ".local", "bin", "agy"), path.join(home, "bin", "agy")] : []),
+            ...(homebrewPrefix ? [path.join(homebrewPrefix, "bin", "agy")] : []),
+            "/opt/homebrew/bin/agy",
+            "/usr/local/bin/agy",
+            "/home/linuxbrew/.linuxbrew/bin/agy",
+            "/usr/bin/agy",
+          ])];
+      for (const candidate of fallbacks) {
+        if (await isExecutableFileAsync(candidate, isWin)) {
+          if (isCurrent()) cacheResolvedAgyBinary(cacheKey, candidate);
+          return { path: candidate, error: null };
+        }
+      }
+      if (shimPath) return { path: null, error: `Found an agy shim at ${shimPath}, but Antigravity requires the native agy.exe file. Add agy.exe to PATH or set AGY_BIN to it.` };
+      if (isCurrent()) cacheMissingAgyBinary(cacheKey);
+      return { path: null, error: null };
+    } catch (err) {
+      return { path: null, error: err instanceof Error ? err.message : String(err) };
+    }
+  })();
+  agyBinaryInFlight.set(cacheKey, promise);
+  const cleanup = () => { if (agyBinaryInFlight.get(cacheKey) === promise) agyBinaryInFlight.delete(cacheKey); };
+  void promise.then(cleanup, cleanup);
+  return promise;
+}
+
+/** Resolves the Antigravity CLI binary path without blocking the event loop. */
+export async function resolveAgyBinaryAsync(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): Promise<string> {
+  const diagnostic = await resolveAgyBinaryDiagnosticAsync(env, platform);
   if (diagnostic.error) throw new Error(diagnostic.error);
   return diagnostic.path ?? "agy";
 }
@@ -538,7 +711,7 @@ export async function fetchAgyQuotaStructured(options?: {
 }): Promise<AgyQuotaSnapshot> {
   const callerSignal = options?.signal;
   if (callerSignal?.aborted) throw abortError(callerSignal);
-  const binary = resolveAgyBinary(process.env), authMethod = options?.authMethod;
+  const binary = await resolveAgyBinaryAsync(process.env), authMethod = options?.authMethod;
   const timeoutMs = options?.timeoutMs ?? 60_000, cacheTtlMs = options?.cacheTtlMs ?? DEFAULT_QUOTA_CACHE_TTL_MS, failureTtlMs = options?.failureCacheTtlMs ?? DEFAULT_FAILURE_TTL_MS, nowMs = options?.nowMs ?? Date.now;
   const forceRefresh = options?.forceRefresh === true;
   const staleWhileRevalidateMs = Math.max(0, options?.staleWhileRevalidateMs ?? 0);

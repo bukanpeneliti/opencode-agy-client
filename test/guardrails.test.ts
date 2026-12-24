@@ -2526,8 +2526,8 @@ describe("status formatting and diagnostics", () => {
             { tool: "grep", status: "completed", durationMs: 4 },
           ],
           recentExecutions: [
-            { ok: true, durationMs: 42, toolCount: 2, tools: ["read", "grep"] },
-            { ok: false, durationMs: 18, toolCount: 1, tools: ["fetch"], error: "blocked" },
+            { ok: true, durationMs: 42, tools: ["read", "grep"] },
+            { ok: false, durationMs: 18, tools: ["fetch"], error: "blocked" },
           ],
         },
       },

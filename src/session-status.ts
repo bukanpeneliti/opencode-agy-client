@@ -21,7 +21,7 @@ export interface AgyStatusSnapshot {
       readonly openCodeTools: readonly string[]; readonly proxiedMcps: readonly string[];
       readonly connectedMcps: readonly string[]; readonly activeExecutions: number;
       readonly activeCalls?: readonly { readonly tool: string; readonly status: "running" | "completed" | "error"; readonly durationMs?: number }[];
-      readonly recentExecutions?: readonly { readonly ok: boolean; readonly durationMs: number; readonly toolCount: number; readonly tools: readonly string[]; readonly error?: string }[];
+      readonly recentExecutions?: readonly { readonly ok: boolean; readonly durationMs: number; readonly tools: readonly string[]; readonly error?: string }[];
       readonly workerNode?: string; readonly workerPath?: string;
     }>;
     readonly skills: BridgeEntry<{ readonly activeSessions: number }>;

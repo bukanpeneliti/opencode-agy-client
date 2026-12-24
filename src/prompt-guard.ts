@@ -143,7 +143,10 @@ export function formatCooldownDuration(seconds: number): string {
   return h > 0 ? `${d}d ${h}h` : `${d}d`;
 }
 
-const MAX_EMBEDDED_TEXT_BYTES = 64 * 1024, MAX_EMBEDDED_PDF_BASE64_CHARS = 14_000_000, BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
+const MAX_EMBEDDED_TEXT_BYTES = 64 * 1024, BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
+export const MAX_EMBEDDED_MEDIA_BASE64_CHARS = 28_000_000;
+export const MAX_TOTAL_INLINE_MEDIA_BASE64_CHARS = 42_000_000;
+export const MAX_EMBEDDED_PDF_BASE64_CHARS = MAX_EMBEDDED_MEDIA_BASE64_CHARS;
 const DATA_B64_RE = /^data:[^;]+;base64,(.*)$/s;
 
 function fileDataToBase64(data: unknown): string | undefined {
@@ -315,6 +318,7 @@ export function annotateRunningSubagentResults(text: string): string {
 export function buildThinPromptBlocks(prompt: readonly any[], options?: { readonly embeddedContext?: boolean; readonly image?: boolean; readonly audio?: boolean }): AcpContentBlock[] {
   const allowEmbedded = options?.embeddedContext !== false, allowImage = options?.image !== false;
   const blocks: AcpContentBlock[] = [];
+  let totalInlineMediaBase64Chars = 0;
   for (const userMsg of extractTrailingUserMessages(prompt)) {
     if (!Array.isArray(userMsg?.content)) continue;
     for (const part of userMsg.content) {
@@ -328,17 +332,21 @@ export function buildThinPromptBlocks(prompt: readonly any[], options?: { readon
       const rawUri = typeof part.data === "string" && part.data.startsWith("file://") ? part.data
         : typeof part.url === "string" && part.url.startsWith("file://") ? part.url
           : localPathToFileUri(part.data) ?? localPathToFileUri(part.url);
-      if (allowImage && typeof part.mediaType === "string" && part.mediaType.startsWith("image/") && b64) {
+      const inlineFits = b64 !== undefined && b64.length <= MAX_EMBEDDED_MEDIA_BASE64_CHARS && totalInlineMediaBase64Chars + b64.length <= MAX_TOTAL_INLINE_MEDIA_BASE64_CHARS;
+      if (allowImage && typeof part.mediaType === "string" && part.mediaType.startsWith("image/") && b64 && inlineFits) {
+        totalInlineMediaBase64Chars += b64.length;
         blocks.push({ type: "image", data: b64, mimeType: part.mediaType });
-      } else if (rawMime.startsWith("audio/") && b64 && b64.length <= MAX_EMBEDDED_PDF_BASE64_CHARS) {
-        if (options?.audio === true) blocks.push({ type: "audio", data: b64, mimeType: part.mediaType });
-        else if (allowEmbedded) blocks.push({ type: "resource", resource: { uri: `file:///${encodeURIComponent(String(part.filename ?? "audio"))}`, mimeType: part.mediaType, blob: b64 } });
+      } else if (rawMime.startsWith("audio/") && b64 && inlineFits) {
+        if (options?.audio === true) { totalInlineMediaBase64Chars += b64.length; blocks.push({ type: "audio", data: b64, mimeType: part.mediaType }); }
+        else if (allowEmbedded) { totalInlineMediaBase64Chars += b64.length; blocks.push({ type: "resource", resource: { uri: `file:///${encodeURIComponent(String(part.filename ?? "audio"))}`, mimeType: part.mediaType, blob: b64 } }); }
         else blocks.push({ type: "text", text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType ?? "unknown"})]` });
-      } else if (rawMime.startsWith("video/") && allowEmbedded && b64 && b64.length <= MAX_EMBEDDED_PDF_BASE64_CHARS) {
+      } else if (rawMime.startsWith("video/") && allowEmbedded && b64 && inlineFits) {
+        totalInlineMediaBase64Chars += b64.length;
         blocks.push({ type: "resource", resource: { uri: `file:///${encodeURIComponent(String(part.filename ?? "video"))}`, mimeType: part.mediaType, blob: b64 } });
       } else if (allowEmbedded && rawUri) {
         blocks.push({ type: "resource_link", uri: rawUri, ...(typeof part.filename === "string" ? { name: part.filename } : {}), ...(typeof part.mediaType === "string" ? { mimeType: part.mediaType } : {}) });
-      } else if (allowEmbedded && rawMime === "application/pdf" && b64 && b64.length <= MAX_EMBEDDED_PDF_BASE64_CHARS) {
+      } else if (allowEmbedded && rawMime === "application/pdf" && b64 && inlineFits) {
+        totalInlineMediaBase64Chars += b64.length;
         blocks.push({ type: "resource", resource: { uri: `file:///${encodeURIComponent(String(part.filename ?? "document.pdf"))}`, mimeType: "application/pdf", blob: b64 } });
       } else {
         const text = allowEmbedded && isTextLikeMediaType(part.mediaType) ? fileDataToText(part.data) : undefined;

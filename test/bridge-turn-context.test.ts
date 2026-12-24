@@ -673,6 +673,7 @@ describe("native /btw generate support", () => {
 
   interface BtwHarnessOptions {
     readonly btwTimeoutMs?: number;
+    readonly warmProcIdleMs?: number;
     readonly forkError?: Error;
     readonly contextMessages?: readonly any[];
     readonly promptImpl?: (proc: any, sessionId: string, blocks: readonly any[]) => Promise<any>;
@@ -701,6 +702,8 @@ describe("native /btw generate support", () => {
         options: procOptions,
         handlers,
         disposed: false,
+        initializeCalls: 0,
+        authenticateCalls: 0,
         notifyCancelCalls: [] as string[],
         closeSessionCalls: [] as string[],
         supportsEmbeddedContext: () => true,
@@ -710,8 +713,8 @@ describe("native /btw generate support", () => {
         supportsResumeSession: () => true,
         supportsForkSession: () => true,
         supportsCloseSession: () => true,
-        initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
-        authenticateIfConfigured: async () => false,
+        initialize: async () => { proc.initializeCalls += 1; return { agentInfo: { version: "1.6.0" } }; },
+        authenticateIfConfigured: async () => { proc.authenticateCalls += 1; return false; },
         withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
         newSession: async (...args: any[]) => {
           newSessionCalls.push(args);
@@ -767,6 +770,7 @@ describe("native /btw generate support", () => {
         disableHandover: true,
         createProc,
         ...(options.btwTimeoutMs !== undefined ? { btwTimeoutMs: options.btwTimeoutMs } : {}),
+        ...(options.warmProcIdleMs !== undefined ? { warmProcIdleMs: options.warmProcIdleMs } : {}),
       } as any,
     );
     return { bridge, storage, procs, promptCalls, forkCalls, newSessionCalls, setModelCalls, setConfigCalls, permissionAssertCalls };
@@ -795,7 +799,7 @@ describe("native /btw generate support", () => {
         const model = bridge.createLanguageModel("gemini-helium");
         const { stream } = await model.doStream({ prompt: btwPrompt("what did we decide?", acpMarkedPrior), headers: btwHeaders(sid, "low") } as any);
         const chunks = await drainStream(stream);
-        await waitForCondition(() => harness.procs[0]?.disposed === true);
+        await waitForCondition(() => (bridge as any).btwWarmProc?.proc === harness.procs[0] && harness.procs[0].disposed !== true);
 
         expect(chunkText(chunks)).toContain("side answer");
         const finish = chunks.find((c) => c.type === "finish");
@@ -842,7 +846,7 @@ describe("native /btw generate support", () => {
         const model = bridge.createLanguageModel("gemini-helium");
         const { stream } = await model.doStream({ prompt: btwPrompt("summarize the blocker", settledPrior), headers: btwHeaders(sid) } as any);
         const chunks = await drainStream(stream);
-        await waitForCondition(() => harness.procs[0]?.disposed === true);
+        await waitForCondition(() => (bridge as any).btwWarmProc?.proc === harness.procs[0] && harness.procs[0].disposed !== true);
 
         expect(chunkText(chunks)).toContain("side answer");
         expect(harness.forkCalls).toHaveLength(0);
@@ -871,7 +875,7 @@ describe("native /btw generate support", () => {
         const model = bridge.createLanguageModel("gemini-helium");
         const { stream } = await model.doStream({ prompt: btwPrompt("fresh side question", settledPrior), headers: btwHeaders(sid) } as any);
         const chunks = await drainStream(stream);
-        await waitForCondition(() => harness.procs[0]?.disposed === true);
+        await waitForCondition(() => (bridge as any).btwWarmProc?.proc === harness.procs[0] && harness.procs[0].disposed !== true);
 
         expect(chunkText(chunks)).toContain("side answer");
         expect(harness.forkCalls).toHaveLength(0);
@@ -899,7 +903,7 @@ describe("native /btw generate support", () => {
         const model = bridge.createLanguageModel("gemini-helium");
         const { stream } = await model.doStream({ prompt: btwPrompt("fallback question", settledPrior), headers: btwHeaders(sid) } as any);
         const chunks = await drainStream(stream);
-        await waitForCondition(() => harness.procs[0]?.disposed === true);
+        await waitForCondition(() => (bridge as any).btwWarmProc?.proc === harness.procs[0] && harness.procs[0].disposed !== true);
 
         expect(chunkText(chunks)).toContain("side answer");
         expect(harness.forkCalls).toHaveLength(1);
@@ -984,9 +988,9 @@ describe("native /btw generate support", () => {
           expect(chunkText(chunks)).toContain("queued answer");
           expect(chunks.find((c) => c.type === "finish")?.finishReason?.unified).toBe("stop");
         }
-        await waitForCondition(() => harness.procs.every((p) => p.disposed) && harness.procs.length === 3);
+        await waitForCondition(() => harness.procs.length === 1 && (bridge as any).btwWarmProc?.proc === harness.procs[0]);
         expect(maxActive).toBe(1);
-        expect(harness.procs).toHaveLength(3);
+        expect(harness.procs).toHaveLength(1);
         expect((bridge as any).btwQueuedCounts.size).toBe(0);
         expect((bridge as any).btwChains.size).toBe(0);
       } finally {
@@ -1218,6 +1222,197 @@ describe("native /btw generate support", () => {
         expect(chunks.find((c) => c.type === "finish")?.finishReason?.unified).toBe("error");
         await waitForCondition(() => harness.procs[0]?.disposed === true && !(bridge as any).activeProcs.has(harness.procs[0]));
         expect(harness.procs[0].notifyCancelCalls.length).toBeGreaterThanOrEqual(1);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    });
+  });
+
+  test("warm slot: second /btw in same session/cwd/auth reuses the parked proc without initialize/authenticate and leaks no prior text", async () => {
+    await withTempDir("agy-btw-warm-", async (directory) => {
+      let answerSeq = 0;
+      const harness = createBtwHarness(directory, {
+        promptImpl: async (proc, sessionId) => {
+          proc.handlers.onUpdate(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `answer-${++answerSeq}` } });
+          return { stopReason: "end_turn" };
+        },
+      });
+      const { bridge } = harness;
+      const sid = "ses_btw_warm";
+      try {
+        const model = bridge.createLanguageModel("gemini-helium");
+        const first = await model.doStream({ prompt: btwPrompt("first?"), headers: btwHeaders(sid) } as any);
+        const firstChunks = await drainStream(first.stream);
+        expect(chunkText(firstChunks)).toContain("answer-1");
+        await waitForCondition(() => (bridge as any).btwWarmProc?.proc === harness.procs[0]);
+        expect(harness.procs).toHaveLength(1);
+        expect(harness.procs[0].initializeCalls).toBe(1);
+        expect(harness.procs[0].authenticateCalls).toBe(1);
+        expect(harness.procs[0].disposed).toBe(false);
+        expect((bridge as any).activeProcs.has(harness.procs[0])).toBe(false);
+
+        const second = await model.doStream({ prompt: btwPrompt("second?"), headers: btwHeaders(sid) } as any);
+        const secondChunks = await drainStream(second.stream);
+        expect(chunkText(secondChunks)).toContain("answer-2");
+        expect(chunkText(secondChunks)).not.toContain("answer-1");
+        await waitForCondition(() => (bridge as any).btwWarmProc?.proc === harness.procs[0]);
+        expect(harness.procs).toHaveLength(1);
+        expect(harness.procs[0].initializeCalls).toBe(1);
+        expect(harness.procs[0].authenticateCalls).toBe(1);
+        expect(harness.procs[0].closeSessionCalls).toHaveLength(2);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("warm slot: sessionID mismatch disposes the parked proc and spawns a fresh initialized proc", async () => {
+    await withTempDir("agy-btw-warm-sid-", async (directory) => {
+      const harness = createBtwHarness(directory);
+      const { bridge } = harness;
+      try {
+        const model = bridge.createLanguageModel("gemini-helium");
+        const first = await model.doStream({ prompt: btwPrompt("one?"), headers: btwHeaders("ses_btw_warm_a") } as any);
+        await drainStream(first.stream);
+        await waitForCondition(() => (bridge as any).btwWarmProc?.proc === harness.procs[0]);
+
+        const second = await model.doStream({ prompt: btwPrompt("two?"), headers: btwHeaders("ses_btw_warm_b") } as any);
+        const secondChunks = await drainStream(second.stream);
+        expect(chunkText(secondChunks)).toContain("side answer");
+        await waitForCondition(() => (bridge as any).btwWarmProc?.proc === harness.procs[1]);
+        expect(harness.procs).toHaveLength(2);
+        expect(harness.procs[0].disposed).toBe(true);
+        expect(harness.procs[1].initializeCalls).toBe(1);
+        expect(harness.procs[1].authenticateCalls).toBe(1);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("warm slot: cwd mismatch disposes the parked proc and spawns a fresh proc", async () => {
+    await withTempDir("agy-btw-warm-cwd-", async (directory) => {
+      const harness = createBtwHarness(directory);
+      const { bridge } = harness;
+      const sid = "ses_btw_warm_cwd";
+      try {
+        const model = bridge.createLanguageModel("gemini-helium");
+        const first = await model.doStream({ prompt: btwPrompt("one?"), headers: btwHeaders(sid) } as any);
+        await drainStream(first.stream);
+        await waitForCondition(() => (bridge as any).btwWarmProc?.proc === harness.procs[0]);
+        const parent = (bridge as any).getOrCreateSession(sid);
+        parent.cwd = `${directory}-elsewhere`;
+        parent.acpSessionId = undefined;
+
+        const second = await model.doStream({ prompt: btwPrompt("two?"), headers: btwHeaders(sid) } as any);
+        await drainStream(second.stream);
+        await waitForCondition(() => (bridge as any).btwWarmProc?.proc === harness.procs[1]);
+        expect(harness.procs).toHaveLength(2);
+        expect(harness.procs[0].disposed).toBe(true);
+        expect(harness.procs[1].initializeCalls).toBe(1);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("warm slot: auth mismatch disposes the parked proc and spawns a fresh proc", async () => {
+    await withTempDir("agy-btw-warm-auth-", async (directory) => {
+      const harness = createBtwHarness(directory);
+      const { bridge } = harness;
+      const sid = "ses_btw_warm_auth";
+      try {
+        const model = bridge.createLanguageModel("gemini-helium");
+        const first = await model.doStream({ prompt: btwPrompt("one?"), headers: btwHeaders(sid) } as any);
+        await drainStream(first.stream);
+        await waitForCondition(() => (bridge as any).btwWarmProc?.proc === harness.procs[0]);
+        (bridge as any).btwWarmProc.authKey = "stale-auth-key";
+
+        const second = await model.doStream({ prompt: btwPrompt("two?"), headers: btwHeaders(sid) } as any);
+        await drainStream(second.stream);
+        await waitForCondition(() => (bridge as any).btwWarmProc?.proc === harness.procs[1]);
+        expect(harness.procs).toHaveLength(2);
+        expect(harness.procs[0].disposed).toBe(true);
+        expect(harness.procs[1].initializeCalls).toBe(1);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("warm slot: upstream error disposes without parking", async () => {
+    await withTempDir("agy-btw-warm-error-", async (directory) => {
+      const harness = createBtwHarness(directory, {
+        promptImpl: async () => { throw new Error("boom generic"); },
+      });
+      const { bridge } = harness;
+      try {
+        const model = bridge.createLanguageModel("gemini-helium");
+        const { stream } = await model.doStream({ prompt: btwPrompt("boom?"), headers: btwHeaders("ses_btw_warm_error") } as any);
+        const chunks = await drainStream(stream);
+        expect(chunks.find((c) => c.type === "error")?.error?.message).toContain("boom generic");
+        await waitForCondition(() => harness.procs[0]?.disposed === true);
+        expect((bridge as any).btwWarmProc).toBeUndefined();
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("warm slot: global block tripped during the prompt prevents parking", async () => {
+    await withTempDir("agy-btw-warm-block-", async (directory) => {
+      let bridgeRef: any;
+      const harness = createBtwHarness(directory, {
+        promptImpl: async (proc, sessionId) => {
+          bridgeRef.tripCircuitBreaker("test global block", "global");
+          proc.handlers.onUpdate(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "blocked answer" } });
+          return { stopReason: "end_turn" };
+        },
+      });
+      const { bridge } = harness;
+      bridgeRef = bridge;
+      try {
+        const model = bridge.createLanguageModel("gemini-helium");
+        const { stream } = await model.doStream({ prompt: btwPrompt("block?"), headers: btwHeaders("ses_btw_warm_block") } as any);
+        const chunks = await drainStream(stream);
+        expect(chunkText(chunks)).toContain("blocked answer");
+        await waitForCondition(() => harness.procs[0]?.disposed === true);
+        expect((bridge as any).btwWarmProc).toBeUndefined();
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("warm slot: idle timeout disposes the parked proc", async () => {
+    await withTempDir("agy-btw-warm-idle-", async (directory) => {
+      const harness = createBtwHarness(directory, { warmProcIdleMs: 40 });
+      const { bridge } = harness;
+      try {
+        const model = bridge.createLanguageModel("gemini-helium");
+        const { stream } = await model.doStream({ prompt: btwPrompt("idle?"), headers: btwHeaders("ses_btw_warm_idle") } as any);
+        await drainStream(stream);
+        await waitForCondition(() => (bridge as any).btwWarmProc?.proc === harness.procs[0]);
+        await waitForCondition(() => harness.procs[0]?.disposed === true && (bridge as any).btwWarmProc === undefined);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("warm slot: bridge disposal disposes the parked proc", async () => {
+    await withTempDir("agy-btw-warm-dispose-", async (directory) => {
+      const harness = createBtwHarness(directory);
+      const { bridge } = harness;
+      const sid = "ses_btw_warm_dispose";
+      try {
+        const model = bridge.createLanguageModel("gemini-helium");
+        const { stream } = await model.doStream({ prompt: btwPrompt("dispose?"), headers: btwHeaders(sid) } as any);
+        await drainStream(stream);
+        await waitForCondition(() => (bridge as any).btwWarmProc?.proc === harness.procs[0]);
+        await bridge.disposeAll({ allowHandover: false });
+        expect(harness.procs[0].disposed).toBe(true);
+        expect((bridge as any).btwWarmProc).toBeUndefined();
       } finally {
         await bridge.disposeAll({ allowHandover: false }).catch(() => {});
       }

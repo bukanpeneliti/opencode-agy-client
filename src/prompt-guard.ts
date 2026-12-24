@@ -144,9 +144,8 @@ export function formatCooldownDuration(seconds: number): string {
 }
 
 const MAX_EMBEDDED_TEXT_BYTES = 64 * 1024, BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
-export const MAX_EMBEDDED_MEDIA_BASE64_CHARS = 28_000_000;
-export const MAX_TOTAL_INLINE_MEDIA_BASE64_CHARS = 42_000_000;
-export const MAX_EMBEDDED_PDF_BASE64_CHARS = MAX_EMBEDDED_MEDIA_BASE64_CHARS;
+const MAX_EMBEDDED_MEDIA_BASE64_CHARS = 28_000_000;
+const MAX_TOTAL_INLINE_MEDIA_BASE64_CHARS = 42_000_000;
 const DATA_B64_RE = /^data:[^;]+;base64,(.*)$/s;
 
 function fileDataToBase64(data: unknown): string | undefined {
@@ -457,14 +456,13 @@ export function flagAcpToolErrors(messages: any[]): void {
 
 const normalizeFileData = (data: unknown) => data instanceof URL ? data.href : data instanceof Uint8Array ? Buffer.from(data).toString("base64") : data instanceof ArrayBuffer ? Buffer.from(new Uint8Array(data)).toString("base64") : (data ?? null);
 
-function visibleMessageParts(msg: any): unknown[] {
-  if (!msg || typeof msg !== "object") return [];
-  if (typeof msg.content === "string") return msg.content ? [{ type: "text", text: msg.content }] : [];
-  if (!Array.isArray(msg.content)) return [];
+function computeVisibleParts(content: unknown): unknown[] {
+  if (typeof content === "string") return content ? [{ type: "text", text: content }] : [];
+  if (!Array.isArray(content)) return [];
   const out: unknown[] = [];
   let textBuf = "";
   const flush = () => { if (textBuf) { out.push({ type: "text", text: textBuf }); textBuf = ""; } };
-  for (const part of msg.content) {
+  for (const part of content) {
     if (typeof part === "string") { textBuf += part; continue; }
     if (!part || typeof part !== "object" || part.type === "reasoning") continue;
     if (part.type === "text") { textBuf += typeof part.text === "string" ? part.text : typeof part.content === "string" ? part.content : ""; continue; }
@@ -477,6 +475,32 @@ function visibleMessageParts(msg: any): unknown[] {
   return out;
 }
 
+interface VisiblePartsMemoEntry { readonly role: unknown; readonly content: unknown; readonly length: number; readonly refs: readonly unknown[] | undefined; readonly parts: unknown[]; }
+const visiblePartsMemo = new WeakMap<object, VisiblePartsMemoEntry>();
+const canonicalPartsMemo = new WeakMap<object, string>();
+
+const canonicalParts = (parts: unknown[]): string => {
+  const hit = canonicalPartsMemo.get(parts);
+  if (hit !== undefined) return hit;
+  const canonical = canonicalJsonWithoutProviderOptions(parts);
+  canonicalPartsMemo.set(parts, canonical);
+  return canonical;
+};
+
+/** Memoized visible parts: a hit requires identical role, content identity, array length, and element identities, so element replacement or growth recomputes. */
+function visibleMessageParts(msg: any): unknown[] {
+  if (!msg || typeof msg !== "object") return [];
+  const content: unknown = msg.content;
+  const entry = visiblePartsMemo.get(msg);
+  if (entry && entry.role === msg.role && entry.content === content) {
+    if (!Array.isArray(content)) return entry.parts;
+    if (content.length === entry.length && entry.refs && entry.refs.every((ref, i) => ref === content[i])) return entry.parts;
+  }
+  const parts = computeVisibleParts(content);
+  visiblePartsMemo.set(msg, { role: msg.role, content, length: Array.isArray(content) ? content.length : -1, refs: Array.isArray(content) ? content.slice() : undefined, parts });
+  return parts;
+}
+
 const isToolMediaMessage = (msg: any) =>
   msg?.role === "user" && Array.isArray(msg.content) && msg.content.length >= 2 && msg.content[0]?.type === "text" &&
   typeof msg.content[0]?.text === "string" && msg.content[0].text.trim().startsWith("Attached media from tool result:") && msg.content.slice(1).every((p: any) => p?.type === "file");
@@ -485,7 +509,7 @@ const hashSortedCanonicalMembers = (role: HistoryCheckpoint["role"], sortedCanon
   createHash("sha256").update(`{"members":[${sortedCanonical.join(",")}],"role":${JSON.stringify(role)}}`).digest("hex");
 
 const groupHash = (role: HistoryCheckpoint["role"], members: readonly unknown[]): string => {
-  const sortedCanonical = members.map((member) => canonicalJsonWithoutProviderOptions(member)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const sortedCanonical = members.map((member) => canonicalParts(member as unknown[])).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   return hashSortedCanonicalMembers(role, sortedCanonical);
 };
 
@@ -516,7 +540,7 @@ export function fingerprintPromptGroups(prompt: readonly any[], prefix: readonly
       const sortedCanonical: string[] = [];
       let matchedPrefix = false;
       if (checkPrefix) {
-        sortedCanonical.push(canonicalJsonWithoutProviderOptions(parts));
+        sortedCanonical.push(canonicalParts(parts));
         hash = hashSortedCanonicalMembers("user", sortedCanonical);
         matchedPrefix = checkPrefix.hash === hash;
       }
@@ -529,7 +553,7 @@ export function fingerprintPromptGroups(prompt: readonly any[], prefix: readonly
         members.push(cp);
         end = ++i;
         if (checkPrefix) {
-          const canonical = canonicalJsonWithoutProviderOptions(cp);
+          const canonical = canonicalParts(cp);
           let lo = 0, hi = sortedCanonical.length;
           while (lo < hi) {
             const mid = (lo + hi) >>> 1;

@@ -3271,6 +3271,40 @@ describe("groupHash single-canonical digests and incremental fingerprint extensi
     ];
     expect(extendPromptGroupFingerprints(cyclicEffective, cyclicPrior, cyclicGroups)).toEqual(fingerprintPromptGroups(cyclicEffective));
   });
+
+  test("memoized fingerprinting preserves hashes for recreated objects, leading system, and boundary tool-media merging", () => {
+    const prior = [userMessage("run tool"), acpAssistant([toolCallPart("tc_memo")]), toolResultMessage("tc_memo"), acpAssistant([{ type: "text", text: "done" }])];
+    const savedPrefix = fingerprintPromptGroups([prior[0]]).map(({ hash, role }) => ({ hash, role }));
+    const priorGroups = fingerprintPromptGroups(prior, savedPrefix);
+    const system = { role: "system", content: [{ type: "text", text: "sys" }] };
+    const effective = [system, ...structuredClone(prior), toolMediaUser, userMessage("after media")];
+    const extended = extendPromptGroupFingerprints(effective, prior, priorGroups, savedPrefix);
+    expect(extended).toEqual(fingerprintPromptGroups(effective, savedPrefix));
+    // Repeated fingerprints over identical references stay byte-identical (memo hits).
+    expect(fingerprintPromptGroups(prior, savedPrefix)).toEqual(priorGroups);
+    expect(fingerprintPromptGroups(effective, savedPrefix)).toEqual(extended);
+  });
+
+  test("memoized visible parts recompute after element replacement or content growth on the same message object", () => {
+    const msg: any = userMessage("alpha");
+    const firstHash = fingerprintPromptGroups([msg])[0]?.hash;
+    expect(fingerprintPromptGroups([msg])[0]?.hash).toBe(firstHash);
+    msg.content[0] = { type: "text", text: "beta" };
+    const replacedHash = fingerprintPromptGroups([msg])[0]?.hash;
+    expect(replacedHash).not.toBe(firstHash);
+    msg.content.push({ type: "text", text: " gamma" });
+    expect(fingerprintPromptGroups([msg])[0]?.hash).not.toBe(replacedHash);
+    expect(fingerprintPromptGroups([userMessage("beta gamma")])[0]?.hash).toBe(fingerprintPromptGroups([msg])[0]?.hash);
+  });
+
+  test("extend over identical references matches full fingerprint parity after repeated prior fingerprinting", () => {
+    const prior = [userMessage("one"), userMessage("two"), acpAssistant([{ type: "text", text: "reply" }])];
+    const priorGroups = fingerprintPromptGroups(prior);
+    expect(fingerprintPromptGroups(prior)).toEqual(priorGroups);
+    const effective = [...prior, userMessage("three")];
+    expect(extendPromptGroupFingerprints(effective, prior, priorGroups)).toEqual(fingerprintPromptGroups(effective));
+    expect(extendPromptGroupFingerprints(effective, prior, priorGroups)).toEqual(extendPromptGroupFingerprints(effective, prior, priorGroups));
+  });
 });
 
 describe("buildPlainTextHandoffBlock backward assembly", () => {

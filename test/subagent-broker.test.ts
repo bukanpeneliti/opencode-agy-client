@@ -64,6 +64,7 @@ interface ChildState {
   inFlightPrompts: number;
   readonly messages: any[];
   readonly waiters: (() => void)[];
+  time?: { readonly busy?: number; readonly idle?: number; readonly created?: number; readonly updated?: number; readonly archived?: number };
   outcome?: "succeeded" | "failed" | "interrupted";
 }
 
@@ -644,7 +645,8 @@ describe("SubagentBroker node tests", () => {
 
       freshBroker = new SubagentBroker(makeBrokerContext(harness, process.cwd()), process.cwd());
       const freshCtx: any = (freshBroker as any).ctx;
-      freshCtx.session.active = async () => ({ [childID]: { type: "running" } });
+      (harness.sessions.get(childID) as ChildState).time = { busy: Date.now() - 1_000 };
+      expect(typeof freshCtx.session.active).not.toBe("function");
       freshCtx.session.list = async () => ({ data: [harness.sessions.get(childID)] });
       await freshBroker.start();
       await freshBroker.reconcileActiveRuns("p1");
@@ -1597,6 +1599,7 @@ describe("SubagentBroker node tests", () => {
         },
       },
       permissions: [],
+      time: { busy: Date.now() - 1_000 },
       inFlightPrompts: 1,
       messages: [],
       waiters: [],
@@ -1611,6 +1614,7 @@ describe("SubagentBroker node tests", () => {
       model: { providerID: "openai", id: "gpt-5.4" },
       location: { directory: process.cwd() },
       metadata: {},
+      time: { busy: Date.now() - 1_000 },
       permissions: [],
     };
     const outsideChildID = "reconcile-outside-child";
@@ -1630,27 +1634,23 @@ describe("SubagentBroker node tests", () => {
           description: "outside task",
         },
       },
+      time: { busy: Date.now() - 1_000 },
       permissions: [],
     };
     const ctx = (harness.broker as any).ctx;
-    let activeCalls = 0, listCalls = 0;
-    ctx.session.active = async () => ({ [childSessionID]: { type: "running" }, [unownedChildID]: { type: "running" }, [outsideChildID]: { type: "running" }, other: { type: "running" } });
+    let listCalls = 0;
+    expect(typeof ctx.session.active).not.toBe("function");
     ctx.session.list = async (input: any) => {
       listCalls += 1;
       expect(input).toEqual({ parentID: "p1", archived: false, limit: 50 });
       return { data: [child, unownedChild, outsideChild] };
-    };
-    const originalActive = ctx.session.active;
-    ctx.session.active = async () => {
-      activeCalls += 1;
-      return originalActive();
     };
     try {
       await harness.broker.start();
       const first = harness.broker.reconcileActiveRuns("p1");
       const second = harness.broker.reconcileActiveRuns("p1");
       await Promise.all([first, second]);
-      expect(activeCalls).toBe(1);
+      expect(typeof ctx.session.active).not.toBe("function");
       expect(listCalls).toBe(1);
       expect(harness.broker.hasActiveRuns("p1")).toBe(true);
       expect(harness.broker.listActiveRuns("p1")).toEqual([
@@ -4292,7 +4292,9 @@ describe("SubagentBroker regression: dispose race, settled cancel, and reload re
         expect(runRes.body.result.isError).toBe(false);
         expect(broker.hasActiveRuns(parentID)).toBe(true);
         ctx.session.list = async () => ({ data: [sessions.get(childID)] });
-        ctx.session.active = async () => ({ [childID]: { type: "running" } });
+        const pendingChild = sessions.get(childID);
+        if (pendingChild) pendingChild.time = { busy: Date.now() - 1_000 };
+        expect(typeof (ctx.session as any).active).not.toBe("function");
         const pending = await broker.findPendingParentSubagentWork(parentID);
         expect(pending).toEqual([{ sessionID: childID, agent: "reviewer", description: "Active pending task" }]);
         releaseWait?.();
@@ -4336,7 +4338,7 @@ describe("SubagentBroker regression: dispose race, settled cancel, and reload re
         context: async ({ sessionID }) => (sessionID === parentID ? parentMsgs : []),
       });
       ctx.session.list = async () => ({ data: [sessions.get(childID)] });
-      ctx.session.active = async () => ({});
+      expect(typeof (ctx.session as any).active).not.toBe("function");
       const broker = new SubagentBroker(ctx, root);
       try {
         const pending = await broker.findPendingParentSubagentWork(parentID);
@@ -4383,7 +4385,7 @@ describe("SubagentBroker regression: dispose race, settled cancel, and reload re
         context: async ({ sessionID }) => (sessionID === parentID ? parentMsgs : []),
       });
       ctx.session.list = async () => ({ data: children });
-      ctx.session.active = async () => ({});
+      expect(typeof (ctx.session as any).active).not.toBe("function");
       const broker = new SubagentBroker(ctx, root);
       try {
         expect(await broker.findPendingParentSubagentWork(parentID)).toEqual([]);
@@ -4428,21 +4430,17 @@ describe("SubagentBroker regression: dispose race, settled cancel, and reload re
         context: async () => [],
       });
       let listCalls = 0;
-      let activeCalls = 0;
       ctx.session.list = async () => {
         listCalls += 1;
         return { data: [sessions.get(childID)] };
       };
-      ctx.session.active = async () => {
-        activeCalls += 1;
-        return {};
-      };
+      expect(typeof (ctx.session as any).active).not.toBe("function");
       const broker = new SubagentBroker(ctx, root);
       try {
         const pending = await broker.findPendingParentSubagentWork(parentID);
         expect(pending).toEqual([{ sessionID: childID, agent: "reviewer", description: "Idle task" }]);
         expect(listCalls).toBe(1);
-        expect(activeCalls).toBe(1);
+        expect(typeof (ctx.session as any).active).not.toBe("function");
       } finally {
         await broker.dispose();
       }
@@ -4466,6 +4464,7 @@ describe("SubagentBroker regression: dispose race, settled cancel, and reload re
         },
       },
       permissions: [],
+      time: { busy: Date.now() - 1_000 },
       inFlightPrompts: 1,
       messages: [],
       waiters: [],
@@ -4479,7 +4478,7 @@ describe("SubagentBroker regression: dispose race, settled cancel, and reload re
       if (input.sessionID === "p1") parentGetCalls += 1;
       return originalGet(input);
     };
-    ctx.session.active = async () => ({ [ids[0]]: { type: "running" }, [ids[1]]: { type: "running" } });
+    expect(typeof ctx.session.active).not.toBe("function");
     ctx.session.list = async () => ({ data: children });
     try {
       await harness.broker.start();
@@ -4566,6 +4565,70 @@ describe("SubagentBroker regression: dispose race, settled cancel, and reload re
     });
   });
 
+  test("reconcileActiveRuns adopts only time.busy children and ignores time.idle children without session.active", async () => {
+    const harness = createHarness();
+    const now = Date.now();
+    const busyID = "reconcile-strict-busy";
+    const busyAfterIdleID = "reconcile-strict-busy-after-idle";
+    const idleID = "reconcile-strict-idle";
+    const settledID = "reconcile-strict-settled";
+    const makeChild = (id: string, description: string, time?: Record<string, number>) => ({
+      id,
+      parentID: "p1",
+      agent: "explore",
+      title: description,
+      model: { providerID: "openai", id: "gpt-5.4" },
+      location: { directory: process.cwd() },
+      metadata: {
+        opencodeAgyClientSubagent: {
+          runID: `${id}-run`,
+          parentSessionID: "p1",
+          agent: "explore",
+          description,
+          model: "openai/gpt-5.4",
+        },
+      },
+      permissions: [],
+      time,
+      inFlightPrompts: 1,
+      messages: [],
+      waiters: [],
+    }) as ChildState;
+    const busyChild = makeChild(busyID, "Busy only task", { busy: now - 1_000 });
+    const busyAfterIdleChild = makeChild(busyAfterIdleID, "Busy after idle task", { busy: now - 1_000, idle: now - 260_000 });
+    const idleChild = makeChild(idleID, "Idle only task", { idle: now - 1_000 });
+    const settledChild = makeChild(settledID, "Settled task", { busy: now - 200_000, idle: now - 100_000 });
+    const children = [busyChild, busyAfterIdleChild, idleChild, settledChild];
+    for (const child of children) harness.sessions.set(child.id, child);
+    const ctx = (harness.broker as any).ctx;
+    expect(typeof ctx.session.active).not.toBe("function");
+    ctx.session.list = async () => ({ data: children });
+    try {
+      await harness.broker.start();
+      await harness.broker.reconcileActiveRuns("p1");
+      expect(typeof ctx.session.active).not.toBe("function");
+      expect(harness.broker.listActiveRuns("p1")).toEqual([
+        { sessionID: busyID, agent: "explore", description: "Busy only task" },
+        { sessionID: busyAfterIdleID, agent: "explore", description: "Busy after idle task" },
+      ]);
+      expect(harness.broker.isChildSession(busyID)).toBe(true);
+      expect(harness.broker.isChildSession(busyAfterIdleID)).toBe(true);
+      expect(harness.broker.isChildSession(idleID)).toBe(false);
+      expect(harness.broker.isChildSession(settledID)).toBe(false);
+      for (const child of [busyChild, busyAfterIdleChild]) {
+        child.messages.push({ type: "assistant", finish: "stop", content: [{ type: "text", text: "done" }] });
+        child.inFlightPrompts = 0;
+        flushWaiters(child);
+      }
+      const deadline = Date.now() + 2_000;
+      while (harness.broker.hasActiveRuns("p1") && Date.now() < deadline) await yieldTick();
+      expect(harness.broker.hasActiveRuns("p1")).toBe(false);
+    } finally {
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
   test("findPendingParentSubagentWork awaits in-flight hydration so stored pending runs are visible", async () => {
     await withTempDir("agy-subagent-hydrate-await-", async (root) => {
       const storage = createReloadTestStorage();
@@ -4609,6 +4672,72 @@ describe("SubagentBroker regression: dispose race, settled cancel, and reload re
         const pending = await broker.findPendingParentSubagentWork(parentID);
         await hydratePromise;
         expect(pending).toEqual([{ sessionID: childID, agent: "explore", description: "Hydrated task" }]);
+      } finally {
+        await broker.dispose();
+      }
+    });
+  });
+
+  test("hydrateReloadCancelledChildrenInternal applies reload-cancelled, workspace, then legacy interrupted runs in deterministic order", async () => {
+    await withTempDir("agy-subagent-hydrate-parallel-", async (root) => {
+      const storage = createReloadTestStorage();
+      const parentID = "p1";
+      const reloadChildID = "child-hydrate-reload";
+      const workspaceChildID = "child-hydrate-workspace";
+      const legacyChildID = "child-hydrate-legacy";
+      const sharedChildID = "child-hydrate-shared";
+      const outsideChildID = "child-hydrate-outside";
+      const now = Date.now();
+      const sessions = new Map<string, any>([
+        [parentID, { id: parentID, agent: "build", model: { providerID: "agy-client", id: "gemini-3-pro" }, location: { directory: root }, permissions: [] }],
+      ]);
+      const ctx = createBrokerContext({
+        root,
+        storage,
+        sessions,
+        nextChildID: () => "unused-child",
+        wait: async () => {},
+        context: async () => [],
+      });
+      ctx.session.list = async () => ({ data: [] });
+      const broker = new SubagentBroker(ctx, root);
+      try {
+        const reloadKey = (broker as any).reloadCancelledStorageKey() as string;
+        const workspaceKey = (broker as any).interruptedRunsStorageKey() as string;
+        await storage.set(reloadKey, { savedAt: now, entries: [[reloadChildID, now]] });
+        const makeRun = (childSessionID: string, description: string, parentCwd: string = root) => ({
+          parentSessionID: parentID,
+          childSessionID,
+          parentCwd,
+          agent: "explore",
+          description,
+          model: "openai/gpt-5.4",
+          readOnly: true,
+        });
+        await storage.set(workspaceKey, {
+          savedAt: now,
+          runs: [makeRun(workspaceChildID, "Workspace task"), makeRun(sharedChildID, "Shared workspace task")],
+        });
+        await storage.set("opencode-agy-client:interrupted-subagents", {
+          savedAt: now,
+          runs: [
+            makeRun(legacyChildID, "Legacy task"),
+            makeRun(sharedChildID, "Shared legacy task"),
+            makeRun(outsideChildID, "Outside task", path.resolve(root, "..")),
+          ],
+        });
+        await broker.hydrateReloadCancelledChildren();
+        const brokerAny = broker as any;
+        expect(brokerAny.reloadCancelledChildren.has(reloadChildID)).toBe(true);
+        expect(brokerAny.reloadCancelledChildren.has(workspaceChildID)).toBe(true);
+        expect(brokerAny.reloadCancelledChildren.has(legacyChildID)).toBe(true);
+        expect(brokerAny.reloadCancelledChildren.has(sharedChildID)).toBe(true);
+        expect(brokerAny.reloadCancelledChildren.has(outsideChildID)).toBe(false);
+        expect(broker.listActiveRuns(parentID)).toEqual([
+          { sessionID: workspaceChildID, agent: "explore", description: "Workspace task" },
+          { sessionID: sharedChildID, agent: "explore", description: "Shared legacy task" },
+          { sessionID: legacyChildID, agent: "explore", description: "Legacy task" },
+        ]);
       } finally {
         await broker.dispose();
       }

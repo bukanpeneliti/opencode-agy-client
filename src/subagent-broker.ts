@@ -1071,23 +1071,31 @@ export class SubagentBroker {
   }
 
   private async hydrateReloadCancelledChildrenInternal(): Promise<void> {
+    type InterruptedRunsRec = Awaited<ReturnType<SubagentBroker["readStoredInterruptedRuns"]>>;
+    let reloadCancelledRaw: unknown;
+    let workspaceRec: InterruptedRunsRec | undefined;
+    let legacyRec: InterruptedRunsRec | undefined;
+    const canRead = Boolean(this.ctx.storage) && !this.disposed;
     if (this.ctx.storage && !this.disposed) {
       try {
-        const raw: unknown = await this.ctx.storage.get(this.reloadCancelledStorageKey());
-        if (isRecord(raw) && Array.isArray(raw.entries)) {
-          const now = Date.now();
-          for (const entry of raw.entries) {
-            if (!Array.isArray(entry) || entry.length < 2 || typeof entry[0] !== "string" || !entry[0] || typeof entry[1] !== "number" || !Number.isFinite(entry[1])) continue;
-            if (now - entry[1] > SHUTDOWN_RESUME_TTL_MS) continue;
-            const existing = this.reloadCancelledChildren.get(entry[0]);
-            if (existing === undefined || entry[1] > existing) this.reloadCancelledChildren.set(entry[0], entry[1]);
-          }
-        }
+        [reloadCancelledRaw, workspaceRec, legacyRec] = await Promise.all([
+          this.ctx.storage.get(this.reloadCancelledStorageKey()).catch(() => undefined),
+          this.readStoredInterruptedRuns(this.interruptedRunsStorageKey()),
+          this.readStoredInterruptedRuns(INTERRUPTED_SUBAGENT_RUNS_STORAGE_KEY),
+        ]);
       } catch {}
     }
-    await this.scanInterruptedRunSources(async (key, wsOnly) => {
-      const rec = await this.readStoredInterruptedRuns(key);
-      if (rec.status !== "ok") return;
+    if (canRead && isRecord(reloadCancelledRaw) && Array.isArray(reloadCancelledRaw.entries)) {
+      const now = Date.now();
+      for (const entry of reloadCancelledRaw.entries) {
+        if (!Array.isArray(entry) || entry.length < 2 || typeof entry[0] !== "string" || !entry[0] || typeof entry[1] !== "number" || !Number.isFinite(entry[1])) continue;
+        if (now - entry[1] > SHUTDOWN_RESUME_TTL_MS) continue;
+        const existing = this.reloadCancelledChildren.get(entry[0]);
+        if (existing === undefined || entry[1] > existing) this.reloadCancelledChildren.set(entry[0], entry[1]);
+      }
+    }
+    const applyInterruptedRuns = (rec: InterruptedRunsRec | undefined, wsOnly: boolean): void => {
+      if (!rec || rec.status !== "ok") return;
       this.pruneMapByAge(this.reloadCancelledChildren, SHUTDOWN_RESUME_TTL_MS);
       this.pruneMapByAge(this.pendingReloadRuns, SHUTDOWN_RESUME_TTL_MS, (r) => r.savedAt);
       const now = Date.now();
@@ -1110,7 +1118,9 @@ export class SubagentBroker {
           }
         }
       }
-    });
+    };
+    if (!this.disposed) applyInterruptedRuns(workspaceRec, false);
+    if (!this.disposed) applyInterruptedRuns(legacyRec, true);
     if (this.reloadCancelledChildren.size > 0) await this.persistReloadCancelledChildren();
   }
 
@@ -1169,21 +1179,12 @@ export class SubagentBroker {
     let task: Promise<{ readonly listed: any[]; readonly listAttempted: boolean }>;
     task = (async () => {
       await this.hydrationPromise?.catch(() => {});
-      const hasActiveApi = typeof sessionApi.active === "function";
-      const [activeMap, listed] = await Promise.all([
-        hasActiveApi ? this.withTimeout(Promise.resolve(sessionApi.active()), 2_000).catch(() => undefined) : Promise.resolve(undefined),
-        this.withTimeout(Promise.resolve(sessionApi.list({ parentID: parentSessionID, archived: false, limit: 50 })), 2_000).catch(() => undefined),
-      ]);
+      const listed = await this.withTimeout(Promise.resolve(sessionApi.list({ parentID: parentSessionID, archived: false, limit: 50 })), 2_000).catch(() => undefined);
       const sessions = Array.isArray(listed) ? listed : Array.isArray((listed as any)?.data) ? (listed as any).data : [];
-      const useActiveMap = isRecord(activeMap);
       let parentInfoPromise: Promise<unknown> | undefined;
       for (const child of sessions) {
         if (typeof child?.id !== "string" || !child.id || child.parentID !== parentSessionID || child.time?.archived) continue;
-        const activeEntry = activeMap?.[child.id];
-        const isRunning = useActiveMap
-          ? (isRecord(activeEntry) && activeEntry.type === "running")
-          : isChildSessionBusy(child);
-        if (!isRunning) continue;
+        if (!isChildSessionBusy(child)) continue;
         if (this.childRuns.has(child.id)) continue;
         const subMeta = isRecord(child.metadata?.opencodeAgyClientSubagent) ? child.metadata.opencodeAgyClientSubagent : undefined;
         if (!subMeta || (subMeta.parentSessionID && subMeta.parentSessionID !== parentSessionID)) continue;

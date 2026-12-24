@@ -3762,13 +3762,18 @@ describe("Code Mode host perf caches", () => {
       hostAny.openCodeToolListCache.expiresAt = Date.now() - 1;
       const second = await hostAny.getOpenCodeRegisteredTools();
       expect(second).toBe(first);
+      await hostAny.openCodeToolListInFlight?.promise;
       expect(hostAny.openCodeToolListVersion).toBe(version);
       expect(hostAny.lastRegisteredNamespaces).toBe(namespaces);
       expect(hostAny.registeredMcpToolsCache.has("regsvc")).toBe(true);
       expect(hostAny.searchCatalogCache.has("sig")).toBe(true);
+      expect(await hostAny.getOpenCodeRegisteredTools()).toBe(first);
       description = "Lookup other things";
       namespace = "regsvc2";
       hostAny.openCodeToolListCache.expiresAt = Date.now() - 1;
+      const staleThird = await hostAny.getOpenCodeRegisteredTools();
+      expect(staleThird).toBe(first);
+      await hostAny.openCodeToolListInFlight?.promise;
       const third = await hostAny.getOpenCodeRegisteredTools();
       expect(third).not.toBe(first);
       expect(hostAny.openCodeToolListVersion).toBe(version + 1);
@@ -3776,6 +3781,64 @@ describe("Code Mode host perf caches", () => {
       expect(hostAny.registeredMcpToolsCache.size).toBe(0);
       expect(hostAny.searchCatalogCache.size).toBe(0);
     } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("getOpenCodeRegisteredTools serves stale tools on TTL expiry while refreshing in background, and invalidateProxiedToolList still awaits fresh tools", async () => {
+    const makeTool = (name: string, namespace: string) => ({ name, description: `${name} description`, options: { namespace }, input: { type: "object", properties: {} }, execute: async () => ({ output: { ok: true } }) });
+    const toolsA = [makeTool("alpha", "svca")];
+    const toolsB = [makeTool("beta", "svcb")];
+    const toolsC = [makeTool("gamma", "svcc")];
+    let currentTools: any[] = toolsA;
+    let listCalls = 0;
+    let releaseGate: (() => void) | undefined;
+    let gate: Promise<void> | undefined;
+    const host = new CodeModeHost(process.cwd(), { enabled: true }, () => [], {
+      tool: {
+        list: async () => {
+          listCalls += 1;
+          if (gate) await gate;
+          return currentTools;
+        },
+      },
+    } as any, () => "build");
+    try {
+      const hostAny = host as any;
+      const first = await hostAny.getOpenCodeRegisteredTools();
+      expect(first).toBe(toolsA);
+      expect(listCalls).toBe(1);
+
+      currentTools = toolsB;
+      gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+      hostAny.openCodeToolListCache.expiresAt = Date.now() - 1;
+      const stale = await hostAny.getOpenCodeRegisteredTools();
+      expect(stale).toBe(first);
+      expect(listCalls).toBe(2);
+      expect(hostAny.openCodeToolListInFlight).toBeDefined();
+      releaseGate?.();
+      await hostAny.openCodeToolListInFlight?.promise;
+      gate = undefined;
+      const refreshed = await hostAny.getOpenCodeRegisteredTools();
+      expect(refreshed).toBe(toolsB);
+      expect(refreshed).not.toBe(first);
+      expect(refreshed.map((tool: any) => tool.name)).toEqual(["beta"]);
+
+      currentTools = toolsC;
+      gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+      hostAny.invalidateProxiedToolList();
+      let settled = false;
+      const freshPromise = hostAny.getOpenCodeRegisteredTools().then((tools: any) => { settled = true; return tools; });
+      await sleep(20);
+      expect(settled).toBe(false);
+      releaseGate?.();
+      const fresh = await freshPromise;
+      expect(settled).toBe(true);
+      expect(fresh).toBe(toolsC);
+      expect(fresh.map((tool: any) => tool.name)).toEqual(["gamma"]);
+    } finally {
+      gate = undefined;
+      releaseGate?.();
       await host.dispose().catch(() => {});
     }
   });
@@ -3996,6 +4059,67 @@ describe("Code Mode host perf caches", () => {
       expect(refreshedPool.slots[0].child).toBe(firstChild);
       expect(refreshedPool.slots[0].timer).not.toBe(firstTimer);
       expect(spawnedPids.length).toBe(2);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("refreshProxiedMcpNames re-arms warm worker idle timers for active workspaces without spawning replacements, and idle timers still expire warm slots", async () => {
+    const cwd = process.cwd();
+    const host = new CodeModeHost(cwd, { enabled: true }, () => [], undefined, () => "build");
+    const hostAny = host as any;
+    const waitForProcessExit = async (child: any) => {
+      if (child.exitCode !== null || child.signalCode !== null) return true;
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 3_000);
+        child.once("exit", () => { clearTimeout(timer); resolve(); });
+      });
+      return child.exitCode !== null || child.signalCode !== null;
+    };
+    try {
+      const origSpawnWorker = hostAny.spawnWorkerProcess.bind(host);
+      const spawnedPids: number[] = [];
+      hostAny.spawnWorkerProcess = (nodeBinary: string, workspaceRoot: string) => {
+        const child = origSpawnWorker(nodeBinary, workspaceRoot);
+        if (typeof child.pid === "number") spawnedPids.push(child.pid);
+        return child;
+      };
+
+      await host.buildMcpServer("warm-rearm-s1", cwd);
+      const cap = hostAny.server.capabilities.get("warm-rearm-s1");
+      await hostAny.runInWorker(cap, "return 1;", new AbortController().signal);
+      expect(hostAny.warmWorkers.size).toBe(1);
+      const pool = [...hostAny.warmWorkers.values()][0];
+      expect(pool.targetDepth).toBe(2);
+      expect(pool.slots.length).toBe(2);
+      expect(spawnedPids.length).toBe(2);
+      const childrenBefore = pool.slots.map((slot: any) => slot.child);
+      const timersBefore = pool.slots.map((slot: any) => slot.timer);
+
+      await host.refreshProxiedMcpNames();
+      const poolAfterRefresh = [...hostAny.warmWorkers.values()][0];
+      expect(poolAfterRefresh).toBe(pool);
+      expect(poolAfterRefresh.slots.length).toBe(2);
+      poolAfterRefresh.slots.forEach((slot: any, index: number) => {
+        expect(slot.child).toBe(childrenBefore[index]);
+        expect(slot.timer).not.toBe(timersBefore[index]);
+      });
+      expect(spawnedPids.length).toBe(2);
+
+      const expiringSlot = poolAfterRefresh.slots[0];
+      const onTimeout = (expiringSlot.timer as any)._onTimeout;
+      expect(typeof onTimeout).toBe("function");
+      onTimeout();
+      expect(poolAfterRefresh.slots).not.toContain(expiringSlot);
+      expect(poolAfterRefresh.slots.length).toBe(1);
+      expect(await waitForProcessExit(expiringSlot.child)).toBe(true);
+
+      const spawnedBeforeRevokeRefresh = spawnedPids.length;
+      await host.revokeSession("warm-rearm-s1");
+      expect(hostAny.warmWorkers.size).toBe(0);
+      await host.refreshProxiedMcpNames();
+      expect(hostAny.warmWorkers.size).toBe(0);
+      expect(spawnedPids.length).toBe(spawnedBeforeRevokeRefresh);
     } finally {
       await host.dispose().catch(() => {});
     }

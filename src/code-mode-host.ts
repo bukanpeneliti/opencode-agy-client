@@ -962,6 +962,7 @@ export class CodeModeHost {
   get nodeBinary() { return this.lastResolvedNodeBinary; }
   getProxiedMcpNames = () => (this.limits.enabled ? this.resolveMcpTargets().map((t) => t.name) : []);
   async refreshProxiedMcpNames(): Promise<string[]> {
+    this.refreshActiveWarmWorkerPools();
     await this.getOpenCodeRegisteredTools().catch(() => []);
     return this.getProxiedMcpNames();
   }
@@ -1371,7 +1372,7 @@ export class CodeModeHost {
     if (cached && cached.expiresAt > Date.now()) return Promise.resolve(cached.tools);
     const version = this.openCodeToolListVersion;
     const inflight = this.openCodeToolListInFlight;
-    if (inflight && inflight.version === version) return inflight.promise;
+    if (inflight && inflight.version === version) return cached ? Promise.resolve(cached.tools) : inflight.promise;
     const previousTools = cached?.tools;
     const promise = Promise.resolve(toolDomain.list())
       .then((raw) => {
@@ -1401,6 +1402,10 @@ export class CodeModeHost {
         if (this.openCodeToolListInFlight?.promise === promise) this.openCodeToolListInFlight = undefined;
       });
     this.openCodeToolListInFlight = { version, promise };
+    if (cached) {
+      void promise.catch(() => {});
+      return Promise.resolve(cached.tools);
+    }
     return promise;
   }
 
@@ -2105,6 +2110,12 @@ export class CodeModeHost {
   private refreshWarmWorkerPool(key: string, pool: WarmWorkspacePool): void {
     this.touchWarmWorkerPool(key, pool);
     for (const slot of [...pool.slots]) this.armWarmWorkerTimer(key, slot);
+  }
+
+  private refreshActiveWarmWorkerPools(): void {
+    for (const [key, pool] of [...this.warmWorkers]) {
+      if (pool.slots.length > 0 && this.hasActiveCapabilityForWorkspace(key)) this.refreshWarmWorkerPool(key, pool);
+    }
   }
 
   private createWarmWorkerTimer(key: string, child: ChildProcessWithoutNullStreams): ReturnType<typeof setTimeout> {

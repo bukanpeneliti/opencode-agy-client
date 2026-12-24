@@ -193,7 +193,7 @@ export function createGlobPrecheck(pattern) {
   return undefined;
 }
 
-export function extractStaticGlobPrefix(pattern) {
+function extractStaticGlobPrefix(pattern) {
   if (typeof pattern !== "string" || !pattern) return "";
   const segments = pattern.split("/");
   const prefix = [];
@@ -290,7 +290,7 @@ function globPatternToRegExpSource(pattern) {
   return `${source}$`;
 }
 
-export function compileGlobMatcher(pattern) {
+function compileGlobMatcher(pattern) {
   if (typeof pattern !== "string" || !pattern) return null;
   const expanded = expandSimpleGlobBraces(pattern);
   if (expanded === null || expanded.length === 0) return null;

@@ -16,7 +16,7 @@ const RPC_RETRY_MAX_ATTEMPTS = 2;
 const RPC_TIMEOUT_SECONDS = 30;
 const PLUGIN_REQUEST_TIMEOUT_SECONDS = 30;
 const PLUGIN_UPDATE_TIMEOUT_SECONDS = 120;
-const CODE_MODE_FOOTER = "Turn on the MCP servers Antigravity can use in Code Mode. Changes apply right away.";
+const CODE_MODE_FOOTER = "Turn on the MCP servers Antigravity can use in Code Mode. Changes apply to new sessions.";
 const FORWARD_FOOTER = "Turn on the MCP servers to connect directly to Antigravity. Changes apply to new sessions.";
 
 module.exports = plugin.defineWindow((ctx) => {

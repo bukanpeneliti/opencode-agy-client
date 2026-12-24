@@ -15,7 +15,7 @@ https://github.com/user-attachments/assets/4162771d-cf2d-4357-8552-4fd60dd96833
 
 ## Quick start
 
-You need **OpenCode v2** (`v2.6.4+` recommended; `v2.6.7+` for OpenCode Web UI) and the **Antigravity CLI (`agy` `1.5.1+`, `1.6.2+` recommended)**.
+You need **OpenCode v2** (`v2.6.4+` recommended; `v2.6.7+` for OpenCode Web UI) and the **Antigravity CLI (`agy` `1.5.1+`, `1.6.3+` recommended)**.
 
 1. **Install and sign in to `agy`** (skip if you already use it): install the [Antigravity CLI](https://antigravity.google/docs/install/?tab=cli), run `agy` once, and complete sign-in.
 2. **Add the plugin to OpenCode**:
@@ -80,7 +80,7 @@ Everything works with zero configuration. New Antigravity models appear automati
 
 Code Mode lets Antigravity search files, read code, fetch web pages, inspect your OpenCode workspace, and query your OpenCode MCP servers in a single step, so exploring large projects takes fewer turns. Foreground runs stream live inner tool cards (`execute` with the `</>` code viewer, `codemode_search`, and dotted `server.tool` chips), and long scripts can run in the background (up to 15 minutes) in an isolated process.
 
-You can control which OpenCode MCP servers Antigravity can use in **Antigravity Settings** (per-server `Allow` / `Deny` / `Default` pickers in Desktop; Allowed and Denied lists in TUI):
+You can control which OpenCode MCP servers Antigravity can use in **Antigravity Settings** (per-server switches in Desktop; toggle pickers in TUI):
 
 - **Code Mode MCP servers**: Follows your connected OpenCode MCP servers by default (minus any you deny), or you can pick a specific list. Built-in tools and read-only MCP tools run directly; OpenCode MCP tools that change files or state ask for OpenCode permission first.
 - **MCP forwarding**: Passes chosen OpenCode MCP servers directly to Antigravity's built-in tool loop (none are forwarded until you allow them; OAuth and identity-authenticated remote servers are excluded).
@@ -133,7 +133,7 @@ Your OpenCode skills are available inside Antigravity sessions automatically (ma
 
 ### Sessions, permissions, and rate-limit protection
 
-- **Keep working without losing state**: Send follow-up messages mid-turn, recover active turns after reloads or server restarts, use `/compact` and `/fork`, switch between Antigravity and other providers in the same chat, and run multiple sessions at once.
+- **Keep working without losing state**: Send follow-up messages mid-turn, ask quick `/btw` side questions in an isolated Antigravity session without disturbing active work, recover active turns after reloads or server restarts, use `/compact` and `/fork`, switch between Antigravity and other providers in the same chat, and run multiple sessions at once.
 - **Native OpenCode permissions and forms**: File edits, shell commands, skills, worktrees, subagents, and state-changing MCP calls go through OpenCode's normal permission prompts; interactive questions use OpenCode's native form UI.
 - **Automatic rate-limit pauses**: If you hit a quota or rate limit, the plugin pauses retries until the reset window and alerts you to sign-in or duplicate-account issues.
 
@@ -195,7 +195,7 @@ If you skip `/connect`, the plugin uses your saved **Fallback sign-in method** o
 
 - **`agy` not found or invalid `AGY_BIN`**: Install the Antigravity CLI, sign in with `agy`, and add it to `PATH`. If OpenCode runs as a background service with a minimal `PATH`, run `opencode service set env AGY_BIN /path/to/agy`.
 - **Windows wrapper script only (`.cmd`, `.bat`, `.ps1`)**: Put the compiled `agy.exe` on `PATH` or point `AGY_BIN` to `agy.exe`.
-- **`agy` version too old**: Upgrade `agy` to `1.5.1+` (`1.6.2+` recommended).
+- **`agy` version too old**: Upgrade `agy` to `1.5.1+` (`1.6.3+` recommended).
 - **Code Mode runtime missing**: Install Node.js `24+` or Bun `1.4+`, or turn off **Code Mode** in Antigravity Settings. Run `/agy-status` for exact steps.
 - **Subagent model errors**: Pick a non-Orchestrator `agy-client/*` model or another model from your OpenCode provider plan.
 - **Claude models capped at 432k context in OpenCode 2.6+**: OpenCode's built-in `opencode.provider.claude-context-caps` plugin caps 1M-context Claude models at `432,000` tokens. Add `"-opencode.provider.claude-context-caps"` to `plugins` in `opencode.json` to opt out.

@@ -47,7 +47,6 @@ const UI_PROP_KEYS = new Set([
   "label",
   "tuiLabel",
   "description",
-  "tuiDesc",
   "searchDesc",
   "message",
   "placeholder",

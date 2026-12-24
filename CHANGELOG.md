@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Provider
+
+#### Features
+
+- Added OpenCode `/btw` side-question support through `session.generate`, running each side question in an isolated ephemeral `agy acp` process with idle fork reuse, bounded mid-turn handoff, queue and timeout limits, and permission cancellation. ([`734dcab`](https://github.com/bukanpeneliti/opencode-agy-client/commit/734dcab))
+
+#### Changes
+
+- Removed forwarded ACP slash commands so native Antigravity commands pass through as normal prompt text while OpenCode built-in commands stay native. ([`1a99c0a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/1a99c0a))
+
+### UI and Settings
+
+#### Changes
+
+- Redesigned Antigravity Settings in Rune Desktop and TUI with per-server MCP switches in Desktop, MCP toggle pickers in TUI, and streamlined settings rows. ([`4436fef`](https://github.com/bukanpeneliti/opencode-agy-client/commit/4436fef))
+
 ## 0.12.1 - 2026-12-23
 
 ### Highlights

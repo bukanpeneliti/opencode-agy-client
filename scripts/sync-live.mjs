@@ -89,7 +89,7 @@ function runNpm(npmArgs, options = {}) {
   });
 }
 
-export function getRuntimeDependencyNames(packageJsonText) {
+function getRuntimeDependencyNames(packageJsonText) {
   const pkg = JSON.parse(packageJsonText);
   if (!pkg?.dependencies || typeof pkg.dependencies !== "object") return [];
   return Object.keys(pkg.dependencies).filter((name) => typeof name === "string" && name.length > 0);
@@ -112,7 +112,7 @@ function isSafeDependencyName(name) {
   return /^(@[a-z0-9._-]+\/)?[a-z0-9._-]+$/i.test(name);
 }
 
-export function verifyRuntimeDependencies(targetDir, depNames) {
+function verifyRuntimeDependencies(targetDir, depNames) {
   if (!depNames || depNames.length === 0) return [];
   const probeScript = `
 import path from "node:path";
@@ -164,7 +164,7 @@ function removeBrokenDependencies(targetDir, failures) {
   }
 }
 
-export function ensureRuntimeDependenciesInstalled(targetDir, desiredPackageJsonText, options = {}) {
+function ensureRuntimeDependenciesInstalled(targetDir, desiredPackageJsonText, options = {}) {
   const depNames = getRuntimeDependencyNames(desiredPackageJsonText);
   if (depNames.length === 0) return { installed: false, repaired: false };
   const targetPackageJson = path.join(targetDir, "package.json");

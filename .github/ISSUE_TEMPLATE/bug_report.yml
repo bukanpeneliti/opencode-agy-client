@@ -33,7 +33,7 @@ body:
       placeholder: |
         opencode-agy-client: 0.12.1
         OpenCode: 2.6.7
-        agy --version: 1.6.2
+        agy --version: 1.6.3
         Node or Bun: node v24.x / bun 1.4.x
     validations:
       required: true

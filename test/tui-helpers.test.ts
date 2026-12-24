@@ -56,7 +56,6 @@ import {
   subscribeAgyRpcEvents,
   subscribePluginUpdated,
   subscribeServerReconnect,
-  toggleMcpServerInList,
   truncateText,
   validateQuotaBridgePortInput,
   validateQuotaBridgeTokenInput,
@@ -1084,10 +1083,6 @@ describe("TUI settings helpers", () => {
     expect(normalItems.find((item) => item.name === "docs")?.enabled).toBe(true);
     expect(buildMcpServerPickerItems(snap.availableMcpServers, ["docs"], ["docs"], "codeMode").find((item) => item.name === "docs")?.enabled).toBe(false);
     expect(buildMcpServerPickerItems(snap.availableMcpServers, [], [], "mcpForward").find((item) => item.name === "docs")?.enabled).toBe(false);
-
-    expect(toggleMcpServerInList(["docs", "legacy-mcp"], "legacy-mcp")).toEqual(["docs"]);
-    expect(toggleMcpServerInList(["docs"], "remote-api")).toEqual(["docs", "remote-api"]);
-    expect(toggleMcpServerInList(["docs"], "   ")).toEqual(["docs"]);
 
     expect(formatMcpListSummary([])).toBe("None");
     expect(formatMcpListSummary(["docs"])).toBe("docs");

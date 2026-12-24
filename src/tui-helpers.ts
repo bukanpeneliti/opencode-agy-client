@@ -212,10 +212,10 @@ export function selectLowestQuotaEntry(entries: readonly QuotaEntryLike[], class
   );
 }
 
-function resolveQuotaWindow(entry?: QuotaEntryLike): { readonly windowMs: number; readonly windowLabel: "5h" | "7d" } | undefined {
+function resolveQuotaWindow(entry?: QuotaEntryLike): { readonly windowMs: number } | undefined {
   const text = `${entry?.label ?? ""} ${entry?.name ?? ""}`;
-  if (/\b5\s*h(?:our)?s?\b|five\s*hour/i.test(text)) return { windowMs: 5 * 60 * 60 * 1000, windowLabel: "5h" };
-  if (/\bweek(?:ly)?\b|\b7\s*d(?:ays?)?\b/i.test(text)) return { windowMs: 7 * 24 * 60 * 60 * 1000, windowLabel: "7d" };
+  if (/\b5\s*h(?:our)?s?\b|five\s*hour/i.test(text)) return { windowMs: 5 * 60 * 60 * 1000 };
+  if (/\bweek(?:ly)?\b|\b7\s*d(?:ays?)?\b/i.test(text)) return { windowMs: 7 * 24 * 60 * 60 * 1000 };
   return undefined;
 }
 
@@ -782,11 +782,6 @@ export function buildMcpServerPickerItems(availableServers: readonly AgyAvailabl
   });
 }
 
-export function toggleMcpServerInList(currentList: readonly string[], serverName: string): string[] {
-  const trimmed = serverName.trim();
-  return !trimmed ? [...currentList] : currentList.includes(trimmed) ? currentList.filter((x) => x !== trimmed) : [...currentList, trimmed];
-}
-
 export const resolveQuotaBridgeTokenState = (info: AgyQuotaBridgeTokenInfo) => {
   const masked = info.masked || "••••••••";
   return info.readOnly ? { kind: "env" as const, masked } : info.source === "storage" ? { kind: "stored" as const, masked } : { kind: "auto" as const };
@@ -931,16 +926,15 @@ const AUTH_METHOD_SELECT_OPTIONS: ReadonlyArray<{ readonly value: AgyAuthMethodS
 
 interface AgySettingsControlSpec {
   readonly section: GuiSectionKey; readonly rowId: SettingsRowId; readonly id: string; readonly title: string; readonly tuiLabel: string;
-  readonly description: string; readonly tuiDesc?: string; readonly searchDesc?: string; readonly keywords: string;
+  readonly description: string; readonly searchDesc?: string; readonly keywords: string;
   readonly kind: "switch" | "select"; readonly options?: ReadonlyArray<{ readonly value: string; readonly label: string; readonly description?: string }>;
   readonly read: (e: AgyEffectiveSettings) => any; readonly readSelect?: (e: AgyEffectiveSettings) => string;
   readonly overridden: (o: AgySettingsOverrides) => boolean; readonly patch: (next: any) => AgyUpdateSettingsInput;
   readonly patchSelect?: (value: string) => AgyUpdateSettingsInput; readonly formatTuiValue?: (e: AgyEffectiveSettings) => string; readonly toastMessage?: (next: boolean) => string;
-  readonly describeValue?: (e: AgyEffectiveSettings) => string;
 }
 
 export function describeAgyControlValue(spec: AgySettingsControlSpec, effective: AgyEffectiveSettings): string {
-  return spec.describeValue ? spec.describeValue(effective) : (spec.kind === "select" && spec.options && spec.readSelect ? spec.options.find((o) => o.value === spec.readSelect!(effective))?.description ?? spec.description : spec.description);
+  return spec.kind === "select" && spec.options && spec.readSelect ? spec.options.find((o) => o.value === spec.readSelect!(effective))?.description ?? spec.description : spec.description;
 }
 
 const getRowValue = (obj: Record<string, any>, rowId: SettingsRowId): unknown => {
@@ -953,7 +947,7 @@ const patchRowValue = (rowId: SettingsRowId, val: unknown): AgyUpdateSettingsInp
 };
 const sw = (
   section: GuiSectionKey, rowId: SettingsRowId, id: string, title: string, tuiLabel: string, description: string, keywords: string,
-  extra?: Partial<Pick<AgySettingsControlSpec, "tuiDesc" | "searchDesc" | "toastMessage">>,
+  extra?: Partial<Pick<AgySettingsControlSpec, "searchDesc" | "toastMessage">>,
 ): AgySettingsControlSpec => ({
   section, rowId, id, title, tuiLabel, description, keywords, ...extra, kind: "switch",
   read: (e) => getRowValue(e, rowId), overridden: (o) => getRowValue(o, rowId) !== undefined, patch: (next) => patchRowValue(rowId, next),
@@ -1004,7 +998,7 @@ export function getAgyControlByRowId(id: SettingsRowId): AgySettingsControlSpec 
   return cachedControlByRowId.get(id);
 }
 
-export function formatCodeModeMcpSummary(snapshot: AgySettingsSnapshot): string {
+function formatCodeModeMcpSummary(snapshot: AgySettingsSnapshot): string {
   const eff = snapshot.effective;
   const items = buildMcpServerPickerItems(snapshot.availableMcpServers, eff.codeMode.mcpAllow, eff.codeMode.mcpDeny, "codeMode");
   const eligible = items.filter((x) => !x.stale && x.eligible);
@@ -1017,7 +1011,7 @@ export function formatCodeModeMcpSummary(snapshot: AgySettingsSnapshot): string 
   return `${formatMcpListSummary(enabledNames, "None")} ▸`;
 }
 
-export function formatMcpForwardSummary(snapshot: AgySettingsSnapshot): string {
+function formatMcpForwardSummary(snapshot: AgySettingsSnapshot): string {
   const eff = snapshot.effective;
   if (snapshot.availableMcpServers.length === 0) return formatMcpListSummary(eff.mcpForward.allow, "None") + " ▸";
   const items = buildMcpServerPickerItems(snapshot.availableMcpServers, eff.mcpForward.allow, eff.mcpForward.deny, "mcpForward");
@@ -1030,7 +1024,7 @@ export function buildSettingsMenuRows(snapshot: AgySettingsSnapshot): SettingsMe
   const tokenView = formatQuotaBridgeTokenStatus(snapshot.quotaBridgeToken), portView = formatQuotaBridgePortStatus(snapshot.quotaBridgePort);
   const ctrl = (id: SettingsRowId): SettingsMenuItem => {
     const s = getAgyControlByRowId(id)!;
-    return { kind: "row", id, label: s.tuiLabel, value: s.formatTuiValue ? s.formatTuiValue(eff) : formatBooleanLabel(Boolean(s.read(eff))), description: s.tuiDesc ?? describeAgyControlValue(s, eff), overridden: s.overridden(overrides) };
+    return { kind: "row", id, label: s.tuiLabel, value: s.formatTuiValue ? s.formatTuiValue(eff) : formatBooleanLabel(Boolean(s.read(eff))), description: describeAgyControlValue(s, eff), overridden: s.overridden(overrides) };
   };
   const row = (id: SettingsRowId, label: string, value: string, description: string, extra: Partial<Extract<SettingsMenuItem, { kind: "row" }>> = {}): SettingsMenuItem =>
     ({ kind: "row", id, label, value, description, ...extra });

@@ -198,6 +198,7 @@ If you skip `/connect`, the plugin uses your saved **Fallback sign-in method** o
 - **`agy` version too old**: Upgrade `agy` to `1.5.1+` (`1.6.3+` recommended).
 - **Code Mode runtime missing**: Install Node.js `24+` or Bun `1.4+`, or turn off **Code Mode** in Antigravity Settings. Run `/agy-status` for exact steps.
 - **Subagent model errors**: Pick a non-Orchestrator `agy-client/*` model or another model from your OpenCode provider plan.
+- **Blank OpenCode Desktop (Rune) window after installing or updating**: If the sidebar draws but the main pane is empty, fully quit and reopen the app. If it persists, remove the plugin (`opencode plugin remove opencode-agy-client@latest`) and reopen the app, then report your OpenCode Desktop version and timing in an issue (see [#1](https://github.com/bukanpeneliti/opencode-agy-client/issues/1) and [anomalyco/opencode#75953](https://github.com/anomalyco/opencode/issues/75953)).
 - **Claude models capped at 432k context in OpenCode 2.6+**: OpenCode's built-in `opencode.provider.claude-context-caps` plugin caps 1M-context Claude models at `432,000` tokens. Add `"-opencode.provider.claude-context-caps"` to `plugins` in `opencode.json` to opt out.
 
 </details>

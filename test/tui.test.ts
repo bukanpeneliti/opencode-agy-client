@@ -1901,4 +1901,70 @@ describe("src/tui.tsx", () => {
     expect(activeIds.size).toBe(0);
     expect(clearedIds).toHaveLength(7);
   });
+
+  test("quota_updated reuses stored entry identities and skips store writes when entries, block, and alert are unchanged", async () => {
+    const h = createHarness({ type: "session", sessionID: "sess-1" });
+    const storedQuota = { entries: [] as any[], alert: undefined as string | undefined, block: undefined as any };
+    let quotaUpdates = 0;
+    const origMemory = h.context.storage.memory;
+    h.context.storage.memory = (key: string, opts: any) => {
+      if (key === "agy-quota-indicator") {
+        return [storedQuota, (mutate: (d: any) => void) => { quotaUpdates += 1; mutate(storedQuota); }];
+      }
+      return origMemory(key, opts);
+    };
+    const cleanup = await plugin.setup(h.context);
+    try {
+      await flushMicrotasks(25);
+      const entries = [
+        { name: "gemini", label: "Gemini", percentRemaining: 40, resetTimeIso: new Date(Date.now() + 3_600_000).toISOString() },
+        { name: "claude", label: "Claude", percentRemaining: 70, window: "weekly" },
+      ];
+      const emitQuota = () => h.handlers.get(AGY_RPC_EVENT_TYPES.quotaUpdated)?.[0]?.({ data: { entries, updatedAt: Date.now() } });
+      emitQuota();
+      const firstEntries = storedQuota.entries;
+      const firstEntry = firstEntries[0];
+      expect(quotaUpdates).toBe(1);
+      expect(firstEntries).not.toBe(entries);
+      expect(firstEntry).not.toBe(entries[0]);
+
+      emitQuota();
+      expect(quotaUpdates).toBe(1);
+      expect(storedQuota.entries).toBe(firstEntries);
+      expect(storedQuota.entries[0]).toBe(firstEntry);
+
+      h.handlers.get(AGY_RPC_EVENT_TYPES.stateChanged)?.[0]?.({
+        data: { kind: "cooldown", untilMs: Date.now() + 60_000, message: "Rate limited; retry later." },
+      });
+      expect(quotaUpdates).toBe(2);
+      expect(storedQuota.entries).toBe(firstEntries);
+      expect(storedQuota.entries[0]).toBe(firstEntry);
+    } finally { cleanup(); await flushMicrotasks(10); }
+  });
+
+  test("hydrateInitialState skips an immediate quota RPC when quota_updated arrived during hydration", async () => {
+    const h = createHarness({ type: "session", sessionID: "sess-1" });
+    h.context.ui.model.current = () => ({ providerID: "agy-client", modelID: "gemini-3" });
+    h.rpc.status = async () => ({ ...baseStatus, tui: { ...baseStatus.tui, quotaIndicator: true } });
+    const settingsPending = deferred<any>();
+    h.rpc.getSettings = () => settingsPending.promise;
+    let quotaCalls = 0;
+    h.rpc.quota = async () => { quotaCalls += 1; return { text: "", entries: [] }; };
+    const cleanup = await plugin.setup(h.context);
+    try {
+      await flushMicrotasks(5);
+      h.handlers.get(AGY_RPC_EVENT_TYPES.quotaUpdated)?.[0]?.({
+        data: {
+          entries: [{ name: "gemini", label: "Gemini", percentRemaining: 80 }],
+          updatedAt: Date.now() - 600_000,
+        },
+      });
+      settingsPending.resolve({
+        ...baseSettings,
+        effective: { ...baseSettings.effective, tui: { ...baseSettings.effective.tui, quotaIndicator: true } },
+      });
+      await flushMicrotasks(25);
+      expect(quotaCalls).toBe(0);
+    } finally { cleanup(); await flushMicrotasks(10); }
+  });
 });

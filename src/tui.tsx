@@ -70,6 +70,46 @@ function settingsContentSignature(snapshot: AgySettingsSnapshot): string {
   return stableThemeTokenValue(content);
 }
 
+function quotaEntryFieldEqual(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true;
+  if (typeof left === "object" && left !== null && typeof right === "object" && right !== null) {
+    return stableThemeTokenValue(left) === stableThemeTokenValue(right);
+  }
+  return false;
+}
+
+function quotaEntryEqual(left: QuotaEntryLike, right: QuotaEntryLike): boolean {
+  if (left === right) return true;
+  const leftRecord = left as unknown as Record<string, unknown>;
+  const rightRecord = right as unknown as Record<string, unknown>;
+  const leftKeys = Object.keys(leftRecord);
+  const rightKeys = Object.keys(rightRecord);
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (const key of leftKeys) {
+    if (!Object.prototype.hasOwnProperty.call(rightRecord, key)) return false;
+    if (!quotaEntryFieldEqual(leftRecord[key], rightRecord[key])) return false;
+  }
+  return true;
+}
+
+function quotaEntriesEqual(left: readonly QuotaEntryLike[] | undefined, right: readonly QuotaEntryLike[] | undefined): boolean {
+  const leftEntries = Array.isArray(left) ? left : [];
+  const rightEntries = Array.isArray(right) ? right : [];
+  if (leftEntries.length !== rightEntries.length) return false;
+  for (let index = 0; index < leftEntries.length; index += 1) {
+    const leftEntry = leftEntries[index];
+    const rightEntry = rightEntries[index];
+    if (leftEntry === undefined || rightEntry === undefined || !quotaEntryEqual(leftEntry, rightEntry)) return false;
+  }
+  return true;
+}
+
+function quotaBlockEqual(left: AgyBlockState | undefined, right: AgyBlockState | undefined): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return left.kind === right.kind && left.untilMs === right.untilMs && left.message === right.message;
+}
+
 const SUBMENU_KINDS: Partial<Record<SettingsRowId, AgyMcpListKind>> = {
   "codeMode.mcpServers": "codeMode", "mcpForward.servers": "mcpForward",
 };
@@ -237,6 +277,7 @@ export default Plugin.define({
     let reconnectSyncInFlight = false;
     let refreshingCount = 0;
     let lastRefreshedAt = 0;
+    let quotaUpdatedDuringHydration = false;
     let updateStatus: PluginUpdateStatus = "idle";
 
     const [updatePrefs, setUpdatePrefs] = context.storage.store("agy-update-prefs", { initial: { lastCheckedAt: 0, updateAvailable: false } });
@@ -289,10 +330,17 @@ export default Plugin.define({
     }
 
     function setQuotaAlert(block: AgyBlockState | undefined, alert: string | undefined, entries?: readonly QuotaEntryLike[]): void {
+      const nextBlock = !block || block.kind === "none" ? undefined : block;
+      const nextAlert = alert || undefined;
+      const entriesProvided = entries !== undefined;
+      const entriesEqual = !entriesProvided || quotaEntriesEqual(quotaState.entries, entries);
+      const blockEqual = quotaBlockEqual(quotaState.block, nextBlock);
+      const alertEqual = quotaState.alert === nextAlert;
+      if (entriesEqual && blockEqual && alertEqual) return;
       updateQuotaState((d) => {
-        if (entries) d.entries = entries.map((e) => ({ ...e }));
-        d.block = !block || block.kind === "none" ? undefined : block;
-        d.alert = alert || undefined;
+        if (entriesProvided && !entriesEqual) d.entries = entries.map((e) => ({ ...e }));
+        d.block = nextBlock;
+        d.alert = nextAlert;
       });
     }
 
@@ -357,8 +405,9 @@ export default Plugin.define({
         }
         return;
       }
-      if (lastRefreshedAt === 0 || Date.now() - lastRefreshedAt >= QUOTA_REFRESH_INTERVAL_MS) { maybeRefreshQuota(); return; }
-      scheduleQuotaTimer(QUOTA_REFRESH_INTERVAL_MS - (Date.now() - lastRefreshedAt));
+      const age = lastRefreshedAt > 0 ? Math.max(0, Date.now() - lastRefreshedAt) : QUOTA_REFRESH_INTERVAL_MS;
+      if (lastRefreshedAt === 0 || age >= QUOTA_REFRESH_INTERVAL_MS) { maybeRefreshQuota(); return; }
+      scheduleQuotaTimer(Math.max(1, QUOTA_REFRESH_INTERVAL_MS - age));
     }
     function maybeRefreshQuota(): void {
       if (disposed) return;
@@ -914,7 +963,13 @@ export default Plugin.define({
         ),
       }));
     cleanups.push(subscribeAgyRpcEvents(context.data, {
-        onQuotaUpdated: (p) => { quotaSeq.next(); lastRefreshedAt = p.updatedAt; applyBlockTransition({ kind: "quota_updated" }, p.entries); scheduleQuotaPoll(); },
+        onQuotaUpdated: (p) => {
+          quotaSeq.next();
+          lastRefreshedAt = p.updatedAt;
+          if (!hydrated()) quotaUpdatedDuringHydration = true;
+          applyBlockTransition({ kind: "quota_updated" }, p.entries);
+          scheduleQuotaPoll();
+        },
         onStateChanged: (block) => {
           quotaSeq.invalidate();
           const tr = applyBlockTransition({ kind: "state_changed", block });
@@ -975,6 +1030,9 @@ export default Plugin.define({
         if (settings && !settingsAdvanced) applySettingsSnapshot(settings);
       } finally {
         if (!disposed && seq === hydrationSeq) {
+          const quotaArrivedDuringHydration = quotaUpdatedDuringHydration && lastRefreshedAt > 0;
+          quotaUpdatedDuringHydration = false;
+          if (quotaArrivedDuringHydration && Date.now() - lastRefreshedAt >= QUOTA_REFRESH_INTERVAL_MS) lastRefreshedAt = Date.now();
           setHydrated(true);
           if (!reconnectSyncInFlight) scheduleQuotaPoll();
         }

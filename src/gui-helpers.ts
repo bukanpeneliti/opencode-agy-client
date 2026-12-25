@@ -13,6 +13,7 @@ import {
   formatSidebarAlert,
   isMcpServerEnabled,
   normalizeGuiQuotaPillSetting,
+  normalizeQuotaEntries,
   quotaLevel,
   resolveActiveBlockForBadge,
   resolveQuotaBridgePortState,
@@ -65,15 +66,27 @@ interface ComposerPillCapsuleState {
   readonly activeBlock?: AgyBlockState;
 }
 
-export function computeComposerPillCapsule(input: GuiComposerPillCapsuleInput, nowMs = input.nowMs ?? Date.now()): ComposerPillCapsuleState | undefined {
+interface ComposerPillCapsuleOptions {
+  readonly includeAlert?: boolean;
+  readonly normalizedEntries?: ReturnType<typeof normalizeQuotaEntries>;
+}
+
+export function computeComposerPillCapsule(
+  input: GuiComposerPillCapsuleInput,
+  nowMs = input.nowMs ?? Date.now(),
+  options?: ComposerPillCapsuleOptions,
+): ComposerPillCapsuleState | undefined {
   const mode = normalizeGuiQuotaPillSetting(input.quotaPillMode);
   if (mode === "off") return undefined;
   const isAgyProvider = input.providerID === GUI_PROVIDER_ID;
   if (mode === "auto" && !isAgyProvider) return undefined;
   const alertInput = { block: input.block, alert: input.alert };
   const activeBlock = resolveActiveBlockForBadge(alertInput, nowMs);
-  const sidebarAlert = formatSidebarAlert(input.alert, input.block, nowMs);
-  const quotaBadge = formatQuotaBadge(input.entries, isAgyProvider ? input.modelID : undefined, nowMs, alertInput);
+  const sidebarAlert = options?.includeAlert === false ? undefined : formatSidebarAlert(input.alert, input.block, nowMs);
+  const quotaBadge = formatQuotaBadge(input.entries, isAgyProvider ? input.modelID : undefined, nowMs, alertInput, {
+    activeBlock,
+    ...(options?.normalizedEntries !== undefined ? { normalizedEntries: options.normalizedEntries } : {}),
+  });
   const idleIcon: IconName = input.idleIcon ?? "status";
 
   const capsule = quotaBadge

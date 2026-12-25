@@ -407,6 +407,7 @@ module.exports = plugin.defineWindow((ctx) => {
     /** @param {any} result */
     function commitSnapshot(result) {
         const hadSnapshot = state.snapshot !== undefined;
+        if (hadSnapshot && result === state.snapshot) return;
         const signature = snapshotContentSignature(result);
         if (signature !== "" && hadSnapshot && signature === lastSnapshotSignature) return;
         lastSnapshotSignature = signature;
@@ -574,6 +575,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 if (session) {
                     state.quotaSessionId = session.id;
                     state.quotaServerKey = requestServerKey;
+                    existing.sessionId = session.id;
                 }
                 fireQuota();
             } else if (showErrors || isDialog) {
@@ -582,6 +584,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 if (session && session.providerId === PROVIDER_ID) {
                     state.quotaSessionId = session.id;
                     state.quotaServerKey = requestServerKey;
+                    existing.sessionId = session.id;
                 }
                 if (isDialog) {
                     state.quotaLoading = true;
@@ -590,6 +593,7 @@ module.exports = plugin.defineWindow((ctx) => {
             } else if (session && session.providerId === PROVIDER_ID && state.quotaSessionId !== session.id) {
                 state.quotaSessionId = session.id;
                 state.quotaServerKey = requestServerKey;
+                existing.sessionId = session.id;
             }
             return existing.promise;
         }
@@ -604,7 +608,7 @@ module.exports = plugin.defineWindow((ctx) => {
         }
         if (showLoading) fireQuota();
         const seq = quotaSeq.next();
-        const flight = /** @type {any} */ ({ key, manualSeq, showErrors: showErrors || isManual, dialog: isDialog, promise: null });
+        const flight = /** @type {any} */ ({ key, sessionId: session && typeof session.id === "string" ? session.id : "", manualSeq, showErrors: showErrors || isManual, dialog: isDialog, promise: null });
         const run = (async () => {
             try {
                 const res = helpers.parseQuotaResponse(await callAgyRpc("quota", {}, sessionDirectory(session)));
@@ -1338,21 +1342,52 @@ module.exports = plugin.defineWindow((ctx) => {
         }
     });
 
+    /** @param {string} serverKey @param {string} sessionId @returns {boolean} */
+    const quotaFlightMatches = (serverKey, sessionId) => {
+        if (!quotaRefreshFlight) return false;
+        if (quotaRefreshFlight.key !== (serverKey || "")) return false;
+        const flightSessionId = typeof quotaRefreshFlight.sessionId === "string" ? quotaRefreshFlight.sessionId : state.quotaSessionId;
+        return flightSessionId === (sessionId || "");
+    };
     const stopRoutedChanged = Sessions.RoutedChanged.Connect(() => {
         if (disposed) return;
-        const prevProvider = lastRoutedKey.split("|")[1] || "";
+        const prevKey = lastRoutedKey;
+        const prevProvider = prevKey.split("|")[1] || "";
         const s = routedSession();
-        lastRoutedKey = s ? [s.id, s.providerId || "", s.modelId || ""].join("|") : "";
+        const nextKey = s ? [s.id, s.providerId || "", s.modelId || ""].join("|") : "";
+        const routeChanged = nextKey !== prevKey;
+        lastRoutedKey = nextKey;
         const nextServerKey = currentServerKey();
         if (nextServerKey !== activeServerKey) {
             handleServerSwitch(nextServerKey);
             return;
         }
+        const sessionId = s ? s.id : "";
+        const flightMatches = quotaFlightMatches(nextServerKey, sessionId);
         const quotaFresh = state.quotaUpdatedAt > 0 && (System.Now() - state.quotaUpdatedAt) < 60_000;
         const enteredProviderWithoutFreshQuota = Boolean(
             s && s.providerId === PROVIDER_ID && prevProvider !== PROVIDER_ID && (!quotaFresh || state.quotaEntries.length === 0),
         );
+        if (!routeChanged) {
+            if (flightMatches) {
+                if (state.needsRefresh) fireSettings();
+                return;
+            }
+            if (!quotaFresh || enteredProviderWithoutFreshQuota) {
+                if (!quotaRefreshFlight) quotaSeq.invalidate();
+                if (state.needsRefresh) fireSettings();
+                void refreshQuota(false);
+            } else if (state.needsRefresh) {
+                fireSettings();
+            }
+            return;
+        }
         if (!quotaFresh || enteredProviderWithoutFreshQuota) {
+            if (flightMatches) {
+                fireQuota();
+                if (state.needsRefresh) fireSettings();
+                return;
+            }
             if (!quotaRefreshFlight) quotaSeq.invalidate();
             fireQuota();
             if (state.needsRefresh) fireSettings();
@@ -1372,6 +1407,8 @@ module.exports = plugin.defineWindow((ctx) => {
         lastRoutedKey = nextKey;
         fireQuota();
         if (updated.providerId === PROVIDER_ID && prevProvider !== PROVIDER_ID) {
+            const requestServerKey = currentServerKey();
+            if (quotaFlightMatches(requestServerKey, updated.id)) return;
             if (!quotaRefreshFlight) quotaSeq.invalidate();
             void refreshQuota(false);
         }

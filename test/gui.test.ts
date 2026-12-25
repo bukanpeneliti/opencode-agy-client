@@ -720,6 +720,25 @@ describe("GUI pure helpers", () => {
       { providerId: "agy-client", modelId: "claude-sonnet-4-5", label: "paused", critical: true },
     ]);
   });
+
+  test("computeComposerPillCapsule includeAlert=false keeps capsule parity and omits only sidebarAlert", () => {
+    const input = {
+      providerID: GUI_PROVIDER_ID,
+      modelID: "gemini-3-pro",
+      entries: SAMPLE_ENTRIES,
+      loading: false,
+      hasError: false,
+      alert: "Antigravity cooldown active.",
+      nowMs: NOW_MS,
+    };
+    const full = computeComposerPillCapsule(input, NOW_MS);
+    const capsuleOnly = computeComposerPillCapsule(input, NOW_MS, { includeAlert: false });
+    expect(full?.sidebarAlert).toBeDefined();
+    expect(capsuleOnly?.sidebarAlert).toBeUndefined();
+    const { sidebarAlert: _sidebarAlert, ...fullRest } = full!;
+    expect(capsuleOnly).toEqual(fullRest);
+    expect(computeComposerPillCapsule(input, NOW_MS, { includeAlert: true })).toEqual(full);
+  });
 });
 
 // --- PBT: computeComposerPillCapsule and buildModelQuotaBadges ---

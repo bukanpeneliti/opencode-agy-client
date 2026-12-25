@@ -617,6 +617,34 @@ describe("Rune helper units", () => {
       expect(clockView.rows.find((row: any) => row.id === "quota")).toMatchObject({ detail: "Updated 05:13", color: "text-weaker" });
     }
   });
+
+  test("buildComposerPillCapsule and buildComposerPillView keep capsule parity and call utcOffset(nowMs) once across buckets", () => {
+    const hour = 60 * 60 * 1000;
+    const entries = [
+      { name: "gemini-5h", label: "Gemini 5h", percentRemaining: 5, resetTimeIso: new Date(NOW + 4 * hour).toISOString() },
+      { name: "gemini-weekly", label: "Gemini Weekly", percentRemaining: 40, resetTimeIso: new Date(NOW + 2 * 24 * hour).toISOString() },
+    ];
+    const input = {
+      providerID: PROVIDER_ID,
+      modelID: "gemini-2.5-pro",
+      entries,
+      nowMs: NOW,
+      idleIcon: "antigravity",
+    };
+    const capsule = helpers.buildComposerPillCapsule(input);
+    const nowOffsetCalls: number[] = [];
+    const view = helpers.buildComposerPillView({
+      ...input,
+      quotaUpdatedAt: NOW,
+      utcOffset: (ms: number) => {
+        if (ms === NOW) nowOffsetCalls.push(ms);
+        return 0;
+      },
+    });
+    const { rows: _rows, ...viewCapsule } = view;
+    expect(capsule).toEqual(viewCapsule);
+    expect(nowOffsetCalls).toHaveLength(1);
+  });
 });
 
 function makeNode(type: string, props: Record<string, any>, children: any[] = []) {
@@ -4839,5 +4867,112 @@ describe("Rune host runtime", () => {
     expect(harness.taskWaits).toEqual([300, 66, 300, 300]);
 
     harness.dispose();
+  });
+
+  test("duplicate RoutedChanged on an unchanged route or active same-session flight skips duplicate quota signals and RPCs", async () => {
+    const harness = createRuneHarness({ hostServices: true, serverKey: "server-a" });
+    const pending: Array<(value: any) => void> = [];
+    let quotaCalls = 0;
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", () => {
+      quotaCalls += 1;
+      return new Promise((resolve) => pending.push(resolve));
+    });
+    harness.sessions.routed = { id: "s1", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s1", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+    expect(quotaCalls).toBe(1);
+
+    const firesDuringFlight = harness.signalFires();
+    harness.emitRoutedChanged();
+    harness.emitRoutedChanged();
+    await flushMicrotasks();
+    expect(quotaCalls).toBe(1);
+    expect(pending).toHaveLength(1);
+    expect(harness.signalFires()).toBe(firesDuringFlight);
+
+    pending[0]!(rpcOutput({
+      entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }],
+      text: "",
+    }));
+    await flushMicrotasks();
+    const firesAfterQuota = harness.signalFires();
+    harness.setNow(NOW + 30_000);
+    harness.emitRoutedChanged();
+    await flushMicrotasks();
+    expect(quotaCalls).toBe(1);
+    expect(harness.signalFires()).toBe(firesAfterQuota);
+  });
+
+  test("settings_changed commits content changes sharing updatedAt and dedupes identical snapshots", async () => {
+    const harness = createRuneHarness({ hostServices: true, serverKey: "server-a" });
+    let quotaCalls = 0;
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", async () => {
+      quotaCalls += 1;
+      return rpcOutput({
+        entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }],
+        text: "",
+      });
+    });
+    harness.sessions.routed = { id: "s1", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s1", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+    const page = harness.settingsPages[0];
+    const pillSelect = () => findByKey(page.render(harness.view), "agy-gui-quota-pill-select").props.value;
+    const hasKey = (key: string) => collectNodes(page.render(harness.view)).some((node) => node.props?.key === key);
+    expect(pillSelect()).toBe("auto");
+    expect(quotaCalls).toBe(1);
+
+    const updated = settingsPayload({ effective: { gui: { quotaPill: "off" } } });
+    harness.emit("rpc.agy-client.settings_changed", updated);
+    expect(pillSelect()).toBe("off");
+    harness.emit("rpc.agy-client.settings_changed", { ...updated, updatedAt: NOW + 5_000 });
+    expect(pillSelect()).toBe("off");
+    expect(quotaCalls).toBe(1);
+
+    const notice = "Duplicate Antigravity accounts detected; using the first.";
+    harness.emit(
+      "rpc.agy-client.settings_changed",
+      settingsPayload({ effective: { gui: { quotaPill: "off" } }, duplicateConnectionsNotice: notice, updatedAt: NOW + 5_000 }),
+    );
+    expect(findByKey(page.render(harness.view), "agy-notice-duplicate-connections").props.description).toBe(notice);
+
+    const refreshEvent = settingsPayload({
+      effective: { gui: { quotaPill: "off" } },
+      duplicateConnectionsNotice: notice,
+      requiresRefresh: true,
+      changedKeys: ["gui.quotaPill"],
+      updatedAt: NOW + 10_000,
+    });
+    harness.emit("rpc.agy-client.settings_changed", refreshEvent);
+    expect(hasKey("agy-notice-refresh")).toBe(true);
+    await harness.commands.find((command) => command.id === "refresh").run();
+    await flushMicrotasks();
+    expect(hasKey("agy-notice-refresh")).toBe(false);
+
+    harness.emit("rpc.agy-client.settings_changed", { ...refreshEvent, updatedAt: NOW + 20_000 });
+    expect(hasKey("agy-notice-refresh")).toBe(false);
+
+    harness.emit(
+      "rpc.agy-client.settings_changed",
+      settingsPayload({ effective: { gui: { quotaPill: "off" } }, updatedAt: NOW + 20_000 }),
+    );
+    expect(hasKey("agy-notice-duplicate-connections")).toBe(false);
+
+    harness.emit(
+      "rpc.agy-client.settings_changed",
+      settingsPayload({
+        effective: { gui: { quotaPill: "off" } },
+        availableMcpServers: [
+          { name: "fs", type: "local", status: "connected", codeModeEligible: true, forwardEligible: true, disabled: false, codemode: true },
+        ],
+        updatedAt: NOW + 20_000,
+      }),
+    );
+    expect(hasKey("agy-mcp-codeMode-fs")).toBe(true);
+    expect(quotaCalls).toBe(1);
   });
 });

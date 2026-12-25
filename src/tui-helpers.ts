@@ -200,14 +200,19 @@ export function classifyQuotaModel(modelID?: string): QuotaModelClass {
   return id.includes("claude") || id.includes("gpt") ? "claude-gpt" : id.includes("gemini") || id.includes("orchestrator") ? "gemini" : "other";
 }
 
-export function selectLowestQuotaEntry(entries: readonly QuotaEntryLike[], classKey: QuotaModelClass): ReturnType<typeof normalizeQuotaEntries>[number] | undefined {
+export function selectLowestQuotaEntry(
+  entries: readonly QuotaEntryLike[],
+  classKey: QuotaModelClass,
+  normalized?: ReturnType<typeof normalizeQuotaEntries>,
+): ReturnType<typeof normalizeQuotaEntries>[number] | undefined {
   const pattern = classKey === "claude-gpt" ? /claude|gpt/i : classKey === "gemini" ? /gemini/i : undefined;
-  let selected = entries;
+  const all = normalized ?? normalizeQuotaEntries(entries);
+  let selected = all;
   if (pattern) {
-    const filtered = entries.filter((entry) => pattern.test(`${entry.label ?? ""} ${entry.name ?? ""}`));
+    const filtered = all.filter((item) => pattern.test(`${item.entry.label ?? ""} ${item.entry.name ?? ""}`));
     if (filtered.length > 0) selected = filtered;
   }
-  return normalizeQuotaEntries(selected).reduce<ReturnType<typeof normalizeQuotaEntries>[number] | undefined>(
+  return selected.reduce<ReturnType<typeof normalizeQuotaEntries>[number] | undefined>(
     (best, cur) => (!best || cur.remaining < best.remaining ? cur : best), undefined,
   );
 }
@@ -345,14 +350,22 @@ export function resolveActiveBlockForBadge(alertInput: { readonly block?: AgyBlo
   return severity === "other" ? undefined : { kind: severity };
 }
 
-export function formatQuotaBadge(entries: readonly QuotaEntryLike[], modelID?: string, nowMs = Date.now(), alertInput?: { readonly block?: AgyBlockState; readonly alert?: string }): QuotaBadgeView | undefined {
-  const active = resolveActiveBlockForBadge(alertInput, nowMs);
+export function formatQuotaBadge(
+  entries: readonly QuotaEntryLike[],
+  modelID?: string,
+  nowMs = Date.now(),
+  alertInput?: { readonly block?: AgyBlockState; readonly alert?: string },
+  options?: { readonly activeBlock?: ReturnType<typeof resolveActiveBlockForBadge>; readonly normalizedEntries?: ReturnType<typeof normalizeQuotaEntries> },
+): QuotaBadgeView | undefined {
+  const active = options && Object.prototype.hasOwnProperty.call(options, "activeBlock")
+    ? options.activeBlock
+    : resolveActiveBlockForBadge(alertInput, nowMs);
   if (active) {
     return active.kind === "tos_disabled"
       ? { prefix: "AGY", filled: "", empty: "", pctText: " disabled", resetText: "", level: "low", isAlert: true }
       : { prefix: "AGY", filled: "", empty: "", pctText: " paused", resetText: formatCompactCooldown(active.untilMs, nowMs), level: "warn", isAlert: true };
   }
-  const lowest = selectLowestQuotaEntry(Array.isArray(entries) ? entries : [], classifyQuotaModel(modelID));
+  const lowest = selectLowestQuotaEntry(Array.isArray(entries) ? entries : [], classifyQuotaModel(modelID), options?.normalizedEntries);
   return lowest
     ? { prefix: "AGY ", ...buildBarCells(lowest.pct, 5), pctText: ` ${lowest.pct}%`, resetText: formatBadgeReset(lowest.entry, lowest.pct, nowMs), level: quotaLevel(lowest.pct, lowest.entry, nowMs) }
     : undefined;

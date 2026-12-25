@@ -166,7 +166,7 @@ function resolveRuneCapsuleTone(tone: string | undefined, quotaBadge: { readonly
 
 export function buildComposerPillCapsule(input: GuiComposerPillCapsuleInput) {
   const nowMs = input.nowMs ?? Date.now();
-  const capsule = computeComposerPillCapsule(input, nowMs);
+  const capsule = computeComposerPillCapsule(input, nowMs, { includeAlert: false });
   if (!capsule) return undefined;
   const capsuleTone = resolveRuneCapsuleTone(capsule.tone, capsule.quotaBadge);
   return {
@@ -179,12 +179,14 @@ export function buildComposerPillCapsule(input: GuiComposerPillCapsuleInput) {
 
 export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions"> & { readonly actions?: GuiComposerPillInput["actions"]; readonly quotaRefreshed?: boolean; readonly quotaUpdatedAt?: number; readonly utcOffset?: (ms: number) => number; readonly formatDate?: (ms: number, style: string) => string | undefined; readonly formatPercent?: (pct: number) => string | undefined }) {
   const nowMs = input.nowMs ?? Date.now();
-  const capsule = computeComposerPillCapsule(input, nowMs);
+  const normalizedEntries = normalizeQuotaEntries(input.entries);
+  const capsule = computeComposerPillCapsule(input, nowMs, { normalizedEntries });
   if (!capsule) return undefined;
   const { activeBlock, sidebarAlert, quotaBadge } = capsule;
   const getOffset = input.utcOffset ?? ((ms: number) => -new Date(ms).getTimezoneOffset() * 60);
+  const nowOffset = getOffset(nowMs);
   const updatedClock = typeof input.quotaUpdatedAt === "number" && input.quotaUpdatedAt > 0
-    ? (callFormatDate(input.formatDate, input.quotaUpdatedAt, "time") ?? formatLocalTime(input.quotaUpdatedAt, getOffset(input.quotaUpdatedAt)))
+    ? (callFormatDate(input.formatDate, input.quotaUpdatedAt, "time") ?? formatLocalTime(input.quotaUpdatedAt, input.quotaUpdatedAt === nowMs ? nowOffset : getOffset(input.quotaUpdatedAt)))
     : "";
   const feedback = input.loading
     ? { detail: "refreshing…" }
@@ -198,7 +200,7 @@ export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions
     ...(sidebarAlert
       ? [{ id: "alert", label: sidebarAlert.text, icon: sidebarAlert.level === "low" ? "circle-exclamation" : "warning", tone: sidebarAlert.level === "low" ? ("danger" as const) : ("warning" as const), ...(alertDetail ? { detail: alertDetail } : {}), kind: "info" as const }]
       : []),
-    ...normalizeQuotaEntries(input.entries).map((item) => {
+    ...normalizedEntries.map((item) => {
       const entry = item.entry;
       const percent = item.pct;
       const pace = entry ? describeQuotaPace(percent, entry, nowMs) : undefined;
@@ -206,11 +208,13 @@ export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions
       const resetTimeIso = entry && percent < 100 && typeof entry.resetTimeIso === "string" ? entry.resetTimeIso : undefined;
       const resetMs = resetTimeIso !== undefined ? Date.parse(resetTimeIso) : Number.NaN;
       const remaining = resetTimeIso !== undefined ? formatCompactDuration(resetMs, nowMs) : undefined;
-      const manualResetBrief = resetTimeIso !== undefined && Number.isFinite(resetMs)
-        ? formatBriefLocalDateTime(resetMs, nowMs, getOffset(resetMs), getOffset(nowMs))
+      const hasValidReset = resetTimeIso !== undefined && Number.isFinite(resetMs);
+      const resetOffset = hasValidReset ? getOffset(resetMs) : 0;
+      const manualResetBrief = hasValidReset
+        ? formatBriefLocalDateTime(resetMs, nowMs, resetOffset, nowOffset)
         : undefined;
-      const resetBrief = (resetTimeIso !== undefined && Number.isFinite(resetMs)
-        ? formatResetBriefWithFormatter(resetMs, nowMs, getOffset(resetMs), getOffset(nowMs), input.formatDate)
+      const resetBrief = (hasValidReset
+        ? formatResetBriefWithFormatter(resetMs, nowMs, resetOffset, nowOffset, input.formatDate)
         : undefined) ?? manualResetBrief;
       const percentText = percent !== undefined ? callFormatPercent(input.formatPercent, percent) : undefined;
       const baseDetail = `${item.pct}%${formatBadgeReset(item.entry, item.pct, nowMs)}`;

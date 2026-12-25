@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Release readiness check: metadata, version sync, changelog, git, pack, registry.
-// Usage: node scripts/release-check.mjs [--skip-git] [--skip-pack] [--online]
+// Usage: node scripts/release-check.mjs [--skip-git] [--skip-pack] [--skip-tests] [--skip-tear] [--online]
 // Prints PASS/WARN/FAIL lines and a summary; exits 1 if any check FAILs.
 
 import { readFileSync, existsSync } from "node:fs";
@@ -17,8 +17,10 @@ const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const args = process.argv.slice(2);
 const skipGit = args.includes("--skip-git");
 const skipPack = args.includes("--skip-pack");
+const skipTests = args.includes("--skip-tests");
+const skipTear = args.includes("--skip-tear");
 const online = args.includes("--online");
-const known = new Set(["--skip-git", "--skip-pack", "--online"]);
+const known = new Set(["--skip-git", "--skip-pack", "--skip-tests", "--skip-tear", "--online"]);
 
 let passCount = 0;
 let warnCount = 0;
@@ -45,7 +47,7 @@ function summaryAndExit() {
 
 for (const a of args) {
   if (!known.has(a)) {
-    fail(`unknown flag "${a}" (expected --skip-git, --skip-pack, --online)`);
+    fail(`unknown flag "${a}" (expected --skip-git, --skip-pack, --skip-tests, --skip-tear, --online)`);
   }
 }
 
@@ -398,6 +400,43 @@ if (tuiCheck.error && tuiCheck.error.code === "ENOENT") {
   fail(`TUI check (npm run check:tui) succeeds (exit ${tuiCheck.status}${out ? `: ${out}` : ""})`);
 } else {
   pass("TUI check (npm run check:tui)");
+}
+
+// --- 3d. Unit tests (bun test) --------------------------------------------------
+if (skipTests) {
+  console.log("SKIP unit tests (--skip-tests)");
+} else {
+  const unitCheck = run("bun", ["test"]);
+  if (unitCheck.error && unitCheck.error.code === "ENOENT") {
+    warn("unit tests (bun test) skipped (bun is not installed)");
+  } else if (unitCheck.error) {
+    fail(`unit tests (bun test) runs (${unitCheck.error.message})`);
+  } else if (unitCheck.status !== 0) {
+    const out = `${unitCheck.stdout || ""}\n${unitCheck.stderr || ""}`.trim().split("\n").slice(0, 5).join(" ");
+    fail(`unit tests (bun test) succeeds (exit ${unitCheck.status}${out ? `: ${out}` : ""})`);
+  } else {
+    pass("unit tests (bun test)");
+  }
+}
+
+// --- 3e. Tear model tests (tear test --runs 50) ---------------------------------
+if (skipTests || skipTear) {
+  console.log("SKIP tear model tests (--skip-tests/--skip-tear)");
+} else {
+  const tearPath = join(repoRoot, "node_modules", "@anomaly", "tear", "bin", "tear.mjs");
+  if (!existsSync(tearPath)) {
+    warn("tear model tests skipped (@anomaly/tear is not installed)");
+  } else {
+    const tearCheck = run(process.execPath, [tearPath, "test", "--runs", "50"]);
+    if (tearCheck.error) {
+      fail(`tear model tests (tear test --runs 50) runs (${tearCheck.error.message})`);
+    } else if (tearCheck.status !== 0) {
+      const out = `${tearCheck.stdout || ""}\n${tearCheck.stderr || ""}`.trim().split("\n").slice(0, 5).join(" ");
+      fail(`tear model tests (tear test --runs 50) succeeds (exit ${tearCheck.status}${out ? `: ${out}` : ""})`);
+    } else {
+      pass("tear model tests (tear test --runs 50)");
+    }
+  }
 }
 
 // --- 4. Git ---------------------------------------------------------------------

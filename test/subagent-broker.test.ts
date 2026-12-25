@@ -5036,6 +5036,289 @@ describe("SubagentBroker regression: dispose race, settled cancel, and reload re
       expect(harness.activeHooks).toBe(0);
     }
   });
+
+  test("restoreInterruptedRuns ignores stale pre-reload interrupted outcome until resumed turn starts and completes without second interrupt", async () => {
+    await withTempDir("agy-subagent-stale-outcome-", async (root) => {
+      const storage = createReloadTestStorage();
+      const parentID = "p1";
+      const childID = "child-stale-outcome";
+      const model = { providerID: "openai", id: "gpt-5.4" };
+      const preIdleAt = Date.now() - 5_000;
+      const sessions = new Map<string, any>([
+        [parentID, { id: parentID, agent: "build", model: { providerID: "agy-client", id: "gemini-3-pro" }, location: { directory: root }, permissions: [] }],
+        [
+          childID,
+          {
+            id: childID,
+            parentID,
+            agent: "reviewer",
+            model,
+            outcome: "interrupted",
+            time: { created: preIdleAt - 100, updated: preIdleAt, idle: preIdleAt },
+            location: { directory: root },
+            metadata: { opencodeAgyClientSubagent: { parentSessionID: parentID, agent: "reviewer", model: "openai/gpt-5.4" } },
+          },
+        ],
+      ]);
+      storage.data.set("opencode-agy-client:interrupted-subagents", {
+        savedAt: preIdleAt - 50,
+        runs: [
+          {
+            runID: "run-stale-outcome",
+            parentSessionID: parentID,
+            childSessionID: childID,
+            parentCwd: root,
+            description: "Stale interrupted resume",
+            agent: "reviewer",
+            model,
+            readOnly: false,
+          },
+        ],
+      });
+      let getCount = 0;
+      let syntheticDelivered = false;
+      let interruptCalls = 0;
+      const ctx = createBrokerContext({
+        root,
+        storage,
+        sessions,
+        nextChildID: () => "unused-child",
+        wait: async () => {},
+        context: async () =>
+          syntheticDelivered && getCount >= 3
+            ? [{ type: "assistant", finish: "stop", content: [{ type: "text", text: "resumed ok" }] }]
+            : [],
+        synthetic: async () => {
+          syntheticDelivered = true;
+        },
+      });
+      const origGet = ctx.session.get.bind(ctx.session);
+      ctx.session.get = async (args: any) => {
+        if (args.sessionID === childID && syntheticDelivered) {
+          getCount += 1;
+          if (getCount >= 3) {
+            sessions.set(childID, {
+              ...sessions.get(childID),
+              outcome: "succeeded",
+              time: { created: 900, busy: preIdleAt + 100, updated: preIdleAt + 200, idle: preIdleAt + 200 },
+            });
+          }
+        }
+        return origGet(args);
+      };
+      ctx.session.interrupt = async () => {
+        interruptCalls += 1;
+      };
+      const broker = new SubagentBroker(ctx, root);
+      try {
+        await broker.hydrateReloadCancelledChildren();
+        await broker.restoreInterruptedRuns();
+        await waitUntil(() => !broker.hasActiveRuns(parentID));
+        expect(syntheticDelivered).toBe(true);
+        expect(interruptCalls).toBe(0);
+        expect((broker as any).completedRuns.get(childID)?.status).toBe("completed");
+      } finally {
+        await broker.dispose();
+      }
+    });
+  });
+
+  test("waitForChild marks already-idle interrupted and failed children settled without issuing a second interrupt", async () => {
+    for (const outcome of ["interrupted", "failed"] as const) {
+      await withTempDir(`agy-subagent-idle-${outcome}-`, async (root) => {
+        const storage = createReloadTestStorage();
+        const parentID = "p1";
+        const childID = `child-idle-${outcome}`;
+        const model = { providerID: "openai", id: "gpt-5.4" };
+        const sessions = new Map<string, any>([
+          [parentID, { id: parentID, agent: "build", model: { providerID: "agy-client", id: "gemini-3-pro" }, location: { directory: root }, permissions: [] }],
+          [
+            childID,
+            {
+              id: childID,
+              parentID,
+              agent: "reviewer",
+              model,
+              outcome,
+              error: `child ${outcome}`,
+              time: { created: 100, busy: 200, idle: 300, updated: 300 },
+              location: { directory: root },
+              metadata: { opencodeAgyClientSubagent: { parentSessionID: parentID, agent: "reviewer", model: "openai/gpt-5.4" } },
+            },
+          ],
+        ]);
+        let interruptCalls = 0;
+        const ctx = createBrokerContext({
+          root,
+          storage,
+          sessions,
+          nextChildID: () => "unused-child",
+          wait: async () => {},
+          context: async () => [],
+        });
+        ctx.session.interrupt = async () => {
+          interruptCalls += 1;
+        };
+        const broker = new SubagentBroker(ctx, root);
+        try {
+          const run = (broker as any).beginRun(
+            { parentSessionID: parentID, parentAgent: "build", cwd: root },
+            `idle ${outcome}`,
+            { id: "reviewer", model, readOnly: false, description: "" },
+            { childSessionID: childID, continueSessionID: childID },
+          );
+          await (broker as any).completeBackgroundRun(run, childID, 0, "");
+          expect(run.childSettled).toBe(true);
+          expect(interruptCalls).toBe(0);
+        } finally {
+          await broker.dispose();
+        }
+      });
+    }
+  });
+
+  test("post-reload session.execution.interrupted echo preserves reloadCancelledChildren and pending reload run while parent interrupt drops them", async () => {
+    await withTempDir("agy-subagent-reload-echo-", async (root) => {
+      const storage = createReloadTestStorage();
+      const parentID = "p1";
+      const childID = "child-echo";
+      const model = { providerID: "openai", id: "gpt-5.4" };
+      const storageKey = (new SubagentBroker(createBrokerContext({ root, storage, sessions: new Map(), nextChildID: () => "x" }), root) as any).interruptedRunsStorageKey() as string;
+      const sessions = new Map<string, any>([
+        [parentID, { id: parentID, agent: "build", model: { providerID: "agy-client", id: "gemini-3-pro" }, location: { directory: root }, permissions: [] }],
+        [
+          childID,
+          {
+            id: childID,
+            parentID,
+            agent: "reviewer",
+            model,
+            location: { directory: root },
+            metadata: { opencodeAgyClientSubagent: { parentSessionID: parentID, agent: "reviewer", model: "openai/gpt-5.4" } },
+          },
+        ],
+      ]);
+      storage.data.set(storageKey, {
+        savedAt: Date.now(),
+        runs: [
+          {
+            runID: "run-echo",
+            parentSessionID: parentID,
+            childSessionID: childID,
+            parentCwd: root,
+            description: "Echo task",
+            agent: "reviewer",
+            model,
+            readOnly: false,
+          },
+        ],
+      });
+      const ctx = createBrokerContext({
+        root,
+        storage,
+        sessions,
+        nextChildID: () => "unused-child",
+        wait: async () => {},
+        context: async () => [],
+      });
+      const broker = new SubagentBroker(ctx, root);
+      try {
+        await broker.hydrateReloadCancelledChildren();
+        expect(broker.cancelledNoticeSuppressionReason(childID)).toBe("reload");
+        expect(broker.isChildSession(childID)).toBe(true);
+
+        await broker.handleEvent({
+          type: "session.execution.interrupted",
+          data: { sessionID: childID, reason: "user" },
+        });
+        expect(broker.cancelledNoticeSuppressionReason(childID)).toBe("reload");
+        expect(broker.isChildSession(childID)).toBe(true);
+        expect(storage.data.has(storageKey)).toBe(true);
+
+        await broker.handleEvent({
+          type: "session.execution.interrupted",
+          data: { sessionID: parentID, reason: "user" },
+        });
+        expect(broker.isChildSession(childID)).toBe(false);
+        expect(storage.data.has(storageKey)).toBe(false);
+      } finally {
+        await broker.dispose();
+      }
+    });
+  });
+
+  test("hasSensitiveShellToken allows embedded pwsh and python step-output scripts while blocking mixed sensitive paths", async () => {
+    await withTempDir("agy-subagent-embedded-step-", async (root) => {
+      const fakeHome = path.join(root, "home");
+      const acpId = "acp-session-123";
+      const otherId = "acp-session-999";
+      const stepFile = path.join(fakeHome, ".gemini", "antigravity-cli", "brain", acpId, ".system_generated", "steps", "12", "output.txt");
+      const pyStepFile = path.join(fakeHome, ".gemini", "antigravity-cli", "brain", acpId, ".system_generated", "steps", "43", "output.txt");
+      const otherStepFile = path.join(fakeHome, ".gemini", "antigravity-cli", "brain", otherId, ".system_generated", "steps", "1", "output.txt");
+      const oauthFile = path.join(fakeHome, ".gemini", "oauth_creds.json");
+      fs.mkdirSync(path.dirname(stepFile), { recursive: true });
+      fs.mkdirSync(path.dirname(pyStepFile), { recursive: true });
+      fs.mkdirSync(path.dirname(otherStepFile), { recursive: true });
+      fs.writeFileSync(stepFile, "ok");
+      fs.writeFileSync(pyStepFile, "ok");
+      fs.writeFileSync(otherStepFile, "no");
+      fs.writeFileSync(oauthFile, "{}");
+
+      const isAllowed = (candidate: string) => isChildStepOutputPath(root, candidate, acpId, fakeHome);
+      const pwshCmd = `pwsh -NoProfile -Command "$raw = Get-Content -Raw '${stepFile}'"`;
+      const pyEscapedPath = pyStepFile.replace(/\\/g, "\\\\");
+      const pythonCmd = `python -c "path = r\\"${pyEscapedPath}\\""`;
+
+      expect(hasSensitiveShellToken(pwshCmd, isAllowed)).toBe(false);
+      expect(hasSensitiveShellToken(pythonCmd, isAllowed)).toBe(false);
+      expect(hasSensitiveShellToken(`python -c 'path = r"${pyEscapedPath}"'`, isAllowed)).toBe(false);
+      expect(hasSensitiveShellToken(`python -c 'path = f"${pyEscapedPath}"'`, isAllowed)).toBe(false);
+      expect(hasSensitiveShellToken(`pwsh -NoProfile -Command "$a = Get-Content -Raw '${stepFile}'; $b = Get-Content '${oauthFile}'"`, isAllowed)).toBe(true);
+      expect(hasSensitiveShellToken(`python -c "a = r\\"${pyEscapedPath}\\"; b = open('.env').read()"`, isAllowed)).toBe(true);
+      expect(hasSensitiveShellToken(`python -c "a = r\\"${pyEscapedPath}\\"; b = r\\"${otherStepFile.replace(/\\/g, "\\\\")}\\""`, isAllowed)).toBe(true);
+      expect(hasSensitiveShellToken(`python -c "a = r\\"${pyStepFile.replace("steps", "steps/../steps").replace(/\\/g, "\\\\")}\\""`, isAllowed)).toBe(true);
+    });
+  });
+
+  test("childStepOutputMatcher accepts step outputs from both prior and current acpSessionIds", async () => {
+    await withTempDir("agy-subagent-multi-acp-", async (root) => {
+      const fakeHome = path.join(root, "home");
+      const prevId = "acp-prev-001";
+      const currId = "acp-curr-002";
+      const otherId = "acp-other-003";
+      const prevFile = path.join(fakeHome, ".gemini", "antigravity-cli", "brain", prevId, ".system_generated", "steps", "4", "output.txt");
+      const currFile = path.join(fakeHome, ".gemini", "antigravity-cli", "brain", currId, ".system_generated", "steps", "8", "output.txt");
+      const otherFile = path.join(fakeHome, ".gemini", "antigravity-cli", "brain", otherId, ".system_generated", "steps", "1", "output.txt");
+      fs.mkdirSync(path.dirname(prevFile), { recursive: true });
+      fs.mkdirSync(path.dirname(currFile), { recursive: true });
+      fs.mkdirSync(path.dirname(otherFile), { recursive: true });
+      fs.writeFileSync(prevFile, "prev");
+      fs.writeFileSync(currFile, "curr");
+      fs.writeFileSync(otherFile, "other");
+
+      const broker = new SubagentBroker(
+        createBrokerContext({ root, storage: createReloadTestStorage(), sessions: new Map(), nextChildID: () => "x" }),
+        root,
+        {
+          homeDir: fakeHome,
+          getChildAcpSessionID: () => currId,
+          getChildAcpSessionIDs: () => [prevId, currId],
+        },
+      );
+      try {
+        const matcher = (broker as any).childStepOutputMatcher({
+          childSessionID: "child-multi",
+          parentCwd: root,
+          model: { providerID: "agy-client", id: "gemini-3-pro" },
+        }) as (candidate: string) => boolean;
+        expect(matcher(prevFile)).toBe(true);
+        expect(matcher(currFile)).toBe(true);
+        expect(matcher(otherFile)).toBe(false);
+      } finally {
+        await broker.dispose();
+      }
+    });
+  });
 });
 
 describe("SubagentBroker parent drain notifications", () => {

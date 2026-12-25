@@ -9240,4 +9240,150 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
       }
     });
   });
+
+  test("SessionBridge persists and caps multiple knownAcpSessionIds across reload while preserving getAcpSessionId", async () => {
+    await withTempDir("agy-known-acp-ids-", async (directory) => {
+      const storage = createStorage();
+      const sid = "ses_known_ids";
+      const seededOld = Array.from({ length: 16 }, (_, i) => `acp-old-${i + 1}`);
+      storage.data.set(`opencode-agy-client:session:${sid}`, "acp-old-16");
+      storage.data.set(`opencode-agy-client:known-sessions:${sid}`, seededOld);
+
+      let nextId = 1;
+      const makeBridge = () =>
+        new AgySessionBridge(
+          {
+            location: { directory, project: { id: "proj_known" } },
+            storage,
+            permission: { assert: async () => {} },
+            provider: { reload: async () => {} },
+            session: {
+              get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }),
+              context: async () => [],
+              interrupt: async () => {},
+            },
+          } as any,
+          directory,
+          {
+            disableHandover: true,
+            codeMode: { enabled: false },
+            skills: false,
+            worktrees: false,
+            createProc: () => ({
+              isClosed: false,
+              agentVersion: "1.6.0",
+              supportsEmbeddedContext: () => true,
+              supportsImage: () => true,
+              supportsAudio: () => false,
+              supportsSystemPromptAppend: () => false,
+              supportsResumeSession: () => false,
+              supportsForkSession: () => false,
+              supportsCloseSession: () => true,
+              initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
+              authenticateIfConfigured: async () => false,
+              withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
+              newSession: async () => ({ sessionId: `acp-new-${nextId++}`, models: { currentModelId: "gemini-4-neon" } }),
+              setConfigOption: async () => ({ configOptions: [] }),
+              setModel: async () => ({}),
+              prompt: async () => ({ stopReason: "end_turn" }),
+              notifyCancel: () => {},
+              closeSession: async () => {},
+              dispose: async () => {},
+              setMcpServers: () => {},
+              rebindHandlers: () => {},
+            }),
+          } as any,
+        );
+
+      const bridge1 = makeBridge();
+      try {
+        const model = bridge1.createLanguageModel("gemini-4-neon");
+        const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
+        await drainStream(stream);
+        expect(bridge1.getAcpSessionId(sid)).toBe("acp-new-1");
+        const ids1 = bridge1.getAcpSessionIds(sid);
+        expect(ids1.length).toBe(16);
+        expect(ids1[0]).toBe("acp-old-2");
+        expect(ids1.at(-2)).toBe("acp-old-16");
+        expect(ids1.at(-1)).toBe("acp-new-1");
+      } finally {
+        await bridge1.disposeAll({ allowHandover: false });
+      }
+
+      const bridge2 = makeBridge();
+      try {
+        const model = bridge2.createLanguageModel("gemini-4-neon");
+        const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
+        await drainStream(stream);
+        expect(bridge2.getAcpSessionId(sid)).toBe("acp-new-2");
+        const ids2 = bridge2.getAcpSessionIds(sid);
+        expect(ids2.length).toBe(16);
+        expect(ids2[0]).toBe("acp-old-3");
+        expect(ids2.at(-2)).toBe("acp-new-1");
+        expect(ids2.at(-1)).toBe("acp-new-2");
+        expect(storage.data.get(`opencode-agy-client:known-sessions:${sid}`)).toEqual([...ids2]);
+      } finally {
+        await bridge2.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("empty rawOutput emits non-empty error fallback when isErr is true and preserves empty string on success", async () => {
+    await withTempDir("agy-empty-tool-error-", async (directory) => {
+      const harness = createBridgeHarness(directory, {
+        onPrompt: async ({ sessionId, handlers }) => {
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc-err-empty",
+            title: "run_command",
+            kind: "execute",
+            status: "pending",
+          });
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc-err-empty",
+            title: "run_command",
+            kind: "execute",
+            status: "failed",
+            rawOutput: "",
+          });
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc-ok-empty",
+            title: "noop",
+            kind: "execute",
+            status: "pending",
+          });
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc-ok-empty",
+            title: "noop",
+            kind: "execute",
+            status: "completed",
+            rawOutput: "",
+          });
+          return { stopReason: "end_turn" };
+        },
+      });
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders("ses_empty_err", "build") } as any);
+        const parts = await drainStream(stream);
+        const errPart = parts.find((p: any) => p.type === "tool-result" && p.toolCallId === "tc-err-empty");
+        const okPart = parts.find((p: any) => p.type === "tool-result" && p.toolCallId === "tc-ok-empty");
+        expect(errPart).toBeDefined();
+        expect(errPart.isError).toBe(true);
+        expect(typeof errPart.result).toBe("string");
+        expect(errPart.result.trim().length).toBeGreaterThan(0);
+        expect(errPart.result).toContain("failed");
+        expect(errPart.result).toContain("run_command");
+
+        expect(okPart).toBeDefined();
+        expect(okPart.isError).toBe(false);
+        expect(okPart.result).toEqual({ type: "text", value: "" });
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
 });

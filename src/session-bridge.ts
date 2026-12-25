@@ -105,7 +105,7 @@ interface ActiveTurn {
 }
 interface BridgeSession {
   readonly sessionID: string; cwd: string; agent: string; agentExplicit?: boolean; lastActivityAt: number;
-  acpSessionId?: string; proc?: AcpProcess; authIdentity?: string; lastModelId?: string; pendingModelId?: string; lastAppliedThoughtLevel?: string;
+  acpSessionId?: string; knownAcpSessionIds?: string[]; proc?: AcpProcess; authIdentity?: string; lastModelId?: string; pendingModelId?: string; lastAppliedThoughtLevel?: string;
   hasConfigModelOption?: boolean; lastBaseModelId?: string; lastServerThoughtLevel?: string; hasConfigThoughtOption?: boolean; isChildSession?: boolean; isReadOnlySubagentChild?: boolean;
   subagentAttached?: boolean; subagentOmittedForCatalog?: boolean; subagentAgent?: string;
   skillBridgeDesired?: boolean; skillBridgeAttached?: boolean; worktreeBridgeAttached?: boolean;
@@ -148,14 +148,16 @@ const SILENT_COMPACTION_MIN_PREV_TOKENS = 64_000;
 const SILENT_COMPACTION_MIN_DROP_TOKENS = 32_000;
 const SILENT_COMPACTION_MAX_RATIO = 0.7;
 
+const KNOWN_ACP_SESSION_IDS_MAX = 16;
+
 const KEY_PREFIX = {
-  session: "opencode-agy-client:session:", title: "opencode-agy-client:title:", agent: "opencode-agy-client:agent:", agentHash: "opencode-agy-client:agent-hash:", systemPromptAgent: "opencode-agy-client:system-prompt-agent:", systemPromptAgentHash: "opencode-agy-client:system-prompt-agent-hash:",
+  session: "opencode-agy-client:session:", knownSessions: "opencode-agy-client:known-sessions:", title: "opencode-agy-client:title:", agent: "opencode-agy-client:agent:", agentHash: "opencode-agy-client:agent-hash:", systemPromptAgent: "opencode-agy-client:system-prompt-agent:", systemPromptAgentHash: "opencode-agy-client:system-prompt-agent-hash:",
   instructions: "opencode-agy-client:instructions:", instructionsBase: "opencode-agy-client:instructions-base:", instructionsBridge: "opencode-agy-client:instructions-bridge:", instructionsBaseChunks: "opencode-agy-client:instructions-base-chunks:", systemPromptInstructions: "opencode-agy-client:system-prompt-instructions:", date: "opencode-agy-client:date:", history: "opencode-agy-client:history:",
   suppressedBg: "opencode-agy-client:suppressed-bg:",
   permWait: "opencode-agy-client:permission-waits:", catalogConn: "opencode-agy-client:catalog-connection:v1:",
 } as const;
 const SESSION_STRING_FIELDS = [["injectedAgentInstructions", KEY_PREFIX.agent], ["injectedAgentInstructionsHash", KEY_PREFIX.agentHash], ["systemPromptAppendedAgent", KEY_PREFIX.systemPromptAgent], ["systemPromptAppendedAgentHash", KEY_PREFIX.systemPromptAgentHash], ["injectedOpenCodeInstructionsHash", KEY_PREFIX.instructions], ["injectedBaseInstructionsHash", KEY_PREFIX.instructionsBase], ["injectedBridgeInstructionsHash", KEY_PREFIX.instructionsBridge], ["lastOpenCodeDate", KEY_PREFIX.date]] as const;
-const SESSION_KEY_PREFIXES: readonly string[] = [KEY_PREFIX.session, KEY_PREFIX.title, KEY_PREFIX.agent, KEY_PREFIX.agentHash, KEY_PREFIX.systemPromptAgent, KEY_PREFIX.systemPromptAgentHash, KEY_PREFIX.instructions, KEY_PREFIX.instructionsBase, KEY_PREFIX.instructionsBridge, KEY_PREFIX.instructionsBaseChunks, KEY_PREFIX.systemPromptInstructions, KEY_PREFIX.date, KEY_PREFIX.history, KEY_PREFIX.suppressedBg, KEY_PREFIX.permWait];
+const SESSION_KEY_PREFIXES: readonly string[] = [KEY_PREFIX.session, KEY_PREFIX.knownSessions, KEY_PREFIX.title, KEY_PREFIX.agent, KEY_PREFIX.agentHash, KEY_PREFIX.systemPromptAgent, KEY_PREFIX.systemPromptAgentHash, KEY_PREFIX.instructions, KEY_PREFIX.instructionsBase, KEY_PREFIX.instructionsBridge, KEY_PREFIX.instructionsBaseChunks, KEY_PREFIX.systemPromptInstructions, KEY_PREFIX.date, KEY_PREFIX.history, KEY_PREFIX.suppressedBg, KEY_PREFIX.permWait];
 const ORPHAN_SWEEP_MAX_PAGES = 20, ORPHAN_SWEEP_PAGE_SIZE = 1000, ORPHAN_SWEEP_DEFER_MS = 5_000, ORPHAN_SWEEP_CONCURRENCY = 4, AUTH_CACHE_TTL_MS = 60_000;
 const CATALOG_STORAGE_KEY = "opencode-agy-client:catalog:v1", INTEGRATION_MIGRATED_STORAGE_KEY = "opencode-agy-client:integration-migrated:v1";
 export const CATALOG_REFRESH_TTL_MS = 6 * 60 * 60 * 1000;
@@ -3161,6 +3163,48 @@ export class AgySessionBridge {
     return this.sessions.get(sessionID)?.acpSessionId;
   }
 
+  getAcpSessionIds(sessionID: string): readonly string[] {
+    if (!sessionID) return [];
+    const s = this.sessions.get(sessionID);
+    if (!s) return [];
+    const ids = s.knownAcpSessionIds ? [...s.knownAcpSessionIds] : [];
+    if (s.acpSessionId && !ids.includes(s.acpSessionId)) ids.push(s.acpSessionId);
+    return ids;
+  }
+
+  private async loadStoredKnownAcpSessionIds(sessionID: string): Promise<string[]> {
+    const raw = await this.storeGet<unknown>(`${KEY_PREFIX.knownSessions}${sessionID}`);
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of raw) {
+      if (typeof item !== "string") continue;
+      const id = item.trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+    }
+    return out.slice(-KNOWN_ACP_SESSION_IDS_MAX);
+  }
+
+  private async recordKnownAcpSessionId(s: BridgeSession, acpSessionId: string, existing?: readonly string[]): Promise<void> {
+    const id = acpSessionId.trim();
+    if (!id) return;
+    const seen = new Set<string>();
+    const next: string[] = [];
+    for (const raw of [...(existing ?? []), ...(s.knownAcpSessionIds ?? [])]) {
+      if (typeof raw !== "string") continue;
+      const trimmed = raw.trim();
+      if (!trimmed || trimmed === id || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      next.push(trimmed);
+    }
+    next.push(id);
+    while (next.length > KNOWN_ACP_SESSION_IDS_MAX) next.shift();
+    s.knownAcpSessionIds = next;
+    await this.storeSet(`${KEY_PREFIX.knownSessions}${s.sessionID}`, next).catch(() => {});
+  }
+
   invalidateManualSkillsCache = () => {
     this.manualOpenCodeSkillsCache.clear();
     this.invalidateSkillCache();
@@ -3300,8 +3344,9 @@ export class AgySessionBridge {
           const effectiveStoredCtx = storedCtx ?? this.sessionStoredTurnContext(s);
           const activeAgent = turnCtx?.agent || (s.agentExplicit ? s.agent : undefined) || effectiveStoredCtx.agent || s.agent;
           const baseIns = (turnCtx?.instructions ?? effectiveStoredCtx.instructions)?.trim() || undefined;
-          const [storedId, ins] = await Promise.all([
+          const [storedId, storedKnownIds, ins] = await Promise.all([
             this.storeGet<string>(`${KEY_PREFIX.session}${s.sessionID}`),
+            this.loadStoredKnownAcpSessionIds(s.sessionID),
             this.computeSessionInstructions(s, turnCtx, effectiveStoredCtx, { worktreeBridgeAttached: worktreeAttached, skillBridgeAttached: skillAttached }),
           ]);
           const hashSourceId = typeof storedId === "string" && storedId ? s.sessionID : forkParentId;
@@ -3323,7 +3368,7 @@ export class AgySessionBridge {
           const storedSourceSysPromptIns = hashSourceId ? await this.resolveStoredSystemPromptInstructions(hashSourceId, hashSourceSess?.systemPromptAppendedHash ? { hash: hashSourceSess.systemPromptAppendedHash, baseHash: hashSourceSess.systemPromptAppendedBaseHash, bridgeHash: hashSourceSess.systemPromptAppendedBridgeHash, baseChunkHashes: hashSourceSess.systemPromptAppendedBaseChunkHashes } : undefined) : undefined;
           const prefetchedAgent = prefetchOwnResumeKeys ? storedSourceAgent : undefined;
           const prefetchedAgentHash = prefetchOwnResumeKeys ? storedSourceAgentHash : undefined;
-          return { mcp, storedId, storedFullInsHash, storedBaseInsHash, storedBridgeInsHash, storedBaseChunkHashes, prefetchOwnResumeKeys, prefetchedAgent, prefetchedAgentHash, prefetchedDate, ins, activeAgent, baseIns, storedSourceAgent, storedSourceAgentHash, storedSourceSysPromptAgent, storedSourceSysPromptAgentHash, storedSourceSysPromptIns };
+          return { mcp, storedId, storedKnownIds, storedFullInsHash, storedBaseInsHash, storedBridgeInsHash, storedBaseChunkHashes, prefetchOwnResumeKeys, prefetchedAgent, prefetchedAgentHash, prefetchedDate, ins, activeAgent, baseIns, storedSourceAgent, storedSourceAgentHash, storedSourceSysPromptAgent, storedSourceSysPromptAgentHash, storedSourceSysPromptIns };
         };
 
         try {
@@ -3386,7 +3431,7 @@ export class AgySessionBridge {
             }
           }
           if (!proc) throw new Error("Failed to establish Antigravity ACP process");
-          const { storedId, storedFullInsHash, storedBaseInsHash, storedBridgeInsHash, storedBaseChunkHashes, prefetchOwnResumeKeys, prefetchedAgent, prefetchedAgentHash, prefetchedDate, ins, activeAgent, baseIns, storedSourceAgent, storedSourceAgentHash, storedSourceSysPromptAgent, storedSourceSysPromptAgentHash, storedSourceSysPromptIns } = prepRes;
+          const { storedId, storedKnownIds, storedFullInsHash, storedBaseInsHash, storedBridgeInsHash, storedBaseChunkHashes, prefetchOwnResumeKeys, prefetchedAgent, prefetchedAgentHash, prefetchedDate, ins, activeAgent, baseIns, storedSourceAgent, storedSourceAgentHash, storedSourceSysPromptAgent, storedSourceSysPromptAgentHash, storedSourceSysPromptIns } = prepRes;
           computedInstructions = ins;
           let agentAppendBlock: string | undefined;
           let nextAgentHash: string | undefined;
@@ -3449,6 +3494,7 @@ export class AgySessionBridge {
           assertActive();
           s.proc = proc; s.authIdentity = auth.identity; this.authStatusReported = false; void this.publishConnectionStatus(undefined);
           s.acpSessionId = String(res.sessionId); this.deletedSessionIds.delete(s.sessionID);
+          await this.recordKnownAcpSessionId(s, s.acpSessionId, [...storedKnownIds, ...(typeof storedId === "string" && storedId ? [storedId] : [])]);
           s.hasConfigModelOption = false; this.recordSessionConfigOptions(s, res);
           if (sessionState === "resumed") {
             const reusedOwnHashes = Boolean(typeof storedId === "string" && storedId && !forkedFromParentId);
@@ -4140,10 +4186,10 @@ export class AgySessionBridge {
         lastContextUsed: undefined, lastContextSize: undefined, lastSteps: undefined, lastStepsSignature: undefined, permissionAutoContinuesInUserTurn: 0, lastError: null,
         ...(!options?.preserveRevertCommitAck ? { pendingRevertCommitAck: false } : {}),
         ...(options?.clearTitle || options?.clearSuppressedBg ? { suppressedBackgroundCounts: undefined } : {}),
-        ...(options?.clearTitle ? { lastTitleSent: undefined, lastAcpTitle: undefined, pendingTitleUpdate: undefined, lastAutoTitle: undefined, userRenamedTitle: undefined } : {}),
+        ...(options?.clearTitle ? { knownAcpSessionIds: undefined, lastTitleSent: undefined, lastAcpTitle: undefined, pendingTitleUpdate: undefined, lastAutoTitle: undefined, userRenamedTitle: undefined } : {}),
       });
     }
-    await this.clearSessionKeys(sessionID, [KEY_PREFIX.session, ...(options?.clearTitle ? [KEY_PREFIX.title] : []), ...(options?.clearTitle || options?.clearSuppressedBg ? [KEY_PREFIX.suppressedBg] : []), KEY_PREFIX.agent, KEY_PREFIX.agentHash, KEY_PREFIX.systemPromptAgent, KEY_PREFIX.systemPromptAgentHash, KEY_PREFIX.instructions, KEY_PREFIX.instructionsBase, KEY_PREFIX.instructionsBridge, KEY_PREFIX.instructionsBaseChunks, KEY_PREFIX.systemPromptInstructions, KEY_PREFIX.date, KEY_PREFIX.history, ...(options?.clearTitle ? [KEY_PREFIX.permWait] : [])]);
+    await this.clearSessionKeys(sessionID, [KEY_PREFIX.session, ...(options?.clearTitle ? [KEY_PREFIX.knownSessions, KEY_PREFIX.title] : []), ...(options?.clearTitle || options?.clearSuppressedBg ? [KEY_PREFIX.suppressedBg] : []), KEY_PREFIX.agent, KEY_PREFIX.agentHash, KEY_PREFIX.systemPromptAgent, KEY_PREFIX.systemPromptAgentHash, KEY_PREFIX.instructions, KEY_PREFIX.instructionsBase, KEY_PREFIX.instructionsBridge, KEY_PREFIX.instructionsBaseChunks, KEY_PREFIX.systemPromptInstructions, KEY_PREFIX.date, KEY_PREFIX.history, ...(options?.clearTitle ? [KEY_PREFIX.permWait] : [])]);
   }
 
   async disposeSessionProcess(sessionID: string, options?: { readonly guard?: () => boolean }): Promise<void> {
@@ -5221,6 +5267,14 @@ export class AgySessionBridge {
     const exitCode = toolState.displayName === "shell" ? extractToolExitCode(update, rawPayload) : undefined;
     const isErr = status !== "completed" || (exitCode !== undefined && exitCode !== 0);
     let resultPayload: unknown = rawPayload ?? { status };
+    if (isErr && typeof resultPayload === "string" && resultPayload.trim() === "") {
+      if (streamedOutput !== undefined && streamedOutput.trim() !== "") {
+        resultPayload = streamedOutput;
+      } else {
+        const title = toolState.title ?? update.title;
+        resultPayload = typeof title === "string" && title.trim() !== "" ? `Tool execution ${status}: ${title.trim()}` : `Tool execution ${status}`;
+      }
+    }
     if (toolState.isCodeMode) resultPayload = formatCodeModeToolOutput(resultPayload, isErr);
     else if (typeof resultPayload === "string") {
       resultPayload = scrubAndTruncateToolOutput(resultPayload);

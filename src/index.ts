@@ -133,6 +133,7 @@ export default Plugin.define({
         resolveSessionProviderID,
         checkAgyModelBlocked: (modelID) => bridgeRef?.getModelBlockReason(modelID),
         getChildAcpSessionID: (sessionID) => bridgeRef?.getAcpSessionId(sessionID),
+        getChildAcpSessionIDs: (sessionID) => bridgeRef?.getAcpSessionIds(sessionID),
       });
     }
     catch (err) { subagentWarning = err instanceof Error ? err.message : String(err); }

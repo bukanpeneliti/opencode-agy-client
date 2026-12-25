@@ -23,6 +23,7 @@ import {
   fingerprintPromptGroups,
   flagAcpToolErrors,
   formatCooldownDuration,
+  FULL_HANDOFF_MAX_CHARS,
   hasNonAcpAssistantHistory,
   isAuthFailureText,
   isGlobalBreakerError,
@@ -3412,6 +3413,28 @@ describe("buildPlainTextHandoffBlock backward assembly", () => {
     expect(block.text).toContain("message-199");
     expect(block.text).toContain(FULL_MARKER);
     expect(block.text).not.toContain("message-100");
+  });
+
+  test("FULL_HANDOFF_MAX_CHARS is 256_000 and full mode retains >64k while capping at 256k", () => {
+    expect(FULL_HANDOFF_MAX_CHARS).toBe(256_000);
+    const mediumMessages = [
+      userMessage(`START-${"a".repeat(30_000)}`),
+      acpAssistant([{ type: "text", text: `MIDDLE-${"b".repeat(40_000)}` }]),
+      userMessage(`END-${"c".repeat(30_000)}`),
+    ];
+    const medium = buildPlainTextHandoffBlock(mediumMessages, { mode: "full", maxChars: FULL_HANDOFF_MAX_CHARS }) as { text: string };
+    expect(medium.text.length).toBeGreaterThan(64_000);
+    expect(medium.text).toContain("MIDDLE-");
+    expect(medium.text).not.toContain(FULL_MARKER);
+
+    const largeMessages = [
+      userMessage(`HEAD-${"h".repeat(120_000)}`),
+      acpAssistant([{ type: "text", text: `DROP-${"d".repeat(120_000)}` }]),
+      userMessage(`TAIL-${"t".repeat(120_000)}`),
+    ];
+    const large = buildPlainTextHandoffBlock(largeMessages, { mode: "full", maxChars: FULL_HANDOFF_MAX_CHARS }) as { text: string };
+    expect(large.text.length).toBeLessThanOrEqual(FULL_HANDOFF_MAX_CHARS);
+    expect(large.text).toContain(FULL_MARKER);
   });
 });
 

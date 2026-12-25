@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { ACP_PROVIDER_ID, buildHistoryCheckpointWindow, fingerprintPromptGroups } from "../src/prompt-guard.js";
+import { ACP_PROVIDER_ID, buildHistoryCheckpointWindow, fingerprintPromptGroups, FULL_HANDOFF_MAX_CHARS } from "../src/prompt-guard.js";
 import { buildModelCatalog, resolveAcpModelTarget } from "../src/acp-client.js";
 import { joinHeadTailWithCap, normalizeToolDisplayName, scrubUnknownValueBounded, TOOL_OUTPUT_MAX_CHARS, toOpenCodeTodos, type NormalizedStep } from "../src/session-tools.js";
 import { formatStatusMarkdown, formatStatusPlain } from "../src/session-status.js";
@@ -9383,6 +9383,427 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
         expect(okPart.result).toEqual({ type: "text", value: "" });
       } finally {
         await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("Fix 3A: new bridge instance awaits in-flight disposeAll on same location before resumeSession", async () => {
+    await withTempDir("agy-reload-barrier-", async (directory) => {
+      const storage = createStorage();
+      const order: string[] = [];
+      let releaseDispose!: () => void;
+      const disposeGate = new Promise<void>((r) => { releaseDispose = r; });
+      let procIndex = 0;
+
+      const makeBridge = () => new AgySessionBridge(
+        {
+          location: { directory, project: { id: "proj_barrier" } },
+          storage,
+          permission: { assert: async () => {} },
+          provider: { reload: async () => {} },
+          session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }), context: async () => [] },
+        } as any,
+        directory,
+        {
+          disableHandover: true,
+          codeMode: { enabled: false },
+          skills: false,
+          worktrees: false,
+          createProc: (opts: any): any => {
+            const idx = ++procIndex;
+            const handlers = { onUpdate: opts?.onUpdate, onExit: opts?.onExit };
+            return {
+              isClosed: false,
+              agentVersion: "1.6.0",
+              supportsEmbeddedContext: () => true,
+              supportsImage: () => true,
+              supportsAudio: () => false,
+              supportsSystemPromptAppend: () => false,
+              supportsResumeSession: () => true,
+              supportsForkSession: () => true,
+              supportsCloseSession: () => true,
+              initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
+              authenticateIfConfigured: async () => false,
+              withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
+              newSession: async () => ({ sessionId: `acp-${idx}`, models: { currentModelId: "gemini-4-neon" } }),
+              resumeSession: async (sessionId: string) => {
+                order.push(`resume-start-${idx}`);
+                return { sessionId, models: { currentModelId: "gemini-4-neon" } };
+              },
+              forkSession: async () => ({ sessionId: `acp-fork-${idx}`, models: { currentModelId: "gemini-4-neon" } }),
+              setConfigOption: async () => ({ configOptions: [] }),
+              setModel: async () => ({}),
+              prompt: async (sessionId: string) => {
+                handlers.onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
+                return { stopReason: "end_turn" };
+              },
+              notifyCancel: () => {},
+              closeSession: async () => {},
+              rebindHandlers: (next: any) => Object.assign(handlers, next),
+              setMcpServers: () => {},
+              dispose: async () => {
+                if (idx === 1) {
+                  order.push("old-dispose-start");
+                  await disposeGate;
+                  order.push("old-dispose-done");
+                }
+              },
+            };
+          },
+        } as any,
+      );
+
+      const sid = "ses_reload_barrier";
+      const bridge1 = makeBridge();
+      const model1 = bridge1.createLanguageModel("gemini-4-neon");
+      await drainStream((await model1.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any)).stream);
+      expect(bridge1.getAcpSessionId(sid)).toBe("acp-1");
+
+      const disposing = bridge1.disposeAll({ allowHandover: false });
+      const bridge2 = makeBridge();
+      try {
+        const model2 = bridge2.createLanguageModel("gemini-4-neon");
+        const followUpPrompt = [
+          ...userPrompt,
+          { role: "assistant", content: [{ type: "text", text: "ok" }] },
+          { role: "user", content: [{ type: "text", text: "Continue after reload" }] },
+        ];
+        const turn2Promise = model2.doStream({ prompt: followUpPrompt, headers: primaryHeaders(sid, "build") } as any).then((r) => drainStream(r.stream));
+        await new Promise((r) => setTimeout(r, 25));
+        expect(order).toContain("old-dispose-start");
+        expect(order).not.toContain("resume-start-2");
+
+        releaseDispose();
+        await Promise.all([disposing, turn2Promise]);
+        expect(order.indexOf("old-dispose-done")).toBeGreaterThanOrEqual(0);
+        expect(order.indexOf("resume-start-2")).toBeGreaterThan(order.indexOf("old-dispose-done"));
+      } finally {
+        releaseDispose();
+        await disposing.catch(() => {});
+        await bridge2.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("Fix 3A: warm-proc MCP-signature mismatch awaits stale.dispose before resumeSession", async () => {
+    await withTempDir("agy-warm-mcp-dispose-", async (directory) => {
+      const storage = createStorage();
+      const sid = "ses_warm_mcp";
+      storage.data.set(`opencode-agy-client:session:${sid}`, "acp-stored");
+      const order: string[] = [];
+      let releaseStale!: () => void;
+      const staleGate = new Promise<void>((r) => { releaseStale = r; });
+
+      const bridge = new AgySessionBridge(
+        {
+          location: { directory, project: { id: "proj_warm_mcp" } },
+          storage,
+          permission: { assert: async () => {} },
+          provider: { reload: async () => {} },
+          session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }), context: async () => [] },
+        } as any,
+        directory,
+        {
+          disableHandover: true,
+          codeMode: { enabled: false },
+          skills: false,
+          worktrees: false,
+          createProc: (opts: any): any => {
+            const handlers = { onUpdate: opts?.onUpdate, onExit: opts?.onExit };
+            return {
+              isClosed: false,
+              agentVersion: "1.6.0",
+              supportsEmbeddedContext: () => true,
+              supportsImage: () => true,
+              supportsAudio: () => false,
+              supportsSystemPromptAppend: () => false,
+              supportsResumeSession: () => true,
+              supportsForkSession: () => true,
+              supportsCloseSession: () => true,
+              initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
+              authenticateIfConfigured: async () => false,
+              withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
+              newSession: async () => ({ sessionId: "acp-new", models: { currentModelId: "gemini-4-neon" } }),
+              resumeSession: async (sessionId: string) => {
+                order.push("new-resume-start");
+                return { sessionId, models: { currentModelId: "gemini-4-neon" } };
+              },
+              forkSession: async () => ({ sessionId: "acp-fork", models: { currentModelId: "gemini-4-neon" } }),
+              setConfigOption: async () => ({ configOptions: [] }),
+              setModel: async () => ({}),
+              prompt: async (sessionId: string) => {
+                handlers.onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
+                return { stopReason: "end_turn" };
+              },
+              notifyCancel: () => {},
+              closeSession: async () => {},
+              rebindHandlers: (next: any) => Object.assign(handlers, next),
+              setMcpServers: () => {},
+              dispose: async () => {},
+            };
+          },
+        } as any,
+      );
+      try {
+        const s = (bridge as any).getOrCreateSession(sid);
+        s.cwd = directory;
+        s.lastMcpSignature = "stale-signature";
+        s.proc = {
+          isClosed: false,
+          dispose: async () => {
+            order.push("stale-dispose-start");
+            await staleGate;
+            order.push("stale-dispose-done");
+          },
+        };
+        const ensurePromise = (bridge as any).ensureAcpSession(s, "gemini-4-neon");
+        await new Promise((r) => setTimeout(r, 25));
+        expect(order).toContain("stale-dispose-start");
+        expect(order).not.toContain("new-resume-start");
+        releaseStale();
+        const res = await ensurePromise;
+        expect(res.sessionState).toBe("resumed");
+        expect(order.indexOf("stale-dispose-done")).toBeGreaterThanOrEqual(0);
+        expect(order.indexOf("new-resume-start")).toBeGreaterThan(order.indexOf("stale-dispose-done"));
+      } finally {
+        releaseStale();
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("Fix 3B: transient resumeSession error retries once and succeeds; empty response retries once, warns, and falls back", async () => {
+    await withTempDir("agy-resume-retry-", async (directory) => {
+      const makeBridge = (onResume: (attempt: number, sessionId: string) => Promise<any>) => {
+        const storage = createStorage();
+        let resumeCalls = 0;
+        let newSessionCalls = 0;
+        const bridge = new AgySessionBridge(
+          {
+            location: { directory, project: { id: "proj_resume_retry" } },
+            storage,
+            permission: { assert: async () => {} },
+            provider: { reload: async () => {} },
+            session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }), context: async () => [] },
+          } as any,
+          directory,
+          {
+            disableHandover: true,
+            codeMode: { enabled: false },
+            skills: false,
+            worktrees: false,
+            resumeRetryDelayMs: 5,
+            createProc: (opts: any): any => {
+              const handlers = { onUpdate: opts?.onUpdate, onExit: opts?.onExit };
+              return {
+                isClosed: false,
+                agentVersion: "1.6.0",
+                supportsEmbeddedContext: () => true,
+                supportsImage: () => true,
+                supportsAudio: () => false,
+                supportsSystemPromptAppend: () => false,
+                supportsResumeSession: () => true,
+                supportsForkSession: () => true,
+                supportsCloseSession: () => true,
+                initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
+                authenticateIfConfigured: async () => false,
+                withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
+                newSession: async () => {
+                  newSessionCalls += 1;
+                  return { sessionId: `acp-fresh-${newSessionCalls}`, models: { currentModelId: "gemini-4-neon" } };
+                },
+                resumeSession: async (sessionId: string) => {
+                  resumeCalls += 1;
+                  return await onResume(resumeCalls, sessionId);
+                },
+                forkSession: async () => ({ sessionId: "acp-fork", models: { currentModelId: "gemini-4-neon" } }),
+                setConfigOption: async () => ({ configOptions: [] }),
+                setModel: async () => ({}),
+                prompt: async (sessionId: string) => {
+                  handlers.onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
+                  return { stopReason: "end_turn" };
+                },
+                notifyCancel: () => {},
+                closeSession: async () => {},
+                rebindHandlers: (next: any) => Object.assign(handlers, next),
+                setMcpServers: () => {},
+                dispose: async () => {},
+              };
+            },
+          } as any,
+        );
+        return { bridge, storage, counts: () => ({ resumeCalls, newSessionCalls }) };
+      };
+
+      const transient = makeBridge(async (attempt, sessionId) => {
+        if (attempt === 1) throw new Error("ECONNRESET temporary network error");
+        return { sessionId, models: { currentModelId: "gemini-4-neon" } };
+      });
+      try {
+        transient.storage.data.set("opencode-agy-client:session:ses_transient", "acp-stored-1");
+        const model = transient.bridge.createLanguageModel("gemini-4-neon");
+        const parts = await drainStream((await model.doStream({ prompt: userPrompt, headers: primaryHeaders("ses_transient", "build") } as any)).stream);
+        const startPart = parts.find((p: any) => p.type === "stream-start");
+        expect(transient.counts()).toEqual({ resumeCalls: 2, newSessionCalls: 0 });
+        expect(transient.bridge.getAcpSessionId("ses_transient")).toBe("acp-stored-1");
+        expect(startPart?.warnings ?? []).toEqual([]);
+      } finally {
+        await transient.bridge.disposeAll({ allowHandover: false });
+      }
+
+      const emptyRes = makeBridge(async () => ({}));
+      try {
+        emptyRes.storage.data.set("opencode-agy-client:session:ses_empty_res", "acp-stored-2");
+        const model = emptyRes.bridge.createLanguageModel("gemini-4-neon");
+        const parts = await drainStream((await model.doStream({ prompt: userPrompt, headers: primaryHeaders("ses_empty_res", "build") } as any)).stream);
+        const startPart = parts.find((p: any) => p.type === "stream-start");
+        expect(emptyRes.counts()).toEqual({ resumeCalls: 2, newSessionCalls: 1 });
+        expect(emptyRes.bridge.getAcpSessionId("ses_empty_res")).toBe("acp-fresh-1");
+        expect(startPart?.warnings).toEqual([{ type: "other", message: "Could not resume the previous Antigravity session. Started a new session." }]);
+      } finally {
+        await emptyRes.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("Fix 3C: full-mode fresh handoff uses FULL_HANDOFF_MAX_CHARS (256k) while delta stays at 64k", async () => {
+    await withTempDir("agy-handoff-cap-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      try {
+        expect(FULL_HANDOFF_MAX_CHARS).toBe(256_000);
+        const largeHistoryPrompt = [
+          { role: "user", content: [{ type: "text", text: `START-${"a".repeat(35_000)}` }] },
+          { role: "assistant", content: [{ type: "text", text: `MIDDLE-${"b".repeat(40_000)}` }] },
+          { role: "user", content: [{ type: "text", text: `LATEST-CONTEXT-${"c".repeat(20_000)}` }] },
+          ...userPrompt,
+        ];
+        const sidFresh = "ses_handoff_fresh";
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        await drainStream((await model.doStream({ prompt: largeHistoryPrompt, headers: primaryHeaders(sidFresh, "build") } as any)).stream);
+        const freshHandoffText = String(harness.promptCalls[0].blocks[0]?.text ?? "");
+        expect(freshHandoffText.length).toBeGreaterThan(64_000);
+        expect(freshHandoffText.length).toBeLessThanOrEqual(FULL_HANDOFF_MAX_CHARS);
+        expect(freshHandoffText).toContain("MIDDLE-");
+
+        const sidDelta = "ses_handoff_delta";
+        const externalHistoryPrompt = [
+          { role: "user", content: [{ type: "text", text: "initial" }] },
+          { role: "assistant", content: [{ type: "text", text: `EXT-1-${"x".repeat(40_000)}` }] },
+          { role: "assistant", content: [{ type: "text", text: `EXT-2-${"y".repeat(40_000)}` }] },
+          ...userPrompt,
+        ];
+        harness.storage.data.set(`opencode-agy-client:session:${sidDelta}`, "acp-existing-delta");
+        await drainStream((await model.doStream({ prompt: externalHistoryPrompt, headers: primaryHeaders(sidDelta, "build") } as any)).stream);
+        const deltaHandoffText = String(harness.promptCalls[1].blocks[0]?.text ?? "");
+        expect(deltaHandoffText.length).toBeLessThanOrEqual(64_000);
+        expect(deltaHandoffText).toContain("[... earlier external turns omitted to stay within handoff budget ...]");
+      } finally {
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("Fix 3D: persisted contextBaseline hydrates on resume, triggers silent compaction, and clears on fresh and resetSession", async () => {
+    await withTempDir("agy-context-baseline-", async (directory) => {
+      const storage = createStorage();
+      const sid = "ses_ctx_baseline";
+      const baselineKey = `opencode-agy-client:context-baseline:${sid}`;
+      let nextUsed = 100_000;
+      let resumeError: Error | undefined;
+
+      const makeBridge = () => new AgySessionBridge(
+        {
+          location: { directory, project: { id: "proj_ctx_baseline" } },
+          storage,
+          permission: { assert: async () => {} },
+          provider: { reload: async () => {} },
+          session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }), context: async () => [] },
+        } as any,
+        directory,
+        {
+          disableHandover: true,
+          codeMode: { enabled: false },
+          skills: false,
+          worktrees: false,
+          resumeRetryDelayMs: 5,
+          createProc: (opts: any): any => {
+            const handlers = { onUpdate: opts?.onUpdate, onExit: opts?.onExit };
+            return {
+              isClosed: false,
+              agentVersion: "1.6.0",
+              supportsEmbeddedContext: () => true,
+              supportsImage: () => true,
+              supportsAudio: () => false,
+              supportsSystemPromptAppend: () => false,
+              supportsResumeSession: () => true,
+              supportsForkSession: () => true,
+              supportsCloseSession: () => true,
+              initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
+              authenticateIfConfigured: async () => false,
+              withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
+              newSession: async () => ({ sessionId: "acp-fresh", models: { currentModelId: "gemini-4-neon" } }),
+              resumeSession: async (sessionId: string) => {
+                if (resumeError) throw resumeError;
+                return { sessionId, models: { currentModelId: "gemini-4-neon" } };
+              },
+              forkSession: async () => ({ sessionId: "acp-fork", models: { currentModelId: "gemini-4-neon" } }),
+              setConfigOption: async () => ({ configOptions: [] }),
+              setModel: async () => ({}),
+              prompt: async (sessionId: string) => {
+                if (nextUsed > 0) handlers.onUpdate?.(sessionId, { sessionUpdate: "usage_update", used: nextUsed, size: 1_048_576 });
+                handlers.onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
+                return { stopReason: "end_turn" };
+              },
+              notifyCancel: () => {},
+              closeSession: async () => {},
+              rebindHandlers: (next: any) => Object.assign(handlers, next),
+              setMcpServers: () => {},
+              dispose: async () => {},
+            };
+          },
+        } as any,
+      );
+
+      const bridge1 = makeBridge();
+      try {
+        const model1 = bridge1.createLanguageModel("gemini-4-neon");
+        await drainStream((await model1.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any)).stream);
+        expect(storage.data.get(baselineKey)).toEqual({ used: 100_000, modelId: "gemini-4-neon" });
+      } finally {
+        await bridge1.disposeAll({ allowHandover: false });
+      }
+
+      nextUsed = 40_000;
+      const bridge2 = makeBridge();
+      try {
+        const model2 = bridge2.createLanguageModel("gemini-4-neon");
+        const followUpPrompt = [
+          ...userPrompt,
+          { role: "assistant", content: [{ type: "text", text: "ok" }] },
+          { role: "user", content: [{ type: "text", text: "Continue after reload" }] },
+        ];
+        await drainStream((await model2.doStream({ prompt: followUpPrompt, headers: primaryHeaders(sid, "build") } as any)).stream);
+        expect((bridge2 as any).sessions.get(sid)?.pendingSilentCompactionInstructionReplay).toBe(true);
+        expect(storage.data.get(baselineKey)).toEqual({ used: 40_000, modelId: "gemini-4-neon" });
+
+        await bridge2.resetSession(sid);
+        expect(storage.data.get(baselineKey)).toBeUndefined();
+      } finally {
+        await bridge2.disposeAll({ allowHandover: false });
+      }
+
+      storage.data.set(`opencode-agy-client:session:${sid}`, "acp-missing");
+      storage.data.set(baselineKey, { used: 100_000, modelId: "gemini-4-neon" });
+      resumeError = new Error("session not found");
+      nextUsed = 0;
+      const bridge3 = makeBridge();
+      try {
+        const model3 = bridge3.createLanguageModel("gemini-4-neon");
+        await drainStream((await model3.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any)).stream);
+        expect(storage.data.get(baselineKey)).toBeUndefined();
+        expect((bridge3 as any).sessions.get(sid)?.lastPositiveContextUsed).toBeUndefined();
+      } finally {
+        await bridge3.disposeAll({ allowHandover: false });
       }
     });
   });

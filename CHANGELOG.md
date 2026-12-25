@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+### Provider
+
+#### Improvements
+
+- Sharded session bus event handling onto per-session queues (with ordered parent/child pairing on forks), deferred Code Mode runtime prewarming to first bridge use, overlapped startup binary discovery with hook registration, persisted a 24-hour cooldown for scheduled orphan storage sweeps, parallelized `runPrep` instruction lookups and async binary PATH probing, and optimized trailing-user extraction, copy-on-write prompt sanitization, tool-chunk streaming, and ACP `-32002` (`404`) error classification. ([`a1d7dbd`](https://github.com/bukanpeneliti/opencode-agy-client/commit/a1d7dbd))
+- Deduplicated TUI quota entry cloning and startup hydration refreshes, removed unused Rune composer pill alert and timezone-offset recomputation, and deduplicated same-route and in-flight Rune quota refreshes. ([`365663d`](https://github.com/bukanpeneliti/opencode-agy-client/commit/365663d))
+- Cached short-lived `resolveSkillDirectory` stat checks for `opencode-skill` `list` calls and reused canonicalized worktree paths across `worktree_remove` validation steps. ([`e2c086b`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e2c086b))
+- Updated minimum documented requirements to `agy` 1.6.4+ and OpenCode v2.6.7+. ([`cbf5854`](https://github.com/bukanpeneliti/opencode-agy-client/commit/cbf5854))
+
+#### Bug fixes
+
+- Re-injected lost custom agent and file instructions after silent native compaction, preserved instructions and skill titles across reloads, raised fresh reload handoff context to 256,000 characters, and hardened `session/resume` retry handling. ([`e106901`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e106901), [`e868b03`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e868b03), [`b71e208`](https://github.com/bukanpeneliti/opencode-agy-client/commit/b71e208))
+
+### Code Mode
+
+#### Improvements
+
+- Decayed warm-worker burst depth back to 2 idle workers when active workspace executions drop to zero, pre-checked multiline `grep` matches before line splitting, bounded `read` newline indexing to the requested window, and skipped redundant pretty-printing for primitive results. ([`27b6562`](https://github.com/bukanpeneliti/opencode-agy-client/commit/27b6562))
+
+#### Bug fixes
+
+- Probed stdio MCP tool annotations accurately and hardened Code Mode tool validation and error handling. ([`94d10bf`](https://github.com/bukanpeneliti/opencode-agy-client/commit/94d10bf))
+
+### Subagents
+
+#### Improvements
+
+- Switched `evaluatePermission` and `beforeTool` file-path checks to async `resolveResourcePathAsync` and skipped redundant second parent revalidation when `permission.assert` auto-allows without prompting the user. ([`e2c086b`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e2c086b))
+
+#### Bug fixes
+
+- Detached reloaded non-`agy-client` subagents cleanly and hardened subagent reload resume and disposal barriers. ([`e7e35c2`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e7e35c2), [`b6f5f33`](https://github.com/bukanpeneliti/opencode-agy-client/commit/b6f5f33))
+
 ## 0.12.2 - 2026-12-24
 
 ### Highlights

@@ -1480,4 +1480,30 @@ describe("scoped permission save patterns", () => {
       expect(deriveSafeShellSavePattern(unsafe, cwd)).toBeUndefined();
     }
   });
+
+  test("deriveSafeShellSavePattern exempts search pattern tokens while still blocking unsafe targets and flags", () => {
+    const cwd = process.cwd();
+
+    expect(deriveSafeShellSavePattern('rg "process\\.env" src/', cwd)).toBe("rg *");
+    expect(deriveSafeShellSavePattern('rg "process\\.env\\.[A-Z_]+" src', cwd)).toBe("rg *");
+    expect(deriveSafeShellSavePattern('rg "credentials" src/', cwd)).toBe("rg *");
+    expect(deriveSafeShellSavePattern('rg "foo/../bar" src/', cwd)).toBe("rg *");
+    expect(deriveSafeShellSavePattern('rg -- "/api/v1" src/', cwd)).toBe("rg *");
+    expect(deriveSafeShellSavePattern('grep -e "process\\.env" src/index.ts', cwd)).toBe("grep *");
+    expect(deriveSafeShellSavePattern('grep --regexp="process\\.env" src/index.ts', cwd)).toBe("grep *");
+    expect(deriveSafeShellSavePattern('git grep "process\\.env" src/', cwd)).toBe("git grep *");
+
+    for (const blocked of [
+      'rg "process\\.env" .env',
+      'rg "process\\.env" ../outside',
+      "grep -f .env foo",
+      "grep --file=.env foo",
+      "rg -g .env foo",
+      'git grep "process\\.env" .env',
+      "rg --pre evil foo",
+      'cat "process\\.env"',
+    ]) {
+      expect(deriveSafeShellSavePattern(blocked, cwd)).toBeUndefined();
+    }
+  });
 });

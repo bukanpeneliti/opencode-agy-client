@@ -134,20 +134,88 @@ function tokenizeCleanShellCommand(trimmed: string): string[] | undefined {
   return tokens.length > 0 ? tokens : undefined;
 }
 
+const SEARCH_SAVE_EXECUTABLES = new Set(["rg", "grep", "egrep", "fgrep", "findstr", "select-string"]);
+const SEARCH_SAVE_PATTERN_OPTIONS = new Set(["--match", "--regexp", "--pattern", "-pattern"]);
+const SEARCH_SAVE_SHORT_VALUE_FLAGS = new Set(["-g", "-t", "-T", "-A", "-B", "-C", "-m", "-f", "-d"]);
+const SEARCH_SAVE_LONG_VALUE_FLAGS = new Set(["--glob", "--iglob", "--type", "--type-not", "--max-count", "--include", "--exclude", "--exclude-dir", "--directories", "--file"]);
+
+function searchSavePatternExemptIndices(tokens: readonly string[], cmd0Key: string): Set<number> {
+  const exempt = new Set<number>();
+  let scanStart: number;
+  if (SEARCH_SAVE_EXECUTABLES.has(cmd0Key)) {
+    scanStart = 1;
+  } else if (cmd0Key === "git" && tokens[1]?.toLowerCase() === "grep") {
+    scanStart = 2;
+  } else {
+    return exempt;
+  }
+
+  let explicitPatternOptionSeen = false;
+  let firstPositionalConsumed = false;
+  let optionsEnded = false;
+  let i = scanStart;
+  while (i < tokens.length) {
+    const value = tokens[i];
+    if (!optionsEnded && value === "--") {
+      optionsEnded = true;
+      i += 1;
+      continue;
+    }
+    if (!optionsEnded && value.startsWith("-") && value.length > 1) {
+      const eq = value.indexOf("=");
+      if (eq > 1) {
+        const name = value.slice(0, eq);
+        const lowerName = name.toLowerCase();
+        if (SEARCH_SAVE_PATTERN_OPTIONS.has(lowerName)) {
+          exempt.add(i);
+          explicitPatternOptionSeen = true;
+        } else if (lowerName === "--file" || name === "-f") {
+          explicitPatternOptionSeen = true;
+        }
+        i += 1;
+        continue;
+      }
+      if (value === "-e" || SEARCH_SAVE_PATTERN_OPTIONS.has(value.toLowerCase())) {
+        if (i + 1 < tokens.length) exempt.add(i + 1);
+        explicitPatternOptionSeen = true;
+        i += 2;
+        continue;
+      }
+      if (SEARCH_SAVE_SHORT_VALUE_FLAGS.has(value) || SEARCH_SAVE_LONG_VALUE_FLAGS.has(value.toLowerCase())) {
+        if (value === "-f" || value.toLowerCase() === "--file") explicitPatternOptionSeen = true;
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (!explicitPatternOptionSeen && !firstPositionalConsumed) {
+      exempt.add(i);
+      firstPositionalConsumed = true;
+    }
+    i += 1;
+  }
+  return exempt;
+}
+
 /** Derives an OpenCode `save` command-prefix pattern (e.g. `"git status *"`) for a single, clean ACP `shell` command. */
 export function deriveSafeShellSavePattern(command: string, cwd?: string): string | undefined {
   const trimmed = command.trim();
   if (!trimmed || trimmed.length > 4096 || /[\x00-\x08\x0a-\x1f\x7f]/.test(trimmed) || scrubSecrets(trimmed) !== trimmed || WIN_ENV_EXPANSION_RE.test(trimmed)) return undefined;
   const tokens = tokenizeCleanShellCommand(trimmed);
   if (!tokens) return undefined;
-  for (const token of tokens) {
-    if (SHELL_DANGEROUS_FLAG_RE.test(token) || isExternalOrUnsafeShellPathToken(token, cwd)) return undefined;
-    const eq = token.indexOf("=");
-    if (eq > 0 && eq < token.length - 1 && isExternalOrUnsafeShellPathToken(token.slice(eq + 1), cwd)) return undefined;
-  }
   const cmd0 = tokens[0];
   if (!SHELL_COMMAND_NAME_RE.test(cmd0)) return undefined;
   const cmd0Key = cmd0.toLowerCase().replace(/\.(?:exe|cmd|bat)$/i, "");
+  const exemptPatterns = searchSavePatternExemptIndices(tokens, cmd0Key);
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (SHELL_DANGEROUS_FLAG_RE.test(token)) return undefined;
+    if (exemptPatterns.has(i)) continue;
+    if (isExternalOrUnsafeShellPathToken(token, cwd)) return undefined;
+    const eq = token.indexOf("=");
+    if (eq > 0 && eq < token.length - 1 && isExternalOrUnsafeShellPathToken(token.slice(eq + 1), cwd)) return undefined;
+  }
   const cmd0Base = cmd0Key.replace(/\d+(?:\.\d+)*$/, "");
   if (UNSAFE_SHELL_SAVE_COMMANDS.has(cmd0Key) || (cmd0Base && cmd0Base !== cmd0Key && UNSAFE_SHELL_SAVE_COMMANDS.has(cmd0Base))) return undefined;
 

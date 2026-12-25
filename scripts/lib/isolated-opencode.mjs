@@ -5,6 +5,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { fileURLToPath } from "node:url";
 
 const LOG_TAIL_LIMIT = 16384;
 
@@ -115,11 +116,22 @@ function pluginEntryMatches(entry, worktreePath) {
     entry.source?.name,
     entry.source?.package,
   ].filter((value) => typeof value === "string");
-  for (const value of values) {
-    if (value.toLowerCase().includes("opencode-agy-client")) return true;
-    if ((value.includes("/") || value.includes("\\")) && samePath(value, worktreePath)) return true;
+  const pathCandidates = values.filter((value) => value.includes("/") || value.includes("\\") || value.includes(":"));
+  if (pathCandidates.length > 0) {
+    if (typeof worktreePath !== "string" || !worktreePath.trim()) return false;
+    return pathCandidates.some((candidate) => {
+      let target = candidate;
+      if (/^file:\/\//i.test(candidate)) {
+        try {
+          target = fileURLToPath(candidate);
+        } catch {
+          return false;
+        }
+      }
+      return samePath(target, worktreePath);
+    });
   }
-  return false;
+  return values.some((value) => value.trim().toLowerCase() === "opencode-agy-client");
 }
 
 function pluginEntryError(entry) {
@@ -431,9 +443,18 @@ export function createIsolatedHarness(options = {}) {
   };
   ensureProbeDirs();
 
+  const redactedSecrets = new Set();
+  const addRedactedSecret = (secret) => {
+    if (typeof secret === "string" && secret.length > 0) {
+      redactedSecrets.add(secret);
+    }
+  };
+
   const redact = (text) => {
     let out = String(text ?? "");
-    const secrets = [password].filter((value) => typeof value === "string" && value.length > 0).sort((a, b) => b.length - a.length);
+    const secrets = [password, ...redactedSecrets]
+      .filter((value) => typeof value === "string" && value.length > 0)
+      .sort((a, b) => b.length - a.length);
     for (const secret of secrets) out = out.split(secret).join("[REDACTED]");
     out = out.replace(/Basic [A-Za-z0-9+/=]{8,}/g, "Basic [REDACTED]");
     out = out.replace(/Bearer [A-Za-z0-9._~+/=-]{8,}/g, "Bearer [REDACTED]");
@@ -1267,6 +1288,7 @@ export function createIsolatedHarness(options = {}) {
       return anyServerStarted;
     },
     redact,
+    addRedactedSecret,
     writeConfig,
     acquireLock,
     releaseLock,

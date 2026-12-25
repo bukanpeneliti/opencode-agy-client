@@ -275,9 +275,7 @@ async function main() {
     if (requestedModel.startsWith("agy-client/")) requestedModel = requestedModel.slice("agy-client/".length);
     const chosenModel = modelFetch.ids.includes(requestedModel)
       ? requestedModel
-      : modelFetch.ids.includes("gemini-4-neon")
-        ? "gemini-4-neon"
-        : (modelFetch.ids.find((id) => !id.toLowerCase().includes("orchestrator")) ?? modelFetch.ids[0]);
+      : (modelFetch.ids.find((id) => !id.toLowerCase().includes("orchestrator")) ?? modelFetch.ids[0]);
     const chosenModelInfo = Array.isArray(modelFetch.models)
       ? modelFetch.models.find((entry) => entry.id === chosenModel || entry.modelID === chosenModel)
       : undefined;
@@ -314,6 +312,7 @@ async function main() {
       options,
       state,
       explicitScenarios: new Set(options.scenarios),
+      noLlm: options.suite === "no-llm" && options.scenarios.length === 0,
     };
     const results = [];
     for (const name of scenarioNames) {

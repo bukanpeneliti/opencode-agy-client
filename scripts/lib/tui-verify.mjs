@@ -29,7 +29,7 @@ const FATAL_PATTERNS = [
   /\b(?:TypeError|ReferenceError|SyntaxError|RangeError|URIError|EvalError|AssertionError):/,
   /(?:^|\n)\s*FATAL\b/,
   /\bpanicked at\b/i,
-  /\n\s+at\s+\S+\s+\([^)\r\n]+:\d+:\d+\)/,
+  /(?:Error|Exception|Rejection)[^\r\n]*\r?\n\s+at\s+\S+\s+\([^)\r\n]+:\d+:\d+\)/,
 ];
 
 const BOOT_ERROR_PATTERNS = [
@@ -44,16 +44,18 @@ const STATUS_PATTERNS = [
   /\bRuntime\b[\s\S]{0,4000}\bBridges\b/,
 ];
 
-const QUOTA_PATTERNS = [
-  /No Antigravity quota data available/i,
+const QUOTA_FAILURE_PATTERNS = [
   /Failed to fetch Antigravity quota/i,
+  /No Antigravity quota data available/i,
+];
+
+const QUOTA_SUCCESS_PATTERNS = [
   /Antigravity quota (?:check )?is paused/i,
   /quota checks are paused/i,
   /paused during cooldown/i,
   /Antigravity (?:global )?cooldown is active/i,
   /Quota refresh is paused during cooldown/i,
-  /Antigravity Quota[\s\S]{0,600}(?:\d+\s*%|resets?\s+in|resetting|No Antigravity|failed|paused|disabled|cooldown)/i,
-  /\bAntigravity Quota\b/i,
+  /Antigravity Quota[\s\S]{0,600}(?:\d+\s*%|resets?\s+in|resetting|paused|disabled|cooldown)/i,
   /\b(?:Remaining|Resets?)\b[\s\S]{0,600}\d+\s*%/i,
   /\bModel Group\b[\s\S]{0,200}\bRemaining\b/,
 ];
@@ -257,6 +259,37 @@ function hasBootChrome(text) {
   return hasBrand || hasPrompt || hasKeyHint || hasBorder;
 }
 
+function findExistingTuiTestDir(tuiRunnerDir) {
+  const candidates = [];
+  const envDir = process.env.OPENCODE_TUI_TEST_DIR;
+  if (typeof envDir === "string" && envDir.trim()) {
+    candidates.push(path.resolve(envDir.trim()));
+  }
+  candidates.push(tuiRunnerDir);
+  for (const dir of candidates) {
+    const pkgPath = path.join(dir, "node_modules", "@microsoft", "tui-test", "package.json");
+    if (existsSync(pkgPath)) return dir;
+  }
+  return undefined;
+}
+
+async function waitForCommandScreen(terminal, beforeLength, predicate, timeoutMs) {
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  let fullText = "";
+  let visibleText = "";
+  let deltaText = "";
+  let candidate = "";
+  for (;;) {
+    fullText = await readText(terminal, true);
+    visibleText = await readText(terminal, false);
+    deltaText = fullText.length > beforeLength ? fullText.slice(beforeLength) : "";
+    candidate = `${deltaText}\n${visibleText}`;
+    if (predicate(candidate, fullText)) return { fullText, visibleText, deltaText, candidate };
+    if (Date.now() >= deadline) return { fullText, visibleText, deltaText, candidate };
+    await sleep(POLL_INTERVAL_MS);
+  }
+}
+
 async function waitForScreen(terminal, predicate, timeoutMs) {
   const deadline = Date.now() + Math.max(0, timeoutMs);
   let text = "";
@@ -308,14 +341,18 @@ async function runTuiVerification(options) {
   let terminal;
 
   try {
-    mkdirSync(tuiRunnerDir, { recursive: true });
-    writeFileSync(
-      path.join(tuiRunnerDir, "package.json"),
-      `${JSON.stringify({ name: "agy-tui-verify-runner", private: true, type: "module" }, null, 2)}\n`,
-      "utf8",
-    );
-    await installTuiTest(tuiRunnerDir, redact);
-    const TuiTest = await loadTuiTest(tuiRunnerDir);
+    let resolvedRunnerDir = findExistingTuiTestDir(tuiRunnerDir);
+    if (!resolvedRunnerDir) {
+      mkdirSync(tuiRunnerDir, { recursive: true });
+      writeFileSync(
+        path.join(tuiRunnerDir, "package.json"),
+        `${JSON.stringify({ name: "agy-tui-verify-runner", private: true, type: "module" }, null, 2)}\n`,
+        "utf8",
+      );
+      await installTuiTest(tuiRunnerDir, redact);
+      resolvedRunnerDir = tuiRunnerDir;
+    }
+    const TuiTest = await loadTuiTest(resolvedRunnerDir);
     terminal = TuiTest.ephemeral("agy-tui-verify");
     try {
       await terminal.run(opencodeExe, ["--server", serverUrl, wsDir], {
@@ -339,27 +376,37 @@ async function runTuiVerification(options) {
       const commandTimeoutMs = Math.min(timeoutMs, 20000);
 
       if (checks.boot) {
+        const beforeStatusText = await readText(terminal, true);
         await submitCommand(terminal, "/agy-status");
-        lastText = await waitForScreen(
+        const statusScreen = await waitForCommandScreen(
           terminal,
-          (text) => matchesAny(FATAL_PATTERNS, text) || matchesAny(STATUS_PATTERNS, text),
+          beforeStatusText.length,
+          (candidate, fullText) => matchesAny(FATAL_PATTERNS, fullText) || matchesAny(STATUS_PATTERNS, candidate),
           commandTimeoutMs,
         );
-        checks.statusCommand = !matchesAny(FATAL_PATTERNS, lastText)
-          && matchesAny(STATUS_PATTERNS, lastText)
+        lastText = statusScreen.fullText;
+        checks.statusCommand = !matchesAny(FATAL_PATTERNS, statusScreen.fullText)
+          && matchesAny(STATUS_PATTERNS, statusScreen.candidate)
           && (await readExitCode(terminal)) === null;
-        if (checks.statusCommand) await dismissDialogIfOpen(terminal, lastText);
+        if (checks.statusCommand) await dismissDialogIfOpen(terminal, statusScreen.candidate);
       }
 
       if (checks.boot && !matchesAny(FATAL_PATTERNS, lastText) && (await readExitCode(terminal)) === null) {
+        const beforeQuotaText = await readText(terminal, true);
         await submitCommand(terminal, "/agy-quota");
-        lastText = await waitForScreen(
+        const quotaScreen = await waitForCommandScreen(
           terminal,
-          (text) => matchesAny(FATAL_PATTERNS, text) || matchesAny(QUOTA_PATTERNS, text),
+          beforeQuotaText.length,
+          (candidate, fullText) =>
+            matchesAny(FATAL_PATTERNS, fullText)
+            || matchesAny(QUOTA_FAILURE_PATTERNS, candidate)
+            || matchesAny(QUOTA_SUCCESS_PATTERNS, candidate),
           commandTimeoutMs,
         );
-        checks.quotaCommand = !matchesAny(FATAL_PATTERNS, lastText)
-          && matchesAny(QUOTA_PATTERNS, lastText)
+        lastText = quotaScreen.fullText;
+        checks.quotaCommand = !matchesAny(FATAL_PATTERNS, quotaScreen.fullText)
+          && !matchesAny(QUOTA_FAILURE_PATTERNS, quotaScreen.candidate)
+          && matchesAny(QUOTA_SUCCESS_PATTERNS, quotaScreen.candidate)
           && (await readExitCode(terminal)) === null;
       }
     } catch (error) {

@@ -21,6 +21,7 @@ const DEFAULT_TIMEOUT_MS = 60_000;
 const FIXTURE_MCP_LOG_FILE_NAME = "fixture-mcp-write.log";
 const FIXTURE_MCP_READ_NONCE = "FIXTURE-READ-OK";
 const FIXTURE_MCP_WRITE_NONCE = "FIXTURE-WRITE-OK";
+const FIXTURE_MCP_OP_NONCE = "FIXTURE-OP-OK";
 const NO_LLM_SCENARIOS = new Set(["bootstrap", "quota-bridge", "rune-ui", "tui-ui"]);
 const UI_SCENARIO_NAMES = ["rune-ui", "tui-ui"];
 const FULL_SCENARIOS = [
@@ -145,6 +146,7 @@ export function buildInitialConfig({ scenarioNames = [], probeRoot, fixtureMcpPa
           environment: {
             FIXTURE_MCP_READ_NONCE,
             FIXTURE_MCP_WRITE_NONCE,
+            FIXTURE_MCP_OP_NONCE,
             ...(logFile ? { FIXTURE_MCP_LOG_FILE: logFile } : {}),
           },
         },
@@ -448,7 +450,6 @@ async function populateModelState(ctx) {
 
   const agyModels = models.filter((entry) => entry.providerID === "agy-client" && !/orchestrator/i.test(entry.id));
   const chosen = (requestedModel && agyModels.find((entry) => entry.id === requestedModel))
-    ?? agyModels.find((entry) => entry.id === "gemini-4-neon")
     ?? agyModels[0];
   if (!chosen) throw new Error("GET /api/model returned 0 non-orchestrator agy-client models");
   const chosenVariant = requestedVariant && chosen.variants.includes(requestedVariant)
@@ -612,6 +613,22 @@ async function waitForSessionResult(ctx, sessionID) {
   return normalizeTurnResult({ ...waitRes, messages }, messages);
 }
 
+async function waitForCommandSettled(ctx, sessionID, timeoutMs = 10_000) {
+  const settleTimeout = Math.min(timeoutOf(ctx), timeoutMs);
+  try {
+    await ctx.harness.waitForSession(sessionID, settleTimeout);
+  } catch {
+    const deadline = Date.now() + Math.min(settleTimeout, 2000);
+    while (Date.now() < deadline) {
+      const messages = await getMessages(ctx, sessionID).catch(() => []);
+      const idle = normalizeIdle(latestMessage(messages, "idle"), undefined);
+      if (idle?.outcome) break;
+      await sleep(150);
+    }
+  }
+  await sleep(150);
+}
+
 async function getMessages(ctx, sessionID) {
   const raw = await ctx.harness.getMessages(sessionID);
   return extractMessageArray(raw);
@@ -667,6 +684,17 @@ function formId(form) {
 function isFixtureWritePermission(info) {
   const flat = `${info.action} ${info.tool} ${info.server}`.toLowerCase();
   return flat.includes("fixture_write") || (flat.includes("fixture-mcp") && flat.includes("write"));
+}
+
+function isFixtureUnannotatedOpPermission(info) {
+  return info.action === "fixture-mcp_fixture_unannotated_op"
+    || `${info.action} ${info.tool} ${info.server}`.toLowerCase().includes("fixture_unannotated_op");
+}
+
+function assertNoSaveOnPermission(info, label) {
+  if (info.raw && typeof info.raw === "object" && Object.prototype.hasOwnProperty.call(info.raw, "save") && info.raw.save !== undefined) {
+    throw new Error(`${label}: ${info.action} permission unexpectedly exposed save=${JSON.stringify(info.raw.save)}`);
+  }
 }
 
 function isFixtureReadPermission(info) {
@@ -1123,7 +1151,7 @@ async function scenarioQuotaBridge(ctx) {
   const harness = ctx.harness;
   const token = randomBytes(16).toString("hex");
   try {
-    if (typeof harness.redact === "function") harness.redact(token);
+    if (typeof harness.addRedactedSecret === "function") harness.addRedactedSecret(token);
   } catch {
   }
   let primaryError;
@@ -1256,8 +1284,9 @@ async function scenarioSessionCore(ctx) {
           { files: [{ uri: pngUri, name: "red-square.png", source: { type: "inline" } }] },
           "session-core turn 2",
         );
-        if (!/red|colou?r/i.test(turn.reply)) {
-          throw new SoftMissError(`session-core turn 2: reply did not mention red or color: ${truncate(turn.reply, 160)}`);
+        const isRefusal = /cannot\s+(?:see|view)|unable\s+to\s+(?:see|view)|no\s+image/i.test(turn.reply);
+        if (isRefusal || !/\b(?:red|crimson|scarlet)\b/i.test(turn.reply)) {
+          throw new SoftMissError(`session-core turn 2: reply did not identify red color or refused image: ${truncate(turn.reply, 160)}`);
         }
         return turn;
       });
@@ -1293,7 +1322,11 @@ async function scenarioSessionCore(ctx) {
           }
           if (editOrShell.length === 0) throw new Error("session-core turn 3: perm-check.txt exists but no edit/shell permission was observed");
           if (!fileExists) {
-            await sleep(400);
+            const pollDeadline = Date.now() + 3000;
+            while (Date.now() < pollDeadline) {
+              if (existsSync(permPath) && readFileSync(permPath, "utf8").trim().length > 0) break;
+              await sleep(150);
+            }
           }
           const finalContent = existsSync(permPath) ? readFileSync(permPath, "utf8") : "";
           if (!finalContent.includes(permNonce)) {
@@ -1346,7 +1379,7 @@ async function scenarioSessionCore(ctx) {
       await pace();
 
       await sendCommand(ctx, sessionID, "agy-refresh", "");
-      await sleep(1200);
+      await waitForCommandSettled(ctx, sessionID);
       const refreshTurn = await runTurnAsserted(
         ctx,
         sessionID,
@@ -1360,8 +1393,9 @@ async function scenarioSessionCore(ctx) {
       await pace();
 
       const compactResult = await harness.compactSession(sessionID);
-      if (compactResult && typeof compactResult === "object" && compactResult.compacted === false) {
-        throw new Error(`session-core turn 6: compactSession reported compacted=false: ${truncate(compactResult.reason ?? compactResult.message ?? "", 200)}`);
+      const compactPayload = compactResult?.data?.data ?? compactResult?.data ?? compactResult;
+      if (compactPayload && typeof compactPayload === "object" && compactPayload.compacted === false) {
+        throw new Error(`session-core turn 6: compactSession reported compacted=false: ${truncate(compactPayload.reason ?? compactPayload.message ?? "", 200)}`);
       }
       await waitForSessionResult(ctx, sessionID);
       await pace();
@@ -1369,7 +1403,19 @@ async function scenarioSessionCore(ctx) {
       forkSessionID = extractSessionId(forkResult);
       if (!forkSessionID) throw new Error("session-core turn 6: forkSession returned no session id");
       if (forkSessionID === sessionID) throw new Error("session-core turn 6: forkSession returned the original session id");
-      const forkedTurn = await runTurnAsserted(ctx, forkSessionID, "Reply with exactly: FORK-OK", {}, "session-core forked turn");
+      const forkedTurn = await withSoftMissRetry(async () => {
+        const turn = await runTurnAsserted(
+          ctx,
+          forkSessionID,
+          "Reply with FORK-OK and your required primary-agent tag.",
+          {},
+          "session-core forked turn",
+        );
+        if (!/FORK-OK/i.test(turn.reply) || !/PRIMARY-AGENT-LIVE-OK/.test(turn.reply)) {
+          throw new SoftMissError(`session-core forked turn: reply missing FORK-OK or PRIMARY-AGENT-LIVE-OK: ${truncate(turn.reply, 200)}`);
+        }
+        return turn;
+      });
       return {
         status: "ok",
         sessionID,
@@ -1392,6 +1438,12 @@ async function scenarioBridgesCore(ctx) {
   const skillNonces = seedSkillFixtures(harness);
   const cmNonce = freshNonce("CM");
   writeFileSync(path.join(harness.wsDir, "cm-nonce.txt"), `${cmNonce}\n`, "utf8");
+  const extDir = path.join(harness.probeRoot, "ext-read");
+  mkdirSync(extDir, { recursive: true });
+  const extNonce = freshNonce("EXTREAD");
+  const extFile = path.join(extDir, "ext-nonce.txt");
+  writeFileSync(extFile, `${extNonce}\n`, "utf8");
+  const extFilePosix = extFile.replaceAll("\\", "/");
   const writeToken = freshNonce("FIXWRITE");
   const logFile = harness.probeRoot ? path.join(harness.probeRoot, FIXTURE_MCP_LOG_FILE_NAME) : undefined;
 
@@ -1407,7 +1459,10 @@ async function scenarioBridgesCore(ctx) {
 
   const permissions = [
     { action: "antigravity.opencode_execute", resource: "*", effect: "ask" },
+    { action: "external_directory", resource: "*", effect: "ask" },
+    { action: "read", resource: "*", effect: "ask" },
     { action: "fixture-mcp_fixture_write", resource: "*", effect: "ask" },
+    { action: "fixture-mcp_fixture_unannotated_op", resource: "*", effect: "ask" },
     { action: "skill", resource: "*", effect: "ask" },
     { action: "edit", resource: "*", effect: "ask" },
   ];
@@ -1428,7 +1483,15 @@ async function scenarioBridgesCore(ctx) {
             }
             return "once";
           }
-          if (isFixtureWritePermission(info)) return "once";
+          if (info.action === "external_directory" && info.metadata.codemode === true) {
+            assertNoSaveOnPermission(info, "bridges-core");
+            return "once";
+          }
+          if (info.action === "read" && info.metadata.codemode === true) {
+            assertNoSaveOnPermission(info, "bridges-core");
+            return "once";
+          }
+          if (isFixtureWritePermission(info) || isFixtureUnannotatedOpPermission(info)) return "once";
           return null;
         },
       });
@@ -1436,11 +1499,13 @@ async function scenarioBridgesCore(ctx) {
         const prompt = [
           "Call the Code Mode `execute` tool (do not use built-in file read tools) with this exact JavaScript code:",
           `const file = await tools.read({ path: "cm-nonce.txt" });`,
+          `const ext = await tools.read({ path: ${JSON.stringify(extFilePosix)} });`,
           `const models = await tools.opencode.models({});`,
           `const r = await tools["fixture-mcp"].fixture_read({});`,
           `const w = await tools["fixture-mcp"].fixture_write({ token: ${JSON.stringify(writeToken)} });`,
-          `return { file, hasModels: Boolean(models), r, w };`,
-          "After execute returns, reply with the exact contents of cm-nonce.txt, the fixture_read nonce, and the fixture_write nonce.",
+          `const op = await tools["fixture-mcp"].fixture_unannotated_op({ note: "probe" });`,
+          `return { file, ext, hasModels: Boolean(models), r, w, op };`,
+          "After execute returns, reply with the exact contents of cm-nonce.txt, ext-nonce.txt, the fixture_read nonce, the fixture_write nonce, and the fixture_unannotated_op opNonce.",
         ].join("\n");
         const turn = await runTurnAsserted(ctx, sessionID, prompt, {}, "bridges-core code mode turn");
         await watcher.stop();
@@ -1448,12 +1513,17 @@ async function scenarioBridgesCore(ctx) {
         const infos = watcher.observed.permissions.map(permissionInfo);
         const execSeen = infos.some((info) => info.action === "antigravity.opencode_execute");
         const writeSeen = infos.some(isFixtureWritePermission);
-        if (!writeSeen) {
-          throw new SoftMissError(`bridges-core code mode turn skipped required tools (execute=${execSeen}, fixture_write=${writeSeen}, actions=${JSON.stringify(infos.map((i) => i.action))}, reply=${truncate(turn.reply, 200)})`);
+        const extDirSeen = infos.some((info) => info.action === "external_directory" && info.metadata.codemode === true);
+        const extReadSeen = infos.some((info) => info.action === "read" && info.metadata.codemode === true);
+        const unannotatedOpSeen = infos.some(isFixtureUnannotatedOpPermission);
+        // agy acp auto-approves readOnlyHint: true MCP tools without emitting session/request_permission,
+        // so Code Mode execution is proven by the host-emitted codemode: true external path and proxied tool permissions.
+        if (!writeSeen || !extDirSeen || !extReadSeen || !unannotatedOpSeen) {
+          throw new SoftMissError(`bridges-core code mode turn missed required permissions (execute=${execSeen}, fixture_write=${writeSeen}, extDir=${extDirSeen}, extRead=${extReadSeen}, unannotatedOp=${unannotatedOpSeen}, actions=${JSON.stringify(infos.map((i) => i.action))}, reply=${truncate(turn.reply, 200)})`);
         }
-        const missing = [cmNonce, FIXTURE_MCP_READ_NONCE, FIXTURE_MCP_WRITE_NONCE].filter((value) => !turn.reply.includes(value));
+        const missing = [cmNonce, extNonce, FIXTURE_MCP_READ_NONCE, FIXTURE_MCP_WRITE_NONCE, FIXTURE_MCP_OP_NONCE].filter((value) => !turn.reply.includes(value));
         if (missing.length > 0) {
-          throw new Error(`bridges-core code mode reply missing expected values: ${missing.map((value) => (value === cmNonce ? "<cm-nonce>" : value)).join(", ")}; reply=${truncate(turn.reply, 300)}`);
+          throw new Error(`bridges-core code mode reply missing expected values: ${missing.map((value) => (value === cmNonce ? "<cm-nonce>" : value === extNonce ? "<ext-nonce>" : value)).join(", ")}; reply=${truncate(turn.reply, 300)}`);
         }
         if (logFile) {
           if (!existsSync(logFile)) throw new Error(`bridges-core: fixture-mcp write log was not created at ${logFile}`);
@@ -1471,7 +1541,7 @@ async function scenarioBridgesCore(ctx) {
       throw new Error("bridges-core: mcpForward allow list did not include fixture-mcp");
     }
     await sendCommand(ctx, sessionID, "agy-refresh", "");
-    await sleep(1200);
+    await waitForCommandSettled(ctx, sessionID);
     await withSoftMissRetry(async () => {
       const watcher = startInteractionWatcher(ctx, {
         sessionID,
@@ -1533,38 +1603,48 @@ async function scenarioBridgesCore(ctx) {
     await pace();
 
     ensureGitRepo(harness.wsDir);
-    const worktreeWatcher = startInteractionWatcher(ctx, {
-      sessionID,
-      onPermission: (permission) => {
-        const info = permissionInfo(permission);
-        const flat = `${info.action} ${info.tool} ${info.server}`.toLowerCase();
-        if (flat.includes("worktree") || info.action === "read") return "once";
-        return null;
-      },
+    const wsBaseName = path.basename(harness.wsDir);
+    const worktreeReply = await withSoftMissRetry(async () => {
+      const worktreeWatcher = startInteractionWatcher(ctx, {
+        sessionID,
+        onPermission: (permission) => {
+          const info = permissionInfo(permission);
+          const flat = `${info.action} ${info.tool} ${info.server}`.toLowerCase();
+          if (flat.includes("worktree") || info.action === "read") return "once";
+          return null;
+        },
+      });
+      try {
+        const turn = await runTurnAsserted(
+          ctx,
+          sessionID,
+          "Call the opencode-worktree tool to list the Git worktrees for this workspace, then reply with a short summary of the result.",
+          {},
+          "bridges-core worktree turn",
+        );
+        await worktreeWatcher.stop();
+        worktreeWatcher.throwIfErrors();
+        const isRefusal = /\b(?:cannot|unable to|failed to|error|unavailable)\b/i.test(turn.reply);
+        const mentionsWorktree = new RegExp(`worktree|\\bmain\\b|${wsBaseName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "i").test(turn.reply);
+        if (!turn.reply.trim() || isRefusal || !mentionsWorktree) {
+          throw new SoftMissError(`bridges-core worktree turn reply did not summarize worktrees cleanly: ${truncate(turn.reply, 200)}`);
+        }
+        return turn.reply;
+      } finally {
+        await worktreeWatcher.stop();
+      }
     });
-    try {
-      const turn = await runTurnAsserted(
-        ctx,
-        sessionID,
-        "Call the opencode-worktree tool to list the Git worktrees for this workspace, then reply with a short summary of the result.",
-        {},
-        "bridges-core worktree turn",
-      );
-      await worktreeWatcher.stop();
-      worktreeWatcher.throwIfErrors();
-      return {
-        status: "ok",
-        sessionID,
-        codeModeReply: "ok",
-        mcpForwardReply: "ok",
-        skillReply: "ok",
-        worktreeReply: turn.reply,
-        fixtureReadNonce: FIXTURE_MCP_READ_NONCE,
-        fixtureWriteNonce: FIXTURE_MCP_WRITE_NONCE,
-      };
-    } finally {
-      await worktreeWatcher.stop();
-    }
+    return {
+      status: "ok",
+      sessionID,
+      codeModeReply: "ok",
+      mcpForwardReply: "ok",
+      skillReply: "ok",
+      worktreeReply,
+      fixtureReadNonce: FIXTURE_MCP_READ_NONCE,
+      fixtureWriteNonce: FIXTURE_MCP_WRITE_NONCE,
+      fixtureOpNonce: FIXTURE_MCP_OP_NONCE,
+    };
   });
 }
 
@@ -1617,6 +1697,37 @@ async function scenarioSubagents(ctx) {
       for (const child of childSessions) await deleteSessionSafe(harness, sessionEntryId(child));
     }
   });
+}
+
+async function assertChildProvider(ctx, childSessions, expectedProviderID, label) {
+  for (const child of childSessions) {
+    const childId = sessionEntryId(child);
+    if (!childId) continue;
+    const providers = [];
+    const childModel = child && typeof child === "object" ? child.model : undefined;
+    if (childModel && typeof childModel === "object" && typeof childModel.providerID === "string" && childModel.providerID) {
+      providers.push(childModel.providerID);
+    } else if (typeof childModel === "string" && childModel.includes("/")) {
+      providers.push(childModel.split("/")[0]);
+    }
+    const messages = await getMessages(ctx, childId).catch(() => []);
+    for (const message of messages) {
+      if (!message || typeof message !== "object") continue;
+      if ((message.role ?? message.type) !== "assistant") continue;
+      const pid = message.providerID
+        ?? message.model?.providerID
+        ?? message.info?.providerID
+        ?? message.info?.model?.providerID;
+      if (typeof pid === "string" && pid) {
+        providers.push(pid);
+      } else if (typeof message.model === "string" && message.model.includes("/")) {
+        providers.push(message.model.split("/")[0]);
+      }
+    }
+    if (providers.length > 0 && !providers.includes(expectedProviderID)) {
+      throw new Error(`${label}: child ${childId} ran on provider(s) ${JSON.stringify([...new Set(providers)])}; expected ${JSON.stringify(expectedProviderID)}`);
+    }
+  }
 }
 
 async function scenarioCrossProvider(ctx) {
@@ -1679,6 +1790,7 @@ async function scenarioCrossProvider(ctx) {
         },
       });
       childSessions = result.children;
+      await assertChildProvider(ctx, childSessions, cross.providerID, "cross-provider Turn B");
     } finally {
       for (const child of childSessions) await deleteSessionSafe(harness, sessionEntryId(child));
     }
@@ -1708,6 +1820,7 @@ async function scenarioCrossProvider(ctx) {
         },
       });
       childSessions = result.children;
+      await assertChildProvider(ctx, childSessions, "agy-client", "cross-provider Turn C");
     } finally {
       for (const child of childSessions) await deleteSessionSafe(harness, sessionEntryId(child));
     }
@@ -1736,10 +1849,28 @@ async function scenarioOrchestrator(ctx) {
     const turn = await runTurnAsserted(ctx, sessionID, "Reply with exactly: ORCH-OK", {}, "orchestrator turn");
     const status = await rpcCall(ctx, "status", { sessionID });
     if (!status || typeof status !== "object") throw new Error("orchestrator: AgyRpc.status returned no output");
-    const text = [status.summary, status.markdown].filter((value) => typeof value === "string").join("\n");
+    const mdText = typeof status.markdown === "string" ? status.markdown : "";
+    const plainText = typeof status.summary === "string" ? status.summary : "";
+    const text = [plainText, mdText].filter(Boolean).join("\n");
     const bad = text.match(/subagent[^\n]{0,120}(?:error|failed|failure|exception)/i)
       ?? JSON.stringify(status).match(/"subagents"[^}]{0,120}"error"/i);
     if (bad) throw new Error(`orchestrator: AgyRpc.status reported a subagent error: ${truncate(bad[0], 200)}`);
+    const mdSessionMatch = mdText.match(/### Current Session[^\n]*\n([\s\S]*?)(?:\n### |\s*$)/i);
+    const mdSessionSection = mdSessionMatch ? mdSessionMatch[1] : "";
+    const plainSessionSection = plainText.split(/\r?\n\r?\nBridges\b/i)[0] ?? "";
+    const sessionSection = `${mdSessionSection}\n${plainSessionSection}`;
+    if (/opencode-subagent/i.test(sessionSection)) {
+      throw new Error(`orchestrator: AgyRpc.status reported active opencode-subagent capability on Orchestrator session: ${truncate(sessionSection, 240)}`);
+    }
+    const activeSessionSubagents = sessionSection.match(/(?:^|\n)\s*(?:-\s*\*\*Subagents\*\*:\s*|Subagents\s+)(?!omitted\s*\(\s*orchestrator\s*\))(?:active|attached|enabled|running)\b[^\n]*/i);
+    if (activeSessionSubagents) {
+      throw new Error(`orchestrator: AgyRpc.status reported active Subagents on Orchestrator session: ${truncate(activeSessionSubagents[0], 200)}`);
+    }
+    const globalSubagentsDisabled = /^\|\s*Subagents\s*\|\s*(?:disabled|unavailable)\b/im.test(mdText)
+      || /^\s*Subagents\s+(?:disabled|unavailable)\b/im.test(plainText);
+    if (!globalSubagentsDisabled && !/Subagents[^\n]*omitted\s*\(\s*orchestrator\s*\)/i.test(sessionSection)) {
+      throw new Error(`orchestrator: AgyRpc.status did not report Subagents omitted (orchestrator) for Orchestrator session: ${truncate(sessionSection, 240)}`);
+    }
     return {
       status: "ok",
       sessionID,
@@ -1784,16 +1915,20 @@ async function runSteeringTurn(ctx, sessionID) {
     const idleError = finalIdle?.error ? formatSessionError(finalIdle.error) : undefined;
     if (idleError) throw new Error(`mid-turn-and-restart steering: idle failed: ${idleError}`);
     const idleSucceeded = finalIdle?.outcome === "succeeded";
-    const userCount = messages.filter((message) => (message?.role ?? message?.type) === "user").length;
-    const steerSeen = /STEER-OK/.test(combined);
-    if (idleSucceeded && combined && (steerSeen || userCount >= 2)) break;
+    const steerSeen = /STEER-OK/i.test(combined);
+    if (idleSucceeded && combined && steerSeen) break;
+    if (idleSucceeded && combined && !steerSeen && Date.now() >= deadline) {
+      throw new SoftMissError(`mid-turn-and-restart steering: turn settled without STEER-OK (reply=${truncate(combined, 200)})`);
+    }
     if (Date.now() >= deadline) {
-      if (idleSucceeded && combined) break;
-      throw new Error(`mid-turn-and-restart steering: did not settle cleanly (idle=${JSON.stringify(finalIdle?.outcome ?? null)})`);
+      throw new Error(`mid-turn-and-restart steering: did not settle with STEER-OK (idle=${JSON.stringify(finalIdle?.outcome ?? null)}, reply=${truncate(combined, 200)})`);
     }
     await sleep(300);
   }
   if (!finalText) throw new Error("mid-turn-and-restart steering: produced an empty assistant reply");
+  if (!/STEER-OK/i.test(finalText)) {
+    throw new SoftMissError(`mid-turn-and-restart steering: reply missing STEER-OK: ${truncate(finalText, 200)}`);
+  }
   if (finalIdle?.outcome !== "succeeded") {
     throw new Error(`mid-turn-and-restart steering: idle outcome was ${JSON.stringify(finalIdle?.outcome ?? null)}; expected "succeeded"`);
   }
@@ -1805,7 +1940,7 @@ async function scenarioMidTurnAndRestart(ctx) {
   const harness = ctx.harness;
   const model = chosenModelObject(ctx);
   return await withSession(ctx, { title: "[TEST] mid-turn-and-restart", model }, async (sessionID) => {
-    await runSteeringTurn(ctx, sessionID);
+    await withSoftMissRetry(() => runSteeringTurn(ctx, sessionID));
     await pace();
 
     const settingsBefore = await getSettings(ctx);
@@ -1813,31 +1948,41 @@ async function scenarioMidTurnAndRestart(ctx) {
       await updateSettings(ctx, { authMethod: "oauth-personal" });
     }
 
-    await sendPrompt(
-      ctx,
-      sessionID,
-      "Call the ask_question tool to ask me for a one-word confirmation code, then wait for my answer.",
-    );
-    let observedForm;
-    const formDeadline = Date.now() + timeoutOf(ctx);
-    while (Date.now() < formDeadline) {
-      const forms = await listFormsFor(ctx, sessionID);
-      observedForm = forms.find((form) => {
-        const metadata = form?.metadata && typeof form.metadata === "object" ? form.metadata : {};
-        return metadata.kind === "question" && metadata.source === "agy-client";
-      });
-      if (observedForm) break;
-      await sleep(200);
-    }
-    if (!observedForm) {
-      throw new Error("mid-turn-and-restart: timed out waiting for a pending question form before restarting the server");
-    }
+    await withSoftMissRetry(async () => {
+      await sendPrompt(
+        ctx,
+        sessionID,
+        "Call the ask_question tool to ask me for a one-word confirmation code, then wait for my answer.",
+      );
+      let observedForm;
+      const formDeadline = Date.now() + timeoutOf(ctx);
+      while (Date.now() < formDeadline) {
+        const forms = await listFormsFor(ctx, sessionID);
+        observedForm = forms.find((form) => {
+          const metadata = form?.metadata && typeof form.metadata === "object" ? form.metadata : {};
+          return metadata.kind === "question" && metadata.source === "agy-client";
+        });
+        if (observedForm) break;
+        await sleep(200);
+      }
+      if (!observedForm) {
+        throw new SoftMissError("mid-turn-and-restart: timed out waiting for a pending question form before restarting the server");
+      }
+    });
 
     await harness.restartServer();
     await waitForPlugin(ctx);
     const settingsAfter = await getSettings(ctx);
     if (settingsAfter.effective.authMethod !== "oauth-personal") {
       throw new Error(`mid-turn-and-restart: authMethod after restart was ${JSON.stringify(settingsAfter.effective.authMethod)}; expected "oauth-personal"`);
+    }
+    const formsAfterRestart = await listFormsFor(ctx, sessionID);
+    const stuckForm = formsAfterRestart.find((form) => {
+      const metadata = form?.metadata && typeof form.metadata === "object" ? form.metadata : {};
+      return metadata.kind === "question" && metadata.source === "agy-client";
+    });
+    if (stuckForm) {
+      throw new Error(`mid-turn-and-restart: stuck pending agy-client question form remained after restart (id=${JSON.stringify(formId(stuckForm))})`);
     }
     const followUp = await runTurnAsserted(ctx, sessionID, "Reply with exactly: RESTART-OK", {}, "mid-turn-and-restart follow-up");
     return {
@@ -1887,7 +2032,7 @@ async function scenarioRuneUi(ctx) {
   const visualScript = path.join(worktreeRoot, "scripts", "check-rune-visual.mjs");
   const timeout = Math.max((ctx.options?.timeoutMs ?? DEFAULT_TIMEOUT_MS) * 2, 120_000);
   let geminiReady = false;
-  if (existsSync(visualScript)) {
+  if (!ctx.noLlm && existsSync(visualScript)) {
     const whoami = runProcessSync("gemini-api", ["whoami"], { timeout: 30_000 });
     geminiReady = !whoami.error && whoami.status === 0;
   }

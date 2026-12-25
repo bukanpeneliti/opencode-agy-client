@@ -20,6 +20,15 @@ const TOOLS = [
     },
     annotations: { readOnlyHint: false, destructiveHint: false },
   },
+  {
+    name: "fixture_unannotated_op",
+    description: "Fixture operation without annotations for permission gating probes.",
+    inputSchema: {
+      type: "object",
+      properties: { note: { type: "string" } },
+      additionalProperties: false,
+    },
+  },
 ];
 
 function send(message) {
@@ -83,6 +92,14 @@ function handleRequest(message) {
       const writeNonce = process.env.FIXTURE_MCP_WRITE_NONCE || "FIXTURE-WRITE-OK";
       sendResult(id, {
         content: [{ type: "text", text: JSON.stringify({ written: token, writeNonce }) }],
+      });
+      return;
+    }
+    if (name === "fixture_unannotated_op") {
+      const opNonce = process.env.FIXTURE_MCP_OP_NONCE || "FIXTURE-OP-OK";
+      const note = typeof args?.note === "string" ? args.note : "";
+      sendResult(id, {
+        content: [{ type: "text", text: JSON.stringify({ opNonce, note }) }],
       });
       return;
     }

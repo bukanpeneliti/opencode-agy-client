@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -1951,6 +1951,56 @@ describe("worktree bridge parallel canonicalization", () => {
       } finally {
         await host.dispose();
         try { if (process.platform === "win32") fs.rmdirSync(aliasWt); else fs.unlinkSync(aliasWt); } catch {}
+      }
+    });
+  });
+
+  test("worktree_remove canonicalizes each recorded worktree path once across refresh and match validation", async () => {
+    await withTempDir("agy-worktree-remove-canonical-once-", async (root) => {
+      const cwd = path.join(root, "cwd");
+      const recorded = path.join(root, "recorded-wt");
+      const other = path.join(root, "other-wt");
+      fs.mkdirSync(cwd, { recursive: true });
+      fs.mkdirSync(recorded, { recursive: true });
+      fs.mkdirSync(other, { recursive: true });
+      let listCalls = 0;
+      let refreshCalls = 0;
+      const removed: string[] = [];
+      const host = new WorktreeBridgeHost(
+        {
+          projectID: "proj_canonical_once",
+          worktree: {
+            list: async () => {
+              listCalls += 1;
+              return listCalls === 1 ? [{ directory: other }] : [{ directory: recorded }, { directory: other }];
+            },
+            refresh: async () => {
+              refreshCalls += 1;
+            },
+            remove: async (input: { directory: string }) => {
+              removed.push(input.directory);
+            },
+          },
+          permission: { assert: async () => {} },
+        } as OpenCodeWorktreeHostContext,
+        () => "build",
+      );
+      const realpathSpy = spyOn(fs.promises, "realpath");
+      try {
+        const server = await host.buildMcpServer("ses_canonical_once", cwd);
+        const res = await callTool(server!, "worktree_remove", { directory: path.relative(cwd, recorded) });
+        expect(res.isError).toBeUndefined();
+        expect(refreshCalls).toBe(1);
+        expect(listCalls).toBe(3);
+        expect(removed).toEqual([recorded]);
+        const canonicalCalls = (target: string) =>
+          realpathSpy.mock.calls.filter(([p]) => normalizePathKey(String(p)) === normalizePathKey(target)).length;
+        expect(canonicalCalls(recorded)).toBe(1);
+        expect(canonicalCalls(other)).toBe(1);
+        expect(canonicalCalls(cwd)).toBe(1);
+      } finally {
+        realpathSpy.mockRestore();
+        await host.dispose();
       }
     });
   });

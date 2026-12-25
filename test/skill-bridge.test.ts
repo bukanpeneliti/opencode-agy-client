@@ -2223,4 +2223,67 @@ describe("skill bridge perf caches and async companion walk", () => {
       }
     });
   });
+
+  test("opencode-skill list skips redundant stats within TTL while load sees edits and invalidation clears cached timestamps", async () => {
+    await withTempDir("agy-skill-stat-ttl-", async (root) => {
+      clearNativeSkillCaches();
+      const skillDir = path.join(root, ".opencode", "skills", "stat-ttl-skill");
+      fs.mkdirSync(skillDir, { recursive: true });
+      const skillMd = path.join(skillDir, "SKILL.md");
+      const t0 = new Date("2024-01-01T00:00:00Z");
+      const t1 = new Date("2024-01-01T00:00:10Z");
+      fs.writeFileSync(skillMd, "# Stat TTL V1\n", "utf8");
+      fs.utimesSync(skillMd, t0, t0);
+      const host = new SkillBridgeHost(() => [{ id: "stat-ttl-skill", description: "Stat TTL skill", path: skillMd }]);
+      const statSpy = spyOn(fs.promises, "stat");
+      const skillMdStats = () => statSpy.mock.calls.filter(([p]) => path.resolve(String(p)) === path.resolve(skillMd)).length;
+      try {
+        const server = await host.buildMcpServer("ses_stat_ttl", root);
+        const token = server!.headers[0]!.value.replace(/^Bearer /, "");
+        const list = async () => {
+          const res = await callMcpRpc(server!.url, token, "tools/call", { name: "list", arguments: {} });
+          expect(res.status).toBe(200);
+          return JSON.parse(res.body.result.content[0].text) as { skills: Array<{ id?: string; hasDirectory?: boolean }> };
+        };
+        const load = async () => {
+          const res = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "stat-ttl-skill" } });
+          expect(res.status).toBe(200);
+          return res.body.result.content[0].text as string;
+        };
+
+        const firstList = await list();
+        expect(firstList.skills.map((s) => ({ id: s.id, hasDirectory: s.hasDirectory }))).toEqual([
+          { id: "stat-ttl-skill", hasDirectory: true },
+        ]);
+        const afterFirstList = skillMdStats();
+        expect(afterFirstList).toBe(1);
+
+        const secondList = await list();
+        expect(secondList.skills[0]?.hasDirectory).toBe(true);
+        expect(skillMdStats()).toBe(afterFirstList);
+
+        const firstLoad = await load();
+        expect(firstLoad).toContain("# Stat TTL V1");
+        const afterFirstLoad = skillMdStats();
+        expect(afterFirstLoad).toBeGreaterThan(afterFirstList);
+
+        fs.writeFileSync(skillMd, "# Stat TTL V2 edited\n", "utf8");
+        fs.utimesSync(skillMd, t1, t1);
+        const secondLoad = await load();
+        expect(secondLoad).toContain("# Stat TTL V2 edited");
+        const afterSecondLoad = skillMdStats();
+        expect(afterSecondLoad).toBeGreaterThan(afterFirstLoad);
+
+        host.invalidateSkillCache();
+        expect(skillBridgeCacheSizesForTests().skillDirectories).toBe(0);
+        const afterInvalidation = await list();
+        expect(afterInvalidation.skills[0]?.hasDirectory).toBe(true);
+        expect(skillMdStats()).toBe(afterSecondLoad + 1);
+      } finally {
+        statSpy.mockRestore();
+        clearNativeSkillCaches();
+        await host.dispose();
+      }
+    });
+  });
 });

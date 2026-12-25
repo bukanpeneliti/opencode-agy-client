@@ -163,6 +163,7 @@ function formatFileReadError(code: FileReadErrorCode, kind: "companion" | "skill
 
 const MAX_STRIPPED_SKILL_FILE_CACHE = 128;
 const MAX_SKILL_DIR_CACHE = 128;
+const SKILL_DIR_STAT_TTL_MS = 2_000;
 const MAX_NATIVE_SKILL_DIR_CACHE = 64;
 const MAX_SKILL_INSTRUCTION_BLOCK_CACHE = 64;
 const MAX_SKILL_BODY_CACHE = 128;
@@ -188,7 +189,7 @@ const nativeSkillDirCache = new Map<string, { readonly expiresAt: number; readon
 const nativeSkillDirRefreshInFlight = new Map<string, number>();
 const nativeSkillDirScanInFlight = new Map<string, Promise<ReadonlyMap<string, string>>>();
 const strippedSkillFileCache = new Map<string, StrippedSkillFileCacheEntry>();
-const skillDirCache = new Map<string, { readonly mtimeMs: number; readonly dir: string | undefined }>();
+const skillDirCache = new Map<string, { readonly mtimeMs: number; readonly dir: string | undefined; readonly checkedAt: number }>();
 const skillInstructionBlockCache = new Map<string, { readonly expiresAt: number; readonly value: string | undefined }>();
 const skillBodyCache = new Map<string, SkillBodyCacheEntry>();
 const companionListingCache = new Map<string, CompanionListingCacheEntry>();
@@ -626,16 +627,21 @@ function capUtf8Output(text: string, maxBytes = MAX_SKILL_CONTENT_BYTES): string
   return maxBytes <= markerBytes ? sliceUtf8(maxBytes) : `${sliceUtf8(maxBytes - markerBytes)}${marker}`;
 }
 
-async function resolveSkillDirectory(skill: ResolvedOpenCodeSkill): Promise<string | undefined> {
+async function resolveSkillDirectory(skill: ResolvedOpenCodeSkill, options?: { readonly allowCachedStat?: boolean }): Promise<string | undefined> {
   if (!skill.path) return undefined;
+  const cached = skillDirCache.get(skill.path);
+  if (options?.allowCachedStat && cached && Date.now() - cached.checkedAt < SKILL_DIR_STAT_TTL_MS) return cached.dir;
   let stat: fs.Stats;
   try { stat = await fs.promises.stat(skill.path); } catch { return undefined; }
-  const cached = skillDirCache.get(skill.path);
-  if (cached && cached.mtimeMs === stat.mtimeMs) return cached.dir;
+  const checkedAt = Date.now();
+  if (cached && cached.mtimeMs === stat.mtimeMs) {
+    skillDirCache.set(skill.path, { mtimeMs: cached.mtimeMs, dir: cached.dir, checkedAt });
+    return cached.dir;
+  }
   let dir: string | undefined;
   try { dir = await fs.promises.realpath(stat.isDirectory() ? skill.path : path.dirname(skill.path)); } catch { dir = undefined; }
   if (!skillDirCache.has(skill.path)) evictOldest(skillDirCache, MAX_SKILL_DIR_CACHE);
-  skillDirCache.set(skill.path, { mtimeMs: stat.mtimeMs, dir });
+  skillDirCache.set(skill.path, { mtimeMs: stat.mtimeMs, dir, checkedAt });
   return dir;
 }
 
@@ -925,7 +931,7 @@ export class SkillBridgeHost {
               id: s.id,
               ...(s.name && s.name !== s.id ? { name: s.name } : {}),
               description: scrubSecrets(s.description),
-              hasDirectory: Boolean(await resolveSkillDirectory(s)),
+              hasDirectory: Boolean(await resolveSkillDirectory(s, { allowCachedStat: true })),
             })),
           );
           return mcpTextResult(JSON.stringify({ skills: listed }, null, 2));

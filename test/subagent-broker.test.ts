@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { SubagentBroker, clearResolveResourcePathCache, hasSensitiveShellToken, isAgyCommand, isBlockedSubagentName, isChildStepOutputPath, resolveResourcePath, resolveResourcePathCacheSize, type SubagentCapability } from "../src/subagent-broker.js";
+import { SubagentBroker, clearResolveResourcePathCache, hasSensitiveShellToken, isAgyCommand, isBlockedSubagentName, isChildStepOutputPath, resolveResourcePath, resolveResourcePathAsync, resolveResourcePathCacheSize, type SubagentCapability } from "../src/subagent-broker.js";
 import plugin from "../src/index.js";
 
 function withPluginServices(ctx: any) {
@@ -470,22 +470,22 @@ describe("SubagentBroker node tests", () => {
       expect(typeof beforeTool).toBe("function");
 
       const childSubagentEvent: any = { sessionID: childID, action: "opencode_agy_client.subagent", effect: undefined };
-      evaluate!(childSubagentEvent);
+      await evaluate!(childSubagentEvent);
       expect(childSubagentEvent.effect).toBe("deny");
       expect(String(childSubagentEvent.message ?? "")).toMatch(/cannot start another subagent/);
 
       const readonlyEditEvent: any = { sessionID: childID, action: "edit", resources: ["src/index.ts"], effect: undefined };
-      evaluate!(readonlyEditEvent);
+      await evaluate!(readonlyEditEvent);
       expect(readonlyEditEvent.effect).toBe("deny");
       expect(String(readonlyEditEvent.message ?? "")).toMatch(/read-only OpenCode subagent/);
 
       const sensitiveShellEvent: any = { sessionID: childID, action: "shell", resources: ["cat .env"], metadata: { path: ".env" }, effect: undefined };
-      evaluate!(sensitiveShellEvent);
+      await evaluate!(sensitiveShellEvent);
       expect(sensitiveShellEvent.effect).toBe("deny");
       expect(String(sensitiveShellEvent.message ?? "")).toMatch(/credential or secret paths/);
 
       const allowedReadEvent: any = { sessionID: childID, action: "read", resources: ["README.md"], effect: undefined };
-      evaluate!(allowedReadEvent);
+      await evaluate!(allowedReadEvent);
       expect(allowedReadEvent.effect).toBe("allow");
 
       const parentSubagentEvent: any = {
@@ -494,7 +494,7 @@ describe("SubagentBroker node tests", () => {
         metadata: { description: "probe" },
         effect: undefined,
       };
-      evaluate!(parentSubagentEvent);
+      await evaluate!(parentSubagentEvent);
       expect(parentSubagentEvent.effect).toBe("ask");
       expect(String(parentSubagentEvent.message ?? "")).toMatch(/Approve one OpenCode subagent/);
       expect(String(parentSubagentEvent.message ?? "")).toContain("probe");
@@ -514,21 +514,21 @@ describe("SubagentBroker node tests", () => {
       prepareContext!(contextEvent);
       expect(Object.keys(contextEvent.tools).sort()).toEqual(["glob", "read", "shell"]);
 
-      expect(() => beforeTool!({ sessionID: childID, tool: "edit", args: {} })).toThrow(
+      await expect(beforeTool!({ sessionID: childID, tool: "edit", args: {} })).rejects.toThrow(
         /disabled for read-only OpenCode subagent sessions/,
       );
-      expect(() =>
+      await expect(
         beforeTool!({ sessionID: childID, tool: "mcp_custom", info: { options: { namespace: "opencode-subagent" } } }),
-      ).toThrow(/disabled for OpenCode subagent sessions/);
-      expect(() => beforeTool!({ sessionID: childID, tool: "shell", args: { command: "agy status" } })).toThrow(/cannot invoke agy/);
-      expect(() => beforeTool!({ sessionID: childID, tool: "shell", args: { command: "cat .env" } })).toThrow(
+      ).rejects.toThrow(/disabled for OpenCode subagent sessions/);
+      await expect(beforeTool!({ sessionID: childID, tool: "shell", args: { command: "agy status" } })).rejects.toThrow(/cannot invoke agy/);
+      await expect(beforeTool!({ sessionID: childID, tool: "shell", args: { command: "cat .env" } })).rejects.toThrow(
         /credential or secret paths/,
       );
-      expect(() => beforeTool!({ sessionID: childID, tool: "read", args: { path: ".env" } })).toThrow(
+      await expect(beforeTool!({ sessionID: childID, tool: "read", args: { path: ".env" } })).rejects.toThrow(
         /credential or secret paths/,
       );
-      expect(() => beforeTool!({ sessionID: childID, tool: "read", args: { path: "README.md" } })).not.toThrow();
-      expect(() => beforeTool!({ sessionID: "p1", tool: "edit", args: { path: ".env" } })).not.toThrow();
+      await expect(beforeTool!({ sessionID: childID, tool: "read", args: { path: "README.md" } })).resolves.toBeUndefined();
+      await expect(beforeTool!({ sessionID: "p1", tool: "edit", args: { path: ".env" } })).resolves.toBeUndefined();
 
       releaseGate();
       harness.childPromptGate = undefined;
@@ -575,9 +575,9 @@ describe("SubagentBroker node tests", () => {
         expect(Object.keys(contextEvent.tools)).toEqual(["read"]);
 
         for (const tool of ["opencode_worktree_remove", "antigravity.opencode_worktree_remove"]) {
-          expect(() => beforeTool!({ sessionID: childID, tool, args: {} })).toThrow(/disabled for OpenCode subagent sessions/);
+          await expect(beforeTool!({ sessionID: childID, tool, args: {} })).rejects.toThrow(/disabled for OpenCode subagent sessions/);
           const permEvent: any = { sessionID: childID, action: tool, resources: [], effect: undefined };
-          evaluate!(permEvent);
+          await evaluate!(permEvent);
           expect(permEvent.effect).toBe("deny");
         }
 
@@ -901,7 +901,7 @@ describe("SubagentBroker node tests", () => {
       const childID = await activeChildID(harness);
       const beforeTool = harness.hookRefs.beforeTool;
       expect(typeof beforeTool).toBe("function");
-      expect(() => beforeTool!({ sessionID: childID, tool: "read", args: { path: "gitlink/config" } })).toThrow(
+      await expect(beforeTool!({ sessionID: childID, tool: "read", args: { path: "gitlink/config" } })).rejects.toThrow(
         /credential or secret files/,
       );
       releaseGate();
@@ -1076,14 +1076,14 @@ describe("SubagentBroker node tests", () => {
       const childID = await activeChildID(harness);
       const beforeTool = harness.hookRefs.beforeTool;
       expect(typeof beforeTool).toBe("function");
-      expect(() =>
+      await expect(
         beforeTool!({ sessionID: childID, tool: "custom_tool", info: { options: { permission: "edit" } }, args: {} }),
-      ).toThrow(/disabled for read-only OpenCode subagent sessions/);
-      expect(() =>
+      ).rejects.toThrow(/disabled for read-only OpenCode subagent sessions/);
+      await expect(
         beforeTool!({ sessionID: childID, tool: "custom_tool", info: { options: { permission: "write" } }, args: {} }),
-      ).toThrow(/disabled for read-only OpenCode subagent sessions/);
+      ).rejects.toThrow(/disabled for read-only OpenCode subagent sessions/);
       for (const command of ["cat *.env", "cat foo/*.env", "cat *credentials*", "cat *id_rsa*", "cat .git*"]) {
-        expect(() => beforeTool!({ sessionID: childID, tool: "shell", args: { command } })).toThrow(/credential or secret paths/);
+        await expect(beforeTool!({ sessionID: childID, tool: "shell", args: { command } })).rejects.toThrow(/credential or secret paths/);
       }
       releaseGate();
       harness.childPromptGate = undefined;
@@ -1345,13 +1345,13 @@ describe("SubagentBroker node tests", () => {
       const childID = await activeChildID(harness);
       const beforeTool = harness.hookRefs.beforeTool;
       expect(typeof beforeTool).toBe("function");
-      expect(() =>
+      await expect(
         beforeTool!({ sessionID: childID, tool: "mcp_custom", info: { options: { namespace: "opencode.session" } }, args: {} }),
-      ).toThrow(/disabled for OpenCode subagent sessions/);
-      expect(() => beforeTool!({ sessionID: childID, tool: "opencode.session.create", args: {} })).toThrow(
+      ).rejects.toThrow(/disabled for OpenCode subagent sessions/);
+      await expect(beforeTool!({ sessionID: childID, tool: "opencode.session.create", args: {} })).rejects.toThrow(
         /disabled for OpenCode subagent sessions/,
       );
-      expect(() => beforeTool!({ sessionID: childID, tool: "opencode.session.prompt", args: {} })).toThrow(
+      await expect(beforeTool!({ sessionID: childID, tool: "opencode.session.prompt", args: {} })).rejects.toThrow(
         /disabled for OpenCode subagent sessions/,
       );
       releaseGate();
@@ -2004,9 +2004,9 @@ describe("SubagentBroker node tests", () => {
       expect(harness.broker.hasOtherActiveRuns("p1", ["other-child"])).toBe(false);
 
       const permEvent: any = { sessionID: childID, action: "edit", resources: ["foo.ts"] };
-      harness.hookRefs.evaluate?.(permEvent);
+      await harness.hookRefs.evaluate?.(permEvent);
       expect(permEvent.effect).toBe("deny");
-      expect(() => harness.hookRefs.beforeTool?.({ sessionID: childID, tool: "shell", args: { command: "agy status" } })).toThrow("cannot invoke agy");
+      await expect(harness.hookRefs.beforeTool?.({ sessionID: childID, tool: "shell", args: { command: "agy status" } })).rejects.toThrow("cannot invoke agy");
 
       const second = await callTool(harness, "run", {
         description: "parallel sibling",
@@ -2145,7 +2145,7 @@ describe("SubagentBroker node tests", () => {
         expect(reloaded.hasActiveRuns("p1")).toBe(true);
         expect(reloaded.hasOtherActiveRuns("p1", ["other"])).toBe(false);
         const permEvent: any = { sessionID: childID, action: "edit", resources: ["foo.ts"] };
-        harness.hookRefs.evaluate?.(permEvent);
+        await harness.hookRefs.evaluate?.(permEvent);
         expect(permEvent.effect).toBe("deny");
 
         await reloaded.handleEvent({
@@ -2445,7 +2445,7 @@ describe("SubagentBroker node tests", () => {
 
       const evaluate = harness.hookRefs.evaluate!;
       const allowCodeMode: any = { sessionID: agyChildId, action: "antigravity.opencode_execute", effect: undefined };
-      evaluate(allowCodeMode);
+      await evaluate(allowCodeMode);
       expect(allowCodeMode.effect).toBeUndefined();
 
       for (const blockedAction of [
@@ -2461,28 +2461,28 @@ describe("SubagentBroker node tests", () => {
         "opencode_agy_client.subagent",
       ]) {
         const evt: any = { sessionID: agyChildId, action: blockedAction, effect: undefined };
-        evaluate(evt);
+        await evaluate(evt);
         expect(evt.effect).toBe("deny");
       }
 
       const metaBlocked: any = { sessionID: agyChildId, action: "antigravity.other", metadata: { tool: "invoke_subagent" }, effect: undefined };
-      evaluate(metaBlocked);
+      await evaluate(metaBlocked);
       expect(metaBlocked.effect).toBe("deny");
 
       const metaRoEdit: any = { sessionID: agyChildId, action: "antigravity.other", metadata: { tool: "write_file" }, effect: undefined };
-      evaluate(metaRoEdit);
+      await evaluate(metaRoEdit);
       expect(metaRoEdit.effect).toBe("deny");
 
       const roEdit: any = { sessionID: agyChildId, action: "edit", resources: ["src/index.ts"], effect: undefined };
-      evaluate(roEdit);
+      await evaluate(roEdit);
       expect(roEdit.effect).toBe("deny");
 
       const agyShell: any = { sessionID: agyChildId, action: "shell", resources: ["agy status"], effect: undefined };
-      evaluate(agyShell);
+      await evaluate(agyShell);
       expect(agyShell.effect).toBe("deny");
 
       const sensRead: any = { sessionID: agyChildId, action: "read", resources: [".env"], effect: undefined };
-      evaluate(sensRead);
+      await evaluate(sensRead);
       expect(sensRead.effect).toBe("deny");
 
       nonAgyRun = callTool(harness, "run", { description: "non-agy child", prompt: "inspect", agent: "non-agy" });
@@ -2492,7 +2492,7 @@ describe("SubagentBroker node tests", () => {
       expect(harness.broker.isChildSession(nonAgyId)).toBe(true);
       expect(harness.broker.isReadOnlyChildSession(nonAgyId)).toBe(false);
       const nonAgyAntigravity: any = { sessionID: nonAgyId, action: "antigravity.opencode_execute", effect: undefined };
-      evaluate(nonAgyAntigravity);
+      await evaluate(nonAgyAntigravity);
       expect(nonAgyAntigravity.effect).toBe("deny");
 
       releaseGate();
@@ -3053,10 +3053,10 @@ describe("SubagentBroker node tests", () => {
       // Allowed reads: antigravity-cli, antigravity, file:/// URI, homeDir with spaces
       for (const allowedPath of [ownCliOutput, ownAppOutput, ownCliFileUri]) {
         const ev: any = { sessionID: childID, action: "read", resources: [allowedPath], effect: "ask" };
-        evaluate(ev);
+        await evaluate(ev);
         expect(ev.effect).toBe("allow");
-        expect(() => beforeTool({ sessionID: childID, tool: "read", args: { path: allowedPath } })).not.toThrow();
-        expect(() => beforeTool({ sessionID: childID, tool: "read_file", args: { file_path: allowedPath } })).not.toThrow();
+        await expect(beforeTool({ sessionID: childID, tool: "read", args: { path: allowedPath } })).resolves.toBeUndefined();
+        await expect(beforeTool({ sessionID: childID, tool: "read_file", args: { file_path: allowedPath } })).resolves.toBeUndefined();
       }
 
       // Allowed shell commands targeting own step output
@@ -3066,17 +3066,17 @@ describe("SubagentBroker node tests", () => {
         `python script.py --file="${ownCliOutput}"`,
       ]) {
         const ev: any = { sessionID: childID, action: "shell", resources: [cmd], effect: "ask" };
-        evaluate(ev);
+        await evaluate(ev);
         expect(ev.effect).not.toBe("deny");
-        expect(() => beforeTool({ sessionID: childID, tool: "shell", args: { command: cmd } })).not.toThrow();
+        await expect(beforeTool({ sessionID: childID, tool: "shell", args: { command: cmd } })).resolves.toBeUndefined();
       }
 
       // Denied edits/writes targeting own step output
       for (const writeAction of ["edit", "write", "write_file", "edit_file"]) {
         const ev: any = { sessionID: childID, action: writeAction, resources: [ownCliOutput], effect: "ask" };
-        evaluate(ev);
+        await evaluate(ev);
         expect(ev.effect).toBe("deny");
-        expect(() => beforeTool({ sessionID: childID, tool: writeAction, args: { path: ownCliOutput } })).toThrow(
+        await expect(beforeTool({ sessionID: childID, tool: writeAction, args: { path: ownCliOutput } })).rejects.toThrow(
           /credential or secret/,
         );
       }
@@ -3097,9 +3097,9 @@ describe("SubagentBroker node tests", () => {
       for (const deniedPath of deniedPaths) {
         expect(isChildStepOutputPath(workspaceDir, deniedPath, acpId, homeDir)).toBe(false);
         const ev: any = { sessionID: childID, action: "read", resources: [deniedPath], effect: "ask" };
-        evaluate(ev);
+        await evaluate(ev);
         expect(ev.effect).toBe("deny");
-        expect(() => beforeTool({ sessionID: childID, tool: "read", args: { path: deniedPath } })).toThrow(
+        await expect(beforeTool({ sessionID: childID, tool: "read", args: { path: deniedPath } })).rejects.toThrow(
           /credential or secret/,
         );
       }
@@ -3107,9 +3107,9 @@ describe("SubagentBroker node tests", () => {
       // Denied compound shell command accessing both own step output and oauth_creds.json
       const compoundCmd = `cat "${ownCliOutput}" && cat "${oauthCreds}"`;
       const compoundEv: any = { sessionID: childID, action: "shell", resources: [compoundCmd], effect: "ask" };
-      evaluate(compoundEv);
+      await evaluate(compoundEv);
       expect(compoundEv.effect).toBe("deny");
-      expect(() => beforeTool({ sessionID: childID, tool: "shell", args: { command: compoundCmd } })).toThrow(
+      await expect(beforeTool({ sessionID: childID, tool: "shell", args: { command: compoundCmd } })).rejects.toThrow(
         /credential or secret/,
       );
 
@@ -3160,9 +3160,9 @@ describe("SubagentBroker node tests", () => {
       const beforeTool = harness.hookRefs.beforeTool!;
 
       const ev: any = { sessionID: childID, action: "read", resources: [ownCliOutput], effect: "ask" };
-      evaluate(ev);
+      await evaluate(ev);
       expect(ev.effect).toBe("deny");
-      expect(() => beforeTool({ sessionID: childID, tool: "read", args: { path: ownCliOutput } })).toThrow(
+      await expect(beforeTool({ sessionID: childID, tool: "read", args: { path: ownCliOutput } })).rejects.toThrow(
         /credential or secret/,
       );
 
@@ -5544,6 +5544,98 @@ describe("SubagentBroker parent drain notifications", () => {
       await (activeRun ?? Promise.resolve()).catch(() => undefined);
       await harness.broker.dispose();
       expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("auto-allowed subagent launch revalidates parent once while prompted launch revalidates twice", async () => {
+    const countLaunchCalls = async (permissions: readonly any[]): Promise<{ readonly parentGets: number; readonly permissionAsserts: number }> => {
+      let permissionAsserts = 0;
+      const harness = createHarness({
+        agents: [
+          { id: "build", mode: "primary", permissions },
+          { id: "reviewer", mode: "subagent", description: "Code reviewer", model: { providerID: "openai", id: "gpt-5.4" }, permissions: [] },
+        ],
+        models: [{ providerID: "openai", id: "gpt-5.4", type: "chat" }],
+        onPermissionAssert: () => { permissionAsserts += 1; },
+      });
+      let activeRun: Promise<ToolOutcome> | undefined;
+      try {
+        await harness.broker.start();
+        harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+        const ctx = (harness.broker as any).ctx;
+        const originalGet = ctx.session.get.bind(ctx.session);
+        let parentGets = 0;
+        ctx.session.get = async (input: any) => {
+          if (input?.sessionID === "p1") parentGets += 1;
+          return originalGet(input);
+        };
+        activeRun = callTool(harness, "run", { description: "review patch", prompt: "Check diff", agent: "reviewer" });
+        const outcome = await activeRun;
+        expect(outcome.ok).toBe(true);
+        return { parentGets, permissionAsserts };
+      } finally {
+        await (activeRun ?? Promise.resolve()).catch(() => undefined);
+        await harness.broker.dispose();
+        expect(harness.activeHooks).toBe(0);
+      }
+    };
+
+    expect(await countLaunchCalls([{ action: "subagent", resource: "reviewer", effect: "allow" }])).toEqual({ parentGets: 1, permissionAsserts: 1 });
+    expect(await countLaunchCalls([])).toEqual({ parentGets: 2, permissionAsserts: 1 });
+  });
+
+  test("resolveResourcePathAsync matches sync resolution for workspace, external, and symlink paths and shares cache clearing and bounds", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-resource-async-"));
+    const workspace = path.join(root, "workspace");
+    const external = path.join(root, "external");
+    const linkTarget = path.join(root, "link-target");
+    const link = path.join(root, "link");
+    fs.mkdirSync(workspace, { recursive: true });
+    fs.mkdirSync(external, { recursive: true });
+    fs.mkdirSync(linkTarget, { recursive: true });
+    fs.symlinkSync(linkTarget, link, process.platform === "win32" ? "junction" : "dir");
+    try {
+      const cases: ReadonlyArray<readonly [string, string]> = [
+        [workspace, path.join("src", "file.ts")],
+        [workspace, external],
+        [workspace, path.join(link, "nested", "file.txt")],
+      ];
+      for (const [cwd, resource] of cases) {
+        clearResolveResourcePathCache();
+        const expected = resolveResourcePath(cwd, resource);
+        clearResolveResourcePathCache();
+        await expect(resolveResourcePathAsync(cwd, resource)).resolves.toBe(expected);
+      }
+
+      clearResolveResourcePathCache();
+      const syncRealpath = spyOn(fs.realpathSync, "native");
+      try {
+        const asyncValue = await resolveResourcePathAsync(workspace, path.join(link, "async-only.txt"));
+        expect(syncRealpath).not.toHaveBeenCalled();
+        expect(resolveResourcePathCacheSize()).toBe(1);
+        clearResolveResourcePathCache();
+        expect(resolveResourcePathCacheSize()).toBe(0);
+        expect(resolveResourcePath(workspace, path.join(link, "async-only.txt"))).toBe(asyncValue);
+      } finally {
+        syncRealpath.mockRestore();
+      }
+
+      clearResolveResourcePathCache();
+      const cachedValue = await resolveResourcePathAsync(workspace, path.join(link, "shared.txt"));
+      expect(resolveResourcePathCacheSize()).toBe(1);
+      expect(resolveResourcePath(workspace, path.join(link, "shared.txt"))).toBe(cachedValue);
+      expect(resolveResourcePathCacheSize()).toBe(1);
+      for (let i = 0; i < 300; i += 1) {
+        await resolveResourcePathAsync(workspace, path.join(workspace, `missing-async-${i}.txt`));
+      }
+      expect(resolveResourcePathCacheSize()).toBeLessThanOrEqual(256);
+      expect(resolveResourcePathCacheSize()).toBeGreaterThan(0);
+      clearResolveResourcePathCache();
+      expect(resolveResourcePathCacheSize()).toBe(0);
+    } finally {
+      clearResolveResourcePathCache();
+      try { if (process.platform === "win32") fs.rmdirSync(link); else fs.unlinkSync(link); } catch {}
+      fs.rmSync(root, { recursive: true, force: true });
     }
   });
 });

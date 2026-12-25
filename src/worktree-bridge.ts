@@ -341,14 +341,24 @@ export class WorktreeBridgeHost {
       return fail("worktree_remove is unavailable in this OpenCode host.");
     }
 
-    const target = await canonicalizePathAsync(expandDir(dirArg.value, cap.cwd));
+    const canonicalCache = new Map<string, Promise<string>>();
+    const canonicalizeCached = (value: string): Promise<string> => {
+      const key = normalizePathKey(value);
+      let pending = canonicalCache.get(key);
+      if (!pending) {
+        pending = canonicalizePathAsync(value);
+        canonicalCache.set(key, pending);
+      }
+      return pending;
+    };
+    const target = await canonicalizeCached(expandDir(dirArg.value, cap.cwd));
     if (isSensitiveResource(target)) return fail(`Refused sensitive path "directory": "${scrubSecrets(target)}".`);
     const targetKey = normalizePathKey(target);
     const findMatch = async (raw: unknown): Promise<RecordedWorktree | undefined> => {
       const entries = normalizeRecordedWorktrees(raw);
       const lexicalMatches = entries.filter((e) => normalizePathKey(e.directory) === targetKey);
       const canonicalHit = async (list: readonly RecordedWorktree[]): Promise<RecordedWorktree | undefined> =>
-        (await Promise.all(list.map(async (e) => (normalizePathKey(await canonicalizePathAsync(e.directory)) === targetKey ? e : undefined)))).find((e) => e !== undefined);
+        (await Promise.all(list.map(async (e) => (normalizePathKey(await canonicalizeCached(e.directory)) === targetKey ? e : undefined)))).find((e) => e !== undefined);
       const lexicalHit = await canonicalHit(lexicalMatches);
       if (lexicalHit) return lexicalHit;
       return canonicalHit(entries.filter((e) => normalizePathKey(e.directory) !== targetKey));
@@ -363,7 +373,7 @@ export class WorktreeBridgeHost {
     this.assertCapabilityActive(cap);
     if (!match) return fail(`Refused to remove "${scrubSecrets(target)}": it is not a recorded OpenCode worktree for this project. Call ${WORKTREE_TOOL_LIST} to list recorded worktrees.`);
 
-    const matchedDir = await canonicalizePathAsync(match.directory), canonicalCwd = await canonicalizePathAsync(cap.cwd);
+    const matchedDir = await canonicalizeCached(match.directory), canonicalCwd = await canonicalizeCached(cap.cwd);
     if (normalizePathKey(matchedDir) === normalizePathKey(canonicalCwd) || isPathInsideRoot(normalizePathKey(matchedDir), normalizePathKey(canonicalCwd))) {
       return fail(`Refused to remove "${scrubSecrets(matchedDir)}" because this session works inside it. Move the session out first with ${WORKTREE_TOOL_SESSION_MOVE}, then remove the worktree in a later turn.`);
     }

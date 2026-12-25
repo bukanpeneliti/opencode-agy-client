@@ -12147,4 +12147,115 @@ describe("bridge interaction gaps: read-only child enforcement, retire hardening
       await h.bridge.disposeAll({ allowHandover: false });
     }
   });
+
+  test("handlePermissionRequest maps grep/glob structurally and flags baseTitle fallbacks with resourceIsTitle", async () => {
+    const asserted: any[] = [];
+    const directory = process.cwd();
+    const bridge = new AgySessionBridge(
+      {
+        location: { directory, project: { id: "proj_search_title" } },
+        storage: createReloadTestStorage(),
+        permission: {
+          assert: async (req: any) => {
+            asserted.push(req);
+          },
+        },
+        provider: { reload: async () => {} },
+        session: { get: async () => ({ data: { id: "ses_search_title" } }) },
+      } as any,
+      directory,
+      { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false },
+    );
+
+    try {
+      const s = (bridge as any).getOrCreateSession("ses_search_title");
+      s.cwd = directory;
+      s.agent = "build";
+      const allowOpts = [{ optionId: "allow_once", kind: "allow_once", name: "Allow once" }];
+
+      await (bridge as any).handlePermissionRequest(s, {
+        sessionId: "acp-st",
+        options: allowOpts,
+        toolCall: {
+          toolCallId: "grep-1",
+          kind: "search",
+          name: "grep_search",
+          title: "Search process\\.env",
+          rawInput: { Query: "process\\.env", SearchPath: "src", Includes: "*.ts" },
+          locations: [],
+        },
+      });
+      expect(asserted.at(-1).action).toBe("grep");
+      expect(asserted.at(-1).resources).toEqual(["process\\.env"]);
+      expect(asserted.at(-1).metadata.path).toBe("src");
+      expect(asserted.at(-1).metadata.include).toBe("*.ts");
+      expect(asserted.at(-1).metadata.resourceIsTitle).toBeUndefined();
+
+      await (bridge as any).handlePermissionRequest(s, {
+        sessionId: "acp-st",
+        options: allowOpts,
+        toolCall: {
+          toolCallId: "grep-2",
+          kind: "search",
+          name: "grep_search",
+          rawInput: { Query: "foo", SearchPath: "src", Includes: [".env", "*.ts"] },
+          locations: [],
+        },
+      });
+      expect(asserted.at(-1).action).toBe("grep");
+      expect(asserted.at(-1).resources).toEqual(["foo"]);
+      expect(asserted.at(-1).metadata.path).toBe("src");
+      expect(asserted.at(-1).metadata.include).toEqual([".env", "*.ts"]);
+
+      await (bridge as any).handlePermissionRequest(s, {
+        sessionId: "acp-st",
+        options: allowOpts,
+        toolCall: {
+          toolCallId: "glob-1",
+          kind: "search",
+          name: "find_by_name",
+          rawInput: { Pattern: "*.env", SearchDirectory: "src" },
+          locations: [],
+        },
+      });
+      expect(asserted.at(-1).action).toBe("glob");
+      expect(asserted.at(-1).resources).toEqual(["*.env"]);
+      expect(asserted.at(-1).metadata.path).toBe("src");
+      expect(asserted.at(-1).metadata.resourceIsTitle).toBeUndefined();
+
+      await (bridge as any).handlePermissionRequest(s, {
+        sessionId: "acp-st",
+        options: allowOpts,
+        toolCall: {
+          toolCallId: "read-fallback-1",
+          kind: "read",
+          name: "custom_reader",
+          title: "Inspect process\\.env",
+          rawInput: {},
+          locations: [],
+        },
+      });
+      expect(asserted.at(-1).action).toBe("read");
+      expect(asserted.at(-1).resources).toEqual(["Inspect process\\.env"]);
+      expect(asserted.at(-1).metadata.resourceIsTitle).toBe(true);
+
+      await (bridge as any).handlePermissionRequest(s, {
+        sessionId: "acp-st",
+        options: allowOpts,
+        toolCall: {
+          toolCallId: "read-input-1",
+          kind: "read",
+          name: "read_file",
+          title: "Read .env",
+          rawInput: { Path: ".env" },
+          locations: [],
+        },
+      });
+      expect(asserted.at(-1).action).toBe("read");
+      expect(asserted.at(-1).resources).toEqual([".env"]);
+      expect(asserted.at(-1).metadata.resourceIsTitle).toBeUndefined();
+    } finally {
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  });
 });

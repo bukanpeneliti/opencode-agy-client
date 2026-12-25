@@ -5731,6 +5731,48 @@ describe("SubagentBroker parent drain notifications", () => {
         beforeTool({ sessionID: childID, tool: "glob", args: { pattern: "src/**/*.ts", path: "src" } }),
       ).resolves.toBeUndefined();
 
+      const titleNoPathEvent: any = {
+        sessionID: childID,
+        action: "read",
+        resources: ["Inspect process\\.env"],
+        metadata: { resourceIsTitle: true },
+        effect: undefined,
+      };
+      await evaluate(titleNoPathEvent);
+      expect(titleNoPathEvent.effect).toBeUndefined();
+
+      const titleSensitivePathEvent: any = {
+        sessionID: childID,
+        action: "read",
+        resources: ["Inspect process\\.env"],
+        metadata: { resourceIsTitle: true, path: ".env" },
+        effect: undefined,
+      };
+      await evaluate(titleSensitivePathEvent);
+      expect(titleSensitivePathEvent.effect).toBe("deny");
+      expect(String(titleSensitivePathEvent.message ?? "")).toMatch(/credential or secret paths/);
+
+      const titleSafePathEvent: any = {
+        sessionID: childID,
+        action: "read",
+        resources: ["Inspect process\\.env"],
+        metadata: { resourceIsTitle: true, path: "src/index.ts" },
+        effect: undefined,
+      };
+      await evaluate(titleSafePathEvent);
+      expect(titleSafePathEvent.effect).toBe("allow");
+
+      const grepIncludeArrayEvent: any = {
+        sessionID: childID,
+        action: "grep",
+        resources: ["foo"],
+        metadata: { path: "src", include: [".env", "*.ts"] },
+        effect: undefined,
+      };
+      await evaluate(grepIncludeArrayEvent);
+      expect(grepIncludeArrayEvent.effect).toBe("deny");
+      expect(String(grepIncludeArrayEvent.message ?? "")).toMatch(/credential or secret paths/);
+
       releaseGate();
       harness.childPromptGate = undefined;
       const outcome = await activeRun;

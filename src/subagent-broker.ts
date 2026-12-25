@@ -2432,7 +2432,12 @@ export class SubagentBroker {
       }
       const resources = Array.isArray(event.resources) ? event.resources : [];
       const metaPath = typeof event.metadata?.path === "string" && event.metadata.path.trim() ? event.metadata.path : undefined;
-      const metaInclude = typeof event.metadata?.include === "string" && event.metadata.include.trim() ? event.metadata.include : undefined;
+      const resourceIsTitle = event.metadata?.resourceIsTitle === true;
+      const metaIncludes = typeof event.metadata?.include === "string"
+        ? (event.metadata.include.trim() ? [event.metadata.include] : [])
+        : Array.isArray(event.metadata?.include)
+          ? event.metadata.include.filter((v: unknown): v is string => typeof v === "string" && Boolean(v.trim()))
+          : [];
       const checked = [...resources, ...(typeof event.metadata?.path === "string" ? [event.metadata.path] : [])];
       const isAllowedStepOutput = this.childStepOutputMatcher(run);
       if (action === "shell" || action === "bash") {
@@ -2449,10 +2454,10 @@ export class SubagentBroker {
         return;
       }
       const isReadOnlyAction = READ_SEARCH_ACTIONS.has(action);
-      const pathTargets = action === "grep" || action === "websearch"
+      const pathTargets = action === "grep" || action === "websearch" || resourceIsTitle
         ? (metaPath ? [metaPath] : [])
         : [...resources, ...(metaPath ? [metaPath] : [])];
-      if (action === "grep" && metaInclude && (isSensitiveResource(metaInclude) || isSensitiveGlobToken(metaInclude))) {
+      if (action === "grep" && metaIncludes.some((inc) => isSensitiveResource(inc) || isSensitiveGlobToken(inc))) {
         event.effect = "deny";
         event.message = "OpenCode subagent sessions cannot access credential or secret paths.";
         return;
@@ -2465,7 +2470,7 @@ export class SubagentBroker {
           return;
         }
       }
-      if (isReadOnlyAction && event.effect !== "deny") {
+      if (isReadOnlyAction && event.effect !== "deny" && !(resourceIsTitle && action !== "grep" && pathTargets.length === 0)) {
         let inside = true;
         for (const r of pathTargets.length > 0 ? pathTargets : ["."]) {
           if (typeof r === "string" && await this.isChildStepOutputPathForRun(run, r)) continue;

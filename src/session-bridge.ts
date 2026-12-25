@@ -3703,9 +3703,22 @@ export class AgySessionBridge {
     const inputObj = effectiveInput && typeof effectiveInput === "object" && !Array.isArray(effectiveInput) ? (effectiveInput as Record<string, unknown>) : undefined;
     const codeMode = isCodeModeToolName(effectiveName) || /^(?:antigravity\.)?(?:mcp_)?code_cancel$/i.test(canonicalizePluginMcpToolName(effectiveName)), skillTool = isOpenCodeSkillToolName(effectiveName);
     const wtTool = isOpenCodeWorktreeToolName(effectiveName) ? resolveWorktreeToolKind(effectiveName) : undefined;
+    const displayName = normalizeToolDisplayName(unwrapped ? effectiveName : String(params.toolCall?.name ?? ""), typeof params.toolCall?.kind === "string" ? params.toolCall.kind : undefined);
+    const normalizedInput = codeMode ? undefined : normalizeToolInput(effectiveInput, displayName);
+    const normalizedObj = normalizedInput && typeof normalizedInput === "object" && !Array.isArray(normalizedInput) ? (normalizedInput as Record<string, unknown>) : undefined;
     const wtAction: Record<string, string> = { remove: "edit", list: "read", create: "antigravity.opencode_worktree", session_move: "antigravity.opencode_session_move" };
     const kindMap: Record<string, string> = { read: "read", search: "read", edit: "edit", delete: "edit", move: "edit", execute: "shell", fetch: "webfetch" };
-    const mappedAction = codeMode ? "antigravity.opencode_execute" : skillTool ? "skill" : wtTool ? wtAction[wtTool] : kindMap[rawKind] ?? `antigravity.${params.toolCall?.kind ?? effectiveName}`;
+    const mappedAction = codeMode
+      ? "antigravity.opencode_execute"
+      : skillTool
+        ? "skill"
+        : wtTool
+          ? wtAction[wtTool]
+          : displayName === "grep"
+            ? "grep"
+            : displayName === "glob"
+              ? "glob"
+              : kindMap[rawKind] ?? `antigravity.${params.toolCall?.kind ?? effectiveName}`;
 
     const warnings: string[] = [];
     let hasWarning = false;
@@ -3729,6 +3742,9 @@ export class AgySessionBridge {
 
     const resources: string[] = [];
     let save: string[] | undefined;
+    let resourceIsTitle = false;
+    let permPath: string | undefined;
+    let permInclude: string | string[] | undefined;
     if (codeMode) {
       resources.push(s.cwd);
       const safe = !hasWarning ? scrubSecrets(s.cwd) : "";
@@ -3751,31 +3767,71 @@ export class AgySessionBridge {
       );
     } else {
       const locs = (Array.isArray(params.toolCall?.locations) ? params.toolCall.locations : []).flatMap((l) => (l?.path ? [l.path] : []));
-      resources.push(...locs);
-      const cmd = rawKind === "execute" ? inputObj?.CommandLine ?? inputObj?.command : undefined;
-      if (typeof cmd === "string" && cmd.trim()) {
-        resources.push(cmd.trim());
-        if (!hasWarning && mappedAction === "shell") {
-          const cmdCwd = typeof inputObj?.Cwd === "string" ? inputObj.Cwd.trim() : typeof inputObj?.cwd === "string" ? inputObj.cwd.trim() : "", rootCwd = path.resolve(s.cwd);
-          if ((!cmdCwd || !isUnsafeWorkspacePath(cmdCwd, rootCwd)) && !locs.some((p) => isUnsafeWorkspacePath(p, rootCwd))) {
-            const pat = deriveSafeShellSavePattern(cmd, rootCwd);
-            if (pat) save = [pat];
+      if (mappedAction === "grep") {
+        const grepPattern = typeof normalizedObj?.pattern === "string" ? normalizedObj.pattern.trim() : "";
+        permPath = locs.find((p) => isSensitiveResource(p))
+          ?? (typeof normalizedObj?.path === "string" && normalizedObj.path.trim() ? normalizedObj.path.trim() : undefined)
+          ?? locs[0];
+        if (typeof normalizedObj?.include === "string" && normalizedObj.include.trim()) {
+          permInclude = normalizedObj.include.trim();
+        } else if (Array.isArray(inputObj?.Includes)) {
+          const list = inputObj.Includes.filter((v): v is string => typeof v === "string").map((v) => v.trim()).filter(Boolean);
+          permInclude = list.length === 1 ? list[0] : list.length > 1 ? list : undefined;
+        }
+        if (grepPattern) resources.push(grepPattern);
+      } else if (mappedAction === "glob") {
+        const globPattern = typeof normalizedObj?.pattern === "string" ? normalizedObj.pattern.trim() : "";
+        permPath = locs.find((p) => isSensitiveResource(p))
+          ?? (typeof normalizedObj?.path === "string" && normalizedObj.path.trim() ? normalizedObj.path.trim() : undefined)
+          ?? locs[0];
+        if (globPattern) resources.push(globPattern);
+        else if (permPath) resources.push(permPath);
+      } else {
+        resources.push(...locs);
+        const cmd = rawKind === "execute" ? inputObj?.CommandLine ?? inputObj?.command : undefined;
+        if (typeof cmd === "string" && cmd.trim()) {
+          resources.push(cmd.trim());
+          if (!hasWarning && mappedAction === "shell") {
+            const cmdCwd = typeof inputObj?.Cwd === "string" ? inputObj.Cwd.trim() : typeof inputObj?.cwd === "string" ? inputObj.cwd.trim() : "", rootCwd = path.resolve(s.cwd);
+            if ((!cmdCwd || !isUnsafeWorkspacePath(cmdCwd, rootCwd)) && !locs.some((p) => isUnsafeWorkspacePath(p, rootCwd))) {
+              const pat = deriveSafeShellSavePattern(cmd, rootCwd);
+              if (pat) save = [pat];
+            }
+          }
+        }
+        if (resources.length === 0) {
+          if ((mappedAction === "read" || mappedAction === "edit") && typeof normalizedObj?.path === "string" && normalizedObj.path.trim()) {
+            resources.push(normalizedObj.path.trim());
+          } else if (mappedAction === "webfetch" && typeof normalizedObj?.url === "string" && normalizedObj.url.trim()) {
+            resources.push(normalizedObj.url.trim());
           }
         }
       }
     }
-    if (resources.length === 0) resources.push(baseTitle);
+    if (resources.length === 0) {
+      resources.push(baseTitle);
+      resourceIsTitle = true;
+    }
 
-    const displayName = normalizeToolDisplayName(unwrapped ? effectiveName : String(params.toolCall?.name ?? ""), typeof params.toolCall?.kind === "string" ? params.toolCall.kind : undefined);
     if (this.disposed) return { outcome: "cancelled" };
     const token = Symbol("acp-permission"), assertedAt = Date.now();
     const acpPermissionId = crypto.randomUUID();
     const editMeta = mappedAction === "edit" && !wtTool ? extractEditPermissionMetadata(params.toolCall) : undefined;
-    const scrubbedInput = codeMode ? undefined : scrubUnknownValueBounded(normalizeToolInput(effectiveInput, displayName));
+    const scrubbedInput = codeMode ? undefined : scrubUnknownValueBounded(normalizedInput);
     const inputMap = scrubbedInput && typeof scrubbedInput === "object" && !Array.isArray(scrubbedInput) ? scrubbedInput : undefined;
     const assertP = this.ctx.permission.assert({
       sessionID: s.sessionID, agent: s.agent, action: mappedAction, resources: resources.map((r) => scrubSecrets(r)), ...(save?.length ? { save } : {}),
-      metadata: { tool: effectiveName, title: scrubSecrets(title), acpPermissionId, ...(warningText ? { securityWarning: warningText } : {}), ...(codeMode ? { readOnly: true, network: true } : { rawInput: scrubbedInput, ...(inputMap ? { input: inputMap } : {}) }), ...(editMeta ?? {}) },
+      metadata: {
+        tool: effectiveName,
+        title: scrubSecrets(title),
+        acpPermissionId,
+        ...(warningText ? { securityWarning: warningText } : {}),
+        ...(permPath ? { path: scrubSecrets(permPath) } : {}),
+        ...(permInclude !== undefined ? { include: typeof permInclude === "string" ? scrubSecrets(permInclude) : permInclude.map((v) => scrubSecrets(v)) } : {}),
+        ...(resourceIsTitle ? { resourceIsTitle: true } : {}),
+        ...(codeMode ? { readOnly: true, network: true } : { rawInput: scrubbedInput, ...(inputMap ? { input: inputMap } : {}) }),
+        ...(editMeta ?? {}),
+      },
     });
     return new Promise<AcpPermissionOutcome>((resolve) => {
       let settled = false, timer: ReturnType<typeof setTimeout> | undefined;

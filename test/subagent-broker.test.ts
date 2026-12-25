@@ -5638,4 +5638,109 @@ describe("SubagentBroker parent drain notifications", () => {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test("grep/websearch permission exemptions and glob/include wildcard secret blocking", async () => {
+    const harness = createHarness();
+    let releaseGate = () => {};
+    let activeRun: Promise<ToolOutcome> | undefined;
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+      harness.childPromptGate = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      activeRun = callTool(harness, "run", { description: "grep glob websearch regression", prompt: "do work", agent: "explore" });
+      const childID = await activeChildID(harness);
+      const evaluate = harness.hookRefs.evaluate!;
+      const beforeTool = harness.hookRefs.beforeTool!;
+
+      for (const tc of [
+        { resources: ["process\\.env"], metadata: { path: "src" } },
+        { resources: ["process\\.env\\.[A-Z_]+"], metadata: {} },
+        { resources: ["/api/v1"], metadata: { path: "src" } },
+        { resources: ["foo/../bar"], metadata: { path: "src" } },
+        { resources: ["process\\.env"], metadata: { path: "src", include: "*.ts" } },
+      ]) {
+        const event: any = { sessionID: childID, action: "grep", resources: tc.resources, metadata: tc.metadata, effect: undefined };
+        await evaluate(event);
+        expect(event.effect).toBe("allow");
+      }
+
+      const grepOutsideEvent: any = {
+        sessionID: childID,
+        action: "grep",
+        resources: ["process\\.env"],
+        metadata: { path: "../outside" },
+        effect: undefined,
+      };
+      await evaluate(grepOutsideEvent);
+      expect(grepOutsideEvent.effect).toBeUndefined();
+
+      for (const metadata of [
+        { path: ".env" },
+        { path: ".git/config" },
+        { path: "src", include: "*.env" },
+        { path: "src", include: ".git*" },
+        { path: "src", include: "*credentials*" },
+        { path: "src", include: "**/.env" },
+      ]) {
+        const event: any = { sessionID: childID, action: "grep", resources: ["foo"], metadata, effect: undefined };
+        await evaluate(event);
+        expect(event.effect).toBe("deny");
+        expect(String(event.message ?? "")).toMatch(/credential or secret paths/);
+      }
+
+      for (const pattern of ["*.env", "foo/*.env", "*credentials*", ".git*", "**/.env"]) {
+        const event: any = { sessionID: childID, action: "glob", resources: [pattern], metadata: {}, effect: undefined };
+        await evaluate(event);
+        expect(event.effect).toBe("deny");
+        expect(String(event.message ?? "")).toMatch(/credential or secret paths/);
+      }
+
+      for (const metadata of [{ path: "src" }, {}]) {
+        const event: any = { sessionID: childID, action: "glob", resources: ["src/**/*.ts"], metadata, effect: undefined };
+        await evaluate(event);
+        expect(event.effect).toBe("allow");
+      }
+
+      for (const query of ["process\\.env", "credentials"]) {
+        const event: any = { sessionID: childID, action: "websearch", resources: [query], metadata: {}, effect: undefined };
+        await evaluate(event);
+        expect(event.effect).toBeUndefined();
+      }
+
+      await expect(
+        beforeTool({ sessionID: childID, tool: "grep", args: { pattern: "process\\.env", path: "src", include: "*.ts" } }),
+      ).resolves.toBeUndefined();
+
+      for (const args of [
+        { pattern: "foo", path: ".env" },
+        { pattern: "foo", path: ".git/config" },
+        { pattern: "foo", include: "*.env" },
+        { pattern: "foo", include: ".git*" },
+        { pattern: "foo", include: "*credentials*" },
+      ]) {
+        await expect(beforeTool({ sessionID: childID, tool: "grep", args })).rejects.toThrow(/credential or secret/);
+      }
+
+      for (const pattern of ["*.env", "foo/*.env", "*credentials*", ".git*"]) {
+        await expect(beforeTool({ sessionID: childID, tool: "glob", args: { pattern } })).rejects.toThrow(/credential or secret/);
+      }
+
+      await expect(
+        beforeTool({ sessionID: childID, tool: "glob", args: { pattern: "src/**/*.ts", path: "src" } }),
+      ).resolves.toBeUndefined();
+
+      releaseGate();
+      harness.childPromptGate = undefined;
+      const outcome = await activeRun;
+      expect(outcome.ok).toBe(true);
+    } finally {
+      releaseGate();
+      harness.childPromptGate = undefined;
+      await (activeRun ?? Promise.resolve()).catch(() => undefined);
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
 });

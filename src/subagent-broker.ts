@@ -2430,7 +2430,10 @@ export class SubagentBroker {
         event.message = denied === "blocked" ? `Action ${event.action} is disabled for OpenCode subagent sessions.` : `Action ${event.action} is disabled for read-only OpenCode subagent sessions.`;
         return;
       }
-      const checked = [...(Array.isArray(event.resources) ? event.resources : []), ...(typeof event.metadata?.path === "string" ? [event.metadata.path] : [])];
+      const resources = Array.isArray(event.resources) ? event.resources : [];
+      const metaPath = typeof event.metadata?.path === "string" && event.metadata.path.trim() ? event.metadata.path : undefined;
+      const metaInclude = typeof event.metadata?.include === "string" && event.metadata.include.trim() ? event.metadata.include : undefined;
+      const checked = [...resources, ...(typeof event.metadata?.path === "string" ? [event.metadata.path] : [])];
       const isAllowedStepOutput = this.childStepOutputMatcher(run);
       if (action === "shell" || action === "bash") {
         if (checked.some((r) => typeof r === "string" && isAgyCommand(r))) {
@@ -2446,8 +2449,17 @@ export class SubagentBroker {
         return;
       }
       const isReadOnlyAction = READ_SEARCH_ACTIONS.has(action);
-      for (const r of checked) {
-        if (isSensitiveResource(r) && !(isReadOnlyAction && typeof r === "string" && await this.isChildStepOutputPathForRun(run, r))) {
+      const pathTargets = action === "grep" || action === "websearch"
+        ? (metaPath ? [metaPath] : [])
+        : [...resources, ...(metaPath ? [metaPath] : [])];
+      if (action === "grep" && metaInclude && (isSensitiveResource(metaInclude) || isSensitiveGlobToken(metaInclude))) {
+        event.effect = "deny";
+        event.message = "OpenCode subagent sessions cannot access credential or secret paths.";
+        return;
+      }
+      for (const r of pathTargets) {
+        const sensitive = isSensitiveResource(r) || (action === "glob" && typeof r === "string" && isSensitiveGlobToken(r));
+        if (sensitive && !(isReadOnlyAction && typeof r === "string" && await this.isChildStepOutputPathForRun(run, r))) {
           event.effect = "deny";
           event.message = "OpenCode subagent sessions cannot access credential or secret paths.";
           return;
@@ -2455,7 +2467,7 @@ export class SubagentBroker {
       }
       if (isReadOnlyAction && event.effect !== "deny") {
         let inside = true;
-        for (const r of checked.length > 0 ? checked : ["."]) {
+        for (const r of pathTargets.length > 0 ? pathTargets : ["."]) {
           if (typeof r === "string" && await this.isChildStepOutputPathForRun(run, r)) continue;
           const p = await resolveResourcePathAsync(run.parentCwd, r, this.homeDir);
           if (p && !isPathInsideRoot(run.parentCwd, p)) { inside = false; break; }
@@ -2486,6 +2498,12 @@ export class SubagentBroker {
       const cmd = typeof args.command === "string" ? args.command : typeof args.CommandLine === "string" ? args.CommandLine : "";
       if (isAgyCommand(cmd)) throw new Error("OpenCode subagent sessions cannot invoke agy");
       if (hasSensitiveShellToken(cmd, isAllowedStepOutput)) throw new Error("OpenCode subagent sessions cannot access credential or secret paths");
+    }
+    if (lower === "grep" && typeof args.include === "string" && args.include.trim() && (isSensitiveResource(args.include) || isSensitiveGlobToken(args.include))) {
+      throw new Error("Accessing credential or secret paths is blocked inside OpenCode subagent runs");
+    }
+    if (lower === "glob" && typeof args.pattern === "string" && args.pattern.trim() && (isSensitiveResource(args.pattern) || isSensitiveGlobToken(args.pattern))) {
+      throw new Error("Accessing credential or secret paths is blocked inside OpenCode subagent runs");
     }
     for (const k of ["path", "filePath", "file_path", "targetPath", "directory", "cwd", "url"]) {
       const val = args[k];

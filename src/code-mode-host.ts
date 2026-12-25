@@ -17,7 +17,7 @@ import {
   dispatchMcpRpc, mcpObjectSchema, mcpTextResult, normalizePathKey, revokeSessionCapability, type McpSessionCapability,
 } from "./mcp-http.js";
 import { ACP_PROVIDER_ID } from "./prompt-guard.js";
-import { SECRET_ENV_KEY_RE, buildSanitizedEnv, isPathInsideRoot, scrubDeepValue, scrubSecrets, utf8SafePrefixEnd, utf8SafeSuffixStart } from "./security.mjs";
+import { SECRET_ENV_KEY_RE, buildSanitizedEnv, isPathInsideRoot, isSensitiveRelativePath, isSensitiveResource, scrubDeepValue, scrubSecrets, utf8SafePrefixEnd, utf8SafeSuffixStart } from "./security.mjs";
 import { isVirtualSkillPath } from "./skill-bridge.js";
 import { buildCodeModeInstructionBlock } from "./session-tools.js";
 import { normalizeRecordedWorktrees } from "./worktree-bridge.js";
@@ -31,6 +31,8 @@ const MCP_IDLE_TIMEOUT_MS = 15 * 60_000, REAPER_INTERVAL_MS = 60_000, OPENCODE_M
 const STDIO_ANNOTATION_PROBE_FAILURE_TTL_MS = 10_000;
 const MAX_SEARCH_CATALOG_CACHE_ENTRIES = 32;
 const CODE_MODE_PRETTY_THRESHOLD_BYTES = 16_000;
+const toPosixPath = (p: string): string => p.replaceAll("\\", "/");
+const hasNonDriveColon = (p: string): boolean => p.replace(/^[A-Za-z]:(?:[\\/]|$)/, "").includes(":");
 
 interface WarmWorkerSlot {
   readonly child: ChildProcessWithoutNullStreams;
@@ -847,9 +849,9 @@ export class CodeModeHost {
   private static readonly BUILTIN_TOOL_RECORDS: readonly McpToolRecord[] = [
     {
       name: "read",
-      description: "Read a UTF-8 workspace file with optional line offset, limit, and 1-based lineNumbers. Directory paths return paged entries; truncated results include a next offset.",
+      description: "Read a UTF-8 file with optional line offset, limit, and 1-based lineNumbers. Directory paths return paged entries; truncated results include a next offset. Paths outside the workspace follow OpenCode permissions.",
       inputSchema: mcpObjectSchema({
-        path: strProp("Path to a workspace file or directory."),
+        path: strProp("Path to a file or directory (relative paths resolve from the workspace root)."),
         offset: intProp(1, 1_000_000, "1-based starting line or entry. Defaults to 1."),
         limit: intProp(1, 20_000, "Maximum number of lines or entries to return. Defaults to 2000."),
         lineNumbers: boolProp("Prefix each selected line with its 1-based line number. Defaults to false."),
@@ -857,10 +859,10 @@ export class CodeModeHost {
     },
     {
       name: "glob",
-      description: "Find workspace files matching a glob pattern with optional includeStats, limit, and path or modification-time (mtime) sorting.",
+      description: "Find files matching a glob pattern with optional includeStats, limit, and path or modification-time (mtime) sorting. Paths outside the workspace follow OpenCode permissions.",
       inputSchema: mcpObjectSchema({
-        pattern: strProp("Workspace-relative glob pattern."),
-        path: strProp("Workspace directory or file to start from. Defaults to the workspace root."),
+        pattern: strProp("Glob pattern relative to the search root."),
+        path: strProp("Directory or file to start from. Defaults to the workspace root."),
         includeStats: boolProp("Return { path, size, mtimeMs } objects. Defaults to false."),
         limit: intProp(1, 1000, "Maximum number of files to return. Defaults to 1000."),
         sortBy: strProp("Sort by path, modification time, or none. Defaults to \"path\".", { enum: ["path", "mtime", "none"] }),
@@ -868,10 +870,10 @@ export class CodeModeHost {
     },
     {
       name: "grep",
-      description: "Search workspace files with a regex or literal pattern; supports streaming line matches, context lines, multiline mode, filesOnly, and skippedFiles reporting.",
+      description: "Search files with a regex or literal pattern; supports streaming line matches, context lines, multiline mode, filesOnly, and skippedFiles reporting. Paths outside the workspace follow OpenCode permissions.",
       inputSchema: mcpObjectSchema({
         pattern: strProp("Regex or literal search pattern (max 1000 characters)."),
-        path: strProp("Workspace directory or file to search. Defaults to the workspace root."),
+        path: strProp("Directory or file to search. Defaults to the workspace root."),
         include: strProp("Glob pattern limiting searched files. Defaults to **/*."),
         limit: intProp(1, 1000, "Maximum matches or files returned. Defaults to 200."),
         caseSensitive: boolProp("Case-sensitive match. Defaults to true."),
@@ -1245,7 +1247,7 @@ export class CodeModeHost {
       `await tools.webfetch({ url, timeoutMs?, format?: "markdown" | "text" | "raw" | "json", maxChars? }) -> { url, status, contentType, content | json, truncated }; ` +
       "read-only global fetch(url, init?) supports GET and HEAD (init: { method?, headers?, timeoutMs?, redirect?: \"follow\" | \"manual\" | \"error\", signal?: AbortSignal | null }) and returns { ok, status, statusText, url, redirected, headers, truncated, text(), json(), arrayBuffer() }. " +
       "Use await search({ query?, server?, namespace?, tool?, includeSchema?, offset?, limit? }) to discover built-in tools (namespace \"builtin\"), read-only OpenCode tools (namespace \"opencode\"), and proxied MCP tools." +
-      `${this.getNamespaceDescription(proxiedNames, openCodeNames)} File access stays inside the workspace; shell, edit, write, process, credential, and session administration access are unavailable. ` +
+      `${this.getNamespaceDescription(proxiedNames, openCodeNames)} Relative file paths resolve from the workspace root, and external read/glob/grep paths follow OpenCode permissions (sensitive paths stay blocked); shell, edit, write, process, credential, and session administration access are unavailable. ` +
       "By default execute blocks up to 2 minutes (120000 ms) in the foreground; if still running, it continues in the background and later notifies via <background-result kind=\"codemode\">. " +
       "Pass timeout (positive integer milliseconds, clamped to 1000-170000) to change the foreground wait, or background: true to return a running job immediately. " +
       "Await background jobs with wait({ jobId?, timeoutMs? }) (claims the result without a duplicate notice) or stop them with cancel({ jobId }). Do not poll, sleep, or re-run a background job.",
@@ -2002,6 +2004,106 @@ export class CodeModeHost {
     return extractRegisteredMcpToolResult(rawResult, cachedSecrets ?? this.collectProxiedEnvSecrets());
   }
 
+  private async handleExternalPathPermission(
+    cap: SessionCapability,
+    msg: { readonly tool?: unknown; readonly targetPath?: unknown; readonly boundaryDir?: unknown; readonly pattern?: unknown },
+    abortSignal: AbortSignal,
+    runPermissionCache: Map<string, Promise<void>>,
+  ): Promise<{ boundary: string }> {
+    const assertPermission = this.openCodeCtx?.permission?.assert;
+    if (typeof assertPermission !== "function") {
+      throw new Error("External path access requires OpenCode permission approval, which is unavailable");
+    }
+    const ensureActive = () => {
+      if (abortSignal.aborted) throw new Error("Code Mode execution was cancelled");
+      this.assertSessionCapabilityActive(cap);
+    };
+    ensureActive();
+    const tool = msg.tool;
+    if (tool !== "read" && tool !== "glob" && tool !== "grep") {
+      throw new TypeError("External path permission requires tool to be 'read', 'glob', or 'grep'");
+    }
+    const targetPath = typeof msg.targetPath === "string" ? msg.targetPath : "";
+    const boundaryDir = typeof msg.boundaryDir === "string" ? msg.boundaryDir : "";
+    if (!targetPath || !path.isAbsolute(targetPath) || targetPath.includes("\0") || hasNonDriveColon(targetPath)) {
+      throw new TypeError("External path permission requires a valid absolute targetPath");
+    }
+    if (!boundaryDir || !path.isAbsolute(boundaryDir) || boundaryDir.includes("\0") || hasNonDriveColon(boundaryDir)) {
+      throw new TypeError("External path permission requires a valid absolute boundaryDir");
+    }
+    let pattern: string | undefined;
+    if (tool === "glob" || tool === "grep") {
+      if (typeof msg.pattern !== "string" || !msg.pattern.trim()) {
+        throw new TypeError(`External path permission for '${tool}' requires a non-empty pattern`);
+      }
+      pattern = msg.pattern;
+    }
+    const canonicalBoundaryDir = await fs.promises.realpath(boundaryDir);
+    ensureActive();
+    const boundaryStat = await fs.promises.stat(canonicalBoundaryDir);
+    ensureActive();
+    if (!boundaryStat.isDirectory()) {
+      throw new TypeError("External path permission boundaryDir must be a directory");
+    }
+    let canonicalTarget: string;
+    try {
+      canonicalTarget = await fs.promises.realpath(targetPath);
+    } catch (error) {
+      if (error && typeof error === "object" && ((error as NodeJS.ErrnoException).code === "ENOENT" || (error as NodeJS.ErrnoException).code === "ENOTDIR")) {
+        canonicalTarget = path.resolve(targetPath);
+      } else throw error;
+    }
+    ensureActive();
+    if (!isPathInsideRoot(canonicalBoundaryDir, canonicalTarget)) {
+      throw new Error("External path target resolves outside its boundary directory");
+    }
+    const isSensitive = (p: string): boolean =>
+      isSensitiveRelativePath(p, { allowDrivePrefix: true, blockGitDir: true, blockColonSegments: true }) || isSensitiveResource(p);
+    if (isSensitive(canonicalBoundaryDir) || isSensitive(canonicalTarget)) {
+      throw new Error("Refusing to read a sensitive file");
+    }
+    const boundaryPosix = toPosixPath(canonicalBoundaryDir);
+    const dirResource = boundaryPosix.endsWith("/") ? `${boundaryPosix}*` : `${boundaryPosix}/*`;
+    const targetPosix = toPosixPath(canonicalTarget);
+    const agent = this.getSessionAgent?.(cap.sessionID);
+    const assertCached = async (cacheKey: string, request: { action: string; resources: string[]; metadata: Record<string, unknown> }): Promise<void> => {
+      let pending = runPermissionCache.get(cacheKey);
+      if (!pending) {
+        pending = Promise.resolve(assertPermission({
+          sessionID: cap.sessionID as any,
+          ...(agent ? { agent: agent as any } : {}),
+          ...request,
+        })).then(() => undefined);
+        runPermissionCache.set(cacheKey, pending);
+        pending.catch(() => {
+          if (runPermissionCache.get(cacheKey) === pending) runPermissionCache.delete(cacheKey);
+        });
+      }
+      await pending;
+    };
+    await assertCached(`external_directory\0${dirResource}`, {
+      action: "external_directory",
+      resources: [dirResource],
+      metadata: { tool, path: targetPosix, directory: dirResource, codemode: true },
+    });
+    ensureActive();
+    if (tool === "read") {
+      await assertCached(`read\0${targetPosix}`, {
+        action: "read",
+        resources: [targetPosix],
+        metadata: { tool: "read", path: targetPosix, codemode: true },
+      });
+    } else {
+      await assertCached(`${tool}\0${targetPosix}\0${pattern!}`, {
+        action: tool,
+        resources: [pattern!],
+        metadata: { tool, path: targetPosix, pattern: pattern!, codemode: true },
+      });
+    }
+    ensureActive();
+    return { boundary: canonicalBoundaryDir };
+  }
+
   private async handleProxiedCall(cap: SessionCapability, input: { readonly server?: unknown; readonly tool?: unknown; readonly args?: unknown }, deadlineMs: number, abortSignal?: AbortSignal, cachedTargets?: readonly CodeModeProxiedMcpTarget[], cachedSecrets?: readonly string[]): Promise<unknown> {
     if (abortSignal?.aborted) throw new Error("Code Mode execution was cancelled");
     this.assertSessionCapabilityActive(cap);
@@ -2578,6 +2680,8 @@ export class CodeModeHost {
         } catch (err) { writeLine({ type: "mcp_response", id, ok: false, error: formatError(err, getRunTargetsAndSecrets().secrets) }); }
       };
       const maxLineBytes = Math.max(CODE_MODE_MAX_FILE_BYTES * 2, 4 * 1024 * 1024);
+      const allowExternalPaths = typeof this.openCodeCtx?.permission?.assert === "function";
+      const fsPermissionCache = new Map<string, Promise<void>>();
       const stdoutParser = createNdjsonLineParser(
         (line) => {
           let msg: any;
@@ -2610,7 +2714,13 @@ export class CodeModeHost {
             return finish(failure, undefined, msg.toolCalls, true, msg.reusable === true);
           }
           const runEnv = msg.type === "mcp_search" || msg.type === "mcp_call" ? getRunTargetsAndSecrets() : undefined;
-          const rpcCall = msg.type === "mcp_search" ? this.handleProxiedSearch(msg, deadlineMs, runEnv!.targets, runEnv!.secrets, Boolean(this.isReadOnlySession?.(cap.sessionID))) : msg.type === "mcp_call" ? this.handleProxiedCall(cap, msg, deadlineMs, jobAbort.signal, runEnv!.targets, runEnv!.secrets) : undefined;
+          const rpcCall = msg.type === "mcp_search"
+            ? this.handleProxiedSearch(msg, deadlineMs, runEnv!.targets, runEnv!.secrets, Boolean(this.isReadOnlySession?.(cap.sessionID)))
+            : msg.type === "mcp_call"
+              ? this.handleProxiedCall(cap, msg, deadlineMs, jobAbort.signal, runEnv!.targets, runEnv!.secrets)
+              : msg.type === "fs_permission"
+                ? this.handleExternalPathPermission(cap, msg, jobAbort.signal, fsPermissionCache)
+                : undefined;
           if (rpcCall && typeof msg.id === "number") void rpcCall.then((val) => sendMcpValue(msg.id, val), (err) => writeLine({ type: "mcp_response", id: msg.id, ok: false, ...(err instanceof TypeError ? { kind: "InvalidToolInput" } : {}), error: formatError(err, getRunTargetsAndSecrets().secrets) }));
         },
         { maxBytes: maxLineBytes, onOverflow: () => finish(new Error("Code Mode worker output exceeded the " + maxLineBytes + "-byte line limit")) },
@@ -2633,7 +2743,7 @@ export class CodeModeHost {
         child.off("exit", onChildExit);
       };
       if (child.exitCode !== null || child.signalCode !== null) return finish(new Error("Code Mode worker exited before starting"));
-      writeLine({ type: "run", code, mcpServerNames, sessionID: cap.sessionID, keepAlive: true });
+      writeLine({ type: "run", code, mcpServerNames, sessionID: cap.sessionID, keepAlive: true, allowExternalPaths });
       if (options.background) {
         foregroundTimer = setTimeout(() => {
           if (!prepared) finish(new Error("Code Mode worker timed out before preparing script"));

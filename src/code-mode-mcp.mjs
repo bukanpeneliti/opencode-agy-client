@@ -8,7 +8,7 @@ import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import nodeModule from "node:module";
 import { Host, Runtime } from "psychoscript";
-import { PEM_TRIGGER_RE, isPathInsideRoot, isSensitiveRelativePath, mightContainSecret, sanitizeProcessEnv, scrubDeepValue, scrubSecrets, utf8SafePrefixEnd } from "./security.mjs";
+import { PEM_TRIGGER_RE, isPathInsideRoot, isSensitiveRelativePath, isSensitiveResource, mightContainSecret, sanitizeProcessEnv, scrubDeepValue, scrubSecrets, utf8SafePrefixEnd } from "./security.mjs";
 
 const stripTypeScriptTypes = typeof nodeModule?.stripTypeScriptTypes === "function" ? nodeModule.stripTypeScriptTypes : undefined;
 const TS_STRIP_PREFIX = "async function __codeModeScriptBody() {\n";
@@ -131,30 +131,122 @@ export function scrubJsonValue(rawText) {
   return scrubDeepValue(JSON.parse(rawText));
 }
 
+const toPosixPath = (p) => String(p).replaceAll("\\", "/");
+const hasNonDriveColon = (p) => String(p).replace(/^[A-Za-z]:(?:[\\/]|$)/, "").includes(":");
+
 function assertReadablePath(root, absolute) {
   const relative = path.relative(root, absolute);
   if (isSensitiveRelativePath(relative, { blockGitDir: true, blockColonSegments: true })) throw new Error(`Refusing to read a sensitive file: ${relative}`);
 }
 
-async function resolveExistingPath(root, candidate) {
+function isSensitiveExternalPath(absolute) {
+  return isSensitiveRelativePath(absolute, { allowDrivePrefix: true, blockGitDir: true, blockColonSegments: true }) || isSensitiveResource(absolute);
+}
+
+function assertExternalReadablePath(absolute, display) {
+  if (isSensitiveExternalPath(absolute)) throw new Error(`Refusing to read a sensitive file: ${display ?? absolute}`);
+}
+
+function formatDisplayPath(root, absolute, isExternal) {
+  return isExternal ? toPosixPath(absolute) : (toPosixPath(path.relative(root, absolute)) || ".");
+}
+
+async function resolveAccessiblePath(root, candidate, context) {
   if (typeof candidate !== "string" || !candidate.trim()) throw new TypeError("path must be a non-empty string");
-  if (String(candidate).replace(/^[A-Za-z]:(?:[\\/]|$)/, "").includes(":")) throw new Error(`Refusing to access path with a colon or Alternate Data Stream: ${candidate}`);
-  const absolute = path.resolve(root, candidate);
-  if (!isPathInsideRoot(root, absolute)) throw new Error(`Path is outside the workspace: ${candidate}`);
-  assertReadablePath(root, absolute);
+  if (hasNonDriveColon(candidate)) throw new Error(`Refusing to access path with a colon or Alternate Data Stream: ${candidate}`);
+  const checkExternalPath = context?.checkExternalPath;
+  const tool = context?.tool ?? "read";
+  const pattern = context?.pattern;
+  const requestExternalApproval = async (targetPath, boundaryDir) => {
+    assertExternalReadablePath(boundaryDir, toPosixPath(boundaryDir));
+    assertExternalReadablePath(targetPath, toPosixPath(targetPath));
+    const approved = await checkExternalPath({ tool, targetPath, boundaryDir, ...(pattern !== undefined ? { pattern } : {}) });
+    if (!approved || typeof approved.boundary !== "string" || !path.isAbsolute(approved.boundary)) {
+      throw new Error(`External path permission returned an invalid boundary for: ${candidate}`);
+    }
+    const approvedBoundary = await fs.realpath(approved.boundary);
+    assertExternalReadablePath(approvedBoundary, toPosixPath(approvedBoundary));
+    return approvedBoundary;
+  };
+  const lexical = path.resolve(root, candidate);
+  if (isPathInsideRoot(root, lexical)) {
+    assertReadablePath(root, lexical);
+    let real;
+    try {
+      real = await fs.realpath(lexical);
+    } catch (error) {
+      if (error && typeof error === "object" && (error.code === "ENOENT" || error.code === "ENOTDIR")) {
+        const recovered = await recoverCanonicalPath(root, lexical);
+        if (!recovered) throw await buildMissingReadError(root, candidate, lexical);
+        real = recovered;
+      } else throw error;
+    }
+    if (isPathInsideRoot(root, real)) {
+      assertReadablePath(root, real);
+      return { real, boundary: root, isExternal: false, stat: undefined };
+    }
+    assertExternalReadablePath(real, toPosixPath(real));
+    if (typeof checkExternalPath !== "function") throw new Error(`Path resolves outside the workspace: ${candidate}`);
+    const stat = await fs.stat(real);
+    const boundaryDir = stat.isDirectory() ? real : path.dirname(real);
+    const approvedBoundary = await requestExternalApproval(real, boundaryDir);
+    const finalReal = await fs.realpath(real);
+    if (!isPathInsideRoot(approvedBoundary, finalReal)) throw new Error(`Path resolves outside the approved directory: ${candidate}`);
+    assertExternalReadablePath(finalReal, toPosixPath(finalReal));
+    return { real: finalReal, boundary: approvedBoundary, isExternal: true, stat };
+  }
+  assertExternalReadablePath(lexical, toPosixPath(lexical));
+  if (typeof checkExternalPath !== "function") throw new Error(`Path is outside the workspace: ${candidate}`);
   let real;
   try {
-    real = await fs.realpath(absolute);
+    real = await fs.realpath(lexical);
   } catch (error) {
-    if (error && typeof error === "object" && (error.code === "ENOENT" || error.code === "ENOTDIR")) {
-      const recovered = await recoverCanonicalPath(root, absolute);
-      if (!recovered) throw await buildMissingReadError(root, candidate, absolute);
-      real = recovered;
-    } else throw error;
+    if (!(error && typeof error === "object" && (error.code === "ENOENT" || error.code === "ENOTDIR"))) throw error;
+    let cursor = lexical;
+    const suffixSegments = [];
+    let ancestorReal;
+    for (;;) {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) break;
+      suffixSegments.unshift(path.basename(cursor));
+      cursor = parent;
+      try {
+        const candidateReal = await fs.realpath(cursor);
+        if ((await fs.stat(candidateReal)).isDirectory()) { ancestorReal = candidateReal; break; }
+      } catch {}
+    }
+    if (!ancestorReal) throw new Error(`Path not found: ${toPosixPath(lexical)}`);
+    const syntheticTarget = suffixSegments.length > 0 ? path.join(ancestorReal, ...suffixSegments) : ancestorReal;
+    if (isPathInsideRoot(root, syntheticTarget)) {
+      assertReadablePath(root, syntheticTarget);
+      const recovered = await recoverCanonicalPath(root, syntheticTarget);
+      if (recovered) return { real: recovered, boundary: root, isExternal: false, stat: undefined };
+      throw await buildMissingReadError(root, candidate, syntheticTarget);
+    }
+    assertExternalReadablePath(ancestorReal, toPosixPath(ancestorReal));
+    assertExternalReadablePath(syntheticTarget, toPosixPath(syntheticTarget));
+    const approvedBoundary = await requestExternalApproval(syntheticTarget, ancestorReal);
+    if (!isPathInsideRoot(approvedBoundary, syntheticTarget)) throw new Error(`Path resolves outside the approved directory: ${candidate}`);
+    const recovered = await recoverCanonicalPath(approvedBoundary, syntheticTarget, { external: true });
+    if (recovered) {
+      if (!isPathInsideRoot(approvedBoundary, recovered)) throw new Error(`Path resolves outside the approved directory: ${candidate}`);
+      assertExternalReadablePath(recovered, toPosixPath(recovered));
+      return { real: recovered, boundary: approvedBoundary, isExternal: true, stat: undefined };
+    }
+    throw await buildMissingReadError(approvedBoundary, candidate, syntheticTarget, { external: true });
   }
-  if (!isPathInsideRoot(root, real)) throw new Error(`Path resolves outside the workspace: ${candidate}`);
-  assertReadablePath(root, real);
-  return real;
+  if (isPathInsideRoot(root, real)) {
+    assertReadablePath(root, real);
+    return { real, boundary: root, isExternal: false, stat: undefined };
+  }
+  assertExternalReadablePath(real, toPosixPath(real));
+  const stat = await fs.stat(real);
+  const boundaryDir = stat.isDirectory() ? real : path.dirname(real);
+  const approvedBoundary = await requestExternalApproval(real, boundaryDir);
+  const finalReal = await fs.realpath(real);
+  if (!isPathInsideRoot(approvedBoundary, finalReal)) throw new Error(`Path resolves outside the approved directory: ${candidate}`);
+  assertExternalReadablePath(finalReal, toPosixPath(finalReal));
+  return { real: finalReal, boundary: approvedBoundary, isExternal: true, stat };
 }
 
 // Path.matchesGlob dot-segment behavior differs between Node and Bun, so calibrate it once at module load.
@@ -313,9 +405,13 @@ function compileGlobMatcher(pattern) {
 }
 
 async function* iterateSafeFiles(root, start, pattern, options) {
+  const external = options?.external === true;
   const skipBinaryExtensions = options?.skipBinaryExtensions === true;
   const needStats = options?.needStats === true;
   const onSkipped = options?.onSkipped;
+  const isSensitiveEntry = (relative, absolute) => external
+    ? isSensitiveExternalPath(absolute)
+    : isSensitiveRelativePath(relative, { blockGitDir: true, blockColonSegments: true });
   const globPrecheck = createGlobPrecheck(pattern);
   const dirRealCache = new Map();
   const resolveDirReal = async (dir) => {
@@ -325,13 +421,13 @@ async function* iterateSafeFiles(root, start, pattern, options) {
     dirRealCache.set(dir, real);
     return real;
   };
-  const startStat = await fs.stat(start);
+  const startStat = options?.startStat ?? await fs.stat(start);
   if (startStat.isFile()) {
-    const rel = path.relative(root, start), normalized = rel.split(path.sep).join("/");
+    const rel = path.relative(root, start), normalized = toPosixPath(rel);
     if (!path.matchesGlob(normalized, pattern) && !path.matchesGlob(path.posix.basename(normalized), pattern)) return;
-    if (!isSensitiveRelativePath(rel, { blockGitDir: true })) {
+    if (!isSensitiveEntry(rel, start)) {
       if (skipBinaryExtensions && BINARY_EXTENSIONS.has(path.extname(start).toLowerCase())) { onSkipped?.(); return; }
-      yield { full: start, rel: normalized, stat: startStat };
+      yield { full: start, rel: external ? toPosixPath(start) : normalized, stat: startStat };
     }
     return;
   }
@@ -347,7 +443,7 @@ async function* iterateSafeFiles(root, start, pattern, options) {
     return path.relative(root, target);
   };
   const startRel = path.relative(root, start);
-  const startPrefixPosix = startRel ? `${startRel.split(path.sep).join("/")}/` : "";
+  const startPrefixPosix = startRel ? `${toPosixPath(startRel)}/` : "";
   const compiledGlobMatcher = compileGlobMatcher(pattern);
   let walkStart = start;
   const staticPrefix = extractStaticGlobPrefix(pattern);
@@ -366,7 +462,7 @@ async function* iterateSafeFiles(root, start, pattern, options) {
     let prefixReal;
     try { prefixReal = await fs.realpath(cumulative); } catch { return; }
     if (!isPathInsideRoot(root, prefixReal)) return;
-    if (isSensitiveRelativePath(path.relative(root, prefixReal), { blockGitDir: true })) return;
+    if (isSensitiveEntry(path.relative(root, prefixReal), prefixReal)) return;
     walkStart = cumulative;
   }
   const queue = [walkStart];
@@ -376,7 +472,7 @@ async function* iterateSafeFiles(root, start, pattern, options) {
       const dirReal = await resolveDirReal(dir);
       if (dirReal === undefined || !isPathInsideRoot(root, dirReal)) return undefined;
       const dirRealRel = relativeFromRoot(dirReal);
-      if (isSensitiveRelativePath(dirRealRel, { blockGitDir: true })) return undefined;
+      if (isSensitiveEntry(dirRealRel, dirReal)) return undefined;
       let entries;
       try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return undefined; }
       return { dir, dirReal, dirRealRel, entries };
@@ -386,8 +482,10 @@ async function* iterateSafeFiles(root, start, pattern, options) {
       if (!result) continue;
       const { dir, dirReal, dirRealRel, entries } = result;
       const dirIsCanonical = dirReal === dir;
+      const dirRealPosix = external ? toPosixPath(dirReal) : "";
+      const dirNeedsSystemCheck = external && (/^\/etc(?:\/|$)/i.test(dirRealPosix) || /^\/proc\/[^/]+(?:\/|$)/i.test(dirRealPosix));
       const dirRel = dirIsCanonical ? dirRealRel : relativeFromRoot(dir);
-      const dirRelPosix = dirRel ? dirRel.split(path.sep).join("/") : "";
+      const dirRelPosix = dirRel ? toPosixPath(dirRel) : "";
       const dirPrefix = dir.endsWith(path.sep) ? dir : `${dir}${path.sep}`;
       const dirRealPrefix = dirIsCanonical ? dirPrefix : (dirReal.endsWith(path.sep) ? dirReal : `${dirReal}${path.sep}`);
       for (const entry of entries) {
@@ -396,8 +494,11 @@ async function* iterateSafeFiles(root, start, pattern, options) {
         const full = `${dirPrefix}${entry.name}`;
         const relative = dirIsCanonical ? undefined : (dirRel ? `${dirRel}${path.sep}${entry.name}` : entry.name);
         const relPosix = dirRelPosix ? `${dirRelPosix}/${entry.name}` : entry.name;
+        const isEntrySensitive = () => (dirIsCanonical && !dirNeedsSystemCheck
+          ? isSensitiveRelativePath(entry.name, { blockGitDir: true, blockColonSegments: true })
+          : isSensitiveEntry(dirIsCanonical ? entry.name : relative, full));
         if (entry.isDirectory()) {
-          if (isSensitiveRelativePath(dirIsCanonical ? entry.name : relative, { blockGitDir: true })) continue;
+          if (isEntrySensitive()) continue;
           queue.push(full);
           continue;
         }
@@ -419,13 +520,13 @@ async function* iterateSafeFiles(root, start, pattern, options) {
           globMatched = path.matchesGlob(relToStart, pattern);
         }
         if (!globMatched) continue;
-        if (isSensitiveRelativePath(dirIsCanonical ? entry.name : relative, { blockGitDir: true })) continue;
+        if (isEntrySensitive()) continue;
         if (!dirIsCanonical) {
           const real = `${dirRealPrefix}${entry.name}`;
-          if (!isPathInsideRoot(root, real) || isSensitiveRelativePath(relativeFromRoot(real), { blockGitDir: true })) continue;
+          if (!isPathInsideRoot(root, real) || isSensitiveEntry(relativeFromRoot(real), real)) continue;
         }
         if (skipBinaryExtensions && BINARY_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) { onSkipped?.(); continue; }
-        candidates.push({ full, rel: relPosix });
+        candidates.push({ full, rel: external ? toPosixPath(full) : relPosix });
       }
     }
     if (!needStats) {
@@ -443,13 +544,14 @@ async function* iterateSafeFiles(root, start, pattern, options) {
   }
 }
 
-async function readTextFile(root, absolute, maxFileBytes, knownStat) {
-  assertReadablePath(root, absolute);
-  const stat = knownStat ?? await fs.stat(absolute), rel = path.relative(root, absolute);
-  if (!stat.isFile()) throw new Error(`Path is not a file: ${rel}`);
-  if (stat.size > maxFileBytes) throw new Error(`File exceeds the ${maxFileBytes}-byte read limit: ${rel}`);
+async function readTextFile(boundary, absolute, maxFileBytes, knownStat, isExternal) {
+  if (isExternal) assertExternalReadablePath(absolute, toPosixPath(absolute));
+  else assertReadablePath(boundary, absolute);
+  const stat = knownStat ?? await fs.stat(absolute), display = formatDisplayPath(boundary, absolute, isExternal);
+  if (!stat.isFile()) throw new Error(`Path is not a file: ${display}`);
+  if (stat.size > maxFileBytes) throw new Error(`File exceeds the ${maxFileBytes}-byte read limit: ${display}`);
   const buffer = await fs.readFile(absolute);
-  if (buffer.subarray(0, 8_192).includes(0)) throw new Error(`File appears to be binary: ${rel}`);
+  if (buffer.subarray(0, 8_192).includes(0)) throw new Error(`File appears to be binary: ${display}`);
   const text = buffer.toString("utf8");
   return text.startsWith("\uFEFF") ? text.slice(1) : text;
 }
@@ -504,7 +606,8 @@ function canonicalName(name) {
   return String(name).normalize("NFC").replaceAll("\u00A0", " ").replaceAll("\u2018", "'").replaceAll("\u2019", "'").replaceAll("\u201C", '"').replaceAll("\u201D", '"');
 }
 
-async function recoverCanonicalPath(root, absoluteLexical) {
+async function recoverCanonicalPath(root, absoluteLexical, options) {
+  const external = options?.external === true;
   const base = path.basename(absoluteLexical);
   const canonicalBase = canonicalName(base);
   const parentAbsolute = path.dirname(absoluteLexical);
@@ -524,18 +627,20 @@ async function recoverCanonicalPath(root, absoluteLexical) {
   for (const dirent of dirents) {
     if (canonicalName(dirent.name) !== canonicalBase) continue;
     const entryAbsolute = path.join(parentReal, dirent.name);
-    if (isSensitiveRelativePath(path.relative(root, entryAbsolute), { blockGitDir: true, blockColonSegments: true })) continue;
+    if (external ? isSensitiveExternalPath(entryAbsolute) : isSensitiveRelativePath(path.relative(root, entryAbsolute), { blockGitDir: true, blockColonSegments: true })) continue;
     matches.push(entryAbsolute);
   }
   if (matches.length !== 1) return undefined;
   const real = await fs.realpath(matches[0]);
-  if (!isPathInsideRoot(root, real)) throw new Error(`Path resolves outside the workspace: ${path.relative(root, matches[0])}`);
-  assertReadablePath(root, real);
+  if (!isPathInsideRoot(root, real)) throw new Error(`Path resolves outside the ${external ? "approved directory" : "workspace"}: ${external ? toPosixPath(matches[0]) : path.relative(root, matches[0])}`);
+  if (external) assertExternalReadablePath(real, toPosixPath(real));
+  else assertReadablePath(root, real);
   return real;
 }
 
-async function buildMissingReadError(root, requested, absoluteLexical) {
-  const requestedRel = path.relative(root, absoluteLexical).split(path.sep).join("/") || requested;
+async function buildMissingReadError(root, requested, absoluteLexical, options) {
+  const external = options?.external === true;
+  const requestedRel = external ? toPosixPath(absoluteLexical) : (toPosixPath(path.relative(root, absoluteLexical)) || requested);
   const parentAbsolute = path.dirname(absoluteLexical);
   let parentExists = false;
   try {
@@ -553,19 +658,18 @@ async function buildMissingReadError(root, requested, absoluteLexical) {
     if (parent === nearestAbsolute) { nearestReal = root; break; }
     nearestAbsolute = parent;
   }
-  const nearestRel = path.relative(root, nearestReal).split(path.sep).join("/");
+  const nearestRel = toPosixPath(path.relative(root, nearestReal));
   let entryNames = [];
   try {
     const dirents = await fs.readdir(nearestReal, { withFileTypes: true });
     const kept = await Promise.all(dirents.map(async (dirent) => {
       const name = dirent.name;
       const entryAbsolute = path.join(nearestReal, name);
-      const entryRel = path.relative(root, entryAbsolute);
-      if (isSensitiveRelativePath(entryRel, { blockGitDir: true, blockColonSegments: true })) return undefined;
+      if (external ? isSensitiveExternalPath(entryAbsolute) : isSensitiveRelativePath(path.relative(root, entryAbsolute), { blockGitDir: true, blockColonSegments: true })) return undefined;
       if (dirent.isSymbolicLink()) {
         try {
           const real = await fs.realpath(entryAbsolute);
-          if (!isPathInsideRoot(root, real) || isSensitiveRelativePath(path.relative(root, real), { blockGitDir: true, blockColonSegments: true })) return undefined;
+          if (!isPathInsideRoot(root, real) || (external ? isSensitiveExternalPath(real) : isSensitiveRelativePath(path.relative(root, real), { blockGitDir: true, blockColonSegments: true }))) return undefined;
         } catch { return undefined; }
       }
       return name;
@@ -574,13 +678,13 @@ async function buildMissingReadError(root, requested, absoluteLexical) {
   } catch {}
   const base = path.basename(absoluteLexical);
   const suggestions = parentExists ? rankFileSuggestionNames(base, entryNames) : [];
-  const suggestionPaths = suggestions.map((name) => (nearestRel ? `${nearestRel}/${name}` : name));
+  const suggestionPaths = suggestions.map((name) => (external ? toPosixPath(path.join(nearestReal, name)) : (nearestRel ? `${nearestRel}/${name}` : name)));
   let message = `Path not found: ${requestedRel}`;
   if (suggestionPaths.length > 0) message += `. Did you mean ${suggestionPaths.join(", ")}?`;
   if (!parentExists) {
     const shownEntries = entryNames.slice(0, 3);
     const remaining = entryNames.length - shownEntries.length;
-    message += `. Nearest existing parent: ${nearestRel || "."}`;
+    message += `. Nearest existing parent: ${external ? toPosixPath(nearestReal) : (nearestRel || ".")}`;
     if (shownEntries.length > 0) message += ` contains: ${shownEntries.join(", ")}${remaining > 0 ? ` ... and ${remaining} more` : ""}`;
   }
   return new Error(message);
@@ -627,37 +731,23 @@ function scanReadLineWindow(text, offset, limit) {
   return { totalLines, startOffset, tail, startIdx, endIdx, winStart, winEnd, windowed, lines };
 }
 
-async function readTool(input, root, limits) {
+async function readTool(input, root, limits, checkExternalPath) {
   const requested = requiredString(input, "path");
-  if (String(requested).replace(/^[A-Za-z]:(?:[\\/]|$)/, "").includes(":")) throw new Error(`Refusing to access path with a colon or Alternate Data Stream: ${requested}`);
-  const lexical = path.resolve(root, requested);
-  if (!isPathInsideRoot(root, lexical)) throw new Error(`Path is outside the workspace: ${requested}`);
-  assertReadablePath(root, lexical);
-  let absolute;
-  try {
-    absolute = await fs.realpath(lexical);
-  } catch (error) {
-    if (error && typeof error === "object" && (error.code === "ENOENT" || error.code === "ENOTDIR")) {
-      const recovered = await recoverCanonicalPath(root, lexical);
-      if (!recovered) throw await buildMissingReadError(root, requested, lexical);
-      absolute = recovered;
-    } else throw error;
-  }
-  if (!isPathInsideRoot(root, absolute)) throw new Error(`Path resolves outside the workspace: ${requested}`);
-  assertReadablePath(root, absolute);
-  const stat = await fs.stat(absolute);
+  const resolved = await resolveAccessiblePath(root, requested, { tool: "read", checkExternalPath });
+  const { real: absolute, boundary, isExternal } = resolved;
+  const stat = resolved.stat ?? await fs.stat(absolute);
   const offset = boundedNumber(input.offset, 1, -1_000_000, 1_000_000), limit = boundedNumber(input.limit, 2_000, 1, 20_000);
-  const relativePosix = path.relative(root, absolute).split(path.sep).join("/");
+  const displayPath = formatDisplayPath(root, absolute, isExternal);
   if (stat.isDirectory()) {
     const dirents = await fs.readdir(absolute, { withFileTypes: true });
     const kept = await Promise.all(dirents.map(async (dirent) => {
       const name = dirent.name;
       const entryAbsolute = path.join(absolute, name);
-      if (isSensitiveRelativePath(path.relative(root, entryAbsolute), { blockGitDir: true, blockColonSegments: true })) return undefined;
+      if (isExternal ? isSensitiveExternalPath(entryAbsolute) : isSensitiveRelativePath(path.relative(boundary, entryAbsolute), { blockGitDir: true, blockColonSegments: true })) return undefined;
       if (dirent.isSymbolicLink()) {
         try {
           const real = await fs.realpath(entryAbsolute);
-          if (!isPathInsideRoot(root, real) || isSensitiveRelativePath(path.relative(root, real), { blockGitDir: true, blockColonSegments: true })) return undefined;
+          if (!isPathInsideRoot(boundary, real) || (isExternal ? isSensitiveExternalPath(real) : isSensitiveRelativePath(path.relative(boundary, real), { blockGitDir: true, blockColonSegments: true }))) return undefined;
         } catch { return undefined; }
       }
       return name;
@@ -668,10 +758,10 @@ async function readTool(input, root, limits) {
     else if (offset > names.length && names.length > 0) { startOffset = Math.max(1, names.length - limit + 1); tail = true; }
     const selected = names.slice(startOffset - 1, startOffset - 1 + limit);
     const truncated = startOffset - 1 + selected.length < names.length;
-    return { path: relativePosix || ".", entries: selected, totalEntries: names.length, truncated, ...(tail ? { tail: true } : {}), ...(truncated ? { next: startOffset + selected.length } : {}) };
+    return { path: displayPath, entries: selected, totalEntries: names.length, truncated, ...(tail ? { tail: true } : {}), ...(truncated ? { next: startOffset + selected.length } : {}) };
   }
-  if (!stat.isFile()) throw new Error(`Path is not a file: ${relativePosix}`);
-  const text = await readTextFile(root, absolute, limits.maxFileBytes, stat), lineNumbers = assertBoolean(input, "lineNumbers", false);
+  if (!stat.isFile()) throw new Error(`Path is not a file: ${displayPath}`);
+  const text = await readTextFile(boundary, absolute, limits.maxFileBytes, stat, isExternal), lineNumbers = assertBoolean(input, "lineNumbers", false);
   const scanned = scanReadLineWindow(text, offset, limit);
   const { totalLines, startOffset, tail, startIdx, endIdx } = scanned;
   let selectedRaw;
@@ -690,20 +780,20 @@ async function readTool(input, root, limits) {
   });
   const content = (lineNumbers ? selected.map((line, idx) => `${startOffset + idx}: ${line}`) : selected).join("\n");
   const truncated = startIdx + selected.length < totalLines;
-  return { path: relativePosix, content, totalLines, truncated, ...(tail ? { tail: true } : {}), ...(oversized.length > 0 ? { oversized } : {}), ...(truncated ? { next: startOffset + selected.length } : {}) };
+  return { path: displayPath, content, totalLines, truncated, ...(tail ? { tail: true } : {}), ...(oversized.length > 0 ? { oversized } : {}), ...(truncated ? { next: startOffset + selected.length } : {}) };
 }
 
-async function globTool(input, root) {
+async function globTool(input, root, checkExternalPath) {
   const pattern = normalizeGlobPattern(requiredString(input, "pattern"));
   const includeStats = assertBoolean(input, "includeStats", false);
   const sortBy = optionalString(input, "sortBy") ?? "path";
   if (sortBy !== "path" && sortBy !== "mtime" && sortBy !== "none") throw new TypeError("sortBy must be 'path', 'mtime', or 'none'");
   const resultLimit = boundedNumber(input.limit, MAX_GLOB_RESULTS, 1, MAX_GLOB_RESULTS);
-  const start = await resolveExistingPath(root, optionalString(input, "path") ?? ".");
+  const { real: start, boundary, isExternal, stat: startStat } = await resolveAccessiblePath(root, optionalString(input, "path") ?? ".", { tool: "glob", pattern, checkExternalPath });
   const needStats = Boolean(includeStats || sortBy === "mtime");
   const entries = [];
   let hitScanLimit = false;
-  for await (const { rel, stat } of iterateSafeFiles(root, start, pattern, { needStats })) {
+  for await (const { rel, stat } of iterateSafeFiles(boundary, start, pattern, { needStats, external: isExternal, startStat })) {
     entries.push(needStats ? { path: rel, size: stat?.size ?? 0, mtimeMs: Math.round(stat?.mtimeMs ?? 0) } : { path: rel });
     if (sortBy === "none" && entries.length > resultLimit) { hitScanLimit = true; break; }
     if (entries.length >= MAX_GLOB_SCAN) { hitScanLimit = true; break; }
@@ -752,7 +842,7 @@ function scrubbedGrepLine(line, matchIndex) {
   return line.length > GREP_LONG_LINE_LIMIT ? scrubSecrets(windowLongLine(line, matchIndex)) : scrubSecrets(line);
 }
 
-async function grepTool(input, root, limits) {
+async function grepTool(input, root, limits, checkExternalPath) {
   const pattern = requiredString(input, "pattern");
   if (pattern.length > 1_000) throw new Error("Search pattern exceeds 1000 characters");
   const include = optionalString(input, "include");
@@ -765,8 +855,8 @@ async function grepTool(input, root, limits) {
   const maxPerFile = input.maxMatchesPerFile === undefined ? limit : boundedNumber(input.maxMatchesPerFile, limit, 1, limit);
   const src = literal ? pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : pattern;
   const expr = new RegExp(src, multiline ? (caseSensitive ? "gum" : "gium") : (caseSensitive ? "u" : "iu"));
-  const start = await resolveExistingPath(root, optionalString(input, "path") ?? ".");
   const includePattern = include === undefined ? "**/*" : normalizeGlobPattern(include);
+  const { real: start, boundary, isExternal, stat: startStat } = await resolveAccessiblePath(root, optionalString(input, "path") ?? ".", { tool: "grep", pattern, checkExternalPath });
   const matches = [], fileCounts = [];
   let truncated = false, skippedFiles = 0;
 
@@ -932,7 +1022,7 @@ async function grepTool(input, root, limits) {
   };
 
   const scanMultiline = async ({ full, rel, stat }) => {
-    try { return { ok: true, rel, text: await readTextFile(root, full, limits.maxFileBytes, stat) }; } catch { return { ok: false }; }
+    try { return { ok: true, rel, text: await readTextFile(boundary, full, limits.maxFileBytes, stat, isExternal) }; } catch { return { ok: false }; }
   };
 
   const inFlight = new Set();
@@ -941,7 +1031,7 @@ async function grepTool(input, root, limits) {
       .finally(() => { inFlight.delete(task); });
     inFlight.add(task);
   };
-  for await (const item of iterateSafeFiles(root, start, includePattern, { skipBinaryExtensions: true, needStats: false, onSkipped: () => { if (!truncated) skippedFiles += 1; } })) {
+  for await (const item of iterateSafeFiles(boundary, start, includePattern, { skipBinaryExtensions: true, needStats: false, external: isExternal, startStat, onSkipped: () => { if (!truncated) skippedFiles += 1; } })) {
     if (truncated) break;
     launch(item);
     if (inFlight.size >= GREP_CONCURRENCY) {
@@ -1510,9 +1600,9 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
     }
     try {
       const value = name === "__mcp_call" ? await hostBridge.call(input)
-        : name === "read" ? await readTool(input, root, limits)
-        : name === "glob" ? await globTool(input, root)
-        : name === "grep" ? await grepTool(input, root, limits)
+        : name === "read" ? await readTool(input, root, limits, hostBridge?.checkExternalPath)
+        : name === "glob" ? await globTool(input, root, hostBridge?.checkExternalPath)
+        : name === "grep" ? await grepTool(input, root, limits, hostBridge?.checkExternalPath)
         : name === "webfetch" ? await webfetchTool(input, limits)
         : (() => { throw new Error("Unknown tool: " + name); })();
       if (20 + estimateMaxJsonBytes(value, limits.maxFileBytes - 20) > limits.maxFileBytes) {
@@ -1689,7 +1779,10 @@ function startCodeModeWorker() {
       const maxToolEvents = 256;
       const onToolEvent = (event) => { if (toolEventCount >= maxToolEvents) return; toolEventCount += 1; writeNdjson({ type: "tool_event", ...event }); };
       let outputJson;
-      void warmPromise.then(() => runCodeMode({ ...limits, code: msg.code, mcpServerNames, sessionID: typeof msg.sessionID === "string" && msg.sessionID ? msg.sessionID : undefined, onPrepared: () => writeNdjson({ type: "prepared" }), onOutputJson: (json) => { outputJson = json; } }, hostBridge, onToolEvent)).then(
+      const runHostBridge = msg.allowExternalPaths === true
+        ? { ...hostBridge, checkExternalPath: (req) => requestHost({ type: "fs_permission", ...req }) }
+        : hostBridge;
+      void warmPromise.then(() => runCodeMode({ ...limits, code: msg.code, mcpServerNames, sessionID: typeof msg.sessionID === "string" && msg.sessionID ? msg.sessionID : undefined, onPrepared: () => writeNdjson({ type: "prepared" }), onOutputJson: (json) => { outputJson = json; } }, runHostBridge, onToolEvent)).then(
         ({ output, toolCalls }) => {
           runsCompleted += 1;
           const reusable = msg.keepAlive === true && !stdinClosed && runsCompleted < MAX_WORKER_RUNS && process.memoryUsage().rss <= MAX_WORKER_RSS_BYTES;

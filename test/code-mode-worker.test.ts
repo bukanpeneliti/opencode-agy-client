@@ -4404,3 +4404,444 @@ describe("Code Mode multiline grep pre-check and bounded read windows", () => {
     WORKER_TEST_TIMEOUT_MS,
   );
 });
+
+describe("external path permissions (OpenCode V2)", () => {
+  const toPosix = (p: string) => p.replaceAll("\\", "/");
+  const removeLink = (linkPath: string) => {
+    try { fs.unlinkSync(linkPath); } catch { try { fs.rmdirSync(linkPath); } catch {} }
+  };
+
+  async function withPermissionCodeModeHost<T>(
+    root: string,
+    permissionAssert: ((req: any) => Promise<void> | void) | undefined,
+    fn: (call: (code: string) => Promise<{ readonly isError: boolean; readonly payload: any; readonly text: string }>) => Promise<T>,
+  ): Promise<T> {
+    const host = permissionAssert === undefined
+      ? new CodeModeHost(root, { enabled: true }, () => [])
+      : new CodeModeHost(root, { enabled: true }, () => [], { permission: { assert: permissionAssert } } as any);
+    try {
+      const server = await host.buildMcpServer("sess-ext-perm", root);
+      expect(server).toBeDefined();
+      const call = async (code: string) => {
+        const res = await callCodeModeRpc(server!, "tools/call", { name: "execute", arguments: { code } });
+        const textValue = res.result.content[0].text as string;
+        return { isError: res.result.isError === true, payload: JSON.parse(textValue), text: textValue };
+      };
+      return await fn(call);
+    } finally {
+      await host.dispose();
+    }
+  }
+
+  test(
+    "in-workspace read, glob, and grep bypass permission checks and return workspace-relative paths",
+    async () => {
+      await withTempDir("agy-ext-ws-", async (root) => {
+        fs.mkdirSync(path.join(root, "sub"), { recursive: true });
+        fs.writeFileSync(path.join(root, "sub", "hello.txt"), "workspace needle\nline two\n", "utf8");
+        const permissionCalls: any[] = [];
+        await withPermissionCodeModeHost(
+          root,
+          (req) => { permissionCalls.push(req); },
+          async (call) => {
+            const res = await call(
+              [
+                "return {",
+                '  readFile: await tools.read({ path: "sub/hello.txt" }),',
+                '  readDir: await tools.read({ path: "sub" }),',
+                '  glob: await tools.glob({ pattern: "**/*.txt" }),',
+                '  grep: await tools.grep({ pattern: "workspace needle" }),',
+                "};",
+              ].join("\n"),
+            );
+            expect(res.isError).toBe(false);
+            expect(permissionCalls).toHaveLength(0);
+            expect(res.payload.result.readFile.path).toBe("sub/hello.txt");
+            expect(res.payload.result.readFile.content).toBe("workspace needle\nline two\n");
+            expect(res.payload.result.readDir.path).toBe("sub");
+            expect(res.payload.result.readDir.entries).toEqual(["hello.txt"]);
+            expect(res.payload.result.glob.files).toEqual(["sub/hello.txt"]);
+            expect(res.payload.result.grep.matches.map((m: any) => m.path)).toEqual(["sub/hello.txt"]);
+          },
+        );
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "allowed external read, glob, and grep canonicalize paths, dedupe external_directory per run, and isolate across runs",
+    async () => {
+      const opencodeTempParent = path.join(os.tmpdir(), "opencode");
+      fs.mkdirSync(opencodeTempParent, { recursive: true });
+      const extDir = fs.mkdtempSync(path.join(opencodeTempParent, "cm-ext-test-"));
+      try {
+        await withTempDir("agy-ext-allow-", async (root) => {
+          fs.mkdirSync(path.join(extDir, "nested"), { recursive: true });
+          const f1 = path.join(extDir, "alpha.txt");
+          const f2 = path.join(extDir, "delta.txt");
+          const f3 = path.join(extDir, "gamma.txt");
+          const nestedFile = path.join(extDir, "nested", "beta.txt");
+          fs.writeFileSync(f1, "alpha needle\nsecond line\n", "utf8");
+          fs.writeFileSync(f2, "delta body\n", "utf8");
+          fs.writeFileSync(f3, "gamma body\n", "utf8");
+          fs.writeFileSync(nestedFile, "beta needle\nthird line\n", "utf8");
+          const canonicalExt = fs.realpathSync(extDir);
+          const canonicalExtPosix = toPosix(canonicalExt);
+          const expectedDirResource = `${canonicalExtPosix}/*`;
+          const canonicalF1Posix = toPosix(fs.realpathSync(f1));
+          const canonicalF2Posix = toPosix(fs.realpathSync(f2));
+          const canonicalF3Posix = toPosix(fs.realpathSync(f3));
+          const canonicalNestedPosix = toPosix(fs.realpathSync(nestedFile));
+
+          const permissionCalls: any[] = [];
+          let denyAll = false;
+          await withPermissionCodeModeHost(
+            root,
+            async (req) => {
+              permissionCalls.push(req);
+              if (denyAll) throw new Error("Permission denied by test policy");
+            },
+            async (call) => {
+              const extDirJson = JSON.stringify(extDir);
+              const res = await call(
+                [
+                  `const extDir = ${extDirJson};`,
+                  'const g = await tools.glob({ path: extDir, pattern: "**/*.txt" });',
+                  'const grStd = await tools.grep({ path: extDir, pattern: "needle" });',
+                  'const grFiles = await tools.grep({ path: extDir, pattern: "needle", filesOnly: true });',
+                  'const grMulti = await tools.grep({ path: extDir, pattern: "alpha needle\\nsecond", multiline: true });',
+                  'const dirListing = await tools.read({ path: extDir });',
+                  'const chainedRead = await tools.read({ path: g.files[0] });',
+                  'const grepChainedRead = await tools.read({ path: grFiles.files[0].path });',
+                  "return { g, grStd, grFiles, grMulti, dirListing, chainedRead, grepChainedRead };",
+                ].join("\n"),
+              );
+              expect(res.isError).toBe(false);
+              const out = res.payload.result;
+              expect(out.g.files).toEqual([canonicalF1Posix, canonicalF2Posix, canonicalF3Posix, canonicalNestedPosix].sort());
+              for (const p of out.g.files as string[]) {
+                expect(p.startsWith("../")).toBe(false);
+                expect(p.startsWith(canonicalExtPosix)).toBe(true);
+              }
+              expect(out.grStd.matches.map((m: any) => m.path).sort()).toEqual([canonicalF1Posix, canonicalNestedPosix].sort());
+              expect(out.grFiles.files.map((f: any) => f.path).sort()).toEqual([canonicalF1Posix, canonicalNestedPosix].sort());
+              expect(out.grMulti.matches.map((m: any) => m.path)).toEqual([canonicalF1Posix]);
+              expect(out.dirListing.path).toBe(canonicalExtPosix);
+              expect(out.dirListing.entries).toEqual(["alpha.txt", "delta.txt", "gamma.txt", "nested"]);
+              expect(out.chainedRead.path).toBe(canonicalF1Posix);
+              expect(out.chainedRead.content).toBe("alpha needle\nsecond line\n");
+              expect(out.grepChainedRead.path).toBe(canonicalF1Posix);
+
+              for (const req of permissionCalls) expect(req.save).toBeUndefined();
+              const extCalls = permissionCalls.filter((c) => c.action === "external_directory");
+              expect(extCalls.length).toBeGreaterThanOrEqual(1);
+              expect(extCalls.every((c) => JSON.stringify(c.resources) === JSON.stringify([expectedDirResource]))).toBe(true);
+              expect(permissionCalls.some((c) => c.action === "glob" && JSON.stringify(c.resources) === JSON.stringify(["**/*.txt"]))).toBe(true);
+              expect(permissionCalls.some((c) => c.action === "grep" && JSON.stringify(c.resources) === JSON.stringify(["needle"]))).toBe(true);
+              expect(permissionCalls.some((c) => c.action === "grep" && JSON.stringify(c.resources) === JSON.stringify(["alpha needle\nsecond"]))).toBe(true);
+              expect(permissionCalls.some((c) => c.action === "read" && JSON.stringify(c.resources) === JSON.stringify([canonicalExtPosix]))).toBe(true);
+              expect(permissionCalls.some((c) => c.action === "read" && JSON.stringify(c.resources) === JSON.stringify([canonicalF1Posix]))).toBe(true);
+
+              permissionCalls.length = 0;
+              const dedupeRes = await call(
+                [
+                  `const files = ${JSON.stringify([f1, f2, f3])};`,
+                  "const results = await Promise.all(files.map((p) => tools.read({ path: p })));",
+                  "return results.map((r) => r.path);",
+                ].join("\n"),
+              );
+              expect(dedupeRes.isError).toBe(false);
+              expect(dedupeRes.payload.result).toEqual([canonicalF1Posix, canonicalF2Posix, canonicalF3Posix]);
+              const extDedupeCalls = permissionCalls.filter((c) => c.action === "external_directory");
+              const readDedupeCalls = permissionCalls.filter((c) => c.action === "read");
+              expect(extDedupeCalls).toHaveLength(1);
+              expect(extDedupeCalls[0].resources).toEqual([expectedDirResource]);
+              expect(readDedupeCalls.map((c) => c.resources[0]).sort()).toEqual([canonicalF1Posix, canonicalF2Posix, canonicalF3Posix].sort());
+
+              permissionCalls.length = 0;
+              denyAll = true;
+              const deniedRes = await call(`return await tools.read({ path: ${JSON.stringify(f1)} });`);
+              expect(deniedRes.isError).toBe(true);
+              expect(deniedRes.text).toContain("Permission denied by test policy");
+              expect(permissionCalls.length).toBeGreaterThanOrEqual(1);
+            },
+          );
+        });
+      } finally {
+        fs.rmSync(extDir, { recursive: true, force: true });
+      }
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "denied external paths fail closed without leaking directory suggestions",
+    async () => {
+      await withTempDir("agy-ext-deny-ws-", async (root) => {
+        await withTempDir("agy-ext-deny-dir-", async (extDir) => {
+          const existingFile = path.join(extDir, "existing-secret-name.txt");
+          const missingFile = path.join(extDir, "missing-name.txt");
+          fs.writeFileSync(existingFile, "payload\n", "utf8");
+
+          let denyAction: string | undefined = "external_directory";
+          await withPermissionCodeModeHost(
+            root,
+            async (req) => {
+              if (denyAction && req.action === denyAction) {
+                throw new Error(`Denied ${req.action}`);
+              }
+            },
+            async (call) => {
+              const extDirJson = JSON.stringify(extDir);
+              const existingJson = JSON.stringify(existingFile);
+              const missingJson = JSON.stringify(missingFile);
+
+              denyAction = "external_directory";
+              const extDenied = await call(
+                [
+                  "const run = async (fn) => { try { await fn(); return 'ok'; } catch (e) { return String(e && e.message || e); } };",
+                  "return {",
+                  `  read: await run(() => tools.read({ path: ${existingJson} })),`,
+                  `  glob: await run(() => tools.glob({ path: ${extDirJson}, pattern: '*.txt' })),`,
+                  `  grep: await run(() => tools.grep({ path: ${extDirJson}, pattern: 'payload' })),`,
+                  `  missing: await run(() => tools.read({ path: ${missingJson} })),`,
+                  "};",
+                ].join("\n"),
+              );
+              expect(extDenied.isError).toBe(false);
+              expect(extDenied.payload.result.read).toContain("Denied external_directory");
+              expect(extDenied.payload.result.glob).toContain("Denied external_directory");
+              expect(extDenied.payload.result.grep).toContain("Denied external_directory");
+              expect(extDenied.payload.result.missing).toContain("Denied external_directory");
+              expect(extDenied.payload.result.missing).not.toContain("existing-secret-name.txt");
+
+              for (const action of ["read", "glob", "grep"] as const) {
+                denyAction = action;
+                const expr = action === "read"
+                  ? `tools.read({ path: ${existingJson} })`
+                  : action === "glob"
+                    ? `tools.glob({ path: ${extDirJson}, pattern: '*.txt' })`
+                    : `tools.grep({ path: ${extDirJson}, pattern: 'payload' })`;
+                const res = await call(`return await ${expr};`);
+                expect(res.isError).toBe(true);
+                expect(res.text).toContain(`Denied ${action}`);
+              }
+            },
+          );
+
+          await withPermissionCodeModeHost(root, undefined, async (call) => {
+            const res = await call(`return await tools.read({ path: ${JSON.stringify(existingFile)} });`);
+            expect(res.isError).toBe(true);
+            expect(res.text).toContain("outside the workspace");
+          });
+        });
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "symlinks and junctions escaping an approved external directory are skipped in walks and re-validated when targeted",
+    async () => {
+      await withTempDir("agy-ext-sym-ws-", async (root) => {
+        await withTempDir("agy-ext-sym-approved-", async (approvedDir) => {
+          await withTempDir("agy-ext-sym-denied-", async (deniedDir) => {
+            fs.writeFileSync(path.join(approvedDir, "keep.txt"), "safe needle\n", "utf8");
+            const deniedSecret = path.join(deniedDir, "secret.txt");
+            fs.writeFileSync(deniedSecret, "secret needle\n", "utf8");
+            const canonicalApproved = fs.realpathSync(approvedDir);
+            const canonicalDenied = fs.realpathSync(deniedDir);
+            const canonicalApprovedPosix = toPosix(canonicalApproved);
+            const canonicalDeniedPosix = toPosix(canonicalDenied);
+
+            const dirLink = path.join(approvedDir, "escape-dir");
+            const fileLink = path.join(approvedDir, "escape-file.txt");
+            const wsLink = path.join(root, "ws-to-denied");
+            let dirLinkCreated = false;
+            let fileLinkCreated = false;
+            let wsLinkCreated = false;
+            try { fs.symlinkSync(deniedDir, dirLink, "junction"); dirLinkCreated = true; } catch {}
+            try { fs.symlinkSync(deniedSecret, fileLink); fileLinkCreated = true; } catch {}
+            try { fs.symlinkSync(deniedDir, wsLink, "junction"); wsLinkCreated = true; } catch {}
+
+            try {
+              const permissionCalls: any[] = [];
+              let allowDeniedDir = false;
+              await withPermissionCodeModeHost(
+                root,
+                async (req) => {
+                  permissionCalls.push(req);
+                  if (
+                    req.action === "external_directory" &&
+                    !allowDeniedDir &&
+                    req.resources.some((r: string) => r === `${canonicalDeniedPosix}/*`)
+                  ) {
+                    throw new Error("Denied escaping directory");
+                  }
+                },
+                async (call) => {
+                  const walkRes = await call(
+                    [
+                      `const dir = ${JSON.stringify(approvedDir)};`,
+                      "return {",
+                      '  glob: await tools.glob({ path: dir, pattern: "**/*" }),',
+                      '  grep: await tools.grep({ path: dir, pattern: "needle" }),',
+                      '  list: await tools.read({ path: dir }),',
+                      "};",
+                    ].join("\n"),
+                  );
+                  expect(walkRes.isError).toBe(false);
+                  expect(walkRes.payload.result.glob.files).toEqual([toPosix(path.join(canonicalApproved, "keep.txt"))]);
+                  expect(walkRes.payload.result.grep.matches.map((m: any) => m.path)).toEqual([toPosix(path.join(canonicalApproved, "keep.txt"))]);
+                  expect(walkRes.payload.result.list.entries).toEqual(["keep.txt"]);
+
+                  expect(dirLinkCreated).toBe(true);
+                  permissionCalls.length = 0;
+                  const dirEscape = await call(
+                    [
+                      `const link = ${JSON.stringify(dirLink)};`,
+                      "const run = async (fn) => { try { await fn(); return 'ok'; } catch (e) { return String(e && e.message || e); } };",
+                      "return {",
+                      "  read: await run(() => tools.read({ path: link })),",
+                      '  glob: await run(() => tools.glob({ path: link, pattern: "*.txt" })),',
+                      '  grep: await run(() => tools.grep({ path: link, pattern: "needle" })),',
+                      "};",
+                    ].join("\n"),
+                  );
+                  expect(dirEscape.isError).toBe(false);
+                  expect(dirEscape.payload.result.read).toContain("Denied escaping directory");
+                  expect(dirEscape.payload.result.glob).toContain("Denied escaping directory");
+                  expect(dirEscape.payload.result.grep).toContain("Denied escaping directory");
+                  expect(permissionCalls.some((c) => c.action === "external_directory" && c.resources[0] === `${canonicalDeniedPosix}/*`)).toBe(true);
+
+                  if (fileLinkCreated) {
+                    permissionCalls.length = 0;
+                    const fileEscape = await call(`return await tools.read({ path: ${JSON.stringify(fileLink)} });`);
+                    expect(fileEscape.isError).toBe(true);
+                    expect(fileEscape.text).toContain("Denied escaping directory");
+                    expect(permissionCalls.some((c) => c.action === "external_directory" && c.resources[0] === `${canonicalDeniedPosix}/*`)).toBe(true);
+                  }
+
+                  expect(wsLinkCreated).toBe(true);
+                  allowDeniedDir = false;
+                  const wsDenied = await call('return await tools.glob({ path: "ws-to-denied", pattern: "*.txt" });');
+                  expect(wsDenied.isError).toBe(true);
+                  expect(wsDenied.text).toContain("Denied escaping directory");
+
+                  allowDeniedDir = true;
+                  const wsAllowed = await call('return await tools.glob({ path: "ws-to-denied", pattern: "*.txt" });');
+                  expect(wsAllowed.isError).toBe(false);
+                  expect(wsAllowed.payload.result.files).toEqual([toPosix(path.join(canonicalDenied, "secret.txt"))]);
+                },
+              );
+
+              let directErr: unknown;
+              try {
+                await executeCodeModeScript(
+                  {
+                    workspaceRoot: root,
+                    code: `return await tools.glob({ path: ${JSON.stringify(dirLink)}, pattern: "*.txt" });`,
+                    timeoutMs: 5_000,
+                    maxOutputBytes: 65_536,
+                    maxFileBytes: 65_536,
+                    maxToolCalls: 10,
+                  },
+                  {
+                    search: async () => [],
+                    call: async () => ({}),
+                    checkExternalPath: async () => ({ boundary: approvedDir }),
+                  } as any,
+                );
+              } catch (err) {
+                directErr = err;
+              }
+              expect(String(directErr)).toContain("outside the approved directory");
+              expect(canonicalApprovedPosix).not.toBe(canonicalDeniedPosix);
+            } finally {
+              removeLink(dirLink);
+              removeLink(fileLink);
+              removeLink(wsLink);
+            }
+          });
+        });
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "sensitive files inside an allowed external directory are blocked before permission.assert and omitted from listings",
+    async () => {
+      await withTempDir("agy-ext-sens-ws-", async (root) => {
+        await withTempDir("agy-ext-sens-dir-", async (extDir) => {
+          fs.mkdirSync(path.join(extDir, ".git"), { recursive: true });
+          fs.mkdirSync(path.join(extDir, "credentials"), { recursive: true });
+          const envFile = path.join(extDir, ".env");
+          const gitConfig = path.join(extDir, ".git", "config");
+          const rsaKey = path.join(extDir, "id_rsa");
+          const credFile = path.join(extDir, "credentials", "secret.txt");
+          const safeFile = path.join(extDir, "safe.txt");
+          const adsPath = `${safeFile}:ads`;
+          fs.writeFileSync(envFile, "API_KEY=sensitive\n", "utf8");
+          fs.writeFileSync(gitConfig, "[core]\n", "utf8");
+          fs.writeFileSync(rsaKey, "private key placeholder\n", "utf8");
+          fs.writeFileSync(credFile, "cred needle\n", "utf8");
+          fs.writeFileSync(safeFile, "safe needle\n", "utf8");
+          const canonicalSafePosix = toPosix(fs.realpathSync(safeFile));
+
+          const permissionCalls: any[] = [];
+          await withPermissionCodeModeHost(
+            root,
+            async (req) => { permissionCalls.push(req); },
+            async (call) => {
+              const targets = [envFile, gitConfig, rsaKey, credFile, adsPath];
+              const blockedRes = await call(
+                [
+                  `const targets = ${JSON.stringify(targets)};`,
+                  "const run = async (fn) => { try { await fn(); return 'ok'; } catch (e) { return String(e && e.message || e); } };",
+                  "const out = [];",
+                  "for (const target of targets) {",
+                  "  out.push({",
+                  "    target,",
+                  "    read: await run(() => tools.read({ path: target })),",
+                  '    glob: await run(() => tools.glob({ path: target, pattern: "*" })),',
+                  '    grep: await run(() => tools.grep({ path: target, pattern: "needle" })),',
+                  "  });",
+                  "}",
+                  "return out;",
+                ].join("\n"),
+              );
+              expect(blockedRes.isError).toBe(false);
+              expect(permissionCalls).toHaveLength(0);
+              for (const row of blockedRes.payload.result as Array<{ target: string; read: string; glob: string; grep: string }>) {
+                const expectedSubstr = row.target.endsWith(":ads")
+                  ? "colon or Alternate Data Stream"
+                  : "Refusing to read a sensitive file";
+                expect(row.read).toContain(expectedSubstr);
+                expect(row.glob).toContain(expectedSubstr);
+                expect(row.grep).toContain(expectedSubstr);
+              }
+
+              const listRes = await call(
+                [
+                  `const dir = ${JSON.stringify(extDir)};`,
+                  "return {",
+                  '  glob: await tools.glob({ path: dir, pattern: "**/*" }),',
+                  '  grep: await tools.grep({ path: dir, pattern: "needle|API_KEY|core|private" }),',
+                  "  list: await tools.read({ path: dir }),",
+                  "};",
+                ].join("\n"),
+              );
+              expect(listRes.isError).toBe(false);
+              expect(listRes.payload.result.glob.files).toEqual([canonicalSafePosix]);
+              expect(listRes.payload.result.grep.matches.map((m: any) => m.path)).toEqual([canonicalSafePosix]);
+              expect(listRes.payload.result.list.entries).toEqual(["safe.txt"]);
+            },
+          );
+        });
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+});

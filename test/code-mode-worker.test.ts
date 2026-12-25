@@ -4280,3 +4280,127 @@ describe("Bug 6 aborted sibling tool call tracking", () => {
     }
   });
 });
+
+describe("Code Mode multiline grep pre-check and bounded read windows", () => {
+  async function withCodeModeHostForDir<T>(root: string, fn: (call: (code: string) => Promise<{ readonly isError: boolean; readonly payload: any; readonly text: string }>) => Promise<T>): Promise<T> {
+    const host = new CodeModeHost(root, { enabled: true }, () => []);
+    try {
+      const server = await host.buildMcpServer("sess-cm-perf", root);
+      expect(server).toBeDefined();
+      const call = async (code: string) => {
+        const res = await callCodeModeRpc(server!, "tools/call", { name: "execute", arguments: { code } });
+        const textValue = res.result.content[0].text as string;
+        return { isError: res.result.isError === true, payload: JSON.parse(textValue), text: textValue };
+      };
+      return await fn(call);
+    } finally {
+      await host.dispose();
+    }
+  }
+
+  test(
+    "multiline grep handles non-matching files, matching files, filesOnly, zero-length patterns, and context",
+    async () => {
+      await withTempDir("agy-cm-perf-grep-", async (root) => {
+        fs.writeFileSync(path.join(root, "no-match.txt"), "nothing here\nstill nothing\n", "utf8");
+        fs.writeFileSync(path.join(root, "match-a.txt"), "begin\nfoo\nbar\nend\nfoo bar", "utf8");
+        fs.writeFileSync(path.join(root, "match-b.txt"), "foo   bar\nother\n", "utf8");
+        fs.writeFileSync(path.join(root, "zero.txt"), "aaa\nbbb\n", "utf8");
+        await withCodeModeHostForDir(root, async (call) => {
+          const matchesRes = await call('return await tools.grep({ pattern: "foo\\\\s+bar", multiline: true, contextLines: 1 });');
+          expect(matchesRes.isError).toBe(false);
+          expect(matchesRes.payload.result.skippedFiles).toBe(0);
+          const sortedMatches = [...matchesRes.payload.result.matches].sort(
+            (a: any, b: any) => String(a.path).localeCompare(String(b.path)) || a.line - b.line,
+          );
+          expect(sortedMatches).toEqual([
+            { path: "match-a.txt", line: 2, text: "foo\nbar", before: ["begin"], after: ["end"] },
+            { path: "match-a.txt", line: 5, text: "foo bar", before: ["end"], after: [] },
+            { path: "match-b.txt", line: 1, text: "foo   bar", before: [], after: ["other"] },
+          ]);
+
+          const filesOnlyRes = await call('return await tools.grep({ pattern: "foo\\\\s+bar", multiline: true, filesOnly: true });');
+          expect(filesOnlyRes.isError).toBe(false);
+          const sortedFiles = [...filesOnlyRes.payload.result.files].sort(
+            (a: any, b: any) => String(a.path).localeCompare(String(b.path)),
+          );
+          expect(sortedFiles).toEqual([
+            { path: "match-a.txt", count: 2 },
+            { path: "match-b.txt", count: 1 },
+          ]);
+          expect(filesOnlyRes.payload.result.skippedFiles).toBe(0);
+
+          const zeroFilesOnly = await call('return await tools.grep({ pattern: "^", path: "zero.txt", multiline: true, filesOnly: true });');
+          expect(zeroFilesOnly.isError).toBe(false);
+          expect(zeroFilesOnly.payload.result.files).toEqual([{ path: "zero.txt", count: 3 }]);
+
+          const zeroMatches = await call('return await tools.grep({ pattern: "^", path: "zero.txt", multiline: true, contextLines: 1, maxMatchesPerFile: 2 });');
+          expect(zeroMatches.isError).toBe(false);
+          expect(zeroMatches.payload.result.matches).toEqual([
+            { path: "zero.txt", line: 1, text: "aaa", before: [], after: ["bbb"] },
+            { path: "zero.txt", line: 2, text: "bbb", before: ["aaa"], after: [""] },
+          ]);
+        });
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "read window on multi-thousand-line file returns exact totalLines, content, truncated, and next for head, middle, and tail windows",
+    async () => {
+      await withTempDir("agy-cm-perf-read-", async (root) => {
+        const totalLines = 5_000;
+        const lines = Array.from({ length: totalLines }, (_v, i) => `line-${String(i + 1).padStart(4, "0")}`);
+        fs.writeFileSync(path.join(root, "many-lines.txt"), lines.join("\n"), "utf8");
+        await withCodeModeHostForDir(root, async (call) => {
+          const res = await call(`return {
+            head: await tools.read({ path: "many-lines.txt", offset: 1, limit: 5 }),
+            middle: await tools.read({ path: "many-lines.txt", offset: 2500, limit: 4 }),
+            tail: await tools.read({ path: "many-lines.txt", offset: -3, limit: 3 }),
+            tailExplicit: await tools.read({ path: "many-lines.txt", offset: 4998, limit: 10 }),
+            pastEof: await tools.read({ path: "many-lines.txt", offset: 9999, limit: 2 }),
+          };`);
+          expect(res.isError).toBe(false);
+          expect(res.payload.result).toEqual({
+            head: {
+              path: "many-lines.txt",
+              content: lines.slice(0, 5).join("\n"),
+              totalLines,
+              truncated: true,
+              next: 6,
+            },
+            middle: {
+              path: "many-lines.txt",
+              content: lines.slice(2499, 2503).join("\n"),
+              totalLines,
+              truncated: true,
+              next: 2504,
+            },
+            tail: {
+              path: "many-lines.txt",
+              content: lines.slice(-3).join("\n"),
+              totalLines,
+              truncated: false,
+              tail: true,
+            },
+            tailExplicit: {
+              path: "many-lines.txt",
+              content: lines.slice(4997).join("\n"),
+              totalLines,
+              truncated: false,
+            },
+            pastEof: {
+              path: "many-lines.txt",
+              content: lines.slice(-2).join("\n"),
+              totalLines,
+              truncated: false,
+              tail: true,
+            },
+          });
+        });
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+});

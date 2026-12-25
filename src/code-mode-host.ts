@@ -1325,7 +1325,7 @@ export class CodeModeHost {
       return mcpTextResult(JSON.stringify({ error: `Code Mode result exceeds the ${CODE_MODE_MAX_OUTPUT_BYTES}-byte output limit` }), true);
     }
     let text = compact;
-    if (compactBytes > CODE_MODE_PRETTY_THRESHOLD_BYTES) {
+    if (compactBytes > CODE_MODE_PRETTY_THRESHOLD_BYTES && payload !== null && typeof payload === "object") {
       const pretty = JSON.stringify(payload, null, 2);
       if (Buffer.byteLength(pretty, "utf8") <= CODE_MODE_MAX_OUTPUT_BYTES) text = pretty;
     }
@@ -2446,7 +2446,15 @@ export class CodeModeHost {
           this.activeWorkspaceExecutions.delete(workspaceKey);
           if (!this.server.disposed && this.limits.enabled && this.hasActiveCapabilityForWorkspace(workspaceKey)) {
             const pool = this.warmWorkers.get(workspaceKey);
-            if (pool) pool.targetDepth = Math.min(MAX_BURST_WARM_DEPTH, Math.max(1, pool.targetDepth));
+            if (pool) {
+              pool.targetDepth = Math.min(MAX_WARM_DEPTH, Math.max(1, pool.targetDepth));
+              while (pool.slots.length > pool.targetDepth) {
+                const slot = pool.slots.pop()!;
+                clearTimeout(slot.timer);
+                slot.detach();
+                void this.trackTermination(terminateProcessTree(slot.child, 0));
+              }
+            }
           } else {
             const pool = this.warmWorkers.get(workspaceKey);
             if (pool && pool.slots.length === 0) { pool.targetDepth = 1; this.warmWorkers.delete(workspaceKey); }

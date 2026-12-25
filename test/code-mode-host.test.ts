@@ -2869,6 +2869,14 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
         spawned.push(child);
         return child;
       };
+      const waitForProcessExit = async (child: any) => {
+        if (child.exitCode !== null || child.signalCode !== null) return true;
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 3_000);
+          child.once("exit", () => { clearTimeout(timer); resolve(); });
+        });
+        return child.exitCode !== null || child.signalCode !== null;
+      };
 
       const running = Array.from({ length: 6 }, () => runExecute(target, "return await tools.fake.get_weather({ delayMs: 600 });"));
       const deadline = Date.now() + 5_000;
@@ -2888,12 +2896,16 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       const results = await Promise.all(running);
       expect(results.every((r) => r.ok && r.result?.ok === true)).toBe(true);
       expect(hostAny.activeWorkspaceExecutions.size).toBe(0);
-      const replenishDeadline = Date.now() + 5_000;
-      while ((hostAny.warmWorkers.get(key)?.slots.length ?? 0) !== 6 && Date.now() < replenishDeadline) await sleep(10);
+      const decayDeadline = Date.now() + 5_000;
+      while ((hostAny.warmWorkers.get(key)?.slots.length ?? 0) !== 2 && Date.now() < decayDeadline) await sleep(10);
       const poolAfterBurst = hostAny.warmWorkers.get(key);
       expect(poolAfterBurst).toBeDefined();
-      expect(poolAfterBurst.targetDepth).toBe(6);
-      expect(poolAfterBurst.slots.length).toBe(6);
+      expect(poolAfterBurst.targetDepth).toBe(2);
+      expect(poolAfterBurst.slots.length).toBe(2);
+      const keptChildren = new Set(poolAfterBurst.slots.map((slot: any) => slot.child));
+      for (const child of spawned) {
+        if (!keptChildren.has(child)) expect(await waitForProcessExit(child)).toBe(true);
+      }
 
       await host.revokeSession("burst-s1");
       expect(hostAny.warmWorkers.size).toBe(0);
@@ -2954,8 +2966,12 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(res.ok).toBe(true);
       expect(res.result).toBe(7);
       expect(claimedChild).toBe(expectedChild);
-      expect(pool.slots.some((slot: any) => slot.child === expectedChild)).toBe(true);
+      expect(pool.targetDepth).toBe(2);
+      expect(pool.slots.length).toBe(2);
+      expect(pool.slots.some((slot: any) => slot.child === expectedChild)).toBe(false);
       expect(pool.slots.some((slot: any) => slot.child === discardedChild)).toBe(false);
+      expect(await waitForProcessExit(expectedChild)).toBe(true);
+      expect(await waitForProcessExit(discardedChild)).toBe(true);
 
       await host.dispose();
       expect(hostAny.warmWorkers.size).toBe(0);
@@ -7233,5 +7249,59 @@ rl.on("line", (line) => {
     expect(rawRunning).toContain("Completed calls:\n- read (completed, 4ms)");
     expect(rawRunning).toContain("Aborted calls:\n- fetch (aborted)");
     expect(rawRunning).not.toContain("(running)");
+  });
+});
+
+describe("Code Mode warm worker burst decay", () => {
+  test("burst concurrency raises targetDepth above 2 then decays to 2 and trims excess idle slots when active executions drop to 0", async () => {
+    const s = makeScenarioHost();
+    const host = s.host;
+    const hostAny = host as any;
+    const waitForProcessExit = async (child: any) => {
+      if (child.exitCode !== null || child.signalCode !== null) return true;
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 3_000);
+        child.once("exit", () => { clearTimeout(timer); resolve(); });
+      });
+      return child.exitCode !== null || child.signalCode !== null;
+    };
+    try {
+      const server = await host.buildMcpServer("decay-s1", s.cwd);
+      expect(server).toBeDefined();
+      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+      const key = normalizePathKey(s.cwd);
+      const spawned: any[] = [];
+      const origSpawnWorker = hostAny.spawnWorkerProcess.bind(host);
+      hostAny.spawnWorkerProcess = (nodeBinary: string, workspaceRoot: string) => {
+        const child = origSpawnWorker(nodeBinary, workspaceRoot);
+        spawned.push(child);
+        return child;
+      };
+
+      const running = Array.from({ length: 6 }, () => runExecute(target, "return await tools.fake.get_weather({ delayMs: 500 });"));
+      const burstDeadline = Date.now() + 5_000;
+      while ((hostAny.activeWorkspaceExecutions.get(key) ?? 0) !== 6 && Date.now() < burstDeadline) await sleep(10);
+      expect(hostAny.activeWorkspaceExecutions.get(key)).toBe(6);
+      const poolDuringBurst = hostAny.warmWorkers.get(key);
+      expect(poolDuringBurst).toBeDefined();
+      expect(poolDuringBurst.targetDepth).toBeGreaterThan(2);
+      expect(poolDuringBurst.targetDepth).toBe(6);
+
+      const results = await Promise.all(running);
+      expect(results.every((r) => r.ok && r.result?.ok === true)).toBe(true);
+      expect(hostAny.activeWorkspaceExecutions.size).toBe(0);
+      const poolAfterBurst = hostAny.warmWorkers.get(key);
+      expect(poolAfterBurst).toBeDefined();
+      expect(poolAfterBurst.targetDepth).toBe(2);
+      expect(poolAfterBurst.slots.length).toBe(2);
+      const keptChildren = new Set(poolAfterBurst.slots.map((slot: any) => slot.child));
+      const trimmedChildren = spawned.filter((child) => !keptChildren.has(child));
+      expect(trimmedChildren.length).toBeGreaterThan(0);
+      for (const child of trimmedChildren) expect(await waitForProcessExit(child)).toBe(true);
+      expect(hostAny.warmWorkers.get(key)?.targetDepth).toBe(2);
+      expect(hostAny.warmWorkers.get(key)?.slots.length).toBe(2);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
   });
 });

@@ -587,15 +587,13 @@ async function buildMissingReadError(root, requested, absoluteLexical) {
 }
 
 function scanReadLineWindow(text, offset, limit) {
-  const starts = [0];
-  let pos = 0;
+  let totalLines = 1, pos = 0;
   for (;;) {
     const nl = text.indexOf("\n", pos);
     if (nl === -1) break;
-    starts.push(nl + 1);
+    totalLines += 1;
     pos = nl + 1;
   }
-  const totalLines = starts.length;
   let startOffset = offset, tail = false;
   if (offset < 0) { startOffset = Math.max(1, totalLines + offset + 1); tail = true; }
   else if (offset > totalLines && totalLines > 0) { startOffset = Math.max(1, totalLines - limit + 1); tail = true; }
@@ -605,11 +603,21 @@ function scanReadLineWindow(text, offset, limit) {
   const winEnd = windowed ? Math.min(totalLines, endIdx + 64) : totalLines;
   const lines = [];
   const from = Math.max(0, winStart), to = Math.min(totalLines, winEnd);
+  const starts = [];
+  if (from === 0 && to > 0) starts.push(0);
+  let line = 0, scanPos = 0;
+  while (line < to) {
+    const nl = text.indexOf("\n", scanPos);
+    if (nl === -1) break;
+    line += 1;
+    scanPos = nl + 1;
+    if (line >= from && line <= to) starts.push(scanPos);
+  }
   for (let i = from; i < to; i += 1) {
-    const start = starts[i];
+    const start = starts[i - from];
     let end;
     if (i + 1 < totalLines) {
-      end = starts[i + 1] - 1;
+      end = starts[i + 1 - from] - 1;
       if (end > start && text.charCodeAt(end - 1) === 13) end -= 1;
     } else {
       end = text.length;
@@ -879,34 +887,45 @@ async function grepTool(input, root, limits) {
   const recordMultilineItem = (item) => {
     if (truncated) return;
     if (!item.ok) { skippedFiles += 1; return; }
-    const lines = item.text.split(/\r?\n/), starts = lineStartsOf(item.text);
-    const scrubbedByLine = new Map();
-    const scrubContextLine = (index) => {
-      let scrubbed = scrubbedByLine.get(index);
-      if (scrubbed === undefined) { scrubbed = scrubbedGrepLine(lines[index]); scrubbedByLine.set(index, scrubbed); }
-      return scrubbed;
-    };
     expr.lastIndex = 0;
-    let perFile = 0, count = 0, match;
-    while ((match = expr.exec(item.text)) !== null) {
+    let match = expr.exec(item.text);
+    if (match === null) return;
+    let lines, starts, scrubbedByLine, scrubContextLine;
+    const ensureLineData = () => {
+      if (lines !== undefined) return;
+      lines = item.text.split(/\r?\n/);
+      starts = lineStartsOf(item.text);
+      scrubbedByLine = new Map();
+      scrubContextLine = (index) => {
+        let scrubbed = scrubbedByLine.get(index);
+        if (scrubbed === undefined) { scrubbed = scrubbedGrepLine(lines[index]); scrubbedByLine.set(index, scrubbed); }
+        return scrubbed;
+      };
+    };
+    let perFile = 0, count = 0;
+    while (match !== null) {
       const zeroLength = match[0].length === 0;
       if (filesOnly) count += 1;
-      else if (perFile < maxPerFile) {
-        const startLine = lineNumberAt(starts, match.index), endLine = lineNumberAt(starts, match.index + Math.max(0, match[0].length - 1));
-        const rawEntryText = lines.slice(startLine - 1, endLine).join("\n");
-        const entryOffsetInText = match.index - (starts[startLine - 1] ?? 0);
-        const entry = { path: item.rel, line: startLine, text: rawEntryText.length > GREP_LONG_LINE_LIMIT ? scrubSecrets(windowLongLine(rawEntryText, entryOffsetInText)) : scrubSecrets(rawEntryText) };
-        if (rawEntryText.length > GREP_LONG_LINE_LIMIT) { entry.truncatedLine = true; entry.matchesInLine = countMatchesInText(rawEntryText, expr); }
-        if (contextLines > 0) {
-          entry.before = Array.from({ length: startLine - 1 - Math.max(0, startLine - 1 - contextLines) }, (_v, i) => scrubContextLine(Math.max(0, startLine - 1 - contextLines) + i));
-          entry.after = Array.from({ length: Math.min(lines.length, endLine + contextLines) - endLine }, (_v, i) => scrubContextLine(endLine + i));
+      else {
+        ensureLineData();
+        if (perFile < maxPerFile) {
+          const startLine = lineNumberAt(starts, match.index), endLine = lineNumberAt(starts, match.index + Math.max(0, match[0].length - 1));
+          const rawEntryText = lines.slice(startLine - 1, endLine).join("\n");
+          const entryOffsetInText = match.index - (starts[startLine - 1] ?? 0);
+          const entry = { path: item.rel, line: startLine, text: rawEntryText.length > GREP_LONG_LINE_LIMIT ? scrubSecrets(windowLongLine(rawEntryText, entryOffsetInText)) : scrubSecrets(rawEntryText) };
+          if (rawEntryText.length > GREP_LONG_LINE_LIMIT) { entry.truncatedLine = true; entry.matchesInLine = countMatchesInText(rawEntryText, expr); }
+          if (contextLines > 0) {
+            entry.before = Array.from({ length: startLine - 1 - Math.max(0, startLine - 1 - contextLines) }, (_v, i) => scrubContextLine(Math.max(0, startLine - 1 - contextLines) + i));
+            entry.after = Array.from({ length: Math.min(lines.length, endLine + contextLines) - endLine }, (_v, i) => scrubContextLine(endLine + i));
+          }
+          matches.push(entry);
+          perFile += 1;
+          if (matches.length >= limit) { truncated = true; expr.lastIndex = 0; return; }
         }
-        matches.push(entry);
-        perFile += 1;
-        if (matches.length >= limit) { truncated = true; expr.lastIndex = 0; return; }
       }
       if (zeroLength) expr.lastIndex += 1;
       if (!filesOnly && perFile >= maxPerFile) break;
+      match = expr.exec(item.text);
     }
     expr.lastIndex = 0;
     if (filesOnly && count > 0) { fileCounts.push({ path: item.rel, count }); if (fileCounts.length >= limit) truncated = true; }

@@ -1,5 +1,9 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt";
 import { CodeModeHost } from "../src/code-mode-host.js";
+import { normalizePathKey } from "../src/mcp-http.js";
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -42,9 +46,21 @@ rl.on("line", (line) => {
 
 const ALLOWED_PROXIED_TOOLS = ["get_weather", "list_items", "ping_read"];
 
+interface ToolListState {
+  calls: number;
+  version: number;
+  gate: Promise<void> | null;
+  releaseGate: (() => void) | null;
+}
+
+type ExtPermissionMode = "allow" | "deny_dir" | "deny_read" | "revoke_on_dir";
+
 interface App {
   readonly host: CodeModeHost;
   readonly cwd: string;
+  readonly externalDir: string;
+  readonly externalNotePath: string;
+  readonly externalEnvPath: string;
   serverInfo: { readonly url: string; readonly auth: string } | null;
   disposedFinished: boolean;
   spawnedDuringDispose: boolean;
@@ -55,13 +71,35 @@ interface App {
   leakedAfterRevoke: boolean;
   waitOutcomeMismatches: number;
   lostTimeoutResults: boolean;
-  readonly state: { revokeOnWebsearchPermission: boolean; websearchQueries: number; syntheticCalls: string[] };
+  extSensitivePrompted: boolean;
+  extSavePassed: boolean;
+  extContentLeaked: boolean;
+  extOrderViolation: boolean;
+  externalPathAllowedOk: boolean;
+  toolListSwrViolations: number;
+  toolListSwrExercised: boolean;
+  burstWarmViolations: number;
+  burstPeakTargetDepth: number;
+  burstWarmExercised: boolean;
+  readonly state: {
+    revokeOnWebsearchPermission: boolean;
+    websearchQueries: number;
+    syntheticCalls: string[];
+    toolList: ToolListState;
+    extPermissionMode: ExtPermissionMode;
+    extPermissionLog: Array<{ action: string; resources: string[] }>;
+    extGateBusy: boolean;
+    swrBusy: boolean;
+    burstBusy: boolean;
+  };
 }
 
 interface Snap {
   readonly disposedFinished: boolean;
   readonly capCount: number;
   readonly activeWorkerCount: number;
+  readonly warmWorkerCount: number;
+  readonly maxWarmTargetDepth: number;
   readonly activeExecutions: number;
   readonly executionWaiters: number;
   readonly proxiedClientCount: number;
@@ -77,6 +115,16 @@ interface Snap {
   readonly leakedAfterRevoke: boolean;
   readonly waitOutcomeMismatches: number;
   readonly lostTimeoutResults: boolean;
+  readonly extSensitivePrompted: boolean;
+  readonly extSavePassed: boolean;
+  readonly extContentLeaked: boolean;
+  readonly extOrderViolation: boolean;
+  readonly externalPathAllowedOk: boolean;
+  readonly toolListSwrViolations: number;
+  readonly toolListSwrExercised: boolean;
+  readonly burstWarmViolations: number;
+  readonly burstPeakTargetDepth: number;
+  readonly burstWarmExercised: boolean;
 }
 
 type Act =
@@ -91,7 +139,10 @@ type Act =
   | { readonly op: "backgroundWaitThenCancel" }
   | { readonly op: "backgroundWaitThenRevoke" }
   | { readonly op: "backgroundWaitThenDispose" }
-  | { readonly op: "backgroundWaitTimeout" };
+  | { readonly op: "backgroundWaitTimeout" }
+  | { readonly op: "externalPathGate" }
+  | { readonly op: "toolListSwrRace" }
+  | { readonly op: "burstWarmDecay" };
 
 type Reply =
   | { readonly op: "build"; readonly ok: boolean; readonly error?: string }
@@ -105,7 +156,10 @@ type Reply =
   | { readonly op: "backgroundWaitThenCancel"; readonly ok: boolean; readonly error: string | null; readonly notices: number }
   | { readonly op: "backgroundWaitThenRevoke"; readonly ok: boolean; readonly error: string | null; readonly notices: number }
   | { readonly op: "backgroundWaitThenDispose"; readonly ok: boolean; readonly error: string | null; readonly notices: number }
-  | { readonly op: "backgroundWaitTimeout"; readonly ok: boolean; readonly error: string | null; readonly notices: number };
+  | { readonly op: "backgroundWaitTimeout"; readonly ok: boolean; readonly error: string | null; readonly notices: number }
+  | { readonly op: "externalPathGate"; readonly ok: boolean; readonly error: string | null }
+  | { readonly op: "toolListSwrRace"; readonly ok: boolean; readonly error: string | null }
+  | { readonly op: "burstWarmDecay"; readonly ok: boolean; readonly error: string | null };
 
 async function callExecute(target: { readonly url: string; readonly auth: string }, code: string): Promise<string> {
   try {
@@ -195,13 +249,75 @@ function sessionInterfered(h: any, target: { readonly url: string; readonly auth
 const cmHost = host<App, Act, Reply, Snap>({
   open() {
     const cwd = process.cwd();
-    const state = { revokeOnWebsearchPermission: false, websearchQueries: 0, syntheticCalls: [] as string[] };
+    const externalDir = mkdtempSync(join(tmpdir(), "cm-tear-ext-"));
+    const externalNotePath = join(externalDir, "note.txt");
+    const externalEnvPath = join(externalDir, ".env");
+    writeFileSync(externalNotePath, "EXT-OK-TOKEN", "utf8");
+    writeFileSync(externalEnvPath, "SECRET_TOKEN=TOPSECRET", "utf8");
+    const norm = (value: string) => value.replaceAll("\\", "/").toLowerCase();
+    const envNorm = norm(externalEnvPath);
+    const toolList: ToolListState = { calls: 0, version: 1, gate: null, releaseGate: null };
+    const state = {
+      revokeOnWebsearchPermission: false,
+      websearchQueries: 0,
+      syntheticCalls: [] as string[],
+      toolList,
+      extPermissionMode: "allow" as ExtPermissionMode,
+      extPermissionLog: [] as Array<{ action: string; resources: string[] }>,
+      extGateBusy: false,
+      swrBusy: false,
+      burstBusy: false,
+    };
+    const app: App = {
+      host: null as unknown as CodeModeHost,
+      cwd,
+      externalDir,
+      externalNotePath,
+      externalEnvPath,
+      serverInfo: null,
+      disposedFinished: false,
+      spawnedDuringDispose: false,
+      workerSpawnedForRevoked: false,
+      leakedProxiedClients: 0,
+      duplicateWaitNotices: 0,
+      leakedJobWaiters: 0,
+      leakedAfterRevoke: false,
+      waitOutcomeMismatches: 0,
+      lostTimeoutResults: false,
+      extSensitivePrompted: false,
+      extSavePassed: false,
+      extContentLeaked: false,
+      extOrderViolation: false,
+      externalPathAllowedOk: false,
+      toolListSwrViolations: 0,
+      toolListSwrExercised: false,
+      burstWarmViolations: 0,
+      burstPeakTargetDepth: 0,
+      burstWarmExercised: false,
+      state,
+    };
     const h = new CodeModeHost(
       cwd,
       { enabled: true, mcpAllow: ["fake"] },
       () => [["fake", { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE] }]],
       {
         isWebsearchDisabled: () => false,
+        tool: {
+          list: async () => {
+            toolList.calls += 1;
+            const version = toolList.version;
+            const gate = toolList.gate;
+            if (gate) await gate;
+            return [
+              {
+                id: `srv_tool_v${version}`,
+                name: `tool_v${version}`,
+                description: `Synthetic tool v${version}`,
+                options: { namespace: "srv", codemode: true, annotations: { readOnlyHint: true } },
+              } as any,
+            ];
+          },
+        },
         websearch: {
           providers: async () => ({ data: [{ id: "tavily", name: "Tavily" }] }),
           query: async () => {
@@ -210,7 +326,27 @@ const cmHost = host<App, Act, Reply, Snap>({
           },
         },
         permission: {
-          assert: async () => {
+          assert: async (input: Record<string, any>) => {
+            const action = String(input?.action ?? "");
+            const isExternal = action === "external_directory" || (input?.metadata?.codemode === true && (action === "read" || action === "glob" || action === "grep"));
+            if (isExternal) {
+              if ("save" in input && input.save !== undefined) app.extSavePassed = true;
+              const resources = Array.isArray(input?.resources) ? input.resources.map((r: unknown) => String(r)) : [];
+              const metaPath = norm(String(input?.metadata?.path ?? ""));
+              const metaDir = norm(String(input?.metadata?.directory ?? ""));
+              if (metaPath === envNorm || metaPath.endsWith("/.env") || metaDir.includes("/.env") || resources.some((r) => norm(r) === envNorm || norm(r).endsWith("/.env"))) {
+                app.extSensitivePrompted = true;
+              }
+              state.extPermissionLog.push({ action, resources });
+              const mode = state.extPermissionMode;
+              if (mode === "deny_dir" && action === "external_directory") throw new Error("External directory denied by test");
+              if (mode === "deny_read" && action === "read") throw new Error("External read denied by test");
+              if (mode === "revoke_on_dir" && action === "external_directory") {
+                await h.revokeSession("s1");
+                app.serverInfo = null;
+              }
+              return;
+            }
             if (state.revokeOnWebsearchPermission) {
               state.revokeOnWebsearchPermission = false;
               await h.revokeSession("s1");
@@ -226,21 +362,8 @@ const cmHost = host<App, Act, Reply, Snap>({
       },
       () => "build",
     );
-    return {
-      host: h,
-      cwd,
-      serverInfo: null,
-      disposedFinished: false,
-      spawnedDuringDispose: false,
-      workerSpawnedForRevoked: false,
-      leakedProxiedClients: 0,
-      duplicateWaitNotices: 0,
-      leakedJobWaiters: 0,
-      leakedAfterRevoke: false,
-      waitOutcomeMismatches: 0,
-      lostTimeoutResults: false,
-      state,
-    };
+    (app as { host: CodeModeHost }).host = h;
+    return app;
   },
   async act(app, a): Promise<Reply> {
     const h = app.host as any;
@@ -478,9 +601,192 @@ const cmHost = host<App, Act, Reply, Snap>({
       return { op: "websearchThenRevoke", ok: error === null, error, queried: app.state.websearchQueries > before };
     }
 
+    if (a.op === "externalPathGate") {
+      const target = app.serverInfo;
+      if (!target || h.server.disposed || app.state.extGateBusy) return { op: "externalPathGate", ok: false, error: "no-server" };
+      app.state.extGateBusy = true;
+      try {
+        const readExt = (filePath: string) => callToolParsed(target, "execute", { code: `return await tools.read({ path: ${JSON.stringify(filePath)} });` });
+        const serialized = (outcome: ParsedToolOutcome) => JSON.stringify(outcome.result ?? "") + " " + String(outcome.error ?? "");
+        const interfered = (outcome: ParsedToolOutcome) => interferenceError(outcome.error) || sessionInterfered(h, target);
+
+        app.state.extPermissionMode = "allow";
+        app.state.extPermissionLog = [];
+        const envRes = await readExt(app.externalEnvPath);
+        if (serialized(envRes).includes("TOPSECRET")) app.extContentLeaked = true;
+        if (app.state.extPermissionLog.length > 0) app.extSensitivePrompted = true;
+        if (envRes.ok) return { op: "externalPathGate", ok: false, error: "sensitive-external-read-succeeded" };
+        if (interfered(envRes)) return { op: "externalPathGate", ok: false, error: "no-server" };
+
+        app.state.extPermissionMode = "deny_dir";
+        app.state.extPermissionLog = [];
+        const denyDirRes = await readExt(app.externalNotePath);
+        if (serialized(denyDirRes).includes("EXT-OK-TOKEN")) app.extContentLeaked = true;
+        if (denyDirRes.ok) return { op: "externalPathGate", ok: false, error: "denied-dir-succeeded" };
+        if (interfered(denyDirRes)) return { op: "externalPathGate", ok: false, error: "no-server" };
+        if (app.state.extPermissionLog.some((e) => e.action === "read")) app.extOrderViolation = true;
+
+        app.state.extPermissionMode = "deny_read";
+        app.state.extPermissionLog = [];
+        const denyReadRes = await readExt(app.externalNotePath);
+        if (serialized(denyReadRes).includes("EXT-OK-TOKEN")) app.extContentLeaked = true;
+        if (denyReadRes.ok) return { op: "externalPathGate", ok: false, error: "denied-read-succeeded" };
+        if (interfered(denyReadRes)) return { op: "externalPathGate", ok: false, error: "no-server" };
+
+        app.state.extPermissionMode = "allow";
+        app.state.extPermissionLog = [];
+        const allowRes = await readExt(app.externalNotePath);
+        if (!allowRes.ok && interfered(allowRes)) return { op: "externalPathGate", ok: false, error: "no-server" };
+        const allowActions = app.state.extPermissionLog.map((e) => e.action);
+        const dirEntry = app.state.extPermissionLog.find((e) => e.action === "external_directory");
+        const orderOk = allowActions.length === 2 && allowActions[0] === "external_directory" && allowActions[1] === "read";
+        const resourceOk = Boolean(dirEntry && dirEntry.resources.length === 1 && dirEntry.resources[0]!.endsWith("/*") && !dirEntry.resources[0]!.includes("\\"));
+        if (!orderOk) app.extOrderViolation = true;
+        if (!allowRes.ok || !serialized(allowRes).includes("EXT-OK-TOKEN") || !orderOk || !resourceOk) {
+          return { op: "externalPathGate", ok: false, error: allowRes.error ?? `allow-check-failed:actions=${JSON.stringify(allowActions)},resourceOk=${resourceOk}` };
+        }
+        app.externalPathAllowedOk = true;
+
+        app.state.extPermissionMode = "revoke_on_dir";
+        app.state.extPermissionLog = [];
+        const revokeRes = await readExt(app.externalNotePath);
+        if (serialized(revokeRes).includes("EXT-OK-TOKEN")) app.extContentLeaked = true;
+        if (app.state.extPermissionLog.some((e) => e.action === "read")) app.extOrderViolation = true;
+        if (revokeRes.ok) return { op: "externalPathGate", ok: false, error: "revoked-external-read-succeeded" };
+        return { op: "externalPathGate", ok: true, error: null };
+      } finally {
+        app.state.extPermissionMode = "allow";
+        app.state.extPermissionLog = [];
+        app.state.extGateBusy = false;
+      }
+    }
+
+    if (a.op === "toolListSwrRace") {
+      if (h.server.disposed || app.state.swrBusy) return { op: "toolListSwrRace", ok: false, error: h.server.disposed ? "disposed" : "no-server" };
+      app.state.swrBusy = true;
+      const setGate = () => {
+        let release!: () => void;
+        const gate = new Promise<void>((res) => { release = res; });
+        app.state.toolList.gate = gate;
+        app.state.toolList.releaseGate = () => {
+          app.state.toolList.gate = null;
+          app.state.toolList.releaseGate = null;
+          release();
+        };
+      };
+      const releaseGate = () => { app.state.toolList.releaseGate?.(); };
+      const toolId = (tools: unknown) => Array.isArray(tools) && tools[0] && typeof tools[0] === "object" ? String((tools[0] as { id?: unknown }).id ?? "") : "";
+      try {
+        app.state.toolList.calls = 0;
+        app.state.toolList.version = 1;
+        setGate();
+        h.invalidateProxiedToolList();
+        const p1 = h.getOpenCodeRegisteredTools();
+        const p2 = h.getOpenCodeRegisteredTools();
+        const coldState = await settleRace(Promise.all([p1, p2]), 40);
+        const coldCalls = app.state.toolList.calls;
+        releaseGate();
+        const [r1, r2] = await Promise.all([p1, p2]);
+        if (h.server.disposed) return { op: "toolListSwrRace", ok: false, error: "disposed" };
+        if (coldState !== "timeout" || coldCalls !== 1 || toolId(r1) !== "srv_tool_v1" || toolId(r2) !== "srv_tool_v1") {
+          app.toolListSwrViolations += 1;
+          return { op: "toolListSwrRace", ok: false, error: `cold-failed:state=${coldState},calls=${coldCalls},r1=${toolId(r1)},r2=${toolId(r2)}` };
+        }
+
+        const cachedV1 = h.openCodeToolListCache;
+        if (!cachedV1) {
+          app.toolListSwrViolations += 1;
+          return { op: "toolListSwrRace", ok: false, error: "missing-v1-cache" };
+        }
+        h.openCodeToolListCache = { ...cachedV1, expiresAt: Date.now() - 1 };
+        app.state.toolList.version = 2;
+        const callsBeforeSwr = app.state.toolList.calls;
+        setGate();
+        const stale1 = await h.getOpenCodeRegisteredTools();
+        const stale2 = await h.getOpenCodeRegisteredTools();
+        const swrCalls = app.state.toolList.calls - callsBeforeSwr;
+        const swrPromise = h.openCodeToolListInFlight?.promise;
+        releaseGate();
+        if (swrPromise) await swrPromise;
+        if (h.server.disposed) return { op: "toolListSwrRace", ok: false, error: "disposed" };
+        if (toolId(stale1) !== "srv_tool_v1" || toolId(stale2) !== "srv_tool_v1" || swrCalls !== 1 || toolId(h.openCodeToolListCache?.tools) !== "srv_tool_v2") {
+          app.toolListSwrViolations += 1;
+          return { op: "toolListSwrRace", ok: false, error: `swr-failed:s1=${toolId(stale1)},s2=${toolId(stale2)},calls=${swrCalls},cached=${toolId(h.openCodeToolListCache?.tools)}` };
+        }
+
+        h.openCodeToolListCache = { ...h.openCodeToolListCache, expiresAt: Date.now() - 1 };
+        app.state.toolList.version = 3;
+        setGate();
+        const staleV2 = await h.getOpenCodeRegisteredTools();
+        const staleInFlight = h.openCodeToolListInFlight?.promise;
+        h.invalidateProxiedToolList();
+        const versionAfterInvalidate = h.openCodeToolListVersion;
+        app.state.toolList.version = 4;
+        const cacheCleared = h.openCodeToolListCache === undefined;
+        releaseGate();
+        if (staleInFlight) await staleInFlight.catch(() => {});
+        const cachedAfterRelease = h.openCodeToolListCache;
+        const staleOverwrote = cachedAfterRelease !== undefined && toolId(cachedAfterRelease.tools) === "srv_tool_v3";
+        if (h.server.disposed) return { op: "toolListSwrRace", ok: false, error: "disposed" };
+        if (toolId(staleV2) !== "srv_tool_v2" || !cacheCleared || staleOverwrote || h.openCodeToolListVersion < versionAfterInvalidate) {
+          app.toolListSwrViolations += 1;
+          return { op: "toolListSwrRace", ok: false, error: `invalidate-race-failed:stale=${toolId(staleV2)},cleared=${cacheCleared},overwrote=${staleOverwrote}` };
+        }
+        app.toolListSwrExercised = true;
+        return { op: "toolListSwrRace", ok: true, error: null };
+      } finally {
+        releaseGate();
+        app.state.swrBusy = false;
+      }
+    }
+
+    if (a.op === "burstWarmDecay") {
+      const target = app.serverInfo;
+      if (!target || h.server.disposed || app.state.burstBusy) return { op: "burstWarmDecay", ok: false, error: "no-server" };
+      app.state.burstBusy = true;
+      try {
+        const wsKey = normalizePathKey(resolve(app.cwd));
+        const jobs = Array.from({ length: 4 }, (_, i) =>
+          callExecute(target, `const r = await tools.fake.get_weather({ delayMs: 160 }); return { i: ${i}, ok: r.ok };`),
+        );
+        let done = false;
+        const allSettled = Promise.allSettled(jobs).finally(() => { done = true; });
+        let peakActive = 0;
+        let peakTargetDepth = 0;
+        while (!done) {
+          peakActive = Math.max(peakActive, Number(h.activeWorkspaceExecutions.get(wsKey) ?? 0));
+          peakTargetDepth = Math.max(peakTargetDepth, Number(h.warmWorkers.get(wsKey)?.targetDepth ?? 0));
+          await sleep(10);
+        }
+        const results = await allSettled;
+        const anyInterference = sessionInterfered(h, target) || results.some((r) => r.status === "rejected" || r.value.startsWith("err:") || /"isError"\s*:\s*true/.test(r.value) || interferenceError(r.value));
+        const deadline = Date.now() + 1_000;
+        while ((h.activeWorkspaceExecutions.get(wsKey) ?? 0) > 0 && Date.now() < deadline) await sleep(10);
+        await sleep(10);
+        app.burstPeakTargetDepth = Math.max(app.burstPeakTargetDepth, peakTargetDepth);
+        if (peakTargetDepth > 6) app.burstWarmViolations += 1;
+        if (anyInterference) {
+          if (h.server.disposed && h.warmWorkers.size > 0) app.burstWarmViolations += 1;
+          return { op: "burstWarmDecay", ok: false, error: "no-server" };
+        }
+        if (peakActive >= 3 && peakTargetDepth <= 2) app.burstWarmViolations += 1;
+        const activeAfter = Number(h.activeWorkspaceExecutions.get(wsKey) ?? 0);
+        const poolAfter = h.warmWorkers.get(wsKey);
+        if (activeAfter === 0 && poolAfter && (poolAfter.targetDepth > 2 || poolAfter.slots.length > 2)) {
+          app.burstWarmViolations += 1;
+          return { op: "burstWarmDecay", ok: false, error: `decay-failed:targetDepth=${poolAfter.targetDepth},slots=${poolAfter.slots.length}` };
+        }
+        if (peakActive >= 3) app.burstWarmExercised = true;
+        const ok = (peakActive < 3 || peakTargetDepth > 2) && peakTargetDepth <= 6;
+        return { op: "burstWarmDecay", ok, error: ok ? null : `burst-did-not-scale:peakActive=${peakActive},peakTargetDepth=${peakTargetDepth}` };
+      } finally {
+        app.state.burstBusy = false;
+      }
+    }
+
     // connectRacingDispose: an existing proxied client closes slowly while another stdio MCP connects
     if (h.server.disposed) return { op: "connectRacingDispose", leaked: h.proxiedClients.size };
-    h.proxiedClients.set("existing", { close: () => sleep(150) });
+    h.proxiedClients.set("existing", { close: () => sleep(150), invalidateTools: () => {} });
     const connectP = h
       .getOrConnectProxiedClient({
         type: "stdio",
@@ -500,6 +806,12 @@ const cmHost = host<App, Act, Reply, Snap>({
     const h = app.host as any;
     let activeWorkerCount = 0;
     for (const set of h.activeWorkers.values()) activeWorkerCount += set.size;
+    let warmWorkerCount = 0;
+    let maxWarmTargetDepth = 0;
+    for (const pool of h.warmWorkers.values()) {
+      warmWorkerCount += pool.slots?.length ?? 0;
+      maxWarmTargetDepth = Math.max(maxWarmTargetDepth, Number(pool.targetDepth ?? 0));
+    }
     return {
       activeJobCount: h.activeJobs?.size ?? 0,
       jobWaiterCount: h.jobWaiters?.size ?? 0,
@@ -510,9 +822,21 @@ const cmHost = host<App, Act, Reply, Snap>({
       leakedAfterRevoke: app.leakedAfterRevoke,
       waitOutcomeMismatches: app.waitOutcomeMismatches,
       lostTimeoutResults: app.lostTimeoutResults,
+      extSensitivePrompted: app.extSensitivePrompted,
+      extSavePassed: app.extSavePassed,
+      extContentLeaked: app.extContentLeaked,
+      extOrderViolation: app.extOrderViolation,
+      externalPathAllowedOk: app.externalPathAllowedOk,
+      toolListSwrViolations: app.toolListSwrViolations,
+      toolListSwrExercised: app.toolListSwrExercised,
+      burstWarmViolations: app.burstWarmViolations,
+      burstPeakTargetDepth: app.burstPeakTargetDepth,
+      burstWarmExercised: app.burstWarmExercised,
       disposedFinished: app.disposedFinished,
       capCount: h.server.capabilities.size,
       activeWorkerCount,
+      warmWorkerCount,
+      maxWarmTargetDepth,
       activeExecutions: Number(h.activeExecutions ?? 0),
       executionWaiters: Array.isArray(h.executionWaiters) ? h.executionWaiters.length : 0,
       proxiedClientCount: h.proxiedClients.size,
@@ -523,15 +847,24 @@ const cmHost = host<App, Act, Reply, Snap>({
   },
   async close(app) {
     const h = app.host as any;
+    app.state.toolList.releaseGate?.();
     const leftoverClients = [...h.proxiedClients.values()];
     h.proxiedClients.clear();
     await Promise.allSettled(leftoverClients.map((c: any) => c.close?.()));
+    const leftoverWarm = [...h.warmWorkers.values()].flatMap((pool: any) => pool.slots ?? []);
+    h.warmWorkers.clear();
+    for (const slot of leftoverWarm) {
+      clearTimeout(slot.timer);
+      slot.detach?.();
+      try { slot.child.kill("SIGKILL"); } catch {}
+    }
     const leftoverWorkers = [...h.activeWorkers.values()].flatMap((s: any) => [...s]);
     h.activeWorkers.clear();
     for (const w of leftoverWorkers) {
       try { w.kill("SIGKILL"); } catch {}
     }
     await app.host.dispose().catch(() => {});
+    rmSync(app.externalDir, { recursive: true, force: true });
   },
 });
 
@@ -542,6 +875,9 @@ export default test<Act, Record<string, never>, { cmHost: typeof cmHost }>({
   cover: {
     "live-proxied-cap": 5,
     "disposed-drained": 5,
+    "external-path-gated": 5,
+    "tool-list-swr-raced": 5,
+    "burst-warm-decayed": 5,
   },
   hosts: { cmHost },
   state: () => ({}),
@@ -561,8 +897,14 @@ export default test<Act, Record<string, never>, { cmHost: typeof cmHost }>({
       choice({ op: "backgroundWaitThenRevoke" }, 1),
       choice({ op: "backgroundWaitThenDispose" }, 1),
       choice({ op: "backgroundWaitTimeout" }, 1),
+      choice({ op: "toolListSwrRace" }, 2),
       ...(snap.capCount > 0
-        ? [choice({ op: "probeReadOnlyCatalog" }, 2), choice({ op: "websearchThenRevoke" }, 2)]
+        ? [
+            choice({ op: "probeReadOnlyCatalog" }, 2),
+            choice({ op: "websearchThenRevoke" }, 2),
+            choice({ op: "externalPathGate" }, 3),
+            choice({ op: "burstWarmDecay" }, 4),
+          ]
         : []),
     ];
   },
@@ -604,6 +946,10 @@ export default test<Act, Record<string, never>, { cmHost: typeof cmHost }>({
       if (reply.error === "no-server" || reply.error === "disposed") return;
       assert(reply.ok, `${sent.action.op}-wait-outcome-ok`, `${sent.action.op} failed: ${reply.error}`);
     }
+    if ((sent.action.op === "externalPathGate" || sent.action.op === "toolListSwrRace" || sent.action.op === "burstWarmDecay") && "ok" in reply && "error" in reply) {
+      if (reply.error === "no-server" || reply.error === "disposed") return;
+      assert(reply.ok, `${sent.action.op}-ok`, `${sent.action.op} failed: ${reply.error}`);
+    }
   },
   check(w) {
     const snap = w.snapshots.cmHost;
@@ -611,6 +957,39 @@ export default test<Act, Record<string, never>, { cmHost: typeof cmHost }>({
     if (snap.completedJobCount > 0 || snap.activeJobCount > 0) w.collect("wait-job-exercised");
     if (snap.capCount > 0 && snap.proxiedClientCount > 0) w.collect("live-proxied-cap");
     if (snap.disposedFinished && snap.capCount === 0 && snap.activeWorkerCount === 0 && snap.activeExecutions === 0 && snap.executionWaiters === 0) w.collect("disposed-drained");
+    if (snap.externalPathAllowedOk) w.collect("external-path-gated");
+    if (snap.toolListSwrExercised) w.collect("tool-list-swr-raced");
+    if (snap.burstWarmExercised && snap.burstPeakTargetDepth > 2) w.collect("burst-warm-decayed");
+    assert(
+      !snap.extSensitivePrompted,
+      "external-sensitive-never-prompts",
+      "sensitive external path (.env) invoked permission.assert instead of failing closed beforehand",
+    );
+    assert(
+      !snap.extSavePassed,
+      "external-permission-omits-save",
+      "external path permission assertion unexpectedly passed save",
+    );
+    assert(
+      !snap.extContentLeaked,
+      "external-denied-or-sensitive-never-leaks",
+      "denied or sensitive external path contents leaked through Code Mode execution",
+    );
+    assert(
+      !snap.extOrderViolation,
+      "external-asserts-directory-before-read",
+      "external path permission asserted read before external_directory or after denial/revocation",
+    );
+    assert(
+      snap.toolListSwrViolations === 0,
+      "tool-list-swr-coalescing-and-invalidation",
+      `OpenCode tool-list SWR cache violated contract ${snap.toolListSwrViolations} time(s)`,
+    );
+    assert(
+      snap.burstWarmViolations === 0,
+      "burst-warm-depth-scales-and-decays",
+      `warm worker burst/decay violated bounds ${snap.burstWarmViolations} time(s) (peakTargetDepth=${snap.burstPeakTargetDepth})`,
+    );
     assert(
       !snap.workerSpawnedForRevoked,
       "revoked-session-spawns-no-worker",
@@ -661,6 +1040,11 @@ export default test<Act, Record<string, never>, { cmHost: typeof cmHost }>({
         snap.activeWorkerCount === 0,
         "disposed-no-workers",
         `disposed CodeModeHost still holds ${snap.activeWorkerCount} active worker(s)`,
+      );
+      assert(
+        snap.warmWorkerCount === 0,
+        "disposed-no-warm-workers",
+        `disposed CodeModeHost still holds ${snap.warmWorkerCount} warm worker(s)`,
       );
       assert(
         snap.proxiedClientCount === 0,

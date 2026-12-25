@@ -1426,8 +1426,8 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
     const fields = CALL_SUMMARY_FIELDS[name];
     return fields ? compactSummary(Object.fromEntries(fields.map(([key, summarize]) => [key, summarize(input[key])]))) : {};
   };
-  const snapshotRecordedCalls = () => recordedCalls.map(({ tool, status, input, durationMs, error }) => ({
-    tool, status, input: { ...input },
+  const snapshotRecordedCalls = (abortInFlight = false) => recordedCalls.map(({ tool, status, input, durationMs, error }) => ({
+    tool, status: abortInFlight && status === "running" ? "aborted" : status, input: { ...input },
     ...(durationMs !== undefined ? { durationMs } : {}),
     ...(error !== undefined ? { error } : {}),
   }));
@@ -1576,19 +1576,19 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
     globals: () => ({ tools: toolsNs, search: searchTool, fetch: fetchGlobal, console: { log: logTool, info: logTool, warn: logTool, error: logTool }, ...(typeof options.sessionID === "string" && options.sessionID ? { sessionID: options.sessionID } : {}) }),
   });
   const compiled = runtime.compile(stripErasableTypeScript(options.code));
-  if (!compiled.ok) throw new DiagnosticError(normalizeDiagnostic(compiled.error), logs, logsTruncated, snapshotRecordedCalls());
+  if (!compiled.ok) throw new DiagnosticError(normalizeDiagnostic(compiled.error), logs, logsTruncated, snapshotRecordedCalls(true));
   options.onPrepared?.();
   const outcome = await runtime.execute(compiled.value);
-  if (!outcome.ok) throw new DiagnosticError(normalizeDiagnostic(outcome.error), logs, logsTruncated, snapshotRecordedCalls());
+  if (!outcome.ok) throw new DiagnosticError(normalizeDiagnostic(outcome.error), logs, logsTruncated, snapshotRecordedCalls(true));
   const warnings = (Array.isArray(outcome.warnings) ? outcome.warnings : []).slice(0, 20).map((warning) => {
     const normalized = normalizeDiagnostic(warning);
     return { ...normalized, message: normalized.message.slice(0, 1_000) };
   }).filter((warning) => warning.message);
   const payload = { result: outcome.value === undefined ? null : outcome.value, ...(warnings.length > 0 ? { warnings } : {}), ...(logs.length > 0 ? { logs } : {}), ...(logsTruncated ? { logsTruncated: true } : {}) };
   let json;
-  try { json = JSON.stringify(payload); } catch (error) { throw new DiagnosticError(normalizeDiagnostic({ kind: "InvalidDataValue", message: "Code Mode return value is not JSON-serializable: " + formatError(error) }), logs, logsTruncated, snapshotRecordedCalls()); }
+  try { json = JSON.stringify(payload); } catch (error) { throw new DiagnosticError(normalizeDiagnostic({ kind: "InvalidDataValue", message: "Code Mode return value is not JSON-serializable: " + formatError(error) }), logs, logsTruncated, snapshotRecordedCalls(true)); }
   const bytes = Buffer.byteLength(json, "utf8");
-  if (bytes > limits.maxOutputBytes) throw new DiagnosticError(normalizeDiagnostic({ kind: "Truncated", message: "Code Mode result (" + bytes + " bytes) exceeds the " + limits.maxOutputBytes + "-byte output limit (filter or summarize in JS)" }), logs, logsTruncated, snapshotRecordedCalls());
+  if (bytes > limits.maxOutputBytes) throw new DiagnosticError(normalizeDiagnostic({ kind: "Truncated", message: "Code Mode result (" + bytes + " bytes) exceeds the " + limits.maxOutputBytes + "-byte output limit (filter or summarize in JS)" }), logs, logsTruncated, snapshotRecordedCalls(true));
   if (typeof options.onOutputJson === "function") {
     options.onOutputJson(json);
     return { output: undefined, toolCalls: snapshotRecordedCalls() };

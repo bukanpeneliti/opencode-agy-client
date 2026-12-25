@@ -393,15 +393,23 @@ export function formatCodeModeToolOutput(raw: unknown, isError = false): string 
       if (loc && typeof loc.line === "number" && Number.isFinite(loc.line) && typeof loc.column === "number" && Number.isFinite(loc.column)) text += ` (line ${loc.line}, col ${loc.column})`;
       const suggestions = Array.isArray(obj.suggestions) ? obj.suggestions.filter((s): s is string => typeof s === "string" && s.trim().length > 0) : [];
       if (suggestions.length > 0) text += `\nSuggestions: ${suggestions.join(", ")}`;
-      const callLines = Array.isArray(obj.completedCalls) ? obj.completedCalls.flatMap((entry) => {
-        const call = parseJsonRecord(entry);
-        if (!call) return [];
-        const tool = typeof call.tool === "string" && call.tool ? call.tool : "tool";
-        const status = typeof call.status === "string" && call.status ? call.status : "completed";
-        const duration = typeof call.durationMs === "number" && Number.isFinite(call.durationMs) ? call.durationMs : undefined;
-        const callError = typeof call.error === "string" && call.error ? call.error : undefined;
-        return [`- ${tool} (${status}${duration !== undefined ? `, ${duration}ms` : ""}${callError ? `: ${callError}` : ""})`];
-      }) : [];
+      const callLines: string[] = [];
+      const abortedLines: string[] = [];
+      if (Array.isArray(obj.completedCalls)) {
+        for (const entry of obj.completedCalls) {
+          const call = parseJsonRecord(entry);
+          if (!call) continue;
+          const tool = typeof call.tool === "string" && call.tool ? call.tool : "tool";
+          const rawStatus = typeof call.status === "string" && call.status ? call.status : "completed";
+          const duration = typeof call.durationMs === "number" && Number.isFinite(call.durationMs) ? call.durationMs : undefined;
+          const callError = typeof call.error === "string" && call.error ? call.error : undefined;
+          if (rawStatus === "aborted" || rawStatus === "running") {
+            abortedLines.push(`- ${tool} (aborted${duration !== undefined ? `, ${duration}ms` : ""}${callError ? `: ${callError}` : ""})`);
+          } else {
+            callLines.push(`- ${tool} (${rawStatus}${duration !== undefined ? `, ${duration}ms` : ""}${callError ? `: ${callError}` : ""})`);
+          }
+        }
+      }
       const failedCall = parseJsonRecord(obj.failedCall);
       let failedLine = "";
       if (failedCall) {
@@ -412,6 +420,7 @@ export function formatCodeModeToolOutput(raw: unknown, isError = false): string 
       }
       if (failedLine) text += `\n\n${failedLine}`;
       if (callLines.length > 0) text += `\n\nCompleted calls:\n${callLines.join("\n")}`;
+      if (abortedLines.length > 0) text += `\n\nAborted calls:\n${abortedLines.join("\n")}`;
       const warningsText = formatCodeModeWarnings(obj.warnings);
       if (warningsText) text += `\n\n${warningsText}`;
       const logs = Array.isArray(obj.logs) ? obj.logs.filter((s): s is string => typeof s === "string") : [];

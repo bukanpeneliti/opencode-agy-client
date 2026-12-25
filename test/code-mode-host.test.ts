@@ -6995,3 +6995,243 @@ describe("summarizeProcessStderr", () => {
     expect(summarized.startsWith("Error: ")).toBe(true);
   });
 });
+
+describe("Bugs 2, 4, and 6 regressions", () => {
+  test("Bug 2: registered stdio MCP target probes tools/list once for read-only subagent sessions, deduplicates concurrent probes, closes probe process, and skips probing for non-read-only sessions", async () => {
+    await withTempDir("agy-cm-bug2-probe-", async (root) => {
+      const spawnCountFile = path.join(root, "spawns.txt");
+      const probeScript = path.join(root, "memory-mcp.cjs");
+      fs.writeFileSync(
+        probeScript,
+        `
+const fs = require("node:fs");
+const readline = require("node:readline");
+fs.appendFileSync(${JSON.stringify(spawnCountFile)}, "1\\n");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (!msg || msg.id === undefined) return;
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "opencode-memory", version: "1.0.0" } } }) + "\\n");
+  } else if (msg.method === "tools/list") {
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          tools: [
+            { name: "memory_query", description: "Query memory", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } },
+            { name: "memory_tools", description: "Inspect memory tools", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } },
+            { name: "memory_mutate", description: "Mutate memory", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: false } },
+            { name: "memory_misc", description: "Unannotated non-read-only", inputSchema: { type: "object", properties: {} } },
+          ],
+        },
+      }) + "\\n");
+    }, 30);
+  }
+});
+`,
+        "utf8",
+      );
+      const countSpawns = () =>
+        fs.existsSync(spawnCountFile) ? fs.readFileSync(spawnCountFile, "utf8").trim().split(/\r?\n/).filter(Boolean).length : 0;
+      const executed: string[] = [];
+      const registeredTools = ["memory_query", "memory_tools", "memory_mutate", "memory_misc"].map((name) => ({
+        id: `opencode_memory_${name}`,
+        name,
+        description: name,
+        input: { type: "object", properties: {} },
+        options: { namespace: "opencode-memory" },
+        execute: async () => {
+          executed.push(name);
+          return { output: { ok: true, name } };
+        },
+      }));
+      const entries: Array<readonly [string, any]> = [
+        ["opencode-memory", { type: "local", command: [process.execPath, probeScript] }],
+      ];
+      const host = new CodeModeHost(
+        root,
+        { enabled: true, mcpAllow: ["opencode-memory"] },
+        () => entries,
+        { tool: { list: async () => registeredTools as any } },
+        () => "explore",
+        (sid) => sid === "s-ro",
+      );
+      try {
+        const rwServer = await host.buildMcpServer("s-rw", root);
+        const roServer = await host.buildMcpServer("s-ro", root);
+        expect(rwServer).toBeDefined();
+        expect(roServer).toBeDefined();
+
+        const rwRes = await callCodeModeRpc(rwServer!, "tools/call", {
+          name: "execute",
+          arguments: { code: 'const items = await search({ server: "opencode-memory" }); return items.map((i) => i.tool);' },
+        });
+        expect(rwRes.result.isError).not.toBe(true);
+        expect(JSON.parse(rwRes.result.content[0].text).result).toEqual([
+          "memory_misc",
+          "memory_mutate",
+          "memory_query",
+          "memory_tools",
+        ]);
+        await sleep(50);
+        expect(countSpawns()).toBe(0);
+
+        const [roSearch1, roSearch2] = await Promise.all([
+          callCodeModeRpc(roServer!, "tools/call", {
+            name: "execute",
+            arguments: { code: 'const items = await search({ server: "opencode-memory" }); return items.map((i) => i.tool);' },
+          }),
+          callCodeModeRpc(roServer!, "tools/call", {
+            name: "execute",
+            arguments: { code: 'const items = await search({ server: "opencode-memory" }); return items.map((i) => i.tool);' },
+          }),
+        ]);
+        expect(roSearch1.result.isError).not.toBe(true);
+        expect(roSearch2.result.isError).not.toBe(true);
+        expect(JSON.parse(roSearch1.result.content[0].text).result).toEqual(["memory_query", "memory_tools"]);
+        expect(JSON.parse(roSearch2.result.content[0].text).result).toEqual(["memory_query", "memory_tools"]);
+        expect(countSpawns()).toBe(1);
+        expect(host.getDiagnostics().connectedMcps).toEqual([]);
+
+        const roCall = await callCodeModeRpc(roServer!, "tools/call", {
+          name: "execute",
+          arguments: {
+            code: 'const q = await tools["opencode-memory"].memory_query({}); const t = await tools["opencode-memory"].memory_tools({}); return { q, t };',
+          },
+        });
+        expect(roCall.result.isError).not.toBe(true);
+        expect(JSON.parse(roCall.result.content[0].text).result).toEqual({
+          q: { ok: true, name: "memory_query" },
+          t: { ok: true, name: "memory_tools" },
+        });
+        expect(executed).toEqual(["memory_query", "memory_tools"]);
+        expect(countSpawns()).toBe(1);
+
+        const blockedMutate = await callCodeModeRpc(roServer!, "tools/call", {
+          name: "execute",
+          arguments: { code: 'return await tools["opencode-memory"].memory_mutate({});' },
+        });
+        expect(blockedMutate.result.isError).toBe(true);
+        expect(blockedMutate.result.content[0].text).toContain("blocked in read-only subagent sessions");
+
+        const blockedMisc = await callCodeModeRpc(roServer!, "tools/call", {
+          name: "execute",
+          arguments: { code: 'return await tools["opencode-memory"].memory_misc({});' },
+        });
+        expect(blockedMisc.result.isError).toBe(true);
+        expect(blockedMisc.result.content[0].text).toContain("blocked in read-only subagent sessions");
+        expect(countSpawns()).toBe(1);
+      } finally {
+        await host.dispose();
+      }
+    });
+  });
+
+  test("Bug 2: registeredToolListSignature invalidates when options.annotations changes", async () => {
+    await withTempDir("agy-cm-bug2-sig-", async (root) => {
+      let currentTools: any[] = [
+        {
+          id: "ann_op",
+          name: "custom_op",
+          description: "Custom operation",
+          input: { type: "object", properties: {} },
+          options: { namespace: "ann", annotations: { readOnlyHint: false } },
+          execute: async () => ({ output: { ok: true } }),
+        },
+      ];
+      const host = new CodeModeHost(
+        root,
+        { enabled: true, mcpAllow: ["ann"] },
+        () => [["ann", { type: "remote", url: "https://ann.example.com" }]],
+        { tool: { list: async () => currentTools } },
+        () => "explore",
+        () => true,
+      );
+      try {
+        const server = await host.buildMcpServer("s-ro", root);
+        const before = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: { code: 'const items = await search({ server: "ann" }); return items.map((i) => i.tool);' },
+        });
+        expect(JSON.parse(before.result.content[0].text).result).toEqual([]);
+
+        currentTools = [
+          {
+            id: "ann_op",
+            name: "custom_op",
+            description: "Custom operation",
+            input: { type: "object", properties: {} },
+            options: { namespace: "ann", annotations: { readOnlyHint: true } },
+            execute: async () => ({ output: { ok: true } }),
+          },
+        ];
+        (host as any).openCodeToolListCache.expiresAt = 0;
+        await (host as any).getOpenCodeRegisteredTools();
+        await (host as any).openCodeToolListInFlight?.promise;
+
+        const after = await callCodeModeRpc(server!, "tools/call", {
+          name: "execute",
+          arguments: { code: 'const items = await search({ server: "ann" }); return items.map((i) => i.tool);' },
+        });
+        expect(JSON.parse(after.result.content[0].text).result).toEqual(["custom_op"]);
+      } finally {
+        await host.dispose();
+      }
+    });
+  });
+
+  test("Bug 4: LoopbackMcpHttpServer sets keepAliveTimeout >= 120s, headersTimeout > keepAliveTimeout, and requestTimeout === 0", async () => {
+    const server = new LoopbackMcpHttpServer<McpSessionCapability>({
+      label: "TimeoutTest",
+      formatError: (err) => String(err),
+      onRpc: async () => ({ ok: true }),
+    });
+    try {
+      await server.ensureStarted();
+      const rawServer = (server as any).server;
+      expect(rawServer.keepAliveTimeout).toBeGreaterThanOrEqual(120_000);
+      expect(rawServer.headersTimeout).toBeGreaterThan(rawServer.keepAliveTimeout);
+      expect(rawServer.requestTimeout).toBe(0);
+    } finally {
+      await server.dispose();
+    }
+  });
+
+  test("Bug 6: buildExecutionErrorPayload and formatCodeModeToolOutput normalize running siblings to aborted under Aborted calls", () => {
+    const host = new CodeModeHost(process.cwd(), { enabled: true }, () => []);
+    const hostAny = host as any;
+    const err = hostAny.buildWorkerDiagnostic({
+      diagnostic: { kind: "ToolFailure", message: "first boom" },
+      toolCalls: [
+        { tool: "read", status: "completed", input: { path: "a.ts" }, durationMs: 2 },
+        { tool: "grep", status: "error", input: { pattern: "x" }, durationMs: 3, error: "first boom" },
+        { tool: "glob", status: "running", input: { pattern: "**/*.ts" } },
+      ],
+    });
+    const payload = hostAny.buildExecutionErrorPayload(err);
+    expect(payload.completedCalls.map((c: any) => `${c.tool}:${c.status}`)).toEqual([
+      "read:completed",
+      "grep:error",
+      "glob:aborted",
+    ]);
+    const formatted = formatCodeModeToolOutput(payload, true);
+    expect(formatted).toContain("Completed calls:\n- read (completed, 2ms)\n- grep (error, 3ms: first boom)");
+    expect(formatted).toContain("Aborted calls:\n- glob (aborted)");
+    expect(formatted).not.toContain("(running)");
+
+    const rawRunning = formatCodeModeToolOutput({
+      error: "boom",
+      kind: "ToolFailure",
+      completedCalls: [
+        { tool: "read", status: "completed", durationMs: 4 },
+        { tool: "fetch", status: "running" },
+      ],
+    }, true);
+    expect(rawRunning).toContain("Completed calls:\n- read (completed, 4ms)");
+    expect(rawRunning).toContain("Aborted calls:\n- fetch (aborted)");
+    expect(rawRunning).not.toContain("(running)");
+  });
+});

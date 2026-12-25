@@ -4236,3 +4236,47 @@ describe("Code Mode v2 worker DX, fetch, search, and telemetry", () => {
     expect(localError?.message).toContain("blocked a local or private host");
   });
 });
+
+describe("Bug 6 aborted sibling tool call tracking", () => {
+  test("marks still-in-flight sibling host tool calls as aborted when Promise.all rejects", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cm-bug6-worker-"));
+    try {
+      let caught: unknown;
+      let releaseSlow: (() => void) | undefined;
+      const slowPromise = new Promise<string>((resolve) => {
+        releaseSlow = () => resolve("done-late");
+      });
+      try {
+        await executeCodeModeScript(
+          {
+            workspaceRoot: root,
+            code: 'return await Promise.all([tools.srv.fail_now({}), tools.srv.slow_op({})]);',
+            mcpServerNames: ["srv"],
+            timeoutMs: 5_000,
+            maxOutputBytes: 65_536,
+            maxFileBytes: 65_536,
+            maxToolCalls: 10,
+          },
+          {
+            search: async () => [],
+            call: async (input: { tool: string }) => {
+              if (input.tool === "fail_now") throw new Error("boom-first");
+              return await slowPromise;
+            },
+          },
+        );
+      } catch (err) {
+        caught = err;
+      } finally {
+        releaseSlow?.();
+      }
+      expect(caught).toBeInstanceOf(DiagnosticError);
+      const calls = (caught as DiagnosticError & { toolCalls: Array<{ tool: string; status: string }> }).toolCalls;
+      expect(calls.find((c) => c.tool === "srv.fail_now")?.status).toBe("error");
+      expect(calls.find((c) => c.tool === "srv.slow_op")?.status).toBe("aborted");
+      expect(calls.some((c) => c.status === "running")).toBe(false);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

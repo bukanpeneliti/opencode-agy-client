@@ -229,17 +229,30 @@ export function writeJsonHttpResponse(res: http.ServerResponse, status: number, 
 export async function closeNodeHttpServer(server: http.Server, timeoutMs = 1_000): Promise<void> {
   try {
     (server as any).closeIdleConnections?.();
-    (server as any).closeAllConnections?.();
   } catch {}
   await new Promise<void>((resolve) => {
-    const timer = setTimeout(resolve, timeoutMs);
+    const graceMs = Math.max(0, Math.min(100, timeoutMs));
+    const graceTimer = setTimeout(() => {
+      try {
+        (server as any).closeAllConnections?.();
+      } catch {}
+    }, graceMs);
+    graceTimer.unref?.();
+    const timer = setTimeout(() => {
+      try {
+        (server as any).closeAllConnections?.();
+      } catch {}
+      resolve();
+    }, timeoutMs);
     timer.unref?.();
     try {
       server.close(() => {
+        clearTimeout(graceTimer);
         clearTimeout(timer);
         resolve();
       });
     } catch {
+      clearTimeout(graceTimer);
       clearTimeout(timer);
       resolve();
     }
@@ -326,6 +339,10 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
     if (this.server && this.boundPort > 0) return this.boundPort;
     if (!this.startPromise) {
       const server = http.createServer((req, res) => void this.handleHttpRequest(req, res));
+      // Keep idle sockets open past Go's 90s DefaultTransport IdleConnTimeout and leave RPC deadlines to onRpc/AbortSignal.
+      server.keepAliveTimeout = 120_000;
+      server.headersTimeout = 125_000;
+      server.requestTimeout = 0;
       this.server = server;
       this.startPromise = new Promise<void>((resolve, reject) => {
         const fail = (err: Error) => {

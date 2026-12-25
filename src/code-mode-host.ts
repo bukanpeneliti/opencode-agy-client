@@ -28,6 +28,7 @@ const OPENCODE_NAMESPACE = "opencode", MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024, MA
 const WARM_WORKER_IDLE_MS = 300_000, MAX_WARM_WORKERS = 4, MAX_WARM_DEPTH = 2, MAX_BURST_WARM_DEPTH = MAX_CONCURRENT_EXECUTIONS, CLEAN_WORKER_EXIT_GRACE_MS = 75;
 const BUILTIN_NAMESPACE = "builtin";
 const MCP_IDLE_TIMEOUT_MS = 15 * 60_000, REAPER_INTERVAL_MS = 60_000, OPENCODE_MCP_TOOL_LIST_TTL_MS = 30_000;
+const STDIO_ANNOTATION_PROBE_FAILURE_TTL_MS = 10_000;
 const MAX_SEARCH_CATALOG_CACHE_ENTRIES = 32;
 const CODE_MODE_PRETTY_THRESHOLD_BYTES = 16_000;
 
@@ -110,9 +111,11 @@ interface OpenCodeMcpToolMatch {
   readonly tools: readonly McpToolRecord[];
   readonly handlers: ReadonlyMap<string, RegisteredOpenCodeTool>;
   readonly readOnlyNames: ReadonlySet<string>;
+  readonly unannotatedNonReadOnlyNames: ReadonlySet<string>;
 }
 interface CodeModeDiagnostic { readonly kind: string; readonly message: string; readonly location?: { readonly line: number; readonly column: number }; readonly suggestions?: readonly string[]; }
-interface CodeModeToolCallRecord { readonly tool: string; readonly status: "running" | "completed" | "error"; readonly input: Record<string, unknown>; readonly durationMs?: number; readonly error?: string; }
+interface CodeModeToolCallRecord { readonly tool: string; readonly status: "running" | "completed" | "error" | "aborted"; readonly input: Record<string, unknown>; readonly durationMs?: number; readonly error?: string; }
+type CodeModeLiveToolCallRecord = Omit<CodeModeToolCallRecord, "status"> & { readonly status: "running" | "completed" | "error" };
 export interface CodeModeLiveToolEvent {
   readonly sessionID: string;
   readonly executionId: string;
@@ -571,7 +574,7 @@ function registeredToolListSignature(tools: readonly RegisteredOpenCodeTool[]): 
       if (cached === undefined) {
         const record = tool as unknown as Record<string, unknown>;
         const options = isPlainObject(record.options) ? record.options : {};
-        cached = JSON.stringify([record.id ?? null, record.name ?? null, record.description ?? null, record.title ?? null, options.namespace ?? null, options.codemode ?? null, options.permission ?? null, record.input ?? null, record.annotations ?? null]);
+        cached = JSON.stringify([record.id ?? null, record.name ?? null, record.description ?? null, record.title ?? null, options.namespace ?? null, options.codemode ?? null, options.permission ?? null, options.annotations ?? null, record.input ?? null, record.annotations ?? null]);
         toolSignatureCache.set(tool as unknown as object, cached);
       }
       parts.push(cached);
@@ -621,7 +624,7 @@ class StdioMcpProxyClient {
   private readonly pending = new Map<number, { readonly resolve: (v: unknown) => void; readonly reject: (e: Error) => void; readonly timer: ReturnType<typeof setTimeout>; readonly cleanup?: () => void }>();
   private nextId = 1; private stderrTail = ""; private closed = false; private toolsStale = false; private toolsGeneration = 0; private toolsRefreshPromise?: Promise<void>;
   private readonly envSecrets: readonly string[];
-  lastUsedAt = Date.now(); tools: readonly McpToolRecord[] = []; allowedNames: ReadonlySet<string> = new Set();
+  lastUsedAt = Date.now(); tools: readonly McpToolRecord[] = []; allowedNames: ReadonlySet<string> = new Set(); allAnnotations: ReadonlyMap<string, McpToolAnnotations> = new Map();
 
   get busy(): boolean { return this.pending.size > 0; }
 
@@ -674,25 +677,27 @@ class StdioMcpProxyClient {
   }
 
   private applyTools(listed: { readonly tools?: unknown } | undefined, startGen: number): void {
-    const tools: McpToolRecord[] = [], allowedNames = new Set<string>();
+    const tools: McpToolRecord[] = [], allowedNames = new Set<string>(), allAnnotations = new Map<string, McpToolAnnotations>();
     for (const item of Array.isArray(listed?.tools) ? listed.tools : []) {
       try {
-        if (!item || typeof item !== "object" || Array.isArray(item) || !isReadOnlyMcpTool(item as any)) continue;
+        if (!item || typeof item !== "object" || Array.isArray(item)) continue;
         const rawName = (item as any).name;
         if (typeof rawName !== "string") continue;
         if (/[\x00-\x1f\x7f]/.test(rawName)) continue;
         const name = rawName.trim();
-        if (!name || !isSafeMcpIdentifier(name) || allowedNames.has(name)) continue;
+        if (!name || !isSafeMcpIdentifier(name)) continue;
+        const annotations = sanitizeMcpAnnotations((item as any).annotations);
+        if (annotations && !allAnnotations.has(name)) allAnnotations.set(name, annotations);
+        if (!isReadOnlyMcpTool(item as any) || allowedNames.has(name)) continue;
         allowedNames.add(name);
         const inputSchema: Record<string, unknown> = isPlainObject((item as any).inputSchema) ? { ...(item as any).inputSchema } : { type: "object", properties: {} };
         delete inputSchema.$schema;
         const title = typeof (item as any).title === "string" && (item as any).title.trim() ? scrubSecrets((item as any).title, this.envSecrets).slice(0, 1_500) : undefined;
-        const annotations = sanitizeMcpAnnotations((item as any).annotations);
         tools.push({ name, description: typeof (item as any).description === "string" ? scrubSecrets((item as any).description, this.envSecrets).slice(0, 4_096) : "", inputSchema, ...(title ? { title } : {}), ...(annotations ? { annotations } : {}) });
       } catch { continue; }
     }
     tools.sort((a, b) => a.name.localeCompare(b.name));
-    this.tools = tools; this.allowedNames = allowedNames; this.lastUsedAt = Date.now();
+    this.tools = tools; this.allowedNames = allowedNames; this.allAnnotations = allAnnotations; this.lastUsedAt = Date.now();
     if (this.toolsGeneration === startGen) this.toolsStale = false;
   }
 
@@ -917,10 +922,12 @@ export class CodeModeHost {
   private readonly completedJobs = new Map<string, CompletedCodeModeJob>();
   private readonly jobWaiters = new Set<JobWaiter>();
   private activeExecutions = 0; private executionSeq = 0; private jobSeq = 0; private mcpCallSeq = 0;
-  private readonly activeCallsByExecution = new Map<string, Map<string, CodeModeToolCallRecord>>(); private readonly recentExecutions: CodeModeExecutionRecord[] = [];
+  private readonly activeCallsByExecution = new Map<string, Map<string, CodeModeLiveToolCallRecord>>(); private readonly recentExecutions: CodeModeExecutionRecord[] = [];
   private readonly executionWaiters: Array<{ readonly sessionID: string; readonly resolve: () => void; readonly reject: (e: Error) => void; readonly cleanup: () => void }> = [];
   private readonly proxiedClients = new Map<string, StdioMcpProxyClient>(); private readonly proxiedConnectLocks = new Map<string, { readonly promise: Promise<StdioMcpProxyClient>; readonly signature: string; readonly controller: AbortController; stale: boolean }>();
   private readonly proxiedCatalogCache = new Map<string, readonly McpToolRecord[]>();
+  private readonly stdioAnnotationCache = new Map<string, { readonly annotations?: ReadonlyMap<string, McpToolAnnotations>; readonly expiresAt?: number }>();
+  private readonly stdioAnnotationProbeLocks = new Map<string, { readonly signature: string; readonly controller: AbortController; readonly promise: Promise<boolean>; stale: boolean }>();
   private readonly searchCatalogCache = new Map<string, readonly IndexedSearchTool[]>();
   private searchCatalogOptionsVersion = 0;
   private openCodeToolListCache?: { readonly expiresAt: number; readonly tools: readonly RegisteredOpenCodeTool[] }; private openCodeToolListVersion = 0;
@@ -1209,9 +1216,10 @@ export class CodeModeHost {
     for (const job of [...this.activeJobs.values()]) job.cancel();
     this.completedJobs.clear(); this.jobWaiters.clear();
     const serverDispose = this.server.dispose(), allWorkers = [...this.activeWorkers.values()].flatMap((set) => [...set]), warmChildren = this.evictAllWarmWorkers(), clients = [...this.proxiedClients.values()];
-    const pendingConnects: Promise<StdioMcpProxyClient>[] = [];
+    const pendingConnects: Promise<unknown>[] = [];
     for (const lock of this.proxiedConnectLocks.values()) { lock.stale = true; lock.controller.abort(); pendingConnects.push(lock.promise); }
-    this.activeWorkers.clear(); this.activeWorkspaceExecutions.clear(); this.activeJobs.clear(); this.proxiedClients.clear(); this.proxiedCatalogCache.clear(); this.searchCatalogCache.clear(); this.activeCallsByExecution.clear(); this.invalidateOpenCodeToolListCache(); this.clearOpenCodeListCaches(); this.proxiedConnectLocks.clear();
+    for (const lock of this.stdioAnnotationProbeLocks.values()) { lock.stale = true; lock.controller.abort(); pendingConnects.push(lock.promise); }
+    this.activeWorkers.clear(); this.activeWorkspaceExecutions.clear(); this.activeJobs.clear(); this.proxiedClients.clear(); this.proxiedCatalogCache.clear(); this.stdioAnnotationCache.clear(); this.stdioAnnotationProbeLocks.clear(); this.searchCatalogCache.clear(); this.activeCallsByExecution.clear(); this.invalidateOpenCodeToolListCache(); this.clearOpenCodeListCaches(); this.proxiedConnectLocks.clear();
     this.disposePromise = Promise.allSettled([...allWorkers.map((w) => terminateProcessTree(w, 0)), ...warmChildren.map((w) => terminateProcessTree(w, 0)), ...this.pendingTerminations, ...clients.map((c) => c.close()), ...pendingConnects, serverDispose]).then(() => undefined);
     return this.disposePromise;
   }
@@ -1334,8 +1342,11 @@ export class CodeModeHost {
     this.invalidateOpenCodeToolListCache();
     const desired = new Map<string, string>();
     for (const t of this.resolveMcpTargets()) if (t.type === "stdio") desired.set(t.name, proxiedTargetSignature(t));
+    const desiredSignatures = new Set(desired.values());
     const closing: Promise<void>[] = [];
     for (const name of [...this.proxiedCatalogCache.keys()]) if (!desired.has(name)) this.proxiedCatalogCache.delete(name);
+    for (const sig of [...this.stdioAnnotationCache.keys()]) if (!desiredSignatures.has(sig)) this.stdioAnnotationCache.delete(sig);
+    for (const [sig, lock] of this.stdioAnnotationProbeLocks) if (!desiredSignatures.has(sig)) { lock.stale = true; lock.controller.abort(); this.stdioAnnotationProbeLocks.delete(sig); }
     for (const [name, client] of this.proxiedClients) {
       const sig = client.target ? proxiedTargetSignature(client.target) : undefined;
       if (!desired.has(name) || (sig !== undefined && sig !== desired.get(name))) { this.proxiedClients.delete(name); this.proxiedCatalogCache.delete(name); closing.push(this.trackTermination(client.close())); }
@@ -1409,26 +1420,76 @@ export class CodeModeHost {
     return promise;
   }
 
+  private getCachedStdioAnnotations(target: CodeModeProxiedMcpTarget): ReadonlyMap<string, McpToolAnnotations> | undefined {
+    if (target.type !== "stdio") return undefined;
+    const cached = this.stdioAnnotationCache.get(proxiedTargetSignature(target));
+    if (!cached || (cached.expiresAt !== undefined && cached.expiresAt <= Date.now())) return undefined;
+    return cached.annotations;
+  }
+
+  private async ensureStdioToolAnnotations(target: CodeModeStdioMcpTarget, deadlineMs: number): Promise<boolean> {
+    if (this.server.disposed) return false;
+    const sig = proxiedTargetSignature(target);
+    const cached = this.stdioAnnotationCache.get(sig);
+    if (cached && (cached.expiresAt === undefined || cached.expiresAt > Date.now())) return false;
+    if (cached) this.stdioAnnotationCache.delete(sig);
+    const existing = this.stdioAnnotationProbeLocks.get(sig);
+    if (existing && !existing.stale) return existing.promise;
+    const controller = new AbortController();
+    const lock: { readonly signature: string; readonly controller: AbortController; promise: Promise<boolean>; stale: boolean } = {
+      signature: sig, controller, promise: Promise.resolve(false), stale: false,
+    };
+    const remainingMs = Math.max(1_000, deadlineMs - Date.now());
+    const catalogLimit = parseClampedTimeoutMs(target.catalogTimeoutMs);
+    const startupLimit = parseClampedTimeoutMs(target.startupTimeoutMs);
+    const probeTimeoutMs = Math.min(remainingMs, catalogLimit ?? startupLimit ?? 30_000);
+    const probeTarget: CodeModeStdioMcpTarget = { ...target, startupTimeoutMs: probeTimeoutMs, catalogTimeoutMs: probeTimeoutMs };
+    const promise = (async () => {
+      let client: StdioMcpProxyClient | undefined;
+      try {
+        client = await StdioMcpProxyClient.connect(probeTarget, MAX_HTTP_BODY_BYTES, () => {}, this.defaultCwd, controller.signal, this.lastResolvedNodeBinary);
+        if (lock.stale || this.server.disposed) return false;
+        this.stdioAnnotationCache.set(sig, { annotations: new Map(client.allAnnotations) });
+        this.registeredMcpToolsCache.delete(target.name);
+        this.searchCatalogCache.clear();
+        return true;
+      } catch {
+        if (!lock.stale && !this.server.disposed) {
+          this.stdioAnnotationCache.set(sig, { expiresAt: Date.now() + STDIO_ANNOTATION_PROBE_FAILURE_TTL_MS });
+        }
+        return false;
+      } finally {
+        if (client) await client.close().catch(() => {});
+        if (this.stdioAnnotationProbeLocks.get(sig) === lock) this.stdioAnnotationProbeLocks.delete(sig);
+      }
+    })();
+    lock.promise = promise;
+    this.stdioAnnotationProbeLocks.set(sig, lock);
+    return promise;
+  }
+
   private findOpenCodeMcpTools(target: CodeModeProxiedMcpTarget, registeredTools: readonly RegisteredOpenCodeTool[], secrets?: readonly string[]): OpenCodeMcpToolMatch {
     const namespace = normalizeMcpNamespace(target.name), resolvedSecrets = secrets ?? this.collectProxiedEnvSecrets();
+    const cachedAnnotations = this.getCachedStdioAnnotations(target);
     const matchSubNamespaces = target.type === "registered";
     const rawMatched = registeredTools.filter((tool) => {
       const toolNs = typeof tool?.options?.namespace === "string" ? tool.options.namespace.trim() : "";
       if (!toolNs) return false;
       return toolNs === namespace || (matchSubNamespaces && toolNs.startsWith(`${namespace}.`));
     });
-    const seen = new Set<string>(), readOnlyNames = new Set<string>(), tools: McpToolRecord[] = [], handlers = new Map<string, RegisteredOpenCodeTool>();
+    const seen = new Set<string>(), readOnlyNames = new Set<string>(), unannotatedNonReadOnlyNames = new Set<string>(), tools: McpToolRecord[] = [], handlers = new Map<string, RegisteredOpenCodeTool>();
     for (const tool of rawMatched) {
       const cmOpts = isPlainObject(tool.options?.codemode) ? tool.options.codemode : undefined;
       const cmRecord = cmOpts as Record<string, unknown> | undefined;
       const titleRaw = typeof cmRecord?.title === "string" ? cmRecord.title : typeof (tool as any).title === "string" ? (tool as any).title : undefined;
-      const annotations = sanitizeMcpAnnotations(cmRecord?.annotations ?? (tool as any).annotations ?? (tool.options as any)?.annotations);
+      const toolAnnotations = sanitizeMcpAnnotations(cmRecord?.annotations ?? (tool as any).annotations ?? (tool.options as any)?.annotations);
       if (tool.options?.codemode === false) continue;
-      const readOnly = isReadOnlyMcpTool({ name: tool.name, annotations });
       const rawToolName = typeof tool.name === "string" ? tool.name : "";
       if (/[\x00-\x1f\x7f]/.test(rawToolName)) continue;
       const baseName = rawToolName.trim();
       if (!baseName || !isSafeMcpIdentifier(baseName)) continue;
+      const annotations = toolAnnotations ?? cachedAnnotations?.get(baseName);
+      const readOnly = isReadOnlyMcpTool({ name: tool.name, annotations });
       const toolNs = typeof tool.options?.namespace === "string" ? tool.options.namespace.trim() : "";
       let name = baseName;
       if (matchSubNamespaces && toolNs.startsWith(`${namespace}.`)) {
@@ -1440,6 +1501,7 @@ export class CodeModeHost {
       if (!isSafeMcpIdentifier(name) || seen.has(name)) continue;
       seen.add(name); handlers.set(name, tool);
       if (readOnly) readOnlyNames.add(name);
+      else if (toolAnnotations === undefined && !isReadOnlyMcpTool({ name: tool.name, annotations: undefined })) unannotatedNonReadOnlyNames.add(name);
       const rawInput = cmOpts && isPlainObject(cmOpts.input) ? cmOpts.input : tool.input;
       const inputSchema: Record<string, unknown> = isPlainObject(rawInput) && typeof rawInput.type === "string" ? { ...rawInput } : { type: "object", properties: {} };
       delete inputSchema.$schema;
@@ -1448,7 +1510,7 @@ export class CodeModeHost {
       tools.push({ name, description: typeof description === "string" ? scrubSecrets(description, resolvedSecrets).slice(0, 4_096) : "", inputSchema, ...(title ? { title } : {}), ...(annotations ? { annotations } : {}) });
     }
     tools.sort((a, b) => a.name.localeCompare(b.name));
-    return { hasRegisteredTools: rawMatched.length > 0, tools, handlers, readOnlyNames };
+    return { hasRegisteredTools: rawMatched.length > 0, tools, handlers, readOnlyNames, unannotatedNonReadOnlyNames };
   }
 
   private async getRegisteredMcpToolsForTarget(target: CodeModeProxiedMcpTarget, secrets?: readonly string[]): Promise<OpenCodeMcpToolMatch | undefined> {
@@ -1757,8 +1819,13 @@ export class CodeModeHost {
     const settled = await Promise.allSettled(selected.map(async (t) => {
       const match = await this.getRegisteredMcpToolsForTarget(t, secrets);
       if (match?.hasRegisteredTools) {
-        const filtered = match.tools.filter((tool) => (!readOnlyOnly || match.readOnlyNames.has(tool.name)) && (!toolSubPrefix || tool.name.startsWith(toolSubPrefix)));
-        return { server: t.name, tools: filtered, identity: match };
+        let effectiveMatch = match;
+        if (readOnlyOnly && t.type === "stdio" && effectiveMatch.unannotatedNonReadOnlyNames.size > 0) {
+          const refreshed = await this.ensureStdioToolAnnotations(t, deadlineMs);
+          if (refreshed) effectiveMatch = (await this.getRegisteredMcpToolsForTarget(t, secrets)) ?? effectiveMatch;
+        }
+        const filtered = effectiveMatch.tools.filter((tool) => (!readOnlyOnly || effectiveMatch.readOnlyNames.has(tool.name)) && (!toolSubPrefix || tool.name.startsWith(toolSubPrefix)));
+        return { server: t.name, tools: filtered, identity: effectiveMatch };
       }
       if (t.type === "registered") throw new Error(`Registered MCP server "${t.name}" is not connected or has no registered tools in OpenCode`);
       if (t.type === "remote") throw new Error(`Remote MCP server "${t.name}" is not connected or has no registered tools in OpenCode`);
@@ -1966,12 +2033,17 @@ export class CodeModeHost {
     if (target.type === "remote" && !match?.hasRegisteredTools) throw new Error(`Remote MCP server "${target.name}" is not connected or has no registered tools in OpenCode`);
     if (target.type === "registered" || target.type === "remote" || match?.hasRegisteredTools) {
       const readOnlySession = Boolean(this.isReadOnlySession?.(cap.sessionID));
-      const handler = match?.handlers.get(toolName);
+      let effectiveMatch = match;
+      if (readOnlySession && target.type === "stdio" && !effectiveMatch?.readOnlyNames.has(toolName) && effectiveMatch?.unannotatedNonReadOnlyNames.has(toolName)) {
+        const refreshed = await this.ensureStdioToolAnnotations(target, deadlineMs);
+        if (refreshed) effectiveMatch = (await this.getRegisteredMcpToolsForTarget(target, cachedSecrets)) ?? effectiveMatch;
+      }
+      const handler = effectiveMatch?.handlers.get(toolName);
       if (!handler) {
-        const avail = (match?.tools ?? []).filter((t) => !readOnlySession || Boolean(match?.readOnlyNames.has(t.name))).map((t) => t.name);
+        const avail = (effectiveMatch?.tools ?? []).filter((t) => !readOnlySession || Boolean(effectiveMatch?.readOnlyNames.has(t.name))).map((t) => t.name);
         throw unavailableErr("server", serverName, avail, readOnlySession);
       }
-      return this.executeRegisteredMcpTool(cap, target, handler, input.args, deadlineMs, abortSignal, cachedSecrets, Boolean(match?.readOnlyNames.has(toolName)));
+      return this.executeRegisteredMcpTool(cap, target, handler, input.args, deadlineMs, abortSignal, cachedSecrets, Boolean(effectiveMatch?.readOnlyNames.has(toolName)));
     }
     const client = await this.getOrConnectProxiedClient(target);
     await client.ensureToolsFresh(Math.max(1_000, deadlineMs - Date.now()));
@@ -2019,28 +2091,28 @@ export class CodeModeHost {
       if (!isPlainObject(item)) continue;
       const toolName = nonEmptyStr(item.tool);
       if (!toolName) continue;
-      const status: "running" | "completed" | "error" = item.status === "running" || item.status === "completed" || item.status === "error" ? item.status : "completed";
+      const status: CodeModeToolCallRecord["status"] = item.status === "running" || item.status === "completed" || item.status === "error" || item.status === "aborted" ? item.status : "completed";
       const durationMs = isFiniteNum(item.durationMs) ? Math.max(0, Math.round(item.durationMs)) : undefined, errorText = typeof item.error === "string" && item.error ? formatError(item.error, secrets) : undefined;
       out.push({ tool: scrubSecrets(toolName, secrets).slice(0, 200), status, input: sanitizeSummaryObject(item.input, secrets, 50, 0), ...(durationMs !== undefined ? { durationMs } : {}), ...(errorText ? { error: errorText } : {}) });
     }
     return out;
   }
 
-  private applyToolEvent(executionCalls: Map<string, CodeModeToolCallRecord>, msg: any, cachedSecrets?: readonly string[]): CodeModeToolCallRecord | undefined {
+  private applyToolEvent(executionCalls: Map<string, CodeModeLiveToolCallRecord>, msg: any, cachedSecrets?: readonly string[]): CodeModeLiveToolCallRecord | undefined {
     const rawId = msg.callId, callId = typeof rawId === "number" && Number.isFinite(rawId) ? String(rawId) : typeof rawId === "string" && rawId ? rawId : undefined;
     if (!callId) return undefined;
     const secrets = cachedSecrets ?? this.collectProxiedEnvSecrets(), previous = executionCalls.get(callId);
     const rawTool = typeof msg.tool === "string" && msg.tool.trim() ? msg.tool : previous?.tool ?? "unknown", toolName = scrubSecrets(rawTool, secrets).slice(0, 200);
     const input = isPlainObject(msg.input) ? sanitizeSummaryObject(msg.input, secrets, 50, 0) : previous?.input ?? {};
     if (msg.event === "start") {
-      const record: CodeModeToolCallRecord = { tool: toolName, status: "running", input };
+      const record: CodeModeLiveToolCallRecord = { tool: toolName, status: "running", input };
       executionCalls.set(callId, record);
       return record;
     }
     if (msg.event === "end") {
       const status: "running" | "completed" | "error" = msg.status === "error" ? "error" : msg.status === "running" ? "running" : "completed";
       const durationMs = isFiniteNum(msg.durationMs) ? Math.max(0, Math.round(msg.durationMs)) : undefined, errorText = typeof msg.error === "string" && msg.error ? formatError(msg.error, secrets) : undefined;
-      const record: CodeModeToolCallRecord = { tool: toolName, status, input, ...(durationMs !== undefined ? { durationMs } : {}), ...(errorText ? { error: errorText } : {}) };
+      const record: CodeModeLiveToolCallRecord = { tool: toolName, status, input, ...(durationMs !== undefined ? { durationMs } : {}), ...(errorText ? { error: errorText } : {}) };
       executionCalls.set(callId, record);
       return record;
     }
@@ -2052,11 +2124,12 @@ export class CodeModeHost {
     if (!(error instanceof CodeModeDiagnosticError)) return { error: formatError(error, secrets) };
     const d = error.diagnostic;
     const failedCall = [...(error.toolCalls ?? [])].reverse().find((c) => c.status === "error");
+    const normalizedCalls = error.toolCalls?.slice(-20).map((call) => call.status === "running" ? { ...call, status: "aborted" as const } : call);
     return { error: formatError(error, secrets), kind: d.kind,
       ...(d.location ? { location: d.location } : {}), ...(d.suggestions?.length ? { suggestions: d.suggestions } : {}),
       ...(error.logs?.length ? { logs: error.logs } : {}), ...(error.logsTruncated ? { logsTruncated: true } : {}),
       ...(failedCall ? { failedCall: { tool: failedCall.tool, input: failedCall.input, ...(failedCall.error ? { error: failedCall.error } : {}), ...(failedCall.durationMs !== undefined ? { durationMs: failedCall.durationMs } : {}) } } : {}),
-      ...(error.toolCalls?.length ? { completedCalls: error.toolCalls.slice(-20) } : {}) };
+      ...(normalizedCalls?.length ? { completedCalls: normalizedCalls } : {}) };
   }
 
   private buildBackgroundResultText(jobId: string, body: string): string {
@@ -2332,7 +2405,7 @@ export class CodeModeHost {
         this.warmWorkers.set(workspaceKey, { slots: [], targetDepth: burstTarget });
       }
     }
-    const executionId = "exec-" + ++this.executionSeq, executionCalls = new Map<string, CodeModeToolCallRecord>(), startedAt = Date.now();
+    const executionId = "exec-" + ++this.executionSeq, executionCalls = new Map<string, CodeModeLiveToolCallRecord>(), startedAt = Date.now();
     this.activeCallsByExecution.set(executionId, executionCalls);
     const jobId = "cm-" + ++this.jobSeq;
 
@@ -2384,7 +2457,8 @@ export class CodeModeHost {
         if (this.activeJobs.get(jobId) === job) this.activeJobs.delete(jobId);
         const { secrets: currentSecrets } = getRunTargetsAndSecrets();
         const finishedAt = Date.now();
-        const toolCalls = Array.isArray(msgToolCalls) ? this.sanitizeToolCalls(msgToolCalls, currentSecrets) : this.sanitizeToolCalls([...executionCalls.values()], currentSecrets), errorText = err ? formatError(err, currentSecrets) : undefined;
+        const rawToolCalls = Array.isArray(msgToolCalls) ? this.sanitizeToolCalls(msgToolCalls, currentSecrets) : this.sanitizeToolCalls([...executionCalls.values()], currentSecrets), errorText = err ? formatError(err, currentSecrets) : undefined;
+        const toolCalls = err ? rawToolCalls.map((call) => call.status === "running" ? { ...call, status: "aborted" as const } : call) : rawToolCalls;
         if (!job.backgrounded) {
           try { this.onToolEvent?.({ sessionID: cap.sessionID, executionId, event: "detach", ...(errorText ? { error: errorText } : {}) }); } catch {}
         }

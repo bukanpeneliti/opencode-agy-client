@@ -10,7 +10,7 @@ import {
   type AcpPermissionRequestParams, type AcpProcessOptions, type AcpPromptResult, type AcpSessionUpdate,
 } from "./acp-client.js";
 import { AgyNotFoundError, getLastSeenAgyQuota, hasEnvGeminiApiKey, isKnownAcpAuthMethod, resolveAgyBinaryDiagnostic, resolveAgyBinaryDiagnosticAsync, resolveAuthMethodDetailed, scrubSecrets, type AgyBinaryDiagnostic } from "./binary.js";
-import { buildForwardedMcpServers, normalizeCodeModeOptions, resolveCodeModeRuntimeDiagnostic, resolveCodeModeRuntimeDiagnosticAsync, type AcpMcpServer, type CodeModeOptions, type CodeModeRuntimeDiagnostic, type McpForwardOptions } from "./code-mode-config.js";
+import { buildForwardedMcpServers, normalizeCodeModeOptions, prewarmCodeModeRuntime, resolveCodeModeRuntimeDiagnostic, resolveCodeModeRuntimeDiagnosticAsync, type AcpMcpServer, type CodeModeOptions, type CodeModeRuntimeDiagnostic, type McpForwardOptions } from "./code-mode-config.js";
 import { CodeModeHost, type CodeModeLiveToolEvent } from "./code-mode-host.js";
 import { normalizePathKey } from "./mcp-http.js";
 import { isPathInsideRoot, isSensitiveResource, scrubDeepValue, utf8SafePrefixEnd } from "./security.mjs";
@@ -37,7 +37,7 @@ import {
 } from "./session-permissions.js";
 import {
   DEFAULT_TOOL_INPUT_MAX_CHARS, GENERIC_CALL_MCP_TITLE_RE, QUESTION_TOOL_DISPLAY_NAME, SUPPRESSED_ACP_UI_TOOLS, TOOL_OUTPUT_MAX_CHARS,
-  buildCodeModeInstructionBlock, deriveToolTitle, extractEditPermissionMetadata, extractStepsFromPayload, extractToolContentText, extractToolExitCode,
+  buildCodeModeInstructionBlock, deriveCodeModeSummary, deriveToolTitle, extractEditPermissionMetadata, extractStepsFromPayload, extractToolContentText, extractToolExitCode,
   formatCodeModeToolOutput, formatStepsChecklist, formatStepsTitle, joinHeadTailWithCap, mapCodeModeInnerToolName, normalizeToolDisplayName, normalizeToolInput, scrubAndTruncateToolOutput, scrubUnknownValueBounded,
   serializeCappedToolInput, stepsSignature, toOpenCodeTodos, truncateToolOutput, unwrapLazyMcpToolCall, type NormalizedStep,
 } from "./session-tools.js";
@@ -162,6 +162,17 @@ const KEY_PREFIX = {
 const SESSION_STRING_FIELDS = [["injectedAgentInstructions", KEY_PREFIX.agent], ["injectedAgentInstructionsHash", KEY_PREFIX.agentHash], ["systemPromptAppendedAgent", KEY_PREFIX.systemPromptAgent], ["systemPromptAppendedAgentHash", KEY_PREFIX.systemPromptAgentHash], ["injectedOpenCodeInstructionsHash", KEY_PREFIX.instructions], ["injectedBaseInstructionsHash", KEY_PREFIX.instructionsBase], ["injectedBridgeInstructionsHash", KEY_PREFIX.instructionsBridge], ["lastOpenCodeDate", KEY_PREFIX.date]] as const;
 const SESSION_KEY_PREFIXES: readonly string[] = [KEY_PREFIX.session, KEY_PREFIX.knownSessions, KEY_PREFIX.title, KEY_PREFIX.agent, KEY_PREFIX.agentHash, KEY_PREFIX.systemPromptAgent, KEY_PREFIX.systemPromptAgentHash, KEY_PREFIX.instructions, KEY_PREFIX.instructionsBase, KEY_PREFIX.instructionsBridge, KEY_PREFIX.instructionsBaseChunks, KEY_PREFIX.systemPromptInstructions, KEY_PREFIX.date, KEY_PREFIX.history, KEY_PREFIX.contextBaseline, KEY_PREFIX.suppressedBg, KEY_PREFIX.permWait];
 const ORPHAN_SWEEP_MAX_PAGES = 20, ORPHAN_SWEEP_PAGE_SIZE = 1000, ORPHAN_SWEEP_DEFER_MS = 5_000, ORPHAN_SWEEP_CONCURRENCY = 4, AUTH_CACHE_TTL_MS = 60_000;
+export const ORPHAN_SWEEP_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const ORPHAN_SWEEP_STORAGE_KEY = "opencode-agy-client:orphan-sweep:v1";
+const ORPHAN_SWEEP_MARKER_VERSION = 1;
+const parseOrphanSweepMarker = (raw: unknown): number | undefined => {
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (raw && typeof raw === "object") {
+    const sweptAt = (raw as { readonly sweptAt?: unknown }).sweptAt;
+    if (typeof sweptAt === "number" && Number.isFinite(sweptAt)) return sweptAt;
+  }
+  return undefined;
+};
 const CATALOG_STORAGE_KEY = "opencode-agy-client:catalog:v1", INTEGRATION_MIGRATED_STORAGE_KEY = "opencode-agy-client:integration-migrated:v1";
 export const CATALOG_REFRESH_TTL_MS = 6 * 60 * 60 * 1000;
 const STALE_CATALOG_PROBE_DEFER_MS = 2_500;
@@ -1847,7 +1858,11 @@ export class AgySessionBridge {
   private readonly btwQueuedCounts = new Map<string, number>();
   private disposedForShutdown = false;
   private persistedInterruptedIds = new Set<string>();
+  private storedInterruptedTurnIdsByKey = new Map<string, Set<string>>();
+  private loadedInterruptedTurnKeys = new Set<string>();
   private persistedInterruptedReason: "reload" | "shutdown" = "reload";
+  private integrationMigrationMigrated?: boolean;
+  private codeModeRuntimePrewarmed = false;
   private resumeChain: Promise<void> = Promise.resolve();
   private lateResumeCallback?: () => void;
   private bridgeOptions: AgyBridgeOptions;
@@ -1995,14 +2010,15 @@ export class AgySessionBridge {
     const existingConn = options && "activeConnection" in options
       ? options.activeConnection
       : await this.ctx.integration?.connection?.active?.(ACP_PROVIDER_ID).catch(() => undefined);
-    const migrated = Boolean(await this.storeGet(INTEGRATION_MIGRATED_STORAGE_KEY));
-    if (existingConn) { if (!migrated) await this.storeSet(INTEGRATION_MIGRATED_STORAGE_KEY, true); return { fallbackEnabled: false }; }
+    const isMigrated = async () => this.integrationMigrationMigrated ??= Boolean(await this.storeGet(INTEGRATION_MIGRATED_STORAGE_KEY));
+    const persistMigrated = async () => { this.integrationMigrationMigrated = true; await this.storeSet(INTEGRATION_MIGRATED_STORAGE_KEY, true); };
+    if (existingConn) { if (!(await isMigrated())) await persistMigrated(); return { fallbackEnabled: false }; }
     const explicitAuth = resolveAuthMethodDetailed(this.bridgeOptions.authMethod);
     if (explicitAuth.method === "gemini-api-key" && hasEnvGeminiApiKey()) {
       this.addStartupWarning("auth", 'Using GEMINI_API_KEY with legacy authMethod. Run /connect -> Antigravity Client (ACP) -> Gemini API key to save it in OpenCode.');
       return { fallbackEnabled: true };
     }
-    if (migrated) {
+    if (await isMigrated()) {
       const explicitKnownNonKey =
         (explicitAuth.source === "option" || explicitAuth.source === "environment") &&
         explicitAuth.method !== undefined &&
@@ -2012,11 +2028,11 @@ export class AgySessionBridge {
     }
     const rawCatalog = await this.storeGet(CATALOG_STORAGE_KEY), hasPrior = Boolean(rawCatalog && typeof rawCatalog === "object");
     const hasExplicitExt = (explicitAuth.source === "option" || explicitAuth.source === "environment") && explicitAuth.method !== "gemini-api-key";
-    if (!hasPrior && !hasExplicitExt) { await this.storeSet(INTEGRATION_MIGRATED_STORAGE_KEY, true); return { fallbackEnabled: false }; }
+    if (!hasPrior && !hasExplicitExt) { await persistMigrated(); return { fallbackEnabled: false }; }
     if (typeof this.ctx.integration?.connect?.external !== "function") return { fallbackEnabled: true };
     try {
       await this.ctx.integration.connect.external({ integrationID: ACP_PROVIDER_ID, methodID: explicitAuth.method && explicitAuth.method !== "gemini-api-key" ? explicitAuth.method : "oauth-personal", label: "Antigravity CLI" });
-      await this.storeSet(INTEGRATION_MIGRATED_STORAGE_KEY, true);
+      await persistMigrated();
       return { fallbackEnabled: false };
     } catch (err) {
       this.addStartupWarning("auth", `Could not import your Antigravity login (${scrubSecrets(err instanceof Error ? err.message : String(err))}). Run /connect to sign in.`);
@@ -2540,7 +2556,7 @@ export class AgySessionBridge {
     if (!this.disposeAbort.signal.aborted && !this.orphanSweepPromise && !this.orphanSweepTimer) {
       const timer = setTimeout(() => {
         if (this.orphanSweepTimer === timer) this.orphanSweepTimer = undefined;
-        if (!this.disposeAbort.signal.aborted) void this.sweepOrphanStorageKeys();
+        if (!this.disposeAbort.signal.aborted) void this.sweepOrphanStorageKeys({ respectCooldown: true });
       }, ORPHAN_SWEEP_DEFER_MS);
       timer.unref?.();
       this.orphanSweepTimer = timer;
@@ -2548,10 +2564,25 @@ export class AgySessionBridge {
   }
 
   /** Runs the one-time bounded orphan storage sweep. Fail-open: any ambiguity keeps stored keys. */
-  sweepOrphanStorageKeys = (): Promise<void> => {
+  sweepOrphanStorageKeys = (options?: { readonly respectCooldown?: boolean }): Promise<void> => {
     if (this.orphanSweepTimer) { clearTimeout(this.orphanSweepTimer); this.orphanSweepTimer = undefined; }
-    return (this.orphanSweepPromise ??= this.runOrphanStorageSweep().catch(() => {}));
+    if (options?.respectCooldown) return this.sweepOrphanStorageKeysWithCooldown();
+    return (this.orphanSweepPromise ??= this.runOrphanStorageSweepAndRecord());
   };
+
+  private async sweepOrphanStorageKeysWithCooldown(): Promise<void> {
+    if (this.orphanSweepPromise) return this.orphanSweepPromise;
+    const sweptAt = parseOrphanSweepMarker(await this.storeGet<unknown>(ORPHAN_SWEEP_STORAGE_KEY));
+    if (this.orphanSweepPromise) return this.orphanSweepPromise;
+    if (this.disposeAbort.signal.aborted) return;
+    if (sweptAt !== undefined && Date.now() - sweptAt < ORPHAN_SWEEP_COOLDOWN_MS) return;
+    return (this.orphanSweepPromise ??= this.runOrphanStorageSweepAndRecord());
+  }
+
+  private async runOrphanStorageSweepAndRecord(): Promise<void> {
+    await this.runOrphanStorageSweep().catch(() => {});
+    if (!this.disposeAbort.signal.aborted) await this.storeSet(ORPHAN_SWEEP_STORAGE_KEY, { sweptAt: Date.now(), version: ORPHAN_SWEEP_MARKER_VERSION });
+  }
 
   private async scanStorageKeys(prefix: string, signal: AbortSignal): Promise<string[]> {
     const scan = (this.ctx.storage as { readonly scan?: unknown }).scan;
@@ -2907,6 +2938,10 @@ export class AgySessionBridge {
   }
 
   private async buildMcpServers(sessionID: string, cwd: string, includeSubagents = true, parentAgent?: string, includeSkills = false, includeWorktrees = true, includeMcpForward = true) {
+    if (this.codeModeEnabled && this.codeModeHost && !this.codeModeRuntimePrewarmed) {
+      this.codeModeRuntimePrewarmed = true;
+      void prewarmCodeModeRuntime().catch(() => {});
+    }
     const servers: AcpMcpServer[] = [], eagerServerNames: string[] = [];
     let subagentWarning = this.bridgeOptions.subagentWarning, subagentServerAttached = false, skillServerAttached = false, worktreeServerAttached = false, hasPluginHostedMcp = false;
     type AttachResult = { readonly srv?: AcpMcpServer; readonly attached: boolean };
@@ -3356,7 +3391,7 @@ export class AgySessionBridge {
           const hashSourceId = typeof storedId === "string" && storedId ? s.sessionID : forkParentId;
           const prefetchOwnResumeKeys = typeof storedId === "string" && Boolean(storedId);
           const hashSourceSess = hashSourceId ? this.sessions.get(hashSourceId) : undefined;
-          const [storedFullInsHash, storedBaseInsHash, storedBridgeInsHash, storedBaseChunkHashes, storedSourceAgent, prefetchedDate, storedSourceAgentHash, storedSourceSysPromptAgent, storedSourceSysPromptAgentHash, prefetchedContextBaseline] = hashSourceId
+          const [storedFullInsHash, storedBaseInsHash, storedBridgeInsHash, storedBaseChunkHashes, storedSourceAgent, prefetchedDate, storedSourceAgentHash, storedSourceSysPromptAgent, storedSourceSysPromptAgentHash, prefetchedContextBaseline, storedSourceSysPromptIns] = hashSourceId
             ? await Promise.all([
                 this.resolveStoredSessionString(hashSourceId, KEY_PREFIX.instructions),
                 this.resolveStoredSessionString(hashSourceId, KEY_PREFIX.instructionsBase),
@@ -3368,9 +3403,9 @@ export class AgySessionBridge {
                 this.resolveStoredSessionString(hashSourceId, KEY_PREFIX.systemPromptAgent, hashSourceSess?.systemPromptAppendedAgent),
                 this.resolveStoredSessionString(hashSourceId, KEY_PREFIX.systemPromptAgentHash, hashSourceSess?.systemPromptAppendedAgentHash),
                 prefetchOwnResumeKeys ? this.storeGet<unknown>(`${KEY_PREFIX.contextBaseline}${s.sessionID}`).catch(() => undefined) : Promise.resolve(undefined),
+                this.resolveStoredSystemPromptInstructions(hashSourceId, hashSourceSess?.systemPromptAppendedHash ? { hash: hashSourceSess.systemPromptAppendedHash, baseHash: hashSourceSess.systemPromptAppendedBaseHash, bridgeHash: hashSourceSess.systemPromptAppendedBridgeHash, baseChunkHashes: hashSourceSess.systemPromptAppendedBaseChunkHashes } : undefined),
               ])
-            : [undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined];
-          const storedSourceSysPromptIns = hashSourceId ? await this.resolveStoredSystemPromptInstructions(hashSourceId, hashSourceSess?.systemPromptAppendedHash ? { hash: hashSourceSess.systemPromptAppendedHash, baseHash: hashSourceSess.systemPromptAppendedBaseHash, bridgeHash: hashSourceSess.systemPromptAppendedBridgeHash, baseChunkHashes: hashSourceSess.systemPromptAppendedBaseChunkHashes } : undefined) : undefined;
+            : [undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined];
           const prefetchedAgent = prefetchOwnResumeKeys ? storedSourceAgent : undefined;
           const prefetchedAgentHash = prefetchOwnResumeKeys ? storedSourceAgentHash : undefined;
           return { mcp, storedId, storedKnownIds, storedFullInsHash, storedBaseInsHash, storedBridgeInsHash, storedBaseChunkHashes, prefetchOwnResumeKeys, prefetchedAgent, prefetchedAgentHash, prefetchedDate, prefetchedContextBaseline, ins, activeAgent, baseIns, storedSourceAgent, storedSourceAgentHash, storedSourceSysPromptAgent, storedSourceSysPromptAgentHash, storedSourceSysPromptIns };
@@ -4623,14 +4658,53 @@ export class AgySessionBridge {
     this.persistedInterruptedIds.delete(sessionID);
   }
 
+  private async ensureStoredInterruptedTurnIdsLoaded(): Promise<void> {
+    const keys = [this.interruptedTurnsStorageKey(), INTERRUPTED_TURNS_STORAGE_KEY].filter((key) => !this.loadedInterruptedTurnKeys.has(key));
+    if (keys.length === 0) return;
+    const raws = await Promise.all(keys.map((key) => this.storeGet<{ readonly sessions?: unknown }>(key)));
+    keys.forEach((key, index) => {
+      if (this.loadedInterruptedTurnKeys.has(key)) return;
+      const ids = new Set<string>();
+      const raw = raws[index];
+      if (raw && typeof raw === "object" && Array.isArray(raw.sessions)) {
+        for (const id of raw.sessions) if (typeof id === "string" && Boolean(id.trim())) ids.add(id);
+      }
+      this.storedInterruptedTurnIdsByKey.set(key, ids);
+      this.loadedInterruptedTurnKeys.add(key);
+    });
+  }
+
+  private isStoredInterruptedTurn(sessionID: string): boolean {
+    for (const ids of this.storedInterruptedTurnIdsByKey.values()) if (ids.has(sessionID)) return true;
+    return false;
+  }
+
   async clearPersistedInterruptedTurn(sessionID: string): Promise<void> {
     if (!sessionID) return;
+    const hasActiveSession = this.sessions.has(sessionID);
+    const trackedPersisted = this.persistedInterruptedIds.has(sessionID) || this.isStoredInterruptedTurn(sessionID);
     this.markExplicitlyCancelled(sessionID);
+    if (!hasActiveSession && !trackedPersisted) {
+      await this.ensureStoredInterruptedTurnIdsLoaded();
+      if (!this.isStoredInterruptedTurn(sessionID)) return;
+    }
     for (const key of [this.interruptedTurnsStorageKey(), INTERRUPTED_TURNS_STORAGE_KEY]) {
       const raw = await this.storeGet<{ savedAt?: unknown; updatedAt?: unknown; reason?: unknown; sessions?: unknown }>(key);
-      if (!raw || typeof raw !== "object" || !Array.isArray(raw.sessions)) continue;
+      if (!raw || typeof raw !== "object" || !Array.isArray(raw.sessions)) {
+        if (this.loadedInterruptedTurnKeys.has(key)) this.storedInterruptedTurnIdsByKey.set(key, new Set());
+        continue;
+      }
       const filtered = raw.sessions.filter((id): id is string => typeof id === "string" && Boolean(id.trim()) && id !== sessionID);
-      if (filtered.length === raw.sessions.length) continue;
+      if (filtered.length === raw.sessions.length) {
+        if (this.loadedInterruptedTurnKeys.has(key)) {
+          const ids = new Set<string>();
+          for (const id of filtered) ids.add(id);
+          this.storedInterruptedTurnIdsByKey.set(key, ids);
+        }
+        continue;
+      }
+      this.storedInterruptedTurnIdsByKey.set(key, new Set(filtered));
+      this.loadedInterruptedTurnKeys.add(key);
       if (filtered.length === 0) await this.storeDel(key);
       else await this.storeSet(key, {
         ...(typeof raw.savedAt === "number" && Number.isFinite(raw.savedAt) ? { savedAt: raw.savedAt } : {}),
@@ -4679,11 +4753,15 @@ export class AgySessionBridge {
     const nextReason: "reload" | "shutdown" = options?.reason === "shutdown" || this.persistedInterruptedReason === "shutdown" || (existingValid && existingReason === "shutdown") ? "shutdown" : "reload";
     this.persistedInterruptedReason = nextReason;
     if (merged.size === 0) return;
-    if (existingValid && existingReason === nextReason && existingSessions.length === merged.size && existingSessions.every((id) => merged.has(id))) return;
+    if (existingValid && existingReason === nextReason && existingSessions.length === merged.size && existingSessions.every((id) => merged.has(id))) {
+      if (this.loadedInterruptedTurnKeys.has(key)) this.storedInterruptedTurnIdsByKey.set(key, new Set(merged));
+      return;
+    }
     const savedAt = existingValid && existingSavedAt !== undefined ? Math.min(existingSavedAt, now) : now;
     const payload: Record<string, unknown> = { savedAt, reason: nextReason, sessions: [...merged] };
     if (existingValid && existingSavedAt !== undefined && existingSavedAt < now) payload.updatedAt = now;
     await this.storeSet(key, payload);
+    if (this.loadedInterruptedTurnKeys.has(key)) this.storedInterruptedTurnIdsByKey.set(key, new Set(merged));
   }
 
   disposeAll(options?: { readonly allowHandover?: boolean; readonly reason?: "reload" | "shutdown" }): Promise<void> {
@@ -4830,6 +4908,12 @@ export class AgySessionBridge {
 
   private async resumeInterruptedTurnsFrom(storageKey: string, opts: { readonly settleTimeoutMs: number; readonly retryDelaysMs: readonly number[]; readonly jitterMaxMs: number; readonly claimLocationKey?: string }): Promise<void> {
     const raw = await this.storeGet<{ savedAt?: unknown; updatedAt?: unknown; reason?: unknown; sessions?: unknown }>(storageKey);
+    const storedIds = new Set<string>();
+    if (raw && typeof raw === "object" && Array.isArray(raw.sessions)) {
+      for (const id of raw.sessions) if (typeof id === "string" && Boolean(id.trim())) storedIds.add(id);
+    }
+    this.storedInterruptedTurnIdsByKey.set(storageKey, storedIds);
+    this.loadedInterruptedTurnKeys.add(storageKey);
     const reason = raw?.reason === "shutdown" ? "shutdown" : raw?.reason === "reload" ? "reload" : undefined;
     const ttlMs = reason === "shutdown" ? SHUTDOWN_RESUME_TTL_MS : RELOAD_RESUME_TTL_MS;
     const updatedAt = raw && typeof raw === "object" && typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt) ? raw.updatedAt : undefined;
@@ -4839,8 +4923,11 @@ export class AgySessionBridge {
       return;
     }
     const savedAt = raw.savedAt, remaining = new Set(raw.sessions.filter((id): id is string => typeof id === "string" && Boolean(id.trim())));
+    const persist = () => {
+      this.storedInterruptedTurnIdsByKey.set(storageKey, new Set(remaining));
+      return remaining.size === 0 ? this.storeDel(storageKey) : this.storeSet(storageKey, { savedAt, ...(updatedAt !== undefined ? { updatedAt } : {}), ...(reason ? { reason } : {}), sessions: [...remaining] });
+    };
     if (remaining.size === 0) { await this.storeDel(storageKey); return; }
-    const persist = () => (remaining.size === 0 ? this.storeDel(storageKey) : this.storeSet(storageKey, { savedAt, ...(updatedAt !== undefined ? { updatedAt } : {}), ...(reason ? { reason } : {}), sessions: [...remaining] }));
 
     for (const [i, sessionID] of [...remaining].entries()) {
       if (this.disposed) return;
@@ -5243,17 +5330,21 @@ export class AgySessionBridge {
       const { effectiveName, effectiveInput, unwrapped } = unwrapLazyMcpToolCall(rawName, update.rawInput ?? update.args);
       const isCodeMode = isCodeModeToolName(effectiveName), displayName = normalizeToolDisplayName(effectiveName, typeof update.kind === "string" ? update.kind : undefined);
       const effectiveUpdate = unwrapped ? { ...update, name: effectiveName, rawInput: effectiveInput, args: undefined, ...(typeof update.title === "string" && GENERIC_CALL_MCP_TITLE_RE.test(update.title.trim()) ? { title: undefined } : {}) } : update;
-      const title = deriveToolTitle(effectiveUpdate, displayName, isCodeMode), rawQuestions = displayName === QUESTION_TOOL_DISPLAY_NAME ? extractRawQuestionTexts(effectiveInput) : undefined;
+      const rawTitleInput = effectiveUpdate.rawInput ?? effectiveUpdate.args;
+      const titleCode = isCodeMode && rawTitleInput && typeof rawTitleInput === "object" && !Array.isArray(rawTitleInput) ? (rawTitleInput as Record<string, unknown>).code : undefined;
+      const inputCode = effectiveInput && typeof effectiveInput === "object" && !Array.isArray(effectiveInput) ? (effectiveInput as Record<string, unknown>).code : undefined;
+      const codeModeSummary = isCodeMode && typeof titleCode === "string" && titleCode === inputCode ? deriveCodeModeSummary(titleCode) ?? null : undefined;
+      const title = deriveToolTitle(effectiveUpdate, displayName, isCodeMode, codeModeSummary), rawQuestions = displayName === QUESTION_TOOL_DISPLAY_NAME ? extractRawQuestionTexts(effectiveInput) : undefined;
       toolState = { displayName, isCodeMode, title, ...(rawQuestions ? { rawQuestions } : {}), chunks: [], chunkChars: 0, tailChunks: [], tailHeadIndex: 0, tailChars: 0, droppedChunkChars: 0, startedAt: Date.now() };
       turn.activeNativeTools.set(callId, toolState); turn.steerPivotPendingAfterGate = false; this.ensureToolHeartbeatTimer(s, turn);
-      this.emitToolCall(turn, callId, displayName, serializeCappedToolInput(normalizeToolInput(effectiveInput ?? {}, displayName), { scrub: true, maxChars: DEFAULT_TOOL_INPUT_MAX_CHARS }), title);
+      this.emitToolCall(turn, callId, displayName, serializeCappedToolInput(normalizeToolInput(effectiveInput ?? {}, displayName, codeModeSummary), { scrub: true, maxChars: DEFAULT_TOOL_INPUT_MAX_CHARS }), title);
     } else {
       if (typeof update.title === "string" && update.title.trim()) {
         const tTitle = update.title.trim();
         if (!(toolState.displayName === "plan handoff" && /^(?:run\s+)?exit_plan_mode$/i.test(tTitle)) && !GENERIC_CALL_MCP_TITLE_RE.test(tTitle)) toolState.title = scrubSecrets(tTitle).slice(0, 120);
       }
       if (!terminal && Array.isArray(update.content) && update.content.length > 0) {
-        const chunk = extractToolContentText({ ...update, rawOutput: undefined }), str = typeof chunk === "string" ? chunk : JSON.stringify(chunk);
+        const chunk = extractToolContentText(update, { includeRawOutput: false, parseStructured: false }), str = typeof chunk === "string" ? chunk : JSON.stringify(chunk);
         if (str) {
           const headLimit = Math.floor(TOOL_OUTPUT_MAX_CHARS / 2);
           const tailLimit = TOOL_OUTPUT_MAX_CHARS - headLimit;
@@ -5349,13 +5440,9 @@ export class AgySessionBridge {
       resultPayload = scrubAndTruncateToolOutput(resultPayload);
     }
     else {
-      const rawJson = JSON.stringify(resultPayload) ?? "{}";
-      if (rawJson.length > TOOL_OUTPUT_MAX_CHARS) resultPayload = scrubAndTruncateToolOutput(rawJson);
-      else {
-        const scrubbedPayload = scrubDeepValue(resultPayload);
-        const scrubbedJson = JSON.stringify(scrubbedPayload) ?? "{}";
-        resultPayload = scrubbedJson.length > TOOL_OUTPUT_MAX_CHARS ? truncateToolOutput(scrubbedJson) : scrubbedPayload;
-      }
+      const scrubbedPayload = scrubDeepValue(resultPayload);
+      const scrubbedJson = JSON.stringify(scrubbedPayload) ?? "{}";
+      resultPayload = scrubbedJson.length > TOOL_OUTPUT_MAX_CHARS ? truncateToolOutput(scrubbedJson) : scrubbedPayload;
     }
     this.emitToolResult(turn, callId, toolState.displayName, resultPayload, isErr);
     if (turn.activeNativeTools.size === 0) this.maybeTriggerSteerPivot(s.sessionID, { atToolBoundary: true });

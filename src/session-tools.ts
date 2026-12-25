@@ -118,14 +118,21 @@ export function deriveCodeModeSummary(code: string): string | undefined {
   const firstLine = code.trimStart().split(/\r?\n/, 1)[0] ?? "";
   const comment = /^\s*\/\/\s*(.+)$/.exec(firstLine)?.[1]?.trim();
   if (comment) return cap120(comment);
-  const calls = [...code.matchAll(/\btools(?:\.([A-Za-z0-9_]+)|\[["']([A-Za-z0-9_.-]+)["']\])/g)]
-    .map((m) => m[1] ?? m[2]).filter((v, i, a) => Boolean(v) && a.indexOf(v) === i).slice(0, 4);
-  if (calls.length < 4 && /\bsearch\s*\(/.test(code) && !calls.includes("search")) calls.push("search");
-  if (calls.length < 4 && /\bfetch\s*\(/.test(code) && !calls.includes("fetch")) calls.push("fetch");
+  const calls: string[] = [];
+  const seen = new Set<string>();
+  for (const m of code.matchAll(/\btools(?:\.([A-Za-z0-9_]+)|\[["']([A-Za-z0-9_.-]+)["']\])/g)) {
+    const v = m[1] ?? m[2];
+    if (!v || seen.has(v)) continue;
+    seen.add(v);
+    calls.push(v);
+    if (calls.length >= 4) break;
+  }
+  if (calls.length < 4 && /\bsearch\s*\(/.test(code) && !seen.has("search")) calls.push("search");
+  if (calls.length < 4 && /\bfetch\s*\(/.test(code) && !seen.has("fetch")) calls.push("fetch");
   return calls.length > 0 ? calls.join(" + ") : undefined;
 }
 
-export function deriveToolTitle(update: AcpSessionUpdate, fallbackName: string, isCodeMode = false): string {
+export function deriveToolTitle(update: AcpSessionUpdate, fallbackName: string, isCodeMode = false, codeModeSummary?: string | null): string {
   const raw = update.rawInput ?? update.args, rawObj = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : undefined;
   const rawTitle = typeof update.title === "string" ? update.title.trim() : "";
   if (fallbackName === "plan handoff" && (!rawTitle || /^(?:run\s+)?exit_plan_mode$/i.test(rawTitle))) return "Hand off plan to execution";
@@ -142,7 +149,7 @@ export function deriveToolTitle(update: AcpSessionUpdate, fallbackName: string, 
     if (fallbackName === "subagent" && strField(rawObj, "description")) return cap120(strField(rawObj, "description"));
   }
   if (isCodeMode && (!rawTitle || /^(?:code|execute|code_mode|mcp_code_execute|Code Mode)$/i.test(canonicalizePluginMcpToolName(rawTitle))) && typeof rawObj?.code === "string") {
-    const summary = deriveCodeModeSummary(rawObj.code);
+    const summary = codeModeSummary === undefined ? deriveCodeModeSummary(rawObj.code) : codeModeSummary ?? undefined;
     if (summary) return summary;
   }
   const rawName = typeof update.name === "string" ? update.name.trim() : "", rawSummary = strField(rawObj, "toolSummary");
@@ -176,7 +183,7 @@ const INPUT_DELETES: Record<string, readonly string[]> = {
   read: ["EndLine"], edit: ["AllowMultiple"], write: ["Overwrite", "EmptyFile"],
 };
 
-export function normalizeToolInput(raw: unknown, displayName?: string): unknown {
+export function normalizeToolInput(raw: unknown, displayName?: string, codeModeSummary?: string | null): unknown {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
   const obj = raw as Record<string, unknown>, out: Record<string, unknown> = { ...obj }, summary = strField(obj, "toolSummary");
   delete out.toolSummary;
@@ -197,7 +204,7 @@ export function normalizeToolInput(raw: unknown, displayName?: string): unknown 
   if (displayName === "execute") {
     if (out.description === undefined && summary) out.description = summary;
     if (out.description === undefined && typeof out.code === "string") {
-      const derivedSummary = deriveCodeModeSummary(out.code);
+      const derivedSummary = codeModeSummary === undefined ? deriveCodeModeSummary(out.code) : codeModeSummary ?? undefined;
       if (derivedSummary) out.description = derivedSummary;
     }
     return {
@@ -628,17 +635,18 @@ export function extractEditPermissionMetadata(toolCall: AcpPermissionRequestPara
   return { ...(filepath ? { filepath } : {}), ...(diff ? { diff } : {}) };
 }
 
-export function extractToolContentText(update: AcpSessionUpdate): unknown {
-  if (update.rawOutput !== undefined && update.rawOutput !== null) return unwrapStructuredToolOutput(update.rawOutput);
+export function extractToolContentText(update: AcpSessionUpdate, options?: { readonly includeRawOutput?: boolean; readonly parseStructured?: boolean }): unknown {
+  if (options?.includeRawOutput !== false && update.rawOutput !== undefined && update.rawOutput !== null) return unwrapStructuredToolOutput(update.rawOutput);
   if (Array.isArray(update.content)) {
+    const parseStructured = options?.parseStructured !== false;
     const texts = (update.content as any[]).map((b) => {
       const txt = readBlockText(b);
       if (txt !== undefined) return txt;
       if (b?.type === "diff") return formatDiffBlock(b);
       return JSON.stringify(b);
     });
-    if (texts.length === 1) return unwrapStructuredToolOutput(texts[0]);
-    if (texts.length > 1) return texts.map((t) => { const u = unwrapStructuredToolOutput(t); return typeof u === "string" ? u : JSON.stringify(u); }).join("\n");
+    if (texts.length === 1) return parseStructured ? unwrapStructuredToolOutput(texts[0]) : texts[0];
+    if (texts.length > 1) return texts.map((t) => { const u = parseStructured ? unwrapStructuredToolOutput(t) : t; return typeof u === "string" ? u : JSON.stringify(u); }).join("\n");
   }
   return { status: update.status ?? "completed", title: update.title };
 }

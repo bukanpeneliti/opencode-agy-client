@@ -135,6 +135,7 @@ function classifyUpstreamError(msg: string, retryAfter?: number, structured?: St
   if (specific) return specific;
   if (structured?.statusCode !== undefined) return classifyStructuredStatus(structured.statusCode, msg, retryAfter);
   if (acpCode === -32000) return { statusCode: 401, errorCode: "authentication_error" };
+  if (acpCode === -32002) return { statusCode: 404, errorCode: "invalid_request_error" };
   if (acpCode === -32602 || acpCode === -32600) return { statusCode: 400, errorCode: "invalid_request_error" };
   return { statusCode: 500, errorCode: "server_error" };
 }

@@ -64,15 +64,16 @@ export async function isExecutableFileAsync(filePath: string, isWin = process.pl
 }
 
 async function findExecutableInPathAsync(candidates: readonly string[], env: NodeJS.ProcessEnv = process.env, isWin = process.platform === "win32"): Promise<string | undefined> {
+  const paths: string[] = [];
   for (const dirEntry of (env.PATH ?? env.Path ?? "").split(path.delimiter)) {
     const dir = dirEntry.trim().replace(/^"(.*)"$/, "$1");
     if (!dir) continue;
-    for (const name of candidates) {
-      const candidate = path.join(dir, name);
-      if (await isExecutableFileAsync(candidate, isWin)) return candidate;
-    }
+    for (const name of candidates) paths.push(path.join(dir, name));
   }
-  return undefined;
+  if (paths.length === 0) return undefined;
+  const matches = await Promise.all(paths.map((candidate) => isExecutableFileAsync(candidate, isWin)));
+  const index = matches.indexOf(true);
+  return index !== -1 ? paths[index] : undefined;
 }
 
 const MAX_BINARY_CACHE_ENTRIES = 16;
@@ -169,23 +170,29 @@ function searchWindowsPathForAgy(env: NodeJS.ProcessEnv) {
 async function searchWindowsPathForAgyAsync(env: NodeJS.ProcessEnv) {
   const exts = windowsAgyExtensions(env);
   const dirs = windowsPathDirs(env);
-  let other: string | undefined, extensionless: string | undefined, shim: string | undefined;
   if (exts.includes(".exe")) {
-    for (const dir of dirs) {
-      const candidate = path.join(dir, "agy.exe");
-      if (await isExecutableFileAsync(candidate, true)) return { exe: candidate, other, extensionless, shim };
+    const exePaths = dirs.map((dir) => path.join(dir, "agy.exe"));
+    if (exePaths.length > 0) {
+      const matches = await Promise.all(exePaths.map((candidate) => isExecutableFileAsync(candidate, true)));
+      const index = matches.indexOf(true);
+      if (index !== -1) return { exe: exePaths[index], other: undefined, extensionless: undefined, shim: undefined };
     }
   }
+  const nonExeExts = exts.filter((ext) => ext !== ".exe");
+  const entries: Array<{ readonly candidate: string; readonly ext?: string }> = [];
   for (const dir of dirs) {
-    for (const ext of exts) {
-      if (ext === ".exe") continue;
-      const candidate = path.join(dir, `agy${ext}`);
-      if (!(await isExecutableFileAsync(candidate, true))) continue;
-      if (ext === ".cmd" || ext === ".bat" || ext === ".ps1") shim ??= candidate;
-      else other ??= candidate;
-    }
-    const bare = path.join(dir, "agy");
-    if (!extensionless && (await isExecutableFileAsync(bare, true))) extensionless = bare;
+    for (const ext of nonExeExts) entries.push({ candidate: path.join(dir, `agy${ext}`), ext });
+    entries.push({ candidate: path.join(dir, "agy") });
+  }
+  if (entries.length === 0) return { exe: undefined, other: undefined, extensionless: undefined, shim: undefined };
+  const matches = await Promise.all(entries.map((entry) => isExecutableFileAsync(entry.candidate, true)));
+  let other: string | undefined, extensionless: string | undefined, shim: string | undefined;
+  for (let i = 0; i < entries.length; i++) {
+    if (!matches[i]) continue;
+    const { candidate, ext } = entries[i];
+    if (ext === undefined) { extensionless ??= candidate; continue; }
+    if (ext === ".cmd" || ext === ".bat" || ext === ".ps1") shim ??= candidate;
+    else other ??= candidate;
   }
   return { exe: undefined, other, extensionless, shim };
 }
@@ -352,8 +359,11 @@ export function resolveAgyBinaryDiagnosticAsync(env: NodeJS.ProcessEnv = process
             "/home/linuxbrew/.linuxbrew/bin/agy",
             "/usr/bin/agy",
           ])];
-      for (const candidate of fallbacks) {
-        if (await isExecutableFileAsync(candidate, isWin)) {
+      if (fallbacks.length > 0) {
+        const matches = await Promise.all(fallbacks.map((candidate) => isExecutableFileAsync(candidate, isWin)));
+        const index = matches.indexOf(true);
+        if (index !== -1) {
+          const candidate = fallbacks[index];
           if (isCurrent()) cacheResolvedAgyBinary(cacheKey, candidate);
           return { path: candidate, error: null };
         }

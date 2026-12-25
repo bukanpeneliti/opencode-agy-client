@@ -5,7 +5,6 @@ import type { RpcCallContext, RpcRegistration } from "@opencode/plugin/promise/r
 import type { AcpDiscoveredModel } from "./acp-client.js";
 import { SubagentBroker } from "./subagent-broker.js";
 import { abortError, clearAgyQuotaCache, fetchAgyQuotaStructured, formatAgyQuotaBuckets, isAbortError, resolveAgyBinaryDiagnosticAsync, scrubSecrets } from "./binary.js";
-import { prewarmCodeModeRuntime } from "./code-mode-config.js";
 import { isValidQuotaBridgeToken, parseEnvQuotaBridgePort, QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV, startAgyQuotaBridge, toQuotaV1Payload, type AgyQuotaBridgeHandle } from "./quota-bridge.js";
 import { ACP_PROVIDER_ID, defaultContextLimitForModel, flagAcpToolErrors, PLUGIN_ID, sanitizeForAcpModel, sanitizeForNonAcpModel, summarizeTitleFromMessages } from "./prompt-guard.js";
 import { AgySessionBridge, clearReloadHandoverForLocation, extractOpenCodeDate, extractOpenCodeInstructionsAsync, isTempDirectory, resolveAgentSystem, writeAcpTurnContext } from "./session-bridge.js";
@@ -106,7 +105,7 @@ export default Plugin.define({
       legacyOptionsNotice = "OpenCode no longer reads Antigravity options from opencode.json(c). Use Antigravity Settings and remove that block.";
     }
     let effectiveSettings = mergeEffectiveSettings(storedOverrides, envQuotaPort()), settingsUpdatedAt = Date.now();
-    if (effectiveSettings.codeMode.enabled) void prewarmCodeModeRuntime().catch(() => {});
+    const binaryDiagnosticPromise = resolveAgyBinaryDiagnosticAsync().catch(() => undefined);
     let stopped = false, bridgeReady = false, bridgeRef: AgySessionBridge | undefined, openCodeMcpServers: ReadonlyArray<readonly [string, any]> = [];
     let websearchDisabled = false, todoToolEnabled = false;
     const registrations: Array<{ dispose(): Promise<void> }> = [];
@@ -661,6 +660,20 @@ export default Plugin.define({
       eventChains.set(key, next);
       return next;
     };
+    const enqueueEventPair = (keyA: string, keyB: string, task: () => Promise<void> | void): Promise<void> => {
+      if (keyA === keyB) return enqueueEvent(keyA, task);
+      const [first, second] = keyA < keyB ? [keyA, keyB] : [keyB, keyA];
+      const prevA = eventChains.get(first) ?? Promise.resolve();
+      const prevB = eventChains.get(second) ?? Promise.resolve();
+      let next: Promise<void>;
+      next = Promise.all([prevA, prevB]).then(task).catch(() => {}).finally(() => {
+        if (eventChains.get(first) === next) eventChains.delete(first);
+        if (eventChains.get(second) === next) eventChains.delete(second);
+      });
+      eventChains.set(first, next);
+      eventChains.set(second, next);
+      return next;
+    };
     void (async () => {
       for (let attempt = 0; !stopped && !lifecycleAbort.signal.aborted;) {
         let received = false;
@@ -724,14 +737,9 @@ export default Plugin.define({
             } else {
               const data = (evt as any)?.data, sid = data?.sessionID;
               if (typeof sid !== "string" || !sid) continue;
-              let brokerFailed = false;
-              const brokerDone = enqueueEvent("subagent", async () => {
-                try { await subagentBroker?.handleEvent(evt); } catch { brokerFailed = true; }
-              });
-              void enqueueEvent(`session:${sid}`, async () => {
+              const handleSessionEvent = async () => {
                 try {
-                  await brokerDone;
-                  if (brokerFailed) return;
+                  try { await subagentBroker?.handleEvent(evt); } catch { return; }
                   const t = evt.type;
                   if (t === "session.execution.interrupted") {
                     const interruptReason = typeof data?.reason === "string" ? data.reason : undefined;
@@ -754,7 +762,10 @@ export default Plugin.define({
                     }
                   }
                 } catch {}
-              });
+              };
+              const parentID = evt.type === "session.forked" && typeof data?.parentID === "string" && data.parentID && data.parentID !== sid ? data.parentID : undefined;
+              if (parentID) void enqueueEventPair(`session:${sid}`, `session:${parentID}`, handleSessionEvent);
+              else void enqueueEvent(`session:${sid}`, handleSessionEvent);
             }
           }
           if (received) attempt = 0;
@@ -780,7 +791,7 @@ export default Plugin.define({
       })();
     }, 300);
     resumeTimer.unref?.();
-    await resolveAgyBinaryDiagnosticAsync().catch(() => undefined);
+    await binaryDiagnosticPromise;
     if (bridge.canStartEmptyCatalogProbe()) {
       if (bridge.hasHydratedCatalog()) bridge.scheduleStaleCatalogProbe();
       else queueMicrotask(() => { if (!stopped) void bridge.maybeStartEmptyCatalogProbe().catch(() => {}); });

@@ -3575,6 +3575,62 @@ describe("synchronous session fork hook", () => {
     });
   });
 
+  test("session event queues shard per session and preserve broker-before-bridge ordering", async () => {
+    await withTempDir("agy-event-queue-shard-", async (root) => {
+      const storage = createReloadTestStorage();
+      const eventQueue = createMockEventQueue();
+      const { ctx } = createPluginSetupFixture({ root, storage, sessionsById: {}, eventQueue });
+      let capturedBridge: AgySessionBridge | undefined;
+      const hydrateSpy = spyOn(AgySessionBridge.prototype, "hydrateCatalog").mockImplementation(async function (this: AgySessionBridge) {
+        capturedBridge = this;
+      });
+      const brokerSpy = spyOn(SubagentBroker.prototype, "handleEvent");
+      let releaseBlocked!: () => void;
+      const blockedGate = new Promise<void>((resolve) => { releaseBlocked = resolve; });
+      const order: string[] = [];
+      const deleted: string[] = [];
+      let dispose: (() => Promise<void>) | undefined;
+      try {
+        dispose = (await plugin.setup(withPluginServices(ctx))) as () => Promise<void>;
+        const bridge = capturedBridge!;
+        brokerSpy.mockImplementation(async function (this: unknown, evt: any) {
+          const sid = evt?.data?.sessionID;
+          order.push(`broker:${sid}`);
+          if (sid === "ses_shard_slow") await blockedGate;
+          if (sid === "ses_shard_fail") throw new Error("broker failed");
+        });
+        (bridge as any).deleteSession = async (sid: string) => {
+          order.push(`bridge:${sid}`);
+          deleted.push(sid);
+        };
+
+        eventQueue.push({ type: "session.deleted", data: { sessionID: "ses_shard_slow" } });
+        eventQueue.push({ type: "session.deleted", data: { sessionID: "ses_shard_fail" } });
+        eventQueue.push({ type: "session.deleted", data: { sessionID: "ses_shard_fast" } });
+
+        const deadline = Date.now() + 1_000;
+        while (!deleted.includes("ses_shard_fast") && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));
+        expect(deleted).toEqual(["ses_shard_fast"]);
+        expect(order).toContain("broker:ses_shard_slow");
+        expect(order).toContain("broker:ses_shard_fail");
+        expect(order).not.toContain("bridge:ses_shard_fail");
+        expect(order.indexOf("broker:ses_shard_fast")).toBeLessThan(order.indexOf("bridge:ses_shard_fast"));
+
+        releaseBlocked();
+        const secondDeadline = Date.now() + 1_000;
+        while (!deleted.includes("ses_shard_slow") && Date.now() < secondDeadline) await new Promise((resolve) => setTimeout(resolve, 5));
+        expect(deleted).toEqual(["ses_shard_fast", "ses_shard_slow"]);
+        expect(order.indexOf("broker:ses_shard_slow")).toBeLessThan(order.indexOf("bridge:ses_shard_slow"));
+      } finally {
+        releaseBlocked();
+        brokerSpy.mockRestore();
+        hydrateSpy.mockRestore();
+        eventQueue.close();
+        await dispose?.();
+      }
+    });
+  });
+
   test("concurrent handleSessionForked and ensureLazyForkFromParent coalesce via pendingForks with one forkSession RPC", async () => {
     await withTempDir("agy-sync-fork-race-", async (root) => {
       const storage = createReloadTestStorage();

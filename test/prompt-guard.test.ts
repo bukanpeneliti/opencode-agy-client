@@ -19,6 +19,7 @@ import {
   decideHistorySync,
   extendPromptGroupFingerprints,
   extractPriorPromptMessages,
+  extractTrailingUserMessages,
   findSafeSyncBoundary,
   fingerprintPromptGroups,
   flagAcpToolErrors,
@@ -4784,3 +4785,128 @@ propTest(
     },
   ]),
 );
+
+describe("core performance and classification regressions", () => {
+  test("extractTrailingUserMessages scans trailing non-system user messages and skips interspersed systems", () => {
+    const sys1 = { role: "system", content: "s1" };
+    const u1 = { role: "user", content: "u1" };
+    const u2 = { role: "user", content: "u2" };
+    const a1 = { role: "assistant", content: "a1" };
+    const allUsers = extractTrailingUserMessages([sys1, u1, { role: "system", content: "s2" }, u2]);
+    expect(allUsers).toEqual([u1, u2]);
+    expect(allUsers[0]).toBe(u1);
+    expect(allUsers[1]).toBe(u2);
+    expect(extractTrailingUserMessages([u1, a1, { role: "system", content: "s3" }, u2, sys1])).toEqual([u2]);
+    expect(extractTrailingUserMessages([u1, a1, sys1])).toEqual([]);
+    expect(extractTrailingUserMessages([])).toEqual([]);
+  });
+
+  test("flagAcpToolErrors and sanitizeForAcpModel preserve identities when unchanged and copy-on-write when changed", () => {
+    const textPart = { type: "text", text: "plain" };
+    const unchangedMsg = { role: "user", content: [textPart] };
+    const messages = [unchangedMsg];
+    flagAcpToolErrors(messages);
+    sanitizeForAcpModel(messages);
+    expect(messages[0]).toBe(unchangedMsg);
+    expect(messages[0].content).toBe(unchangedMsg.content);
+    expect(messages[0].content[0]).toBe(textPart);
+
+    const sibling = { type: "text", text: "keep" };
+    const errorPart = {
+      type: "tool-result",
+      toolCallId: "tc_1",
+      toolName: "read",
+      result: { type: "error", value: { error: { type: "failed" } } },
+    };
+    const flaggedMsg = { role: "assistant", content: [sibling, errorPart] };
+    const flaggedMessages = [flaggedMsg];
+    flagAcpToolErrors(flaggedMessages);
+    expect(flaggedMessages[0]).not.toBe(flaggedMsg);
+    expect(flaggedMessages[0].content).not.toBe(flaggedMsg.content);
+    expect(flaggedMessages[0].content[0]).toBe(sibling);
+    expect(flaggedMessages[0].content[1]).not.toBe(errorPart);
+    expect(flaggedMessages[0].content[1].providerMetadata["agy-client"]).toEqual({ toolError: true, toolAborted: false });
+    expect(errorPart.providerMetadata).toBeUndefined();
+    expect(flaggedMsg.content[1]).toBe(errorPart);
+
+    const onceFlagged = flaggedMessages[0];
+    flagAcpToolErrors(flaggedMessages);
+    expect(flaggedMessages[0]).toBe(onceFlagged);
+    expect(flaggedMessages[0].content).toBe(onceFlagged.content);
+
+    const keepPart = { type: "text", text: "before" };
+    const filePart = { type: "file", mediaType: "image/png", data: "abc" };
+    const compactionPart = { type: "compaction", strategy: "summary", text: "old summary" };
+    const sanitizeMsg = { role: "assistant", content: [keepPart, filePart, compactionPart] };
+    const originalContent = sanitizeMsg.content;
+    const sanitizeMessages = [sanitizeMsg];
+    sanitizeForAcpModel(sanitizeMessages);
+    expect(sanitizeMessages[0]).not.toBe(sanitizeMsg);
+    expect(sanitizeMessages[0].content).not.toBe(originalContent);
+    expect(sanitizeMsg.content).toBe(originalContent);
+    expect(sanitizeMessages[0].content[0]).toBe(keepPart);
+    expect(sanitizeMessages[0].content[1]).toBe(filePart);
+    expect(sanitizeMessages[0].content[2]).toEqual({ type: "text", text: "[Prior conversation summary]\nold summary" });
+    expect(originalContent[2]).toBe(compactionPart);
+  });
+
+  test("toUpstreamApiCallError classifies ACP -32002 as a non-retryable 404 invalid request", () => {
+    const err = Object.assign(new Error("session not found"), { acpCode: -32002 });
+    const out = toUpstreamApiCallError(err);
+    expect(APICallError.isInstance(out)).toBe(true);
+    expect(out.statusCode).toBe(404);
+    expect(out.isRetryable).toBe(false);
+    expect(out.responseBody).toContain("invalid_request_error");
+  });
+
+  test("resolveAgyBinaryDiagnosticAsync probes PATH candidates in parallel and keeps priority order", async () => {
+    await withTempDir("agy-bin-async-parallel-", async (root) => {
+      clearAgyBinaryCache();
+      const dir1 = path.join(root, "one");
+      const dir2 = path.join(root, "two");
+      const empty = path.join(root, "empty");
+      fs.mkdirSync(dir1);
+      fs.mkdirSync(dir2);
+      fs.mkdirSync(empty);
+      const exe2 = path.join(dir2, "agy.exe");
+      const firstPath = path.join(dir1, "agy.exe");
+      fs.writeFileSync(exe2, "");
+      const env: NodeJS.ProcessEnv = {
+        PATH: `${dir1}${path.delimiter}${dir2}`,
+        PATHEXT: ".EXE;.CMD",
+        LOCALAPPDATA: empty,
+        USERPROFILE: empty,
+        HOME: empty,
+      };
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+      const realStat = fs.promises.stat.bind(fs.promises);
+      const started = new Set<string>();
+      const statSpy = spyOn(fs.promises, "stat").mockImplementation(((p: fs.PathLike, opts?: any) => {
+        const s = String(p);
+        if (s === firstPath || s === exe2) started.add(s);
+        if (s === firstPath) return firstGate.then(() => realStat(p, opts));
+        return realStat(p, opts);
+      }) as typeof fs.promises.stat);
+      try {
+        const lookup = resolveAgyBinaryDiagnosticAsync(env, "win32");
+        const deadline = Date.now() + 500;
+        while ((!started.has(firstPath) || !started.has(exe2)) && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        expect(started.has(firstPath)).toBe(true);
+        expect(started.has(exe2)).toBe(true);
+        releaseFirst();
+        await expect(lookup).resolves.toEqual({ path: exe2, error: null });
+
+        fs.writeFileSync(firstPath, "");
+        clearAgyBinaryCache();
+        await expect(resolveAgyBinaryDiagnosticAsync(env, "win32")).resolves.toEqual({ path: firstPath, error: null });
+      } finally {
+        releaseFirst();
+        statSpy.mockRestore();
+        clearAgyBinaryCache();
+      }
+    });
+  });
+});

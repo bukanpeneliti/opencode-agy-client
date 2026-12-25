@@ -16,6 +16,7 @@ import {
   extractOpenCodeInstructionsAsync,
   invalidateAgentSystemCache,
   isPromptTextAlreadyContained,
+  ORPHAN_SWEEP_COOLDOWN_MS,
   parseHistoryCheckpoints,
   readAcpTurnContext,
   resolveAgentSystem,
@@ -9804,6 +9805,112 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
         expect((bridge3 as any).sessions.get(sid)?.lastPositiveContextUsed).toBeUndefined();
       } finally {
         await bridge3.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+});
+
+describe("core perf regressions", () => {
+  test("scheduled orphan sweep respects the 24h cooldown while explicit sweeps still run", async () => {
+    await withTempDir("agy-perf-orphan-cooldown-", async (directory) => {
+      const kv = new Map<string, unknown>([
+        ["opencode-agy-client:session:ses_orphan_a", "acp-a"],
+      ]);
+      let scans = 0;
+      const storage = {
+        get: async (key: string) => kv.get(key),
+        set: async (key: string, value: unknown) => { kv.set(key, value); },
+        remove: async (key: string) => { kv.delete(key); },
+        scan: async ({ prefix }: { prefix: string }) => {
+          scans += 1;
+          return { entries: [...kv.keys()].filter((key) => key.startsWith(prefix)).map((key) => ({ key })) };
+        },
+      };
+      const makeBridge = () => new AgySessionBridge(
+        {
+          location: { directory, project: { id: "proj_sweep_cooldown" } },
+          storage,
+          permission: { assert: async () => {} },
+          provider: { reload: async () => {} },
+          session: { get: async () => undefined, context: async () => [] },
+        } as any,
+        directory,
+        { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true },
+      );
+
+      const first = makeBridge();
+      try {
+        await first.sweepOrphanStorageKeys();
+        expect(scans).toBe(1);
+        expect(kv.has("opencode-agy-client:session:ses_orphan_a")).toBe(false);
+      } finally {
+        await first.disposeAll({ allowHandover: false });
+      }
+
+      kv.set("opencode-agy-client:session:ses_orphan_b", "acp-b");
+      const second = makeBridge();
+      try {
+        await second.sweepOrphanStorageKeys({ respectCooldown: true });
+        expect(scans).toBe(1);
+        expect(kv.has("opencode-agy-client:session:ses_orphan_b")).toBe(true);
+
+        await second.sweepOrphanStorageKeys();
+        expect(scans).toBe(2);
+        expect(kv.has("opencode-agy-client:session:ses_orphan_b")).toBe(false);
+      } finally {
+        await second.disposeAll({ allowHandover: false });
+      }
+
+      const markerKey = [...kv.keys()].find((key) => key.includes("orphan-sweep"));
+      expect(markerKey).toBeDefined();
+      kv.set(markerKey!, { sweptAt: Date.now() - ORPHAN_SWEEP_COOLDOWN_MS - 1, version: 1 });
+      kv.set("opencode-agy-client:session:ses_orphan_c", "acp-c");
+      const third = makeBridge();
+      try {
+        await third.sweepOrphanStorageKeys({ respectCooldown: true });
+        expect(scans).toBe(3);
+        expect(kv.has("opencode-agy-client:session:ses_orphan_c")).toBe(false);
+      } finally {
+        await third.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("clearPersistedInterruptedTurn clears pre-reload records and skips storage once lookup is warm", async () => {
+    await withTempDir("agy-perf-clear-interrupted-", async (directory) => {
+      const kv = new Map<string, unknown>([
+        ["opencode-agy-client:interrupted-turns", { savedAt: Date.now(), reason: "reload", sessions: ["ses_pre_a", "ses_pre_b"] }],
+      ]);
+      let gets = 0, removes = 0;
+      const storage = {
+        get: async (key: string) => { gets += 1; return kv.get(key); },
+        set: async (key: string, value: unknown) => { kv.set(key, value); },
+        remove: async (key: string) => { removes += 1; kv.delete(key); },
+      };
+      const bridge = new AgySessionBridge(
+        {
+          location: { directory, project: { id: "proj_clear_interrupted" } },
+          storage,
+          permission: { assert: async () => {} },
+          provider: { reload: async () => {} },
+          session: { get: async () => undefined, context: async () => [] },
+        } as any,
+        directory,
+        { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true },
+      );
+      try {
+        await bridge.clearPersistedInterruptedTurn("ses_pre_a");
+        expect(kv.get("opencode-agy-client:interrupted-turns")).toEqual({ savedAt: expect.any(Number), reason: "reload", sessions: ["ses_pre_b"] });
+        await bridge.clearPersistedInterruptedTurn("ses_pre_b");
+        expect(kv.has("opencode-agy-client:interrupted-turns")).toBe(false);
+
+        gets = 0;
+        removes = 0;
+        await bridge.clearPersistedInterruptedTurn("ses_unknown");
+        expect(gets).toBe(0);
+        expect(removes).toBe(0);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
       }
     });
   });

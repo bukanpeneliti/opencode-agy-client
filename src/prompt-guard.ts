@@ -193,10 +193,15 @@ function fileDataToText(data: unknown): string | undefined {
 
 /** Returns the trailing contiguous non-system user messages from a prompt array. */
 export function extractTrailingUserMessages(prompt: readonly any[]): any[] {
-  const nonSystem = prompt.filter((m) => m?.role !== "system");
-  let idx = nonSystem.length;
-  while (idx > 0 && nonSystem[idx - 1]?.role === "user") idx--;
-  return nonSystem.slice(idx);
+  const out: any[] = [];
+  for (let i = prompt.length - 1; i >= 0; i--) {
+    const msg = prompt[i];
+    if (msg?.role === "system") continue;
+    if (msg?.role === "user") { out.push(msg); continue; }
+    break;
+  }
+  out.reverse();
+  return out;
 }
 
 const STILL_RUNNING_MARKER = "\n\nBackground work still running:\n";
@@ -461,13 +466,16 @@ const toolResultStatus = (part: any): "result" | "error" | "aborted" => {
 /** Marks failed or aborted ACP tool-result parts in `providerMetadata` before upstream output flattening. */
 export function flagAcpToolErrors(messages: any[]): void {
   rewriteMsgContents(messages, (msg) => {
-    let changed = false;
-    const next = msg.content.map((part: any) => {
-      if (!part || part.type !== "tool-result" || !isErrorToolResult(part)) return part;
-      changed = true;
-      return { ...part, providerMetadata: { ...(part.providerMetadata && typeof part.providerMetadata === "object" ? part.providerMetadata : {}), [ACP_PROVIDER_ID]: { ...(readAcpToolFlags(part) ?? {}), toolError: true, toolAborted: isAbortedToolResult(part) } } };
-    });
-    return changed ? next : undefined;
+    let next: any[] | undefined;
+    for (let i = 0; i < msg.content.length; i++) {
+      const part = msg.content[i];
+      if (!part || part.type !== "tool-result" || !isErrorToolResult(part)) continue;
+      const existingFlags = readAcpToolFlags(part), aborted = isAbortedToolResult(part);
+      if (existingFlags?.toolError === true && existingFlags.toolAborted === aborted) continue;
+      next ??= msg.content.slice();
+      next[i] = { ...part, providerMetadata: { ...(part.providerMetadata && typeof part.providerMetadata === "object" ? part.providerMetadata : {}), [ACP_PROVIDER_ID]: { ...(existingFlags ?? {}), toolError: true, toolAborted: aborted } } };
+    }
+    return next;
   });
 }
 
@@ -1050,20 +1058,21 @@ function rewriteMsgContents(messages: any[], transform: (msg: any) => any[] | un
 /** Rewrites compaction, effort, and provider media ref parts before OpenCode serializes history for ACP. */
 export function sanitizeForAcpModel(messages: any[]): void {
   rewriteMsgContents(messages, (msg) => {
-    let changed = false;
-    const next: any[] = [];
-    for (const p of msg.content) {
+    let next: any[] | undefined;
+    for (let i = 0; i < msg.content.length; i++) {
+      const p = msg.content[i];
       if (p?.type === "compaction") {
-        changed = true;
+        next ??= msg.content.slice(0, i);
         const local = p.provider === ACP_PROVIDER_ID || isLocalStatusMeta(msg);
         next.push({ type: "text", text: p.text ? `[Prior conversation summary]\n${String(p.text)}` : "[Prior conversation checkpoint]", ...(local ? { providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } } } : {}) });
-      } else if (p?.type === "effort") changed = true;
-      else if (p?.type === "media" && p.media?.source?.type === "ref") {
-        changed = true;
+      } else if (p?.type === "effort") {
+        next ??= msg.content.slice(0, i);
+      } else if (p?.type === "media" && p.media?.source?.type === "ref") {
+        next ??= msg.content.slice(0, i);
         next.push({ type: "text", text: `[Provider media ref ${String(p.media.source.provider ?? "")}:${String(p.media.source.id ?? "")}]` });
-      } else next.push(p);
+      } else if (next) next.push(p);
     }
-    if (!changed) return undefined;
+    if (!next) return undefined;
     const merged = mergeAdjacentTextParts(next);
     return msg.role === "assistant" && merged.length === 0 ? [{ type: "text", text: "[Prior assistant step]" }] : merged;
   });

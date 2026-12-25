@@ -1,54 +1,20 @@
-import { describe, expect, mock, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { AGY_RPC_EVENT_TYPES } from "../src/rpc-events.js";
 import { SESSION_RESET_TOAST_MESSAGE, filterSelectOptions } from "../src/tui-helpers.js";
+import {
+  createFakeTuiContext,
+  deferred,
+  findAll,
+  flushMicrotasks,
+  globalCommand,
+  registerTuiModuleMocks,
+} from "./helpers/tui-harness.ts";
 
-const coreState = { calls: [] as Array<{ styles: Record<string, unknown>; scene: unknown }>, styles: [] as Array<{ destroyCount: number; destroy: () => void }> };
-mock.module("@opentui/core", () => ({
-  SyntaxStyle: {
-    fromStyles(styles: Record<string, unknown>, scene: unknown) {
-      const style = { destroyCount: 0, destroy() { style.destroyCount += 1; } };
-      coreState.calls.push({ styles, scene });
-      coreState.styles.push(style);
-      return style;
-    },
-  },
-}));
-const solidState = { effects: [] as Array<() => void> };
-mock.module("solid-js", () => ({
-  Show: () => null, For: () => null, createComponent: () => null, createContext: () => ({}), useContext: () => undefined,
-  createSignal: <T,>(initial: T) => {
-    let value = initial;
-    return [() => value, (next: T | ((v: T) => T)) => { value = typeof next === "function" ? (next as (v: T) => T)(value) : next; }];
-  },
-  createEffect: (fn: () => void) => { solidState.effects.push(fn); fn(); },
-  createMemo: <T,>(fn: () => T) => fn,
-  createRoot: (fn: (dispose: () => void) => unknown) => fn(() => {}),
-}));
-const jsx = (type: unknown, props: Record<string, unknown> | null) => ({ type, props: props ?? {} });
-const jsxRuntime = { jsx, jsxs: jsx, jsxDEV: jsx, Fragment: "Fragment" };
-mock.module("@opentui/solid/jsx-runtime", () => jsxRuntime);
-mock.module("@opentui/solid/jsx-dev-runtime", () => jsxRuntime);
+const { core: coreState, solid: solidState } = registerTuiModuleMocks();
 const { default: plugin } = await import("../src/tui.tsx");
 
 const baseStatus = { summary: "ok", tui: { enabled: true, commands: true, quotaIndicator: false, sidebar: true } };
 const baseSettings = { effective: { tui: { quotaIndicator: false, sidebar: true, commands: true }, updates: { autoCheck: false } }, overrides: {}, availableMcpServers: [], updatedAt: 1 };
-
-function findAll(node: any, type: string): any[] {
-  if (!node || typeof node !== "object") return [];
-  const children = node.props?.children;
-  return [...(node.type === type ? [node] : []), ...(Array.isArray(children) ? children : [children]).flatMap((child: any) => findAll(child, type))];
-}
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
-  return { promise, resolve, reject };
-}
-
-function globalCommand(h: ReturnType<typeof createHarness>, id: string) {
-  return h.layers.find((layer) => layer.mode === "global").commands.find((c: any) => c.id === id);
-}
 
 function installResizeTracking(h: ReturnType<typeof createHarness>) {
   const resizeHandlers = new Set<(width?: unknown, height?: unknown) => void>();
@@ -70,47 +36,19 @@ function installResizeTracking(h: ReturnType<typeof createHarness>) {
   };
 }
 
-async function flushMicrotasks(count = 15) {
-  for (let i = 0; i < count; i += 1) await Promise.resolve();
-}
-
 function createHarness(router: any = { type: "home" }) {
-  const slots: any[] = [], layers: any[] = [], toasts: any[] = [], attentions: any[] = [], dialogShows: Array<() => any> = [], dialogCloses: Array<(() => void) | undefined> = [], dialogSets: any[] = [];
-  const handlers = new Map<string, Array<(event: any) => void>>();
-  let idleCalls = 0;
   const rpc: Record<string, (...args: any[]) => Promise<any>> = {
     status: async () => baseStatus, getSettings: async () => baseSettings, quota: async () => ({ text: "", entries: [] }),
     reset: async (input: any) => ({ reset: true, sessionID: input?.sessionID }), updateSettings: async () => baseSettings, resetSettings: async () => baseSettings,
   };
-  const nativeScene = { scene: true };
-  const context: any = {
-    themeMode: "dark",
-    attention: { notify: async (opts: any) => { attentions.push(opts); return { ok: true, notification: true, sound: true }; } },
-    theme: {
-      text: { base: "#fff", muted: "#888", feedback: { error: { base: "#f00" }, warning: { base: "#ff0" } }, action: { primary: { focused: "#fff" } } },
-      markdown: { heading: "#0ff", code: "#0f0", blockQuote: "#00f", emphasis: "#e11", listItem: "#111", linkText: "#17a", link: "#1ab" }, background: { action: { primary: { focused: "#333" } } },
-    },
-    renderer: { nativeScene, height: 12, idle: () => { idleCalls += 1; return Promise.resolve(); } },
-    client: { rpc: () => rpc, plugin: { list: async () => ({ data: [] }), check: async () => ({}), update: async () => ({}) } },
-    data: {
-      on: (type: string, handler: (event: any) => void) => { handlers.set(type, [...(handlers.get(type) ?? []), handler]); return () => {}; },
-      location: { default: () => ({ directory: "/work" }) }, session: { get: () => undefined }, listen: () => () => {},
-    },
-    ui: {
-      slot: (claim: any) => { slots.push(claim); return () => {}; },
-      dialog: {
-        show: (render: () => any, onClose?: () => void) => { dialogShows.push(render); dialogCloses.push(onClose); }, set: (opts: any) => { dialogSets.push(opts); }, clear: () => {},
-        select: async (_opts: any) => undefined, prompt: async (_opts: any) => undefined, confirm: async (_opts: any) => false,
-      },
-      toast: { show: (opts: any) => { toasts.push(opts); } }, model: { current: () => undefined }, router: { current: () => router },
-    },
-    keymap: { layer: (factory: () => any) => { layers.push(factory()); } },
-    storage: {
-      store: (_key: string, { initial }: any) => { const state = { ...initial }; return [state, async (mutate: (d: any) => void) => { mutate(state); }]; },
-      memory: (_key: string, { initial }: any) => [initial, (mutate: (d: any) => void) => { mutate(initial); }],
+  const h = createFakeTuiContext({ router, rpc });
+  const handlers = {
+    get(type: string) {
+      const set = h.handlers.get(type);
+      return set ? [...set] : undefined;
     },
   };
-  return { context, rpc, slots, layers, toasts, attentions, dialogShows, dialogCloses, dialogSets, handlers, nativeScene, getIdleCalls: () => idleCalls };
+  return { ...h, handlers };
 }
 
 describe("src/tui.tsx", () => {

@@ -1,32 +1,12 @@
 import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt";
-import { mock } from "bun:test";
+import {
+  createFakeTuiContext,
+  flushMicrotasks as flushTuiMicrotasks,
+  globalCommand,
+  registerTuiModuleMocks,
+} from "./helpers/tui-harness.ts";
 
-// Fake TUI host modules, mirroring test/tui.test.ts. Registered before the
-// dynamic import below so src/tui.tsx loads against plain-object JSX and
-// synchronous solid signals instead of the real @opentui runtime.
-mock.module("@opentui/core", () => ({
-  SyntaxStyle: {
-    fromStyles: () => ({ destroy() {} }),
-  },
-}));
-mock.module("solid-js", () => ({
-  Show: () => null,
-  For: () => null,
-  createComponent: () => null,
-  createContext: () => ({}),
-  useContext: () => undefined,
-  createSignal: <T,>(initial: T) => {
-    let value = initial;
-    return [() => value, (next: T | ((v: T) => T)) => { value = typeof next === "function" ? (next as (v: T) => T)(value) : next; }];
-  },
-  createEffect: (fn: () => void) => { fn(); },
-  createMemo: <T,>(fn: () => T) => fn,
-  createRoot: (fn: (dispose: () => void) => unknown) => fn(() => {}),
-}));
-const jsx = (type: unknown, props: Record<string, unknown> | null) => ({ type, props: props ?? {} });
-const jsxRuntime = { jsx, jsxs: jsx, jsxDEV: jsx, Fragment: "Fragment" };
-mock.module("@opentui/solid/jsx-runtime", () => jsxRuntime);
-mock.module("@opentui/solid/jsx-dev-runtime", () => jsxRuntime);
+registerTuiModuleMocks();
 
 const plugin: any = (await import("../src/tui.tsx")).default;
 
@@ -54,9 +34,7 @@ function quotaEntries(percent: number) {
   return [{ name: "gemini", label: "Gemini", percentRemaining: percent }];
 }
 
-async function flushMicrotasks(times = 80) {
-  for (let i = 0; i < times; i += 1) await Promise.resolve();
-}
+const flushMicrotasks = (times = 80) => flushTuiMicrotasks(times);
 
 interface FakeTimer {
   fn: () => void;
@@ -259,10 +237,6 @@ function emit(app: TuiApp, type: string, event: any) {
   for (const handler of [...set]) handler(event);
 }
 
-function globalCommand(app: TuiApp, id: string) {
-  return app.layers.find((layer) => layer.mode === "global")?.commands?.find((c: any) => c.id === id);
-}
-
 function quotaErrorPayload(kind: ErrorKind) {
   if (kind === "cooldown") return { data: { kind: "cooldown", untilMs: COOLDOWN_UNTIL, message: COOLDOWN_MESSAGE } };
   if (kind === "tos_disabled") return { data: { kind: "tos_disabled", message: TOS_MESSAGE } };
@@ -363,60 +337,23 @@ const tuiHost = host<TuiApp, Act, TuiReply, TuiSnap>({
       resetSettings: async () => settingsPayload(false),
     };
 
-    const context: any = {
-      themeMode: "dark",
-      attention: {
-        notify: async (opts: any) => { app.attentions.push(opts); return { ok: true }; },
-      },
-      theme: {
-        text: { base: "#fff", muted: "#888", feedback: { error: { base: "#f00" }, warning: { base: "#ff0" } }, action: { primary: { focused: "#fff" } } },
-        markdown: { heading: "#0ff", code: "#0f0", blockQuote: "#00f", emphasis: "#e11", listItem: "#111", linkText: "#17a", link: "#1ab" },
-        background: { action: { primary: { focused: "#333" } } },
-      },
-      renderer: { nativeScene: { scene: true }, width: 80, height: 40, idle: () => Promise.resolve() },
-      client: {
-        rpc: () => rpc,
-        plugin: { list: async () => ({ data: [] }), check: async () => ({}), update: async () => ({}) },
-      },
-      data: {
-        on: (type: string, handler: (event: any) => void) => {
-          let set = app.handlers.get(type);
-          if (!set) { set = new Set(); app.handlers.set(type, set); }
-          set.add(handler);
-          return () => { set.delete(handler); };
-        },
-        location: { default: () => ({ directory: "/work" }) },
-        session: { get: () => undefined },
-        listen: () => () => {},
-      },
-      ui: {
-        slot: (claim: any) => { app.slots.push(claim); return () => { app.slotCleanups += 1; }; },
-        dialog: {
-          show: (render: () => any) => { app.dialogShows.push(render); },
-          set: () => {},
-          clear: () => {},
-          select: async () => undefined,
-          prompt: async () => undefined,
-          confirm: async () => false,
-        },
-        toast: { show: (opts: any) => { app.toasts.push(opts); } },
-        model: { current: () => ({ providerID: "agy-client", modelID: "gemini-3" }) },
-        router: { current: () => ({ type: "session", sessionID: SESSION_ID }) },
-      },
-      keymap: { layer: (factory: () => any) => { app.layers.push(factory()); } },
-      storage: {
-        store: (_key: string, { initial }: any) => {
-          const state = { ...initial };
-          return [state, async (mutate: (d: any) => void) => { mutate(state); }];
-        },
-        memory: (_key: string, { initial }: any) => {
-          app.quotaMemory = initial;
-          return [initial, (mutate: (d: any) => void) => { mutate(initial); }];
-        },
-      },
-    };
+    const h = createFakeTuiContext({
+      router: { type: "session", sessionID: SESSION_ID },
+      model: () => ({ providerID: "agy-client", modelID: "gemini-3" }),
+      rpc,
+      renderer: { width: 80, height: 40 },
+      attentionResult: { ok: true },
+      onSlotCleanup: () => { app.slotCleanups += 1; },
+      onMemoryInit: (initial) => { app.quotaMemory = initial; },
+    });
+    app.slots = h.slots;
+    app.layers = h.layers;
+    app.toasts = h.toasts;
+    app.attentions = h.attentions;
+    app.dialogShows = h.dialogShows;
+    app.handlers = h.handlers;
 
-    app.cleanup = await plugin.setup(context);
+    app.cleanup = await plugin.setup(h.context);
     await flushMicrotasks();
     return app;
   },

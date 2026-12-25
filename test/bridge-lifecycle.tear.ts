@@ -9,9 +9,29 @@ const TITLE_STORAGE_KEY_PREFIX = "opencode-agy-client:title:";
 interface FakeProc {
   readonly id: number;
   readonly sessionID: string;
+  readonly isPrimary: boolean;
+  readonly isProbe: boolean;
+  readonly hadElicitationHandler: boolean;
   isClosed: boolean;
   exitEmitted: boolean;
   disposed: boolean;
+}
+
+interface FakeSubagentBroker {
+  readonly isEnabled: boolean;
+  hasActiveRuns: (parentID: string) => boolean;
+  ownsChildSession: (parentID: string, childID: string) => boolean;
+  hasOtherActiveRuns: (parentID: string, completedIds: readonly string[]) => boolean;
+  consumeSettledChildIds: () => Set<string>;
+  findPendingParentSubagentWork: (parentID: string) => Promise<ReadonlyArray<{ readonly sessionID: string; readonly agent: string; readonly description: string }>>;
+  reconcileActiveRuns: (parentID: string) => Promise<void>;
+  listActiveRuns: (parentID: string) => ReadonlyArray<{ readonly sessionID: string; readonly agent: string; readonly description: string }>;
+  setOnParentRunsDrained: (cb?: (parentID: string) => void) => void;
+  setPending: (parentID: string, items: ReadonlyArray<{ readonly sessionID: string; readonly agent: string; readonly description: string }>) => void;
+  triggerDrain: (parentID: string) => void;
+  buildMcpServer: () => Promise<undefined>;
+  revokeSession: () => Promise<void>;
+  getStatusInfo: () => undefined;
 }
 
 interface LifecycleApp {
@@ -39,6 +59,14 @@ interface LifecycleApp {
   promptDuringCrashFinish: string | null;
   reapKilledPrompt: string | null;
   forkResurrected: boolean;
+  probeWarmClaimed: boolean;
+  probeWarmIdleEvicted: boolean;
+  probeWarmIssue: string | null;
+  btwWarmReused: boolean;
+  btwWarmIssue: string | null;
+  restartHoldDrained: boolean;
+  restartHoldIssue: string | null;
+  warmSlotLeakedOnDispose: boolean;
 }
 
 interface LifecycleSnapshot {
@@ -56,6 +84,14 @@ interface LifecycleSnapshot {
   readonly promptDuringCrashFinish: string | null;
   readonly reapKilledPrompt: string | null;
   readonly forkResurrected: boolean;
+  readonly probeWarmClaimed: boolean;
+  readonly probeWarmIdleEvicted: boolean;
+  readonly probeWarmIssue: string | null;
+  readonly btwWarmReused: boolean;
+  readonly btwWarmIssue: string | null;
+  readonly restartHoldDrained: boolean;
+  readonly restartHoldIssue: string | null;
+  readonly warmSlotLeakedOnDispose: boolean;
   readonly disposed: boolean;
   readonly staleCancelWaitLock: boolean;
 }
@@ -74,6 +110,9 @@ type Action =
   | { readonly op: "promptDuringProcReplacement" }
   | { readonly op: "reapVsLivePrompt" }
   | { readonly op: "forkThenDelete" }
+  | { readonly op: "probeWarmAndClaim"; readonly mode: "claim" | "idleEvict" }
+  | { readonly op: "btwWarmReuseAndMismatch" }
+  | { readonly op: "restartHoldAndDrain" }
   | { readonly op: "dispose" };
 
 type Reply =
@@ -90,18 +129,32 @@ type Reply =
   | { readonly op: "promptDuringProcReplacement"; readonly rawFinish: string }
   | { readonly op: "reapVsLivePrompt"; readonly rawFinish: string }
   | { readonly op: "forkThenDelete"; readonly resurrected: boolean }
+  | { readonly op: "probeWarmAndClaim"; readonly mode: "claim" | "idleEvict"; readonly ok: boolean }
+  | { readonly op: "btwWarmReuseAndMismatch"; readonly ok: boolean }
+  | { readonly op: "restartHoldAndDrain"; readonly ok: boolean }
   | { readonly op: "dispose" };
 
 function yieldTick(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
-async function runTurn(bridge: AgySessionBridge, sessionID: string, modelID: ModelID, text = "ping", agent = "build"): Promise<string> {
+function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function runTurn(
+  bridge: AgySessionBridge,
+  sessionID: string,
+  modelID: ModelID,
+  text = "ping",
+  agent = "build",
+  kind: "primary" | "generate" = "primary",
+): Promise<string> {
   try {
     const result = await bridge.createLanguageModel(modelID).doStream({
       prompt: [{ role: "user", content: [{ type: "text", text }] }],
       headers: {
-        "x-opencode-request-kind": "primary",
+        "x-opencode-request-kind": kind,
         "x-opencode-session-id": sessionID,
         "x-opencode-agent": agent,
       },
@@ -121,7 +174,12 @@ async function runTurn(bridge: AgySessionBridge, sessionID: string, modelID: Mod
   }
 }
 
-function makeBridgeContext(store: Map<string, unknown>, app: LifecycleApp, crashTargets?: Set<string>): BridgeContext {
+function makeBridgeContext(
+  store: Map<string, unknown>,
+  app: LifecycleApp,
+  crashTargets?: Set<string>,
+  syntheticCalls?: Array<{ readonly sessionID: string; readonly text: string }>,
+): BridgeContext {
   return {
     location: { directory: process.cwd() },
     storage: {
@@ -141,6 +199,9 @@ function makeBridgeContext(store: Map<string, unknown>, app: LifecycleApp, crash
         return undefined;
       },
       async interrupt(_input: any): Promise<void> {},
+      async synthetic(input: any): Promise<void> {
+        syntheticCalls?.push({ sessionID: String(input?.sessionID ?? ""), text: String(input?.text ?? "") });
+      },
     },
     agent: {
       async get(): Promise<unknown> {
@@ -172,13 +233,28 @@ function makeBridgeContext(store: Map<string, unknown>, app: LifecycleApp, crash
   } as unknown as BridgeContext;
 }
 
-function makeFakeSubagentBroker() {
+function makeFakeSubagentBroker(): FakeSubagentBroker {
+  const pendingBySession = new Map<string, ReadonlyArray<{ readonly sessionID: string; readonly agent: string; readonly description: string }>>();
+  let onParentRunsDrained: ((parentID: string) => void) | undefined;
   return {
     isEnabled: true,
-    hasActiveRuns: () => false,
+    hasActiveRuns: (parentID: string) => (pendingBySession.get(parentID)?.length ?? 0) > 0,
     ownsChildSession: (_parentID: string, childID: string) => childID.startsWith("child-"),
     hasOtherActiveRuns: (_parentID: string, completedIds: readonly string[]) => !completedIds.includes("child-pending"),
     consumeSettledChildIds: () => new Set<string>(),
+    findPendingParentSubagentWork: async (parentID: string) => pendingBySession.get(parentID) ?? [],
+    reconcileActiveRuns: async () => {},
+    listActiveRuns: (parentID: string) => pendingBySession.get(parentID) ?? [],
+    setOnParentRunsDrained(cb) {
+      onParentRunsDrained = cb;
+    },
+    setPending(parentID, items) {
+      if (items.length === 0) pendingBySession.delete(parentID);
+      else pendingBySession.set(parentID, items);
+    },
+    triggerDrain(parentID) {
+      onParentRunsDrained?.(parentID);
+    },
     async buildMcpServer() {
       return undefined;
     },
@@ -187,10 +263,12 @@ function makeFakeSubagentBroker() {
   };
 }
 
-function fakeCreateProc(app: LifecycleApp) {
+function fakeCreateProc(app: LifecycleApp, spawned?: FakeProc[]) {
   return (options: any): any => {
     const id = ++app.nextProcId;
     const sessionID: string = options.env?.OPENCODE_SESSION_ID ?? "";
+    const isProbe = sessionID === "";
+    const isPrimary = sessionID !== "" && typeof options.onExit === "function";
     const initial = options ?? {};
     const handlers: any = {
       onUpdate: initial.onUpdate,
@@ -202,6 +280,9 @@ function fakeCreateProc(app: LifecycleApp) {
     const proc: FakeProc & Record<string, any> = {
       id,
       sessionID,
+      isPrimary,
+      isProbe,
+      hadElicitationHandler: typeof initial.onElicitationRequest === "function",
       isClosed: false,
       exitEmitted: false,
       disposed: false,
@@ -315,12 +396,15 @@ function fakeCreateProc(app: LifecycleApp) {
     };
 
     app.liveProcs.set(id, proc);
-    let countForSession = 0;
-    for (const live of app.liveProcs.values()) {
-      if (live.sessionID === sessionID) countForSession += 1;
+    spawned?.push(proc);
+    if (isPrimary) {
+      let countForSession = 0;
+      for (const live of app.liveProcs.values()) {
+        if (live.isPrimary && live.sessionID === sessionID) countForSession += 1;
+      }
+      app.maxConcurrentProcsPerSession = Math.max(app.maxConcurrentProcsPerSession, countForSession);
+      if (countForSession > 1) app.duplicateSpawnSession = sessionID;
     }
-    app.maxConcurrentProcsPerSession = Math.max(app.maxConcurrentProcsPerSession, countForSession);
-    if (countForSession > 1) app.duplicateSpawnSession = sessionID;
     return proc;
   };
 }
@@ -353,10 +437,21 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
       promptDuringCrashFinish: null,
       reapKilledPrompt: null,
       forkResurrected: false,
+      probeWarmClaimed: false,
+      probeWarmIdleEvicted: false,
+      probeWarmIssue: null,
+      btwWarmReused: false,
+      btwWarmIssue: null,
+      restartHoldDrained: false,
+      restartHoldIssue: null,
+      warmSlotLeakedOnDispose: false,
     };
     const bridge = new AgySessionBridge(makeBridgeContext(store, app), process.cwd(), {
       codeMode: { enabled: false },
       disableHandover: true,
+      warmProcIdleMs: 60,
+      batchFlushGraceMs: 30,
+      resolveBinaryDiagnostic: () => ({ path: "agy", error: null }),
       subagentBroker: makeFakeSubagentBroker() as any,
       createProc: fakeCreateProc(app),
     });
@@ -567,8 +662,141 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
       return { op: "forkThenDelete", resurrected };
     }
 
+    if (action.op === "probeWarmAndClaim") {
+      const sid = `iso-probe-${++app.nextIsolatedId}`;
+      const spawned: FakeProc[] = [];
+      const isolated = new AgySessionBridge(makeBridgeContext(new Map(), app), process.cwd(), {
+        codeMode: { enabled: false },
+        disableHandover: true,
+        warmProcIdleMs: 60,
+        resolveBinaryDiagnostic: () => ({ path: "agy", error: null }),
+        createProc: fakeCreateProc(app, spawned),
+      });
+      try {
+        const probeRes = await isolated.probeCatalogAndHealth({ force: true });
+        if (probeRes.status !== "ok") {
+          app.probeWarmIssue ??= `probe returned ${probeRes.status}:${probeRes.reason ?? ""}`;
+          return { op: "probeWarmAndClaim", mode: action.mode, ok: false };
+        }
+        if (spawned.length !== 1) {
+          app.probeWarmIssue ??= `expected 1 probe spawn, saw ${spawned.length}`;
+          return { op: "probeWarmAndClaim", mode: action.mode, ok: false };
+        }
+        const probeProc = spawned[0]!;
+        if (!probeProc.hadElicitationHandler) {
+          app.probeWarmIssue ??= "probe spawn omitted onElicitationRequest handler";
+          return { op: "probeWarmAndClaim", mode: action.mode, ok: false };
+        }
+        if ((isolated as any).warmProc?.proc !== probeProc) {
+          app.probeWarmIssue ??= "clean probe proc was not parked in warmProc";
+          return { op: "probeWarmAndClaim", mode: action.mode, ok: false };
+        }
+        if (action.mode === "claim") {
+          const finish = await runTurn(isolated, sid, "gemini-4-neon", "claimed");
+          if (finish !== "end_turn" || spawned.length !== 1 || (isolated as any).warmProc !== undefined) {
+            app.probeWarmIssue ??= `claim failed finish=${finish} spawns=${spawned.length} warmStillSet=${Boolean((isolated as any).warmProc)}`;
+            return { op: "probeWarmAndClaim", mode: action.mode, ok: false };
+          }
+          app.probeWarmClaimed = true;
+        } else {
+          await delayMs(120);
+          if ((isolated as any).warmProc !== undefined || !probeProc.disposed) {
+            app.probeWarmIssue ??= `idle eviction failed warmStillSet=${Boolean((isolated as any).warmProc)} disposed=${probeProc.disposed}`;
+            return { op: "probeWarmAndClaim", mode: action.mode, ok: false };
+          }
+          app.probeWarmIdleEvicted = true;
+        }
+        return { op: "probeWarmAndClaim", mode: action.mode, ok: true };
+      } finally {
+        await isolated.disposeAll({ allowHandover: false }).catch(() => {});
+        if ((isolated as any).warmProc !== undefined || (isolated as any).btwWarmProc !== undefined) {
+          app.warmSlotLeakedOnDispose = true;
+        }
+      }
+    }
+
+    if (action.op === "btwWarmReuseAndMismatch") {
+      const sid1 = `iso-btw-a-${++app.nextIsolatedId}`;
+      const sid2 = `iso-btw-b-${++app.nextIsolatedId}`;
+      const spawned: FakeProc[] = [];
+      const isolated = new AgySessionBridge(makeBridgeContext(new Map(), app), process.cwd(), {
+        codeMode: { enabled: false },
+        disableHandover: true,
+        warmProcIdleMs: 5_000,
+        resolveBinaryDiagnostic: () => ({ path: "agy", error: null }),
+        createProc: fakeCreateProc(app, spawned),
+      });
+      try {
+        const first = await runTurn(isolated, sid1, "gemini-4-neon", "btw-1", "build", "generate");
+        if (first !== "end_turn" || spawned.length !== 1 || (isolated as any).btwWarmProc?.proc !== spawned[0]) {
+          app.btwWarmIssue ??= `first /btw failed finish=${first} spawns=${spawned.length} parked=${Boolean((isolated as any).btwWarmProc)}`;
+          return { op: "btwWarmReuseAndMismatch", ok: false };
+        }
+        const firstProc = spawned[0]!;
+        const second = await runTurn(isolated, sid1, "gemini-4-neon", "btw-2", "build", "generate");
+        if (second !== "end_turn" || spawned.length !== 1 || (isolated as any).btwWarmProc?.proc !== firstProc) {
+          app.btwWarmIssue ??= `second /btw did not reuse slot finish=${second} spawns=${spawned.length}`;
+          return { op: "btwWarmReuseAndMismatch", ok: false };
+        }
+        const third = await runTurn(isolated, sid2, "gemini-4-neon", "btw-3", "build", "generate");
+        if (third !== "end_turn" || spawned.length !== 2 || !firstProc.disposed || (isolated as any).btwWarmProc?.proc !== spawned[1]) {
+          app.btwWarmIssue ??= `mismatch /btw failed finish=${third} spawns=${spawned.length} firstDisposed=${firstProc.disposed}`;
+          return { op: "btwWarmReuseAndMismatch", ok: false };
+        }
+        app.btwWarmReused = true;
+        return { op: "btwWarmReuseAndMismatch", ok: true };
+      } finally {
+        await isolated.disposeAll({ allowHandover: false }).catch(() => {});
+        if ((isolated as any).warmProc !== undefined || (isolated as any).btwWarmProc !== undefined) {
+          app.warmSlotLeakedOnDispose = true;
+        }
+      }
+    }
+
+    if (action.op === "restartHoldAndDrain") {
+      const sid = `iso-restart-${++app.nextIsolatedId}`;
+      const spawned: FakeProc[] = [];
+      const syntheticCalls: Array<{ readonly sessionID: string; readonly text: string }> = [];
+      const fakeBroker = makeFakeSubagentBroker();
+      const isolated = new AgySessionBridge(makeBridgeContext(new Map(), app, undefined, syntheticCalls), process.cwd(), {
+        codeMode: { enabled: false },
+        disableHandover: true,
+        batchFlushGraceMs: 30,
+        resolveBinaryDiagnostic: () => ({ path: "agy", error: null }),
+        subagentBroker: fakeBroker as any,
+        createProc: fakeCreateProc(app, spawned),
+      });
+      try {
+        fakeBroker.setPending(sid, [{ sessionID: "child-busy", agent: "explore", description: "pending work" }]);
+        const restartNotice = "The server restarted while you were working. Continue from where you left off without repeating completed work.";
+        const finish = await runTurn(isolated, sid, "gemini-4-neon", restartNotice);
+        const tracked = ((isolated as any).sessions as Map<string, any>).get(sid);
+        if (finish !== "subagent_restart_waiting" || spawned.length !== 0 || tracked?.deferredRestartWaiting !== true) {
+          app.restartHoldIssue ??= `hold failed finish=${finish} spawns=${spawned.length} waiting=${String(tracked?.deferredRestartWaiting)}`;
+          return { op: "restartHoldAndDrain", ok: false };
+        }
+        fakeBroker.setPending(sid, []);
+        fakeBroker.triggerDrain(sid);
+        await delayMs(90);
+        if (tracked?.deferredRestartWaiting !== false || syntheticCalls.length < 1 || syntheticCalls[0]?.sessionID !== sid) {
+          app.restartHoldIssue ??= `drain failed waiting=${String(tracked?.deferredRestartWaiting)} syntheticCount=${syntheticCalls.length}`;
+          return { op: "restartHoldAndDrain", ok: false };
+        }
+        app.restartHoldDrained = true;
+        return { op: "restartHoldAndDrain", ok: true };
+      } finally {
+        await isolated.disposeAll({ allowHandover: false }).catch(() => {});
+        if ((isolated as any).warmProc !== undefined || (isolated as any).btwWarmProc !== undefined) {
+          app.warmSlotLeakedOnDispose = true;
+        }
+      }
+    }
+
     app.disposed = true;
     await app.bridge.disposeAll({ allowHandover: false });
+    if ((app.bridge as any).warmProc !== undefined || (app.bridge as any).btwWarmProc !== undefined) {
+      app.warmSlotLeakedOnDispose = true;
+    }
     return { op: "dispose" };
   },
   observe(app): LifecycleSnapshot {
@@ -613,6 +841,14 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
       promptDuringCrashFinish: app.promptDuringCrashFinish,
       reapKilledPrompt: app.reapKilledPrompt,
       forkResurrected: app.forkResurrected,
+      probeWarmClaimed: app.probeWarmClaimed,
+      probeWarmIdleEvicted: app.probeWarmIdleEvicted,
+      probeWarmIssue: app.probeWarmIssue,
+      btwWarmReused: app.btwWarmReused,
+      btwWarmIssue: app.btwWarmIssue,
+      restartHoldDrained: app.restartHoldDrained,
+      restartHoldIssue: app.restartHoldIssue,
+      warmSlotLeakedOnDispose: app.warmSlotLeakedOnDispose,
       disposed: app.disposed,
       staleCancelWaitLock,
     };
@@ -668,6 +904,10 @@ export default test<Action>({
     options.push(choice({ op: "promptDuringProcReplacement" }, 2));
     options.push(choice({ op: "reapVsLivePrompt" }, 2));
     options.push(choice({ op: "forkThenDelete" }, 2));
+    options.push(choice({ op: "probeWarmAndClaim", mode: "claim" }, 2));
+    options.push(choice({ op: "probeWarmAndClaim", mode: "idleEvict" }, 2));
+    options.push(choice({ op: "btwWarmReuseAndMismatch" }, 2));
+    options.push(choice({ op: "restartHoldAndDrain" }, 2));
     if (!snap.disposed) options.push(choice({ op: "dispose" }, 1));
     return options;
   },
@@ -682,6 +922,10 @@ export default test<Action>({
     if (snap.maxConcurrentForkCalls >= 2 && snap.maxConcurrentForks <= 1) w.collect("serialized-fork");
     if (snap.liveCount >= 2) w.collect("multi-session-live");
     if (snap.disposed && snap.liveCount === 0) w.collect("disposed-clean");
+    if (snap.probeWarmClaimed) w.collect("probe-warm-claimed");
+    if (snap.probeWarmIdleEvicted) w.collect("probe-warm-idle-evicted");
+    if (snap.btwWarmReused) w.collect("btw-warm-reused");
+    if (snap.restartHoldDrained) w.collect("restart-hold-drained");
     assert(
       snap.maxConcurrentProcsPerSession <= 1,
       "at-most-one-proc-per-session",
@@ -741,6 +985,26 @@ export default test<Action>({
       !snap.staleCancelWaitLock,
       "cancel-wait-lock-clears-after-interrupt",
       "a session still held cancelWaitLock after its actions settled",
+    );
+    assert(
+      snap.probeWarmIssue === null,
+      "probe-warm-slot-contract",
+      `probe warm slot check failed: ${snap.probeWarmIssue ?? ""}`,
+    );
+    assert(
+      snap.btwWarmIssue === null,
+      "btw-warm-slot-contract",
+      `btw warm slot check failed: ${snap.btwWarmIssue ?? ""}`,
+    );
+    assert(
+      snap.restartHoldIssue === null,
+      "restart-hold-and-drain-contract",
+      `restart hold and drain check failed: ${snap.restartHoldIssue ?? ""}`,
+    );
+    assert(
+      !snap.warmSlotLeakedOnDispose,
+      "warm-slots-cleared-on-dispose",
+      "warmProc or btwWarmProc remained populated after disposeAll",
     );
   },
 });

@@ -34,6 +34,11 @@ interface CooldownApp {
   tosBypassedRequests: number;
   tosClearedWithoutIdentityChange: boolean;
   tosRemainedAfterIdentitySwitch: boolean;
+  cleanGenerateInFlight: number;
+  warmSlotsParkedCount: number;
+  warmSlotsLeakedOnGlobalBlock: boolean;
+  warmSlotsLeakedOnTos: boolean;
+  warmSlotsLeakedOnCredentialSwitch: boolean;
   readonly inFlightUncoveredBySession: Map<string, number>;
   readonly inFlightNonTosBySession: Map<string, number>;
 }
@@ -58,6 +63,10 @@ interface CooldownSnapshot {
   readonly tosBypassedRequests: number;
   readonly tosClearedWithoutIdentityChange: boolean;
   readonly tosRemainedAfterIdentitySwitch: boolean;
+  readonly warmSlotsParkedCount: number;
+  readonly warmSlotsLeakedOnGlobalBlock: boolean;
+  readonly warmSlotsLeakedOnTos: boolean;
+  readonly warmSlotsLeakedOnCredentialSwitch: boolean;
 }
 
 type Action =
@@ -68,7 +77,8 @@ type Action =
   | { readonly op: "expireCooldownPast60s" }
   | { readonly op: "switchCredential"; readonly target: ConnID; readonly integrationID: "agy-client" | "other-provider" }
   | { readonly op: "establishQuota429"; readonly sessionID: SessionID; readonly modelID: ModelID }
-  | { readonly op: "recordUsageFailure"; readonly kind: "quota" | "tos" };
+  | { readonly op: "recordUsageFailure"; readonly kind: "quota" | "tos" }
+  | { readonly op: "parkWarmSlots" };
 
 type Reply =
   | { readonly op: "seedAndReload"; readonly bucket: "gemini" | "global" }
@@ -85,7 +95,8 @@ type Reply =
   | { readonly op: "expireCooldownPast60s"; readonly blockKind: string }
   | { readonly op: "switchCredential"; readonly target: ConnID; readonly integrationID: "agy-client" | "other-provider"; readonly blockKind: string }
   | { readonly op: "establishQuota429"; readonly sessionID: SessionID; readonly modelID: ModelID; readonly rawFinish: string }
-  | { readonly op: "recordUsageFailure"; readonly kind: "quota" | "tos"; readonly blockKind: string };
+  | { readonly op: "recordUsageFailure"; readonly kind: "quota" | "tos"; readonly blockKind: string }
+  | { readonly op: "parkWarmSlots"; readonly parkedWarm: boolean; readonly parkedBtw: boolean };
 
 function cooldownCovers(bucket: CooldownBucket, modelID: ModelID): boolean {
   if (bucket === "global") return true;
@@ -126,6 +137,9 @@ function makeBridgeContext(app: CooldownApp): BridgeContext {
           if (integrationID !== "agy-client") return undefined;
           return { id: app.activeConnId, name: app.activeConnId };
         },
+        async resolve(conn: { readonly id?: string }): Promise<unknown> {
+          return { credential: { type: "external", methodID: "oauth-personal", connectionID: conn?.id ?? app.activeConnId } };
+        },
       },
       credential: {
         async resolve(connectionID: string): Promise<unknown> {
@@ -136,29 +150,76 @@ function makeBridgeContext(app: CooldownApp): BridgeContext {
   } as unknown as BridgeContext;
 }
 
+function makeParkableProc(app: CooldownApp, options: any, acpPrefix: string): any {
+  const handlers: any = {
+    onUpdate: options?.onUpdate,
+    onPermissionRequest: options?.onPermissionRequest,
+    onElicitationRequest: options?.onElicitationRequest,
+    onExit: options?.onExit,
+  };
+  let newSessionCalls = 0;
+  const maybeThrowInjected = (atPromptOrClaimed: boolean) => {
+    if (acpPrefix === "btw" || !atPromptOrClaimed) return;
+    if (app.establish429InFlight > 0) throw new Error(QUOTA_429_ERROR);
+    if (app.tosTriggerInFlight > 0) throw new Error(TOS_DISABLED_ERROR);
+  };
+  const proc: Record<string, any> = {
+    isClosed: false,
+    disposed: false,
+    agentVersion: "1.6.0",
+    dispose: async () => {
+      proc.disposed = true;
+      proc.isClosed = true;
+      handlers.onExit?.(0, null, "");
+    },
+    initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
+    authenticateIfConfigured: async () => false,
+    withAuthRetry: async <T>(fn: () => Promise<T>): Promise<T> => await fn(),
+    newSession: async () => {
+      newSessionCalls += 1;
+      maybeThrowInjected(newSessionCalls >= 2);
+      return { sessionId: acpPrefix, models: { availableModels: [] } };
+    },
+    forkSession: async () => ({ sessionId: `${acpPrefix}-fork`, models: { availableModels: [] } }),
+    setConfigOption: async () => ({ configOptions: [] }),
+    setModel: async () => ({}),
+    prompt: async () => {
+      maybeThrowInjected(true);
+      handlers.onUpdate?.(acpPrefix, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "ok" },
+      });
+      return { stopReason: "end_turn" };
+    },
+    notifyCancel: () => {},
+    cancel: () => {},
+    closeSession: async () => ({}),
+    setMcpServers: () => {},
+    rebindHandlers: (next: any) => {
+      Object.assign(handlers, next);
+    },
+    supportsCloseSession: () => true,
+    supportsEmbeddedContext: () => true,
+    supportsImage: () => true,
+    supportsAudio: () => false,
+    supportsSystemPromptAppend: () => false,
+    supportsResumeSession: () => true,
+    supportsForkSession: () => true,
+  };
+  return proc;
+}
+
 function fakeCreateProc(app: CooldownApp) {
-  return (options: { readonly env?: NodeJS.ProcessEnv }): any => {
+  return (options: { readonly env?: NodeJS.ProcessEnv; readonly onExit?: unknown }): any => {
     const sessionID = options?.env?.OPENCODE_SESSION_ID ?? "";
     if (!sessionID) {
       const liveBlockKind = app.bridge?.getGlobalBlockState?.().kind;
       if (liveBlockKind === "cooldown") app.backgroundProbeSpawnsDuringCooldown += 1;
       if (app.bridge?.getTosDisabledState?.()) app.backgroundProbeSpawnsDuringTos += 1;
-      return {
-        isClosed: true,
-        dispose: async () => {},
-        initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
-        authenticateIfConfigured: async () => false,
-        withAuthRetry: async <T>(fn: () => Promise<T>): Promise<T> => await fn(),
-        newSession: async () => ({ sessionId: "probe", models: { availableModels: [] } }),
-        closeSession: async () => ({}),
-        supportsCloseSession: () => true,
-        supportsEmbeddedContext: () => true,
-        supportsImage: () => true,
-        supportsAudio: () => false,
-        supportsSystemPromptAppend: () => false,
-        supportsResumeSession: () => true,
-        supportsForkSession: () => true,
-      };
+      return makeParkableProc(app, options, "probe");
+    }
+    if (options?.onExit === undefined && app.cleanGenerateInFlight > 0) {
+      return makeParkableProc(app, options, "btw");
     }
     app.procSpawns += 1;
     if (app.activeCooldownBucket === "global" && app.tosTriggerInFlight === 0) {
@@ -194,8 +255,17 @@ function makeBridge(app: CooldownApp): AgySessionBridge {
   return new AgySessionBridge(makeBridgeContext(app), process.cwd(), {
     codeMode: { enabled: false },
     disableHandover: true,
+    resolveBinaryDiagnostic: () => ({ path: "agy", error: null }),
     createProc: fakeCreateProc(app),
   });
+}
+
+function checkParkedDisposed(bridge: AgySessionBridge, prevWarm: any, prevBtw: any): boolean {
+  const curWarm = (bridge as any).warmProc?.proc;
+  const curBtw = (bridge as any).btwWarmProc?.proc;
+  if (prevWarm && (!prevWarm.disposed || curWarm === prevWarm)) return true;
+  if (prevBtw && (!prevBtw.disposed || curBtw === prevBtw)) return true;
+  return false;
 }
 
 function seedCooldown(store: Map<string, unknown>, bucket: "gemini" | "global"): void {
@@ -230,6 +300,11 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
       tosBypassedRequests: 0,
       tosClearedWithoutIdentityChange: false,
       tosRemainedAfterIdentitySwitch: false,
+      cleanGenerateInFlight: 0,
+      warmSlotsParkedCount: 0,
+      warmSlotsLeakedOnGlobalBlock: false,
+      warmSlotsLeakedOnTos: false,
+      warmSlotsLeakedOnCredentialSwitch: false,
       inFlightUncoveredBySession: new Map(),
       inFlightNonTosBySession: new Map(),
     };
@@ -257,8 +332,37 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
       return { op: "clearCooldown" };
     }
 
+    if (action.op === "parkWarmSlots") {
+      const bridge = app.bridge;
+      app.cleanGenerateInFlight += 1;
+      try {
+        await bridge.probeCatalogAndHealth({ force: true }).catch(() => {});
+        const result = await bridge.createLanguageModel("gemini-4-neon").doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "btw" }] }],
+          headers: {
+            "x-opencode-request-kind": "generate",
+            "x-opencode-session-id": "s1",
+          },
+        } as any);
+        const reader = result.stream.getReader();
+        for (;;) {
+          const { done } = await reader.read();
+          if (done) break;
+        }
+      } catch {}
+      finally {
+        app.cleanGenerateInFlight -= 1;
+      }
+      const parkedWarm = Boolean((bridge as any).warmProc?.proc);
+      const parkedBtw = Boolean((bridge as any).btwWarmProc?.proc);
+      if (parkedWarm && parkedBtw) app.warmSlotsParkedCount += 1;
+      return { op: "parkWarmSlots", parkedWarm, parkedBtw };
+    }
+
     if (action.op === "recordUsageFailure") {
       const bridge = app.bridge;
+      const prevWarm = (bridge as any).warmProc?.proc;
+      const prevBtw = (bridge as any).btwWarmProc?.proc;
       const error =
         action.kind === "tos"
           ? new Error(TOS_DISABLED_ERROR)
@@ -275,8 +379,10 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
       if (block.kind === "tos_disabled") {
         app.tosLatchedForConn = app.activeConnId;
         app.activeCooldownBucket = "global";
+        if (checkParkedDisposed(bridge, prevWarm, prevBtw)) app.warmSlotsLeakedOnTos = true;
       } else if (block.kind === "cooldown") {
         app.activeCooldownBucket = "global";
+        if (checkParkedDisposed(bridge, prevWarm, prevBtw)) app.warmSlotsLeakedOnGlobalBlock = true;
       }
       return { op: "recordUsageFailure", kind: action.kind, blockKind: block.kind };
     }
@@ -321,6 +427,8 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
     if (action.op === "triggerTosDisable") {
       const bridge = app.bridge;
       const connAtStart = app.activeConnId;
+      const prevWarm = (bridge as any).warmProc?.proc;
+      const prevBtw = (bridge as any).btwWarmProc?.proc;
       app.tosTriggerInFlight += 1;
       let rawFinish = "missing_finish";
       try {
@@ -350,6 +458,8 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
       if (app.bridge === bridge && bridge.getTosDisabledState() && app.activeConnId === connAtStart) {
         app.tosLatchedForConn = connAtStart;
         app.activeCooldownBucket = "global";
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        if (checkParkedDisposed(bridge, prevWarm, prevBtw)) app.warmSlotsLeakedOnTos = true;
       } else if (
         app.bridge === bridge &&
         app.activeConnId === connAtStart &&
@@ -387,20 +497,33 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
         return { op: "switchCredential", target: action.target, integrationID: action.integrationID, blockKind: block.kind };
       }
       const prevConn = app.activeConnId;
+      const bridge = app.bridge;
+      const prevWarm = (bridge as any).warmProc?.proc;
+      const prevBtw = (bridge as any).btwWarmProc?.proc;
       app.activeConnId = action.target;
       if (action.target !== prevConn) {
         app.tosLatchedForConn = null;
         app.activeCooldownBucket = "none";
         app.quota429Bucket = "none";
       }
-      await app.bridge.handleCredentialChanged("agy-client");
-      const block = app.bridge.getGlobalBlockState();
+      await bridge.handleCredentialChanged("agy-client");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      if (action.target !== prevConn && checkParkedDisposed(bridge, prevWarm, prevBtw)) {
+        app.warmSlotsLeakedOnCredentialSwitch = true;
+      }
+      const block = bridge.getGlobalBlockState();
       if (block.kind === "none") {
         app.tosLatchedForConn = null;
         app.activeCooldownBucket = "none";
         app.quota429Bucket = "none";
       }
-      if (action.target !== prevConn && app.tosTriggerInFlight === 0 && app.bridge.getTosDisabledState() !== undefined) {
+      const tosAfterSwitch = bridge.getTosDisabledState();
+      if (
+        action.target !== prevConn &&
+        app.tosTriggerInFlight === 0 &&
+        tosAfterSwitch !== undefined &&
+        !tosAfterSwitch.identity.includes(action.target)
+      ) {
         app.tosRemainedAfterIdentitySwitch = true;
       }
       return { op: "switchCredential", target: action.target, integrationID: action.integrationID, blockKind: block.kind };
@@ -509,6 +632,10 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
       tosBypassedRequests: app.tosBypassedRequests,
       tosClearedWithoutIdentityChange: app.tosClearedWithoutIdentityChange,
       tosRemainedAfterIdentitySwitch: app.tosRemainedAfterIdentitySwitch,
+      warmSlotsParkedCount: app.warmSlotsParkedCount,
+      warmSlotsLeakedOnGlobalBlock: app.warmSlotsLeakedOnGlobalBlock,
+      warmSlotsLeakedOnTos: app.warmSlotsLeakedOnTos,
+      warmSlotsLeakedOnCredentialSwitch: app.warmSlotsLeakedOnCredentialSwitch,
     };
   },
   async close(app) {
@@ -530,12 +657,14 @@ export default test<Action>({
     const snap = w.snapshots.bridge;
     if (snap.activeCooldownBucket === "none" && snap.tosLatchedForConn === null) {
       return [
+        choice({ op: "parkWarmSlots" }, 3),
         choice({ op: "seedAndReload", bucket: "gemini" }, 2),
         choice({ op: "seedAndReload", bucket: "global" }, 1),
         choice({ op: "triggerTosDisable", sessionID: "s1", modelID: "gemini-4-neon" }, 3),
         choice({ op: "establishQuota429", sessionID: "s2", modelID: "gemini-4-neon" }, 3),
-        choice({ op: "recordUsageFailure", kind: "quota" }, 1),
-        choice({ op: "recordUsageFailure", kind: "tos" }, 1),
+        choice({ op: "recordUsageFailure", kind: "quota" }, 2),
+        choice({ op: "recordUsageFailure", kind: "tos" }, 2),
+        choice({ op: "switchCredential", target: snap.activeConnId === "conn-a" ? "conn-b" : "conn-a", integrationID: "agy-client" }, 2),
       ];
     }
     const options: Choice<Action>[] = [];
@@ -582,6 +711,7 @@ export default test<Action>({
     }
     if (snap.tosLatchedForConn !== null && snap.activeCooldownBucket === "none") w.collect("tos-latch-past-60s");
     if (snap.quota429Bucket !== "none" && snap.activeCooldownBucket === "none") w.collect("session-429-bucket");
+    if (snap.warmSlotsParkedCount > 0) w.collect("warm-slots-parked");
     assert(
       snap.bypassedRequests === 0,
       "cooldown-blocks-all-covered-requests",
@@ -646,6 +776,21 @@ export default test<Action>({
       snap.backgroundProbeSpawnsDuringTos === 0,
       "no-background-probe-during-tos-latch",
       `${snap.backgroundProbeSpawnsDuringTos} background probe spawn(s) started during a live ToS latch`,
+    );
+    assert(
+      !snap.warmSlotsLeakedOnGlobalBlock,
+      "warm-slots-cleared-on-global-block",
+      "warmProc or btwWarmProc remained live after global cooldown breaker tripped",
+    );
+    assert(
+      !snap.warmSlotsLeakedOnTos,
+      "warm-slots-cleared-on-tos-latch",
+      "warmProc or btwWarmProc remained live after ToS disable latch tripped",
+    );
+    assert(
+      !snap.warmSlotsLeakedOnCredentialSwitch,
+      "warm-slots-cleared-on-credential-switch",
+      "warmProc or btwWarmProc remained live after switching agy-client credential identity",
     );
   },
 });

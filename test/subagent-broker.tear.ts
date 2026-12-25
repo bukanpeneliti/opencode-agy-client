@@ -9,10 +9,12 @@ interface ChildState {
   readonly id: string;
   readonly parentID: string;
   agent: string;
+  title?: string;
   model: { readonly providerID: string; readonly id: string };
   readonly location: { readonly directory: string };
   readonly metadata: Record<string, unknown>;
   readonly permissions: readonly unknown[];
+  time?: { busy?: number; idle?: number; updated?: number; archived?: number };
   inFlightPrompts: number;
   readonly messages: any[];
   readonly waiters: (() => void)[];
@@ -29,6 +31,10 @@ interface BrokerApp {
   readonly store: Map<string, unknown>;
   readonly sessions: Map<string, any>;
   readonly removedChildIDs: Set<string>;
+  readonly interruptedChildIDs: Set<string>;
+  readonly childPromptCounts: Map<string, number>;
+  readonly drainedParents: string[];
+  holdChildPrompts: boolean;
   readonly persistedBeforeDisposeChildIDs: Set<string>;
   removedPersistedChildID: string | null;
   removedSettledChildID: string | null;
@@ -47,6 +53,13 @@ interface BrokerApp {
   agentListFailing: boolean;
   restrictedGotServer: boolean;
   revokeDuringDiscover: boolean;
+  reconcileBusyChildOk: boolean;
+  reconcileBusyChildIssue: string | null;
+  reloadDetachOk: boolean;
+  shutdownInterruptOk: boolean;
+  disposeReasonIssue: string | null;
+  restoreBusyChildOk: boolean;
+  restoreBusyChildIssue: string | null;
 }
 
 interface BrokerSnapshot {
@@ -68,6 +81,13 @@ interface BrokerSnapshot {
   readonly knownChildrenCount: number;
   readonly removedPersistedChildID: string | null;
   readonly removedSettledChildID: string | null;
+  readonly reconcileBusyChildOk: boolean;
+  readonly reconcileBusyChildIssue: string | null;
+  readonly reloadDetachOk: boolean;
+  readonly shutdownInterruptOk: boolean;
+  readonly disposeReasonIssue: string | null;
+  readonly restoreBusyChildOk: boolean;
+  readonly restoreBusyChildIssue: string | null;
 }
 
 type Action =
@@ -79,6 +99,9 @@ type Action =
   | { readonly op: "seedDriftedResumeAgent" }
   | { readonly op: "seedDriftedResumeModel" }
   | { readonly op: "restoreInterrupted" }
+  | { readonly op: "reconcileBusyChild" }
+  | { readonly op: "disposeReloadVsShutdown"; readonly reason: "reload" | "shutdown" }
+  | { readonly op: "restoreBusyChildNoDuplicateResume" }
   | { readonly op: "continueChild"; readonly childSlot: 0 | 1 }
   | { readonly op: "cancelChild"; readonly childSlot: 0 | 1 }
   | { readonly op: "issueChildCap"; readonly childSlot: 0 | 1 }
@@ -113,6 +136,9 @@ type Reply =
       readonly seededCount: number;
       readonly promptedSeededCount: number;
     }
+  | { readonly op: "reconcileBusyChild"; readonly ok: boolean }
+  | { readonly op: "disposeReloadVsShutdown"; readonly reason: "reload" | "shutdown"; readonly ok: boolean }
+  | { readonly op: "restoreBusyChildNoDuplicateResume"; readonly ok: boolean }
   | {
       readonly op: "continueChild";
       readonly childSlot: 0 | 1;
@@ -210,6 +236,7 @@ function makeBrokerContext(app: BrokerApp): BrokerContext {
   const runChildPrompt = async (sessionID: string): Promise<void> => {
     const child = app.sessions.get(sessionID) as ChildState | undefined;
     if (!child) throw new Error(`session ${sessionID} not found`);
+    app.childPromptCounts.set(sessionID, (app.childPromptCounts.get(sessionID) ?? 0) + 1);
     if (app.seededResumeChildIDs.has(sessionID)) app.promptedSeededChildIDs.add(sessionID);
     const recordedModel = (child.metadata as any)?.opencodeAgyClientSubagent?.model;
     const liveModelStr = `${child.model.providerID}/${child.model.id}${(child.model as any).variant ? `#${(child.model as any).variant}` : ""}`;
@@ -223,6 +250,9 @@ function makeBrokerContext(app: BrokerApp): BrokerContext {
     child.inFlightPrompts += 1;
     app.maxConcurrentPromptsPerChild = Math.max(app.maxConcurrentPromptsPerChild, child.inFlightPrompts);
     if (child.inFlightPrompts > 1) app.concurrentPromptChildID = sessionID;
+    if (app.holdChildPrompts) {
+      return;
+    }
     await yieldTick();
     await yieldTick();
     if (child.outcome !== "interrupted") {
@@ -249,6 +279,26 @@ function makeBrokerContext(app: BrokerApp): BrokerContext {
       async get({ sessionID }: { readonly sessionID: string }): Promise<any> {
         await yieldTick();
         return app.sessions.get(sessionID);
+      },
+      async list(input?: { readonly parentID?: string; readonly archived?: boolean; readonly limit?: number }): Promise<any[]> {
+        await yieldTick();
+        const out: any[] = [];
+        for (const sess of app.sessions.values()) {
+          if (input?.parentID && sess.parentID !== input.parentID) continue;
+          if (input?.archived === false && sess.time?.archived) continue;
+          out.push({
+            id: sess.id,
+            parentID: sess.parentID,
+            agent: sess.agent,
+            model: sess.model,
+            location: sess.location,
+            title: sess.title,
+            time: sess.time,
+            metadata: sess.metadata,
+          });
+          if (typeof input?.limit === "number" && out.length >= input.limit) break;
+        }
+        return out;
       },
       async create(input: any): Promise<any> {
         await yieldTick();
@@ -303,9 +353,11 @@ function makeBrokerContext(app: BrokerApp): BrokerContext {
         return child ? [...child.messages] : [];
       },
       async interrupt({ sessionID }: { readonly sessionID: string }): Promise<void> {
+        app.interruptedChildIDs.add(sessionID);
         const child = app.sessions.get(sessionID) as ChildState | undefined;
         if (child) {
           child.outcome = "interrupted";
+          if (app.holdChildPrompts) child.inFlightPrompts = 0;
           flushWaiters(child);
         }
         await yieldTick();
@@ -404,6 +456,10 @@ function createBrokerApp(): BrokerApp {
     store: new Map(),
     sessions: new Map(),
     removedChildIDs: new Set(),
+    interruptedChildIDs: new Set(),
+    childPromptCounts: new Map(),
+    drainedParents: [],
+    holdChildPrompts: false,
     persistedBeforeDisposeChildIDs: new Set(),
     removedPersistedChildID: null,
     removedSettledChildID: null,
@@ -422,8 +478,18 @@ function createBrokerApp(): BrokerApp {
     agentListFailing: false,
     restrictedGotServer: false,
     revokeDuringDiscover: false,
+    reconcileBusyChildOk: false,
+    reconcileBusyChildIssue: null,
+    reloadDetachOk: false,
+    shutdownInterruptOk: false,
+    disposeReasonIssue: null,
+    restoreBusyChildOk: false,
+    restoreBusyChildIssue: null,
   };
   app.broker = new SubagentBroker(makeBrokerContext(app), process.cwd());
+  app.broker.setOnParentRunsDrained((parentID) => {
+    app.drainedParents.push(parentID);
+  });
   return app;
 }
 
@@ -548,6 +614,205 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
         ],
       });
       return { op: action.op, childSessionID };
+    }
+
+    if (action.op === "reconcileBusyChild") {
+      const local = createBrokerApp();
+      const childID = "busy-reconcile-c1";
+      const busyTs = Date.now();
+      const child: ChildState = {
+        id: childID,
+        parentID: "p1",
+        agent: "explore",
+        title: "busy child task",
+        model: { providerID: "openai", id: "gpt-5.4" },
+        location: { directory: process.cwd() },
+        metadata: {
+          opencodeAgyClientSubagent: {
+            parentSessionID: "p1",
+            agent: "explore",
+            runID: "reconcile-run-1",
+            model: "openai/gpt-5.4",
+            description: "busy child task",
+          },
+        },
+        permissions: [],
+        time: { busy: busyTs },
+        inFlightPrompts: 1,
+        messages: [],
+        waiters: [],
+      };
+      try {
+        await local.broker.start();
+        local.sessions.set(childID, child);
+        await local.broker.reconcileActiveRuns("p1");
+        const pending = await local.broker.findPendingParentSubagentWork("p1");
+        const adopted = (local.broker as any).childRuns.has(childID) && local.broker.hasActiveRuns("p1");
+        const foundPending = pending.some((p) => p.sessionID === childID);
+        const promptsBeforeIdle = local.childPromptCounts.get(childID) ?? 0;
+        if (!adopted || !foundPending || promptsBeforeIdle !== 0) {
+          app.reconcileBusyChildIssue ??= `adopted=${adopted} foundPending=${foundPending} prompts=${promptsBeforeIdle}`;
+          return { op: "reconcileBusyChild", ok: false };
+        }
+        child.time = { busy: busyTs, idle: busyTs + 1 };
+        child.messages.push({ type: "assistant", finish: "stop", content: [{ type: "text", text: "done" }] });
+        child.inFlightPrompts = 0;
+        flushWaiters(child);
+        const drainDeadline = Date.now() + 1_000;
+        while (!local.drainedParents.includes("p1") && Date.now() < drainDeadline) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 5));
+        }
+        if (!local.drainedParents.includes("p1") || local.broker.hasActiveRuns("p1")) {
+          app.reconcileBusyChildIssue ??= `drain missing drained=${local.drainedParents.join(",")} active=${local.broker.hasActiveRuns("p1")}`;
+          return { op: "reconcileBusyChild", ok: false };
+        }
+        app.reconcileBusyChildOk = true;
+        return { op: "reconcileBusyChild", ok: true };
+      } finally {
+        child.inFlightPrompts = 0;
+        flushWaiters(child);
+        await local.broker.dispose();
+      }
+    }
+
+    if (action.op === "disposeReloadVsShutdown") {
+      const local = createBrokerApp();
+      local.holdChildPrompts = true;
+      try {
+        await local.broker.start();
+        local.cap = await local.broker.issueCapability("p1", process.cwd(), "build");
+        const nonAgyRun = callTool(local, "run", {
+          description: "openai task",
+          prompt: "do openai work",
+          agent: "explore",
+          model: "openai/gpt-5.4",
+        });
+        const agyRun = callTool(local, "run", {
+          description: "agy task",
+          prompt: "do agy work",
+          agent: "explore",
+          model: "agy-client/gemini-4-neon",
+        });
+        const flightDeadline = Date.now() + 2_000;
+        while (Date.now() < flightDeadline) {
+          const runs = [...((local.broker as any).runs as Map<string, any>).values()];
+          if (runs.length >= 2 && runs.every((r: any) => r.promptDispatched === true)) break;
+          await new Promise<void>((resolve) => setTimeout(resolve, 5));
+        }
+        const nonAgyChild = local.knownChildren
+          .map((id) => local.sessions.get(id) as ChildState | undefined)
+          .find((c) => c?.model.providerID === "openai");
+        const agyChild = local.knownChildren
+          .map((id) => local.sessions.get(id) as ChildState | undefined)
+          .find((c) => c?.model.providerID === "agy-client");
+        const activeRuns = [...((local.broker as any).runs as Map<string, any>).values()];
+        if (!nonAgyChild || !agyChild || activeRuns.length < 2 || !activeRuns.every((r: any) => r.promptDispatched === true)) {
+          app.disposeReasonIssue ??= `children did not enter flight reason=${action.reason} known=${local.knownChildren.length} runs=${activeRuns.length} dispatched=${activeRuns.filter((r: any) => r.promptDispatched).length}`;
+          return { op: "disposeReloadVsShutdown", reason: action.reason, ok: false };
+        }
+        await local.broker.dispose({ reason: action.reason });
+        const nonAgyInterrupted = local.interruptedChildIDs.has(nonAgyChild.id);
+        const reloadCancelledRec = local.store.get((local.broker as any).reloadCancelledStorageKey()) as { entries?: Array<[string, number]> } | undefined;
+        const reloadCancelledIds = new Set((reloadCancelledRec?.entries ?? []).map(([id]) => id));
+        const interruptedRec = local.store.get((local.broker as any).interruptedRunsStorageKey()) as { runs?: Array<{ childSessionID?: string }> } | undefined;
+        const persistedIds = new Set((interruptedRec?.runs ?? []).map((r) => r.childSessionID).filter((v): v is string => typeof v === "string"));
+        if (action.reason === "reload") {
+          if (nonAgyInterrupted || reloadCancelledIds.has(nonAgyChild.id) || !persistedIds.has(agyChild.id)) {
+            app.disposeReasonIssue ??= `reload mismatch nonAgyInterrupted=${nonAgyInterrupted} nonAgyCancelled=${reloadCancelledIds.has(nonAgyChild.id)} agyPersisted=${persistedIds.has(agyChild.id)}`;
+            return { op: "disposeReloadVsShutdown", reason: action.reason, ok: false };
+          }
+          app.reloadDetachOk = true;
+        } else {
+          if (!nonAgyInterrupted) {
+            app.disposeReasonIssue ??= `shutdown did not interrupt non-agy child ${nonAgyChild.id}`;
+            return { op: "disposeReloadVsShutdown", reason: action.reason, ok: false };
+          }
+          app.shutdownInterruptOk = true;
+        }
+        for (const id of local.knownChildren) {
+          const c = local.sessions.get(id) as ChildState | undefined;
+          if (c) {
+            c.inFlightPrompts = 0;
+            flushWaiters(c);
+          }
+        }
+        await Promise.allSettled([nonAgyRun, agyRun]);
+        return { op: "disposeReloadVsShutdown", reason: action.reason, ok: true };
+      } finally {
+        for (const id of local.knownChildren) {
+          const c = local.sessions.get(id) as ChildState | undefined;
+          if (c) {
+            c.inFlightPrompts = 0;
+            flushWaiters(c);
+          }
+        }
+        await local.broker.dispose();
+      }
+    }
+
+    if (action.op === "restoreBusyChildNoDuplicateResume") {
+      const local = createBrokerApp();
+      const childID = "busy-restore-c1";
+      const busyTs = Date.now();
+      const child: ChildState = {
+        id: childID,
+        parentID: "p1",
+        agent: "explore",
+        title: "busy restored task",
+        model: { providerID: "openai", id: "gpt-5.4" },
+        location: { directory: process.cwd() },
+        metadata: {
+          opencodeAgyClientSubagent: {
+            parentSessionID: "p1",
+            agent: "explore",
+            runID: "restore-busy-run",
+            model: "openai/gpt-5.4",
+            description: "busy restored task",
+          },
+        },
+        permissions: [],
+        time: { busy: busyTs, idle: busyTs - 10 },
+        inFlightPrompts: 1,
+        messages: [],
+        waiters: [],
+      };
+      try {
+        local.sessions.set(childID, child);
+        local.seededResumeChildIDs.add(childID);
+        const storageKey = (local.broker as any).interruptedRunsStorageKey() as string;
+        local.store.set(storageKey, {
+          savedAt: busyTs - 5,
+          reason: "reload",
+          runs: [
+            {
+              runID: "restore-busy-run",
+              parentSessionID: "p1",
+              childSessionID: childID,
+              parentCwd: process.cwd(),
+              description: "busy restored task",
+              agent: "explore",
+              model: { providerID: "openai", id: "gpt-5.4" },
+              readOnly: true,
+            },
+          ],
+        });
+        await Promise.all([
+          local.broker.hydrateReloadCancelledChildren(),
+          local.broker.restoreInterruptedRuns(),
+        ]);
+        const prompted = local.promptedSeededChildIDs.has(childID) || (local.childPromptCounts.get(childID) ?? 0) > 0;
+        const attached = (local.broker as any).childRuns.has(childID);
+        if (prompted || !attached) {
+          app.restoreBusyChildIssue ??= `prompted=${prompted} attached=${attached}`;
+          return { op: "restoreBusyChildNoDuplicateResume", ok: false };
+        }
+        app.restoreBusyChildOk = true;
+        return { op: "restoreBusyChildNoDuplicateResume", ok: true };
+      } finally {
+        child.inFlightPrompts = 0;
+        flushWaiters(child);
+        await local.broker.dispose();
+      }
     }
 
     if (action.op === "restoreInterrupted") {
@@ -754,6 +1019,13 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       capabilitiesSize: broker.mcpServer.capabilities.size,
       orphanChildRun,
       knownChildrenCount: app.knownChildren.length,
+      reconcileBusyChildOk: app.reconcileBusyChildOk,
+      reconcileBusyChildIssue: app.reconcileBusyChildIssue,
+      reloadDetachOk: app.reloadDetachOk,
+      shutdownInterruptOk: app.shutdownInterruptOk,
+      disposeReasonIssue: app.disposeReasonIssue,
+      restoreBusyChildOk: app.restoreBusyChildOk,
+      restoreBusyChildIssue: app.restoreBusyChildIssue,
     };
   },
   async close(app): Promise<void> {
@@ -791,6 +1063,10 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
     options.push(choice({ op: "seedDriftedResumeAgent" }, 2));
     options.push(choice({ op: "seedDriftedResumeModel" }, 2));
     options.push(choice({ op: "restoreInterrupted" }, 3));
+    options.push(choice({ op: "reconcileBusyChild" }, 2));
+    options.push(choice({ op: "disposeReloadVsShutdown", reason: "reload" }, 2));
+    options.push(choice({ op: "disposeReloadVsShutdown", reason: "shutdown" }, 2));
+    options.push(choice({ op: "restoreBusyChildNoDuplicateResume" }, 2));
     options.push(choice({ op: "reissueCap", parentAgent: "build" }, 2));
     options.push(choice({ op: "reissueCap", parentAgent: "plan" }, 2));
     options.push(choice({ op: "parentInterrupt" }, 2));
@@ -922,6 +1198,10 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
     if (snap.maxConcurrentPromptsPerChild === 1) w.collect("serialized-child-prompts");
     if (snap.childRunsSize > 0 && snap.parentRunsSize > 0) w.collect("active-parent-child-runs");
     if (snap.disposed && snap.runsSize === 0 && snap.childRunsSize === 0 && snap.parentRunsSize === 0 && snap.capabilitiesSize === 0 && snap.hooksRegistered === 0) w.collect("disposed-drained");
+    if (snap.reconcileBusyChildOk) w.collect("reconcile-busy-child");
+    if (snap.reloadDetachOk) w.collect("reload-detach-non-agy");
+    if (snap.shutdownInterruptOk) w.collect("shutdown-interrupt-non-agy");
+    if (snap.restoreBusyChildOk) w.collect("restore-busy-child-no-dup");
     assert(
       snap.unexpectedRunError === null,
       "run-new-resolves-configured-subagent",
@@ -986,6 +1266,21 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
       snap.removedSettledChildID === null,
       "settled-child-never-removed",
       `session.remove was called for a settled child session: ${snap.removedSettledChildID}`,
+    );
+    assert(
+      snap.reconcileBusyChildIssue === null,
+      "reconcile-busy-child-adopts-and-drains",
+      `reconcileBusyChild failed: ${snap.reconcileBusyChildIssue ?? ""}`,
+    );
+    assert(
+      snap.disposeReasonIssue === null,
+      "dispose-reload-detaches-non-agy-shutdown-interrupts",
+      `disposeReloadVsShutdown failed: ${snap.disposeReasonIssue ?? ""}`,
+    );
+    assert(
+      snap.restoreBusyChildIssue === null,
+      "restore-busy-child-attaches-without-duplicate-resume",
+      `restoreBusyChildNoDuplicateResume failed: ${snap.restoreBusyChildIssue ?? ""}`,
     );
   },
 });

@@ -1,0 +1,37 @@
+name: Feature request
+description: Propose an enhancement or new capability for opencode-agy-client
+title: "[Feature]: "
+labels:
+  - enhancement
+body:
+  - type: checkboxes
+    id: verified
+    attributes:
+      label: Duplicate check
+      options:
+        - label: I checked open and closed issues to confirm this has not been requested yet.
+          required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or workflow
+      description: What problem does this solve, and why do existing settings or OpenCode features leave it unsolved?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe what you want added or changed.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: tos
+    attributes:
+      label: Scope check
+      options:
+        - label: This proposal stays within Antigravity ToS Section 6 (unmodified `agy` over ACP, no credential/token reuse or raw model proxying).
+          required: true

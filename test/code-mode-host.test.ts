@@ -2983,6 +2983,61 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
     }
   });
 
+  test("takeWarmWorker breaks same-millisecond spawnedAt ties by earliest spawnSeq even after re-insertion", async () => {
+    const cwd = process.cwd();
+    const host = new CodeModeHost(cwd, { enabled: true }, () => [], undefined, () => "build");
+    const hostAny = host as any;
+    const waitForProcessExit = async (child: any) => {
+      if (child.exitCode !== null || child.signalCode !== null) return true;
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 2_000);
+        child.once("exit", () => { clearTimeout(timer); resolve(); });
+      });
+      return child.exitCode !== null || child.signalCode !== null;
+    };
+    try {
+      const server = await host.buildMcpServer("tie-s1", cwd);
+      expect(server).toBeDefined();
+      const key = normalizePathKey(cwd);
+      const nodeBinary = hostAny.lastResolvedNodeBinary;
+      expect(typeof nodeBinary).toBe("string");
+      hostAny.scheduleWarmWorker(cwd, nodeBinary, 2);
+      const pool = hostAny.warmWorkers.get(key);
+      expect(pool).toBeDefined();
+      expect(pool.slots.length).toBe(2);
+      const earlierSlot = pool.slots[0];
+      const laterSlot = pool.slots[1];
+      expect(earlierSlot.spawnSeq).toBeLessThan(laterSlot.spawnSeq);
+      const tiedSpawnedAt = 1_000;
+      earlierSlot.spawnedAt = tiedSpawnedAt;
+      laterSlot.spawnedAt = tiedSpawnedAt;
+      const earlierChild = earlierSlot.child;
+      const laterChild = laterSlot.child;
+
+      expect(hostAny.takeWarmWorker(cwd, nodeBinary)).toBe(earlierChild);
+      expect(pool.slots.length).toBe(1);
+      expect(pool.slots[0].child).toBe(laterChild);
+
+      expect(hostAny.returnWarmWorker(cwd, nodeBinary, earlierChild, tiedSpawnedAt)).toBe(true);
+      expect(pool.slots.length).toBe(2);
+      expect(pool.slots[0].child).toBe(laterChild);
+      expect(pool.slots[1].child).toBe(earlierChild);
+      expect(pool.slots[1].spawnSeq).toBe(earlierSlot.spawnSeq);
+
+      expect(hostAny.takeWarmWorker(cwd, nodeBinary)).toBe(earlierChild);
+      expect(pool.slots.length).toBe(1);
+      expect(pool.slots[0].child).toBe(laterChild);
+
+      hostAny.returnWarmWorker(cwd, nodeBinary, earlierChild, tiedSpawnedAt);
+      await host.dispose();
+      expect(hostAny.warmWorkers.size).toBe(0);
+      expect(await waitForProcessExit(earlierChild)).toBe(true);
+      expect(await waitForProcessExit(laterChild)).toBe(true);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
   test("search() caches pre-tokenized catalog entries and invalidates on invalidateProxiedToolList and updateOptions", async () => {
     const cwd = process.cwd();
     let listCalls = 0;

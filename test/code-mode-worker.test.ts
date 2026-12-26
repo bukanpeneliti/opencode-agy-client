@@ -4407,6 +4407,8 @@ describe("Code Mode multiline grep pre-check and bounded read windows", () => {
 
 describe("external path permissions (OpenCode V2)", () => {
   const toPosix = (p: string) => p.replaceAll("\\", "/");
+  const realpathCanonicalSync = (p: string): string =>
+    typeof fs.realpathSync.native === "function" ? fs.realpathSync.native(p) : fs.realpathSync(p);
   const removeLink = (linkPath: string) => {
     try { fs.unlinkSync(linkPath); } catch { try { fs.rmdirSync(linkPath); } catch {} }
   };
@@ -4486,13 +4488,13 @@ describe("external path permissions (OpenCode V2)", () => {
           fs.writeFileSync(f2, "delta body\n", "utf8");
           fs.writeFileSync(f3, "gamma body\n", "utf8");
           fs.writeFileSync(nestedFile, "beta needle\nthird line\n", "utf8");
-          const canonicalExt = fs.realpathSync(extDir);
+          const canonicalExt = realpathCanonicalSync(extDir);
           const canonicalExtPosix = toPosix(canonicalExt);
           const expectedDirResource = `${canonicalExtPosix}/*`;
-          const canonicalF1Posix = toPosix(fs.realpathSync(f1));
-          const canonicalF2Posix = toPosix(fs.realpathSync(f2));
-          const canonicalF3Posix = toPosix(fs.realpathSync(f3));
-          const canonicalNestedPosix = toPosix(fs.realpathSync(nestedFile));
+          const canonicalF1Posix = toPosix(realpathCanonicalSync(f1));
+          const canonicalF2Posix = toPosix(realpathCanonicalSync(f2));
+          const canonicalF3Posix = toPosix(realpathCanonicalSync(f3));
+          const canonicalNestedPosix = toPosix(realpathCanonicalSync(nestedFile));
 
           const permissionCalls: any[] = [];
           let denyAll = false;
@@ -4650,8 +4652,8 @@ describe("external path permissions (OpenCode V2)", () => {
             fs.writeFileSync(path.join(approvedDir, "keep.txt"), "safe needle\n", "utf8");
             const deniedSecret = path.join(deniedDir, "secret.txt");
             fs.writeFileSync(deniedSecret, "secret needle\n", "utf8");
-            const canonicalApproved = fs.realpathSync(approvedDir);
-            const canonicalDenied = fs.realpathSync(deniedDir);
+            const canonicalApproved = realpathCanonicalSync(approvedDir);
+            const canonicalDenied = realpathCanonicalSync(deniedDir);
             const canonicalApprovedPosix = toPosix(canonicalApproved);
             const canonicalDeniedPosix = toPosix(canonicalDenied);
 
@@ -4788,7 +4790,7 @@ describe("external path permissions (OpenCode V2)", () => {
           fs.writeFileSync(rsaKey, "private key placeholder\n", "utf8");
           fs.writeFileSync(credFile, "cred needle\n", "utf8");
           fs.writeFileSync(safeFile, "safe needle\n", "utf8");
-          const canonicalSafePosix = toPosix(fs.realpathSync(safeFile));
+          const canonicalSafePosix = toPosix(realpathCanonicalSync(safeFile));
 
           const permissionCalls: any[] = [];
           await withPermissionCodeModeHost(

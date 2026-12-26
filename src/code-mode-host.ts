@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import type { Plugin } from "@opencode/plugin";
 import { terminateProcessTree } from "./binary.js";
 import {
@@ -33,11 +34,15 @@ const MAX_SEARCH_CATALOG_CACHE_ENTRIES = 32;
 const CODE_MODE_PRETTY_THRESHOLD_BYTES = 16_000;
 const toPosixPath = (p: string): string => p.replaceAll("\\", "/");
 const hasNonDriveColon = (p: string): boolean => p.replace(/^[A-Za-z]:(?:[\\/]|$)/, "").includes(":");
+const realpathNativeAsync = typeof fs.realpath?.native === "function" ? promisify(fs.realpath.native) : undefined;
+const realpathCanonical = (targetPath: string): Promise<string> =>
+  realpathNativeAsync ? realpathNativeAsync(targetPath) : fs.promises.realpath(targetPath);
 
 interface WarmWorkerSlot {
   readonly child: ChildProcessWithoutNullStreams;
   readonly nodeBinary: string;
   readonly spawnedAt: number;
+  readonly spawnSeq: number;
   timer: ReturnType<typeof setTimeout>;
   readonly detach: () => void;
 }
@@ -919,6 +924,8 @@ export class CodeModeHost {
   private readonly activeWorkers = new Map<string, Set<ChildProcess>>(); private readonly pendingTerminations = new Set<Promise<void>>();
   private readonly warmWorkers = new Map<string, WarmWorkspacePool>();
   private readonly warmWorkerSpawnedAt = new WeakMap<ChildProcessWithoutNullStreams, number>();
+  private readonly warmWorkerSpawnSeqs = new WeakMap<ChildProcessWithoutNullStreams, number>();
+  private warmWorkerSpawnSeq = 0;
   private readonly activeWorkspaceExecutions = new Map<string, number>();
   private readonly activeJobs = new Map<string, ActiveCodeModeJob>();
   private readonly completedJobs = new Map<string, CompletedCodeModeJob>();
@@ -2038,7 +2045,7 @@ export class CodeModeHost {
       }
       pattern = msg.pattern;
     }
-    const canonicalBoundaryDir = await fs.promises.realpath(boundaryDir);
+    const canonicalBoundaryDir = await realpathCanonical(boundaryDir);
     ensureActive();
     const boundaryStat = await fs.promises.stat(canonicalBoundaryDir);
     ensureActive();
@@ -2047,7 +2054,7 @@ export class CodeModeHost {
     }
     let canonicalTarget: string;
     try {
-      canonicalTarget = await fs.promises.realpath(targetPath);
+      canonicalTarget = await realpathCanonical(targetPath);
     } catch (error) {
       if (error && typeof error === "object" && ((error as NodeJS.ErrnoException).code === "ENOENT" || (error as NodeJS.ErrnoException).code === "ENOTDIR")) {
         canonicalTarget = path.resolve(targetPath);
@@ -2360,12 +2367,17 @@ export class CodeModeHost {
       if (pool.slots.length > 0) {
         let chosenIndex = 0;
         for (let i = 1; i < pool.slots.length; i += 1) {
-          if (pool.slots[i]!.spawnedAt < pool.slots[chosenIndex]!.spawnedAt) chosenIndex = i;
+          const candidate = pool.slots[i]!;
+          const chosen = pool.slots[chosenIndex]!;
+          if (candidate.spawnedAt < chosen.spawnedAt || (candidate.spawnedAt === chosen.spawnedAt && candidate.spawnSeq < chosen.spawnSeq)) {
+            chosenIndex = i;
+          }
         }
         const [slot] = pool.slots.splice(chosenIndex, 1);
         clearTimeout(slot!.timer);
         slot!.detach();
         this.warmWorkerSpawnedAt.set(slot!.child, slot!.spawnedAt);
+        this.warmWorkerSpawnSeqs.set(slot!.child, slot!.spawnSeq);
         return slot!.child;
       }
     }
@@ -2381,7 +2393,13 @@ export class CodeModeHost {
     return undefined;
   }
 
-  private returnWarmWorker(workspaceRoot: string, nodeBinary: string, child: ChildProcessWithoutNullStreams, spawnedAt: number): boolean {
+  private returnWarmWorker(
+    workspaceRoot: string,
+    nodeBinary: string,
+    child: ChildProcessWithoutNullStreams,
+    spawnedAt: number,
+    spawnSeq = this.warmWorkerSpawnSeqs.get(child) ?? ++this.warmWorkerSpawnSeq,
+  ): boolean {
     const key = normalizePathKey(workspaceRoot);
     if (this.server.disposed || !this.limits.enabled || !this.hasActiveCapabilityForWorkspace(key)) return false;
     if (child.killed || child.exitCode !== null || child.signalCode !== null || child.stdin.destroyed || !child.stdin.writable) return false;
@@ -2408,8 +2426,9 @@ export class CodeModeHost {
       child.stdin.off("error", onStdinError);
     };
     const timer = this.createWarmWorkerTimer(key, child);
-    const slot: WarmWorkerSlot = { child, nodeBinary, spawnedAt, timer, detach };
+    const slot: WarmWorkerSlot = { child, nodeBinary, spawnedAt, spawnSeq, timer, detach };
     this.warmWorkerSpawnedAt.set(child, spawnedAt);
+    this.warmWorkerSpawnSeqs.set(child, spawnSeq);
     pool.slots.push(slot);
     this.touchWarmWorkerPool(key, pool);
     return true;
@@ -2449,8 +2468,10 @@ export class CodeModeHost {
         child.stdin.off("error", onStdinError);
       };
       const timer = this.createWarmWorkerTimer(key, child);
-      const slot: WarmWorkerSlot = { child, nodeBinary, spawnedAt: Date.now(), timer, detach };
+      const spawnSeq = ++this.warmWorkerSpawnSeq;
+      const slot: WarmWorkerSlot = { child, nodeBinary, spawnedAt: Date.now(), spawnSeq, timer, detach };
       this.warmWorkerSpawnedAt.set(child, slot.spawnedAt);
+      this.warmWorkerSpawnSeqs.set(child, spawnSeq);
       pool.slots.push(slot);
     }
   }
@@ -2478,14 +2499,20 @@ export class CodeModeHost {
     };
     const mcpServerNames = [...(this.getOpenCodeVirtualTools().length > 0 ? [OPENCODE_NAMESPACE] : []), ...cachedRunTargets.map((t) => t.name)], deadlineMs = Date.now() + CODE_MODE_BACKGROUND_TIMEOUT_MS;
     const workspaceRoot = path.resolve(cap.cwd), workspaceKey = normalizePathKey(workspaceRoot);
-    const { child, workerSpawnedAt } = (() => {
+    const { child, workerSpawnedAt, workerSpawnSeq } = (() => {
       try {
         const taken = this.takeWarmWorker(workspaceRoot, nodeBinary);
-        if (taken) return { child: taken, workerSpawnedAt: this.warmWorkerSpawnedAt.get(taken) ?? Date.now() };
+        if (taken) {
+          const spawnSeq = this.warmWorkerSpawnSeqs.get(taken) ?? ++this.warmWorkerSpawnSeq;
+          this.warmWorkerSpawnSeqs.set(taken, spawnSeq);
+          return { child: taken, workerSpawnedAt: this.warmWorkerSpawnedAt.get(taken) ?? Date.now(), workerSpawnSeq: spawnSeq };
+        }
         const spawned = this.spawnWorkerProcess(nodeBinary, workspaceRoot);
         const spawnedAt = Date.now();
+        const spawnSeq = ++this.warmWorkerSpawnSeq;
         this.warmWorkerSpawnedAt.set(spawned, spawnedAt);
-        return { child: spawned, workerSpawnedAt: spawnedAt };
+        this.warmWorkerSpawnSeqs.set(spawned, spawnSeq);
+        return { child: spawned, workerSpawnedAt: spawnedAt, workerSpawnSeq: spawnSeq };
       } catch (error) { this.releaseExecutionSlot(); throw error; }
     })();
     this.activeWorkspaceExecutions.set(workspaceKey, (this.activeWorkspaceExecutions.get(workspaceKey) ?? 0) + 1);
@@ -2577,7 +2604,7 @@ export class CodeModeHost {
         this.activeCallsByExecution.delete(executionId); this.releaseExecutionSlot();
         let returnedToPool = false;
         if (cleanDone && reusable && !err && !job.backgrounded) {
-          returnedToPool = this.returnWarmWorker(workspaceRoot, nodeBinary, child, workerSpawnedAt);
+          returnedToPool = this.returnWarmWorker(workspaceRoot, nodeBinary, child, workerSpawnedAt, workerSpawnSeq);
         }
         if (remainingWs <= 0) this.scheduleWarmWorker(workspaceRoot, nodeBinary);
         if (!returnedToPool) {

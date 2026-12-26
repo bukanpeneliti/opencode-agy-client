@@ -18,7 +18,7 @@ export interface AgyQuotaBucket { readonly group: string; readonly window: strin
 interface AgyQuotaTextRow { readonly group: string; readonly window: string; readonly remaining: string; readonly resetTimeIso?: string; }
 interface AgyQuotaInfoSection { readonly title: string; readonly body: string; }
 interface ParsedAgyUsage { readonly buckets: readonly AgyQuotaBucket[]; readonly textRows: readonly AgyQuotaTextRow[]; readonly info: readonly AgyQuotaInfoSection[]; readonly responseText?: string; }
-interface AgyQuotaSnapshot { readonly buckets: readonly AgyQuotaBucket[]; readonly text?: string; }
+export interface AgyQuotaSnapshot { readonly buckets: readonly AgyQuotaBucket[]; readonly text?: string; readonly fetchedAtMs?: number; }
 
 const findEnvValue = (env: NodeJS.ProcessEnv, key: string, win = false): string | undefined => {
   if (!win) return env[key];
@@ -768,7 +768,7 @@ export async function fetchAgyQuotaStructured(options?: {
           } else buckets = parseAgyUsageTsv(await runUsage(["usage"]));
           const now = nowMs();
           if (parsedJson) text = formatParsedAgyUsage(parsedJson, now);
-          const snapshot: AgyQuotaSnapshot = { buckets, ...(text !== undefined ? { text } : {}) };
+          const snapshot: AgyQuotaSnapshot = { buckets, ...(text !== undefined ? { text } : {}), fetchedAtMs: now };
           agyQuotaLastSeen.set(lastSeenKey, { fetchedAtMs: now, snapshot });
           agyQuotaFailureCache.delete(cacheKey);
           if (cacheTtlMs > 0) agyQuotaCache.set(cacheKey, { expiresAtMs: now + cacheTtlMs, snapshot });

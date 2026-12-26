@@ -40,6 +40,7 @@ import {
   COOLDOWN_MAX_MS,
   COOLDOWN_MIN_MS,
   OPENCODE_INSTRUCTIONS_MAX_CHARS,
+  QUOTA_RECOVERY_PROBE_INTERVAL_MS,
   clearDeferredShutdownTurns,
   clearReloadHandoverRegistry,
   extractOpenCodeInstructionsAsync,
@@ -12257,5 +12258,432 @@ describe("bridge interaction gaps: read-only child enforcement, retire hardening
     } finally {
       await bridge.disposeAll({ allowHandover: false });
     }
+  });
+});
+
+describe("quota cooldown reconciliation and recovery probes (Issue #3)", () => {
+  const makeQuotaBridge = (root: string, storage: ReloadTestStorage, extra?: Record<string, unknown>) => {
+    const ctx: any = {
+      location: { directory: root, project: { id: "proj_issue3" } },
+      storage,
+      permission: { assert: async () => {} },
+      provider: { reload: async () => {} },
+      session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory: root } }) },
+    };
+    return new AgySessionBridge(ctx, root, {
+      disableHandover: true,
+      codeMode: { enabled: false },
+      skills: false,
+      worktrees: false,
+      ...extra,
+    } as any);
+  };
+
+  const makeBasicProc = (handlersRef: { current?: any }) => ({
+    isClosed: false,
+    agentVersion: "1.6.0",
+    supportsEmbeddedContext: () => true,
+    supportsImage: () => true,
+    supportsAudio: () => false,
+    supportsSystemPromptAppend: () => false,
+    supportsResumeSession: () => true,
+    supportsForkSession: () => true,
+    supportsCloseSession: () => true,
+    initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
+    authenticateIfConfigured: async () => false,
+    withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
+    newSession: async () => ({ sessionId: "acp-issue3-1", models: { currentModelId: "gemini-4-hydrogen-low" } }),
+    setConfigOption: async () => ({ configOptions: [] }),
+    setModel: async () => ({}),
+    prompt: async () => {
+      handlersRef.current?.onUpdate?.("acp-issue3-1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "recovered ok" } });
+      return { stopReason: "end_turn" };
+    },
+    notifyCancel: () => {},
+    closeSession: async () => {},
+    rebindHandlers: (next: any) => { handlersRef.current = { ...handlersRef.current, ...next }; },
+    setMcpServers: () => {},
+    dispose: async () => {},
+  });
+
+  test("reconcileCooldownsFromQuota enforces 60s floor, fresh fetchedAtMs, all-windows > 0, and matching group", async () => {
+    await withTempDir("agy-issue3-reconcile-", async (root) => {
+      const storage = createReloadTestStorage();
+      const bridge = makeQuotaBridge(root, storage);
+      try {
+        const t0 = Date.now();
+        const until = t0 + 5 * 60 * 60_000;
+        (bridge as any).cooldownsByBucket.set("gemini", {
+          until,
+          reason: "5h limit",
+          kind: "allowance",
+          retrySeconds: 18_000,
+          startedAt: t0,
+        });
+
+        // Inside 60s floor: kept active even with healthy rows
+        expect(bridge.reconcileCooldownsFromQuota(
+          [{ group: "Gemini", window: "5h", percentRemaining: 97 }],
+          { fetchedAtMs: t0 + 30_000, nowMs: t0 + 30_000 },
+        )).toEqual([]);
+        expect((bridge as any).cooldownsByBucket.has("gemini")).toBe(true);
+
+        // Stale pre-floor snapshot: kept active past floor
+        expect(bridge.reconcileCooldownsFromQuota(
+          [{ group: "Gemini", window: "5h", percentRemaining: 97 }],
+          { fetchedAtMs: t0 + 10_000, nowMs: t0 + 90_000 },
+        )).toEqual([]);
+        expect((bridge as any).cooldownsByBucket.has("gemini")).toBe(true);
+
+        // Partial zero window: kept active
+        expect(bridge.reconcileCooldownsFromQuota(
+          [
+            { group: "Gemini", window: "5h", percentRemaining: 97 },
+            { group: "Gemini", window: "7d", percentRemaining: 0 },
+          ],
+          { fetchedAtMs: t0 + 61_000, nowMs: t0 + 61_000 },
+        )).toEqual([]);
+        expect((bridge as any).cooldownsByBucket.has("gemini")).toBe(true);
+
+        // Missing bucket rows: only Claude/GPT or empty list keeps gemini blocked
+        expect(bridge.reconcileCooldownsFromQuota(
+          [{ group: "Claude/GPT", window: "5h", percentRemaining: 100 }],
+          { fetchedAtMs: t0 + 61_000, nowMs: t0 + 61_000 },
+        )).toEqual([]);
+        expect(bridge.reconcileCooldownsFromQuota([], { fetchedAtMs: t0 + 61_000, nowMs: t0 + 61_000 })).toEqual([]);
+        expect((bridge as any).cooldownsByBucket.has("gemini")).toBe(true);
+
+        // needsFreshQuotaForCooldownReconciliation tracks floor and snapshot freshness
+        expect(bridge.needsFreshQuotaForCooldownReconciliation(t0 + 61_000, t0 + 30_000)).toBe(false);
+        expect(bridge.needsFreshQuotaForCooldownReconciliation(t0 + 10_000, t0 + 90_000)).toBe(true);
+        expect(bridge.needsFreshQuotaForCooldownReconciliation(undefined, t0 + 61_000)).toBe(true);
+        expect(bridge.needsFreshQuotaForCooldownReconciliation(t0 + 61_000, t0 + 61_000)).toBe(false);
+
+        // Past 60s floor with all gemini windows > 0: clears and persists
+        expect(bridge.reconcileCooldownsFromQuota(
+          [
+            { group: "Gemini", window: "5h", percentRemaining: 97 },
+            { group: "Gemini", window: "7d", percentRemaining: 96 },
+          ],
+          { fetchedAtMs: t0 + 61_000, nowMs: t0 + 61_000 },
+        )).toEqual(["gemini"]);
+        expect((bridge as any).cooldownsByBucket.has("gemini")).toBe(false);
+        const persisted = await storage.get("opencode-agy-client:cooldowns:v1") as Record<string, unknown>;
+        expect(persisted.gemini).toBeUndefined();
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("global cooldown and ToS latch are never cleared by quota fetch and skip recovery probes", async () => {
+    await withTempDir("agy-issue3-global-", async (root) => {
+      const storage = createReloadTestStorage();
+      let probeCalls = 0;
+      const bridge = makeQuotaBridge(root, storage, {
+        fetchQuotaForRecovery: async () => {
+          probeCalls += 1;
+          return { buckets: [{ group: "Gemini", window: "5h", percentRemaining: 99 }], fetchedAtMs: Date.now() };
+        },
+      });
+      try {
+        const t0 = Date.now();
+        (bridge as any).cooldownsByBucket.set("global", { until: t0 + 120_000, reason: "PERMISSION_DENIED", startedAt: t0 - 90_000 });
+        (bridge as any).cooldownsByBucket.set("gemini", { until: t0 + 3_600_000, reason: "5h limit", kind: "allowance", startedAt: t0 - 90_000 });
+        expect(bridge.needsFreshQuotaForCooldownReconciliation(undefined, t0)).toBe(false);
+        expect(bridge.reconcileCooldownsFromQuota(
+          [{ group: "Gemini", window: "5h", percentRemaining: 99 }],
+          { fetchedAtMs: t0, nowMs: t0 },
+        )).toEqual([]);
+        expect((bridge as any).cooldownsByBucket.has("global")).toBe(true);
+        expect((bridge as any).cooldownsByBucket.has("gemini")).toBe(true);
+        const globalRes = await (bridge as any).maybeRecoverBucketCooldown("gemini-4-hydrogen-low");
+        expect(globalRes?.bucket).toBe("global");
+        expect(probeCalls).toBe(0);
+
+        (bridge as any).cooldownsByBucket.delete("global");
+        (bridge as any).latchTosDisabled("default", "ToS violation");
+        expect(bridge.reconcileCooldownsFromQuota(
+          [{ group: "Gemini", window: "5h", percentRemaining: 99 }],
+          { fetchedAtMs: t0, nowMs: t0 },
+        )).toEqual([]);
+        const tosRes = await (bridge as any).maybeRecoverBucketCooldown("gemini-4-hydrogen-low");
+        expect(tosRes?.bucket).toBe("gemini");
+        expect(probeCalls).toBe(0);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("throttled recovery probe clears bucket on doStream and /btw, respects interval, persists lastQuotaCheckAt, and handles legacy entries", async () => {
+    await withTempDir("agy-issue3-probe-", async (root) => {
+      const storage = createReloadTestStorage();
+      let probeCalls = 0;
+      let nextBuckets: readonly AgyQuotaBucket[] = [{ group: "Gemini", window: "5h", percentRemaining: 0 }];
+      const handlersRef: { current?: any } = {};
+      const bridge = makeQuotaBridge(root, storage, {
+        quotaRecoveryCheckIntervalMs: 60_000,
+        fetchQuotaForRecovery: async () => {
+          probeCalls += 1;
+          return { buckets: nextBuckets, fetchedAtMs: Date.now() };
+        },
+        createProc: (options: any) => {
+          handlersRef.current = { onUpdate: options?.onUpdate, onExit: options?.onExit };
+          return makeBasicProc(handlersRef) as any;
+        },
+      });
+      try {
+        const t0 = Date.now();
+        // Probe sees 0% -> refuses and persists lastQuotaCheckAt
+        (bridge as any).cooldownsByBucket.set("gemini", {
+          until: t0 + 3_600_000,
+          reason: "5h limit",
+          kind: "allowance",
+          retrySeconds: 3_600,
+          startedAt: t0 - 65_000,
+        });
+        const refused1 = await drainStream((await bridge.createLanguageModel("gemini-4-hydrogen-low").doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+          headers: { "x-opencode-session-id": "ses_p1", "x-opencode-request-kind": "primary" },
+        } as any)).stream);
+        expect(refused1.rawFinish).toBe("circuit_open");
+        expect(probeCalls).toBe(1);
+        const persisted = await storage.get("opencode-agy-client:cooldowns:v1") as Record<string, any>;
+        expect(typeof persisted.gemini?.lastQuotaCheckAt).toBe("number");
+        expect(persisted.gemini?.startedAt).toBe(t0 - 65_000);
+
+        // Retry within throttle interval -> no second probe
+        nextBuckets = [{ group: "Gemini", window: "5h", percentRemaining: 95 }];
+        const refused2 = await drainStream((await bridge.createLanguageModel("gemini-4-hydrogen-low").doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+          headers: { "x-opencode-session-id": "ses_p1", "x-opencode-request-kind": "primary" },
+        } as any)).stream);
+        expect(refused2.rawFinish).toBe("circuit_open");
+        expect(probeCalls).toBe(1);
+
+        // Retry after interval -> probes again, clears cooldown, and turn proceeds
+        const cur = (bridge as any).cooldownsByBucket.get("gemini");
+        (bridge as any).cooldownsByBucket.set("gemini", { ...cur, lastQuotaCheckAt: Date.now() - 61_000 });
+        const recovered = await drainStream((await bridge.createLanguageModel("gemini-4-hydrogen-low").doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+          headers: { "x-opencode-session-id": "ses_p1", "x-opencode-request-kind": "primary" },
+        } as any)).stream);
+        expect(probeCalls).toBe(2);
+        expect(recovered.text).toBe("recovered ok");
+        expect((bridge as any).cooldownsByBucket.has("gemini")).toBe(false);
+
+        // /btw (runEphemeralGenerate) also recovers on a healthy probe
+        (bridge as any).cooldownsByBucket.set("gemini", {
+          until: Date.now() + 3_600_000,
+          reason: "5h limit",
+          kind: "allowance",
+          startedAt: Date.now() - 65_000,
+        });
+        const btw = await drainStream((await (bridge as any).runEphemeralGenerate({
+          sessionID: "ses_btw_rec",
+          modelID: "gemini-4-hydrogen-low",
+          headers: {},
+          prompt: [{ role: "user", content: [{ type: "text", text: "quick question" }] }],
+        })).stream);
+        expect(probeCalls).toBe(3);
+        expect(btw.text).toBe("recovered ok");
+        expect((bridge as any).cooldownsByBucket.has("gemini")).toBe(false);
+
+        // Legacy persisted cooldown without startedAt clears immediately on fresh quota
+        await storage.set("opencode-agy-client:cooldowns:v1", {
+          gemini: { until: Date.now() + 24 * 60 * 60_000, kind: "allowance", reason: "legacy", retrySeconds: 341_561 },
+        });
+        const legacyBridge = makeQuotaBridge(root, storage);
+        try {
+          await (legacyBridge as any).loadPersistedCooldown();
+          expect((legacyBridge as any).cooldownsByBucket.get("gemini")?.startedAt).toBeUndefined();
+          expect(legacyBridge.reconcileCooldownsFromQuota(
+            [{ group: "Gemini", window: "5h", percentRemaining: 80 }],
+            { fetchedAtMs: Date.now() },
+          )).toEqual(["gemini"]);
+          expect((legacyBridge as any).cooldownsByBucket.has("gemini")).toBe(false);
+        } finally {
+          await legacyBridge.disposeAll({ allowHandover: false });
+        }
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("dedupes concurrent recovery probes, skips unavailable, fails closed on probe error, and exposes default interval", async () => {
+    await withTempDir("agy-issue3-edge-", async (root) => {
+      expect(QUOTA_RECOVERY_PROBE_INTERVAL_MS).toBe(5 * 60_000);
+      const storage = createReloadTestStorage();
+      let probeCalls = 0;
+      let releaseProbe!: () => void;
+      let probeMode: "hold" | "throw" = "hold";
+      const handlersRef: { current?: any } = {};
+      const bridge = makeQuotaBridge(root, storage, {
+        quotaRecoveryCheckIntervalMs: 60_000,
+        fetchQuotaForRecovery: async () => {
+          probeCalls += 1;
+          if (probeMode === "throw") throw new Error("PERMISSION_DENIED (code 403): quota backend blocked");
+          await new Promise<void>((r) => { releaseProbe = r; });
+          return { buckets: [{ group: "Gemini", window: "5h", percentRemaining: 90 }], fetchedAtMs: Date.now() };
+        },
+        createProc: (options: any) => {
+          handlersRef.current = { onUpdate: options?.onUpdate, onExit: options?.onExit };
+          return makeBasicProc(handlersRef) as any;
+        },
+      });
+      try {
+        // Concurrent probes deduped to 1 call
+        (bridge as any).cooldownsByBucket.set("gemini", {
+          until: Date.now() + 3_600_000,
+          reason: "5h limit",
+          kind: "allowance",
+          startedAt: Date.now() - 65_000,
+        });
+        const p1 = (bridge as any).maybeRecoverBucketCooldown("gemini-4-hydrogen-low");
+        const p2 = (bridge as any).maybeRecoverBucketCooldown("gemini-4-hydrogen-low");
+        await new Promise((r) => setTimeout(r, 15));
+        releaseProbe();
+        const [r1, r2] = await Promise.all([p1, p2]);
+        expect(probeCalls).toBe(1);
+        expect(r1).toBeUndefined();
+        expect(r2).toBeUndefined();
+
+        // unavailable skips recovery probe
+        (bridge as any).cooldownsByBucket.set("gemini", {
+          until: Date.now() + 3_600_000,
+          reason: "limit: 0",
+          kind: "unavailable",
+          startedAt: Date.now() - 65_000,
+        });
+        const unavailRes = await (bridge as any).maybeRecoverBucketCooldown("gemini-4-hydrogen-low");
+        expect(unavailRes?.kind).toBe("unavailable");
+        expect(probeCalls).toBe(1);
+
+        // Probe error fails closed, persists lastQuotaCheckAt, and invokes recordUsageFailure (setting global block)
+        probeMode = "throw";
+        (bridge as any).cooldownsByBucket.set("gemini", {
+          until: Date.now() + 3_600_000,
+          reason: "5h limit",
+          kind: "allowance",
+          startedAt: Date.now() - 65_000,
+        });
+        const errRes = await (bridge as any).maybeRecoverBucketCooldown("gemini-4-hydrogen-low");
+        expect(probeCalls).toBe(2);
+        expect(errRes?.bucket).toBe("global");
+        expect((bridge as any).cooldownsByBucket.has("gemini")).toBe(true);
+        const persisted = await storage.get("opencode-agy-client:cooldowns:v1") as Record<string, any>;
+        expect(typeof persisted.gemini?.lastQuotaCheckAt).toBe("number");
+        expect(bridge.getGlobalBlockState().kind).toBe("cooldown");
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("AgyRpc.status returns structured cooldowns array", async () => {
+    const store = new Map<string, any>();
+    const untilMs = Date.now() + 300_000;
+    store.set("opencode-agy-client:cooldowns:v1", {
+      gemini: { until: untilMs, reason: "5h limit", kind: "allowance", retrySeconds: 300, startedAt: Date.now() - 65_000 },
+    });
+    const storage = {
+      get: async (k: string) => store.get(k),
+      set: async (k: string, v: any) => { store.set(k, v); },
+      remove: async (k: string) => { store.delete(k); },
+    };
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-rpc-cooldowns-"));
+    let registeredHandlers: Record<string, any> | undefined;
+    const ctx: any = {
+      options: { quotaBridge: { enabled: false }, codeMode: { enabled: false }, skills: false, worktrees: false },
+      location: { directory: root, project: { id: "proj_rpc_cd" } },
+      storage,
+      provider: { reload: async () => {}, transform: async (fn: (editor: any) => void) => { fn({ get: () => undefined, remove: () => {}, add: () => {} }); } },
+      aisdk: { hook: async () => {} },
+      session: { hook: async () => {}, get: async () => ({}) },
+      event: { subscribe: () => ({ [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) }) }) },
+      rpc: { register: async (_def: any, handlers: Record<string, any>) => { registeredHandlers = handlers; return { events: { emit: async () => {} }, dispose: async () => {} }; } },
+    };
+    const dispose = await (plugin as any).setup(withPluginServices(ctx));
+    try {
+      const statusRes = await registeredHandlers!.status({});
+      expect(statusRes.block).toEqual({ kind: "none" });
+      expect(Array.isArray(statusRes.cooldowns)).toBe(true);
+      expect(statusRes.cooldowns).toHaveLength(1);
+      expect(statusRes.cooldowns[0]).toMatchObject({
+        bucket: "gemini",
+        untilMs,
+        reason: "5h limit",
+        kind: "allowance",
+      });
+      expect(statusRes.cooldowns[0].remainingSec).toBeGreaterThanOrEqual(1);
+    } finally {
+      if (typeof dispose === "function") await dispose();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("aborting one concurrent doStream unblocks with abort without cancelling shared recovery probe for sibling caller", async () => {
+    await withTempDir("agy-issue3-abort-isolation-", async (root) => {
+      const storage = createReloadTestStorage();
+      let probeCalls = 0;
+      let probeSignal: AbortSignal | undefined;
+      let markProbeStarted!: () => void;
+      const probeStarted = new Promise<void>((resolve) => { markProbeStarted = resolve; });
+      let releaseProbe!: () => void;
+      const handlersRef: { current?: any } = {};
+      const bridge = makeQuotaBridge(root, storage, {
+        quotaRecoveryCheckIntervalMs: 60_000,
+        fetchQuotaForRecovery: async ({ signal }: { signal?: AbortSignal }) => {
+          probeCalls += 1;
+          probeSignal = signal;
+          markProbeStarted();
+          await new Promise<void>((resolve) => { releaseProbe = resolve; });
+          return { buckets: [{ group: "Gemini", window: "5h", percentRemaining: 95 }], fetchedAtMs: Date.now() };
+        },
+        createProc: (options: any) => {
+          handlersRef.current = { onUpdate: options?.onUpdate, onExit: options?.onExit };
+          return makeBasicProc(handlersRef) as any;
+        },
+      });
+      try {
+        (bridge as any).cooldownsByBucket.set("gemini", {
+          until: Date.now() + 3_600_000,
+          reason: "5h limit",
+          kind: "allowance",
+          retrySeconds: 3_600,
+          startedAt: Date.now() - 65_000,
+        });
+        const model = bridge.createLanguageModel("gemini-4-hydrogen-low");
+        const ac1 = new AbortController();
+        const call1Promise = model.doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "caller 1" }] }],
+          headers: { "x-opencode-session-id": "ses_abort_1", "x-opencode-request-kind": "primary" },
+          abortSignal: ac1.signal,
+        } as any).then((res) => drainStream(res.stream));
+        const call2Promise = model.doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "caller 2" }] }],
+          headers: { "x-opencode-session-id": "ses_abort_2", "x-opencode-request-kind": "primary" },
+        } as any).then((res) => drainStream(res.stream));
+
+        await probeStarted;
+        ac1.abort();
+        const call1Result = await call1Promise;
+        expect(call1Result.rawFinish).toBe("error");
+        expect(String((call1Result.error as Error | undefined)?.message ?? call1Result.error ?? "")).toContain("Aborted");
+        expect(probeSignal?.aborted).toBe(false);
+        expect((bridge as any).quotaRecoveryProbeByBucket.has("gemini")).toBe(true);
+
+        releaseProbe();
+        const call2Result = await call2Promise;
+        expect(probeCalls).toBe(1);
+        expect(call2Result.text).toBe("recovered ok");
+        expect((bridge as any).cooldownsByBucket.has("gemini")).toBe(false);
+        expect((bridge as any).quotaRecoveryProbeByBucket.has("gemini")).toBe(false);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
   });
 });

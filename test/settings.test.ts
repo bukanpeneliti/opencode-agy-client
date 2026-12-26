@@ -2615,6 +2615,12 @@ test("RPC schemas and settings-store enum contracts stay aligned", () => {
     expect([eventName, Object.hasOwn(def.events, snake)]).toEqual(["rpc." + AGY_RPC_ID + "." + snake, true]);
   }
   expect(Object.keys(def.events).sort()).toEqual(events.map(([, name]) => name.slice(("rpc." + AGY_RPC_ID + ".").length)).sort());
+  const statusOutput = def.methods.status.output;
+  expect(statusOutput.required).not.toContain("cooldowns");
+  expect(statusOutput.properties.cooldowns.type).toBe("array");
+  expect(statusOutput.properties.cooldowns.items.required).toEqual(["bucket", "remainingSec", "untilMs", "reason"]);
+  expect(statusOutput.properties.cooldowns.items.properties.bucket.enum).toEqual(["global", "claude-gpt", "gemini", "other"]);
+  expect(statusOutput.properties.cooldowns.items.properties.kind.enum).toEqual(["allowance", "burst", "unavailable"]);
 });
 
 const trackAQueueKindsGen = gen.array(gen.constantFrom("ok", "okAsync", "rejectAsync", "throwSync"), { minLength: 1, maxLength: 6 });

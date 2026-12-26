@@ -1,5 +1,5 @@
 import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt";
-import { AgySessionBridge, type BridgeContext } from "../src/session-bridge.js";
+import { AgySessionBridge, COOLDOWN_MIN_MS, type BridgeContext } from "../src/session-bridge.js";
 
 const COOLDOWN_KEY = "opencode-agy-client:cooldowns:v1";
 const TOS_DISABLED_ERROR =
@@ -39,6 +39,10 @@ interface CooldownApp {
   warmSlotsLeakedOnGlobalBlock: boolean;
   warmSlotsLeakedOnTos: boolean;
   warmSlotsLeakedOnCredentialSwitch: boolean;
+  reconcileClearedGlobalOrTos: number;
+  reconcileClearedPrematurely: number;
+  reconcileFailedToClear: number;
+  reconcileClearedCount: number;
   readonly inFlightUncoveredBySession: Map<string, number>;
   readonly inFlightNonTosBySession: Map<string, number>;
 }
@@ -67,6 +71,10 @@ interface CooldownSnapshot {
   readonly warmSlotsLeakedOnGlobalBlock: boolean;
   readonly warmSlotsLeakedOnTos: boolean;
   readonly warmSlotsLeakedOnCredentialSwitch: boolean;
+  readonly reconcileClearedGlobalOrTos: number;
+  readonly reconcileClearedPrematurely: number;
+  readonly reconcileFailedToClear: number;
+  readonly reconcileClearedCount: number;
 }
 
 type Action =
@@ -78,7 +86,12 @@ type Action =
   | { readonly op: "switchCredential"; readonly target: ConnID; readonly integrationID: "agy-client" | "other-provider" }
   | { readonly op: "establishQuota429"; readonly sessionID: SessionID; readonly modelID: ModelID }
   | { readonly op: "recordUsageFailure"; readonly kind: "quota" | "tos" }
-  | { readonly op: "parkWarmSlots" };
+  | { readonly op: "parkWarmSlots" }
+  | {
+      readonly op: "reconcileQuota";
+      readonly bucket: "gemini" | "claude-gpt";
+      readonly mode: "positive-past-floor" | "positive-inside-floor" | "partial-zero";
+    };
 
 type Reply =
   | { readonly op: "seedAndReload"; readonly bucket: "gemini" | "global" }
@@ -96,7 +109,13 @@ type Reply =
   | { readonly op: "switchCredential"; readonly target: ConnID; readonly integrationID: "agy-client" | "other-provider"; readonly blockKind: string }
   | { readonly op: "establishQuota429"; readonly sessionID: SessionID; readonly modelID: ModelID; readonly rawFinish: string }
   | { readonly op: "recordUsageFailure"; readonly kind: "quota" | "tos"; readonly blockKind: string }
-  | { readonly op: "parkWarmSlots"; readonly parkedWarm: boolean; readonly parkedBtw: boolean };
+  | { readonly op: "parkWarmSlots"; readonly parkedWarm: boolean; readonly parkedBtw: boolean }
+  | {
+      readonly op: "reconcileQuota";
+      readonly bucket: "gemini" | "claude-gpt";
+      readonly mode: "positive-past-floor" | "positive-inside-floor" | "partial-zero";
+      readonly cleared: readonly string[];
+    };
 
 function cooldownCovers(bucket: CooldownBucket, modelID: ModelID): boolean {
   if (bucket === "global") return true;
@@ -269,8 +288,9 @@ function checkParkedDisposed(bridge: AgySessionBridge, prevWarm: any, prevBtw: a
 }
 
 function seedCooldown(store: Map<string, unknown>, bucket: "gemini" | "global"): void {
+  const now = Date.now();
   store.set(COOLDOWN_KEY, {
-    [bucket]: { until: Date.now() + 600_000, reason: "RESOURCE_EXHAUSTED (code 429)" },
+    [bucket]: { until: now + 600_000, startedAt: now, reason: "RESOURCE_EXHAUSTED (code 429)" },
   });
 }
 
@@ -305,6 +325,10 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
       warmSlotsLeakedOnGlobalBlock: false,
       warmSlotsLeakedOnTos: false,
       warmSlotsLeakedOnCredentialSwitch: false,
+      reconcileClearedGlobalOrTos: 0,
+      reconcileClearedPrematurely: 0,
+      reconcileFailedToClear: 0,
+      reconcileClearedCount: 0,
       inFlightUncoveredBySession: new Map(),
       inFlightNonTosBySession: new Map(),
     };
@@ -330,6 +354,66 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
       app.quota429Bucket = "none";
       app.bridge = makeBridge(app);
       return { op: "clearCooldown" };
+    }
+
+    if (action.op === "reconcileQuota") {
+      const bridge = app.bridge;
+      const connAtStart = app.activeConnId;
+      await (bridge as any).loadPersistedCooldown();
+      if ((bridge as any).disposed === true || app.bridge !== bridge || app.activeConnId !== connAtStart) {
+        return { op: "reconcileQuota", bucket: action.bucket, mode: action.mode, cleared: [] };
+      }
+      const blockBefore = bridge.getGlobalBlockState();
+      const tosBefore = blockBefore.kind === "tos_disabled" || app.tosLatchedForConn === app.activeConnId;
+      const globalBefore = blockBefore.kind !== "none" || app.activeCooldownBucket === "global";
+      const map = (bridge as any).cooldownsByBucket as Map<string, { until: number; reason: string; kind?: string; startedAt?: number }>;
+      const entry = map.get(action.bucket);
+      const startedAt = entry?.startedAt ?? Date.now();
+      const group = action.bucket === "gemini" ? "Gemini" : "Claude and GPT";
+      const nowMs =
+        action.mode === "positive-inside-floor"
+          ? startedAt + Math.floor(COOLDOWN_MIN_MS / 2)
+          : startedAt + COOLDOWN_MIN_MS + 1_000;
+      const activeNonUnavailableBefore =
+        entry !== undefined && entry.until > nowMs && entry.kind !== "unavailable";
+      const rows =
+        action.mode === "partial-zero"
+          ? [
+              { group, window: "5h", percentRemaining: 95 },
+              { group, window: "Weekly", percentRemaining: 0 },
+            ]
+          : [
+              { group, window: "5h", percentRemaining: 95 },
+              { group, window: "Weekly", percentRemaining: 95 },
+            ];
+      const cleared = bridge.reconcileCooldownsFromQuota(rows, { fetchedAtMs: nowMs, nowMs });
+      const blockAfter = bridge.getGlobalBlockState();
+      if (globalBefore || tosBefore) {
+        if (cleared.length > 0 || (blockBefore.kind !== "none" && blockAfter.kind === "none")) {
+          app.reconcileClearedGlobalOrTos += 1;
+        }
+      }
+      if (
+        (action.mode === "positive-inside-floor" || action.mode === "partial-zero") &&
+        cleared.includes(action.bucket)
+      ) {
+        app.reconcileClearedPrematurely += 1;
+      }
+      if (
+        action.mode === "positive-past-floor" &&
+        activeNonUnavailableBefore &&
+        !globalBefore &&
+        !tosBefore
+      ) {
+        const stillActive = bridge.getActiveCooldowns(nowMs).some((c) => c.bucket === action.bucket);
+        if (stillActive) app.reconcileFailedToClear += 1;
+      }
+      if (cleared.includes(action.bucket)) {
+        app.reconcileClearedCount += 1;
+        if (app.activeCooldownBucket === action.bucket) app.activeCooldownBucket = "none";
+        if (app.quota429Bucket === action.bucket) app.quota429Bucket = "none";
+      }
+      return { op: "reconcileQuota", bucket: action.bucket, mode: action.mode, cleared };
     }
 
     if (action.op === "parkWarmSlots") {
@@ -636,6 +720,10 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
       warmSlotsLeakedOnGlobalBlock: app.warmSlotsLeakedOnGlobalBlock,
       warmSlotsLeakedOnTos: app.warmSlotsLeakedOnTos,
       warmSlotsLeakedOnCredentialSwitch: app.warmSlotsLeakedOnCredentialSwitch,
+      reconcileClearedGlobalOrTos: app.reconcileClearedGlobalOrTos,
+      reconcileClearedPrematurely: app.reconcileClearedPrematurely,
+      reconcileFailedToClear: app.reconcileFailedToClear,
+      reconcileClearedCount: app.reconcileClearedCount,
     };
   },
   async close(app) {
@@ -651,12 +739,13 @@ export default test<Action>({
     "tos-latch-active": 5,
     "tos-latch-past-60s": 2,
     "session-429-bucket": 5,
+    "quota-reconciled": 5,
   },
   hosts: { bridge: cooldownHost },
   choices(w): Choice<Action>[] {
     const snap = w.snapshots.bridge;
     if (snap.activeCooldownBucket === "none" && snap.tosLatchedForConn === null) {
-      return [
+      const options: Choice<Action>[] = [
         choice({ op: "parkWarmSlots" }, 3),
         choice({ op: "seedAndReload", bucket: "gemini" }, 2),
         choice({ op: "seedAndReload", bucket: "global" }, 1),
@@ -666,6 +755,12 @@ export default test<Action>({
         choice({ op: "recordUsageFailure", kind: "tos" }, 2),
         choice({ op: "switchCredential", target: snap.activeConnId === "conn-a" ? "conn-b" : "conn-a", integrationID: "agy-client" }, 2),
       ];
+      if (snap.quota429Bucket === "gemini" || snap.quota429Bucket === "claude-gpt") {
+        options.push(choice({ op: "reconcileQuota", bucket: snap.quota429Bucket, mode: "positive-past-floor" }, 3));
+        options.push(choice({ op: "reconcileQuota", bucket: snap.quota429Bucket, mode: "positive-inside-floor" }, 2));
+        options.push(choice({ op: "reconcileQuota", bucket: snap.quota429Bucket, mode: "partial-zero" }, 2));
+      }
+      return options;
     }
     const options: Choice<Action>[] = [];
     for (const sessionID of ["s1", "s2"] as const) {
@@ -677,6 +772,13 @@ export default test<Action>({
         options.push(choice({ op: "sendPrompt", sessionID, modelID }, blocked ? 3 : 1));
       }
     }
+    const reconcileBucket: "gemini" | "claude-gpt" =
+      snap.activeCooldownBucket === "claude-gpt" || snap.quota429Bucket === "claude-gpt"
+        ? "claude-gpt"
+        : "gemini";
+    options.push(choice({ op: "reconcileQuota", bucket: reconcileBucket, mode: "positive-past-floor" }, 3));
+    options.push(choice({ op: "reconcileQuota", bucket: reconcileBucket, mode: "positive-inside-floor" }, 2));
+    options.push(choice({ op: "reconcileQuota", bucket: reconcileBucket, mode: "partial-zero" }, 2));
     if (snap.tosLatchedForConn !== null) {
       options.push(choice({ op: "expireCooldownPast60s" }, 3));
       const otherConn: ConnID = snap.activeConnId === "conn-a" ? "conn-b" : "conn-a";
@@ -712,6 +814,22 @@ export default test<Action>({
     if (snap.tosLatchedForConn !== null && snap.activeCooldownBucket === "none") w.collect("tos-latch-past-60s");
     if (snap.quota429Bucket !== "none" && snap.activeCooldownBucket === "none") w.collect("session-429-bucket");
     if (snap.warmSlotsParkedCount > 0) w.collect("warm-slots-parked");
+    if (snap.reconcileClearedCount > 0) w.collect("quota-reconciled");
+    assert(
+      snap.reconcileClearedGlobalOrTos === 0,
+      "reconcile-preserves-global-and-tos-blocks",
+      `${snap.reconcileClearedGlobalOrTos} quota reconciliation(s) cleared a global cooldown or ToS latch`,
+    );
+    assert(
+      snap.reconcileClearedPrematurely === 0,
+      "reconcile-respects-floor-and-zero-windows",
+      `${snap.reconcileClearedPrematurely} quota reconciliation(s) cleared a cooldown inside the floor or with a zero window`,
+    );
+    assert(
+      snap.reconcileFailedToClear === 0,
+      "reconcile-clears-positive-past-floor-bucket",
+      `${snap.reconcileFailedToClear} positive past-floor quota reconciliation(s) failed to clear an active bucket cooldown`,
+    );
     assert(
       snap.bypassedRequests === 0,
       "cooldown-blocks-all-covered-requests",

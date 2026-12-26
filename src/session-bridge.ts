@@ -9,7 +9,7 @@ import {
   type AcpDiscoveredModel, type AcpElicitationOutcome, type AcpElicitationRequestParams, type AcpPermissionOutcome,
   type AcpPermissionRequestParams, type AcpProcessOptions, type AcpPromptResult, type AcpSessionUpdate,
 } from "./acp-client.js";
-import { AgyNotFoundError, getLastSeenAgyQuota, hasEnvGeminiApiKey, isKnownAcpAuthMethod, resolveAgyBinaryDiagnostic, resolveAgyBinaryDiagnosticAsync, resolveAuthMethodDetailed, scrubSecrets, type AgyBinaryDiagnostic } from "./binary.js";
+import { AgyNotFoundError, getLastSeenAgyQuota, hasEnvGeminiApiKey, isAbortError, isKnownAcpAuthMethod, resolveAgyBinaryDiagnostic, resolveAgyBinaryDiagnosticAsync, resolveAuthMethodDetailed, scrubSecrets, type AgyBinaryDiagnostic, type AgyQuotaBucket, type AgyQuotaSnapshot } from "./binary.js";
 import { buildForwardedMcpServers, normalizeCodeModeOptions, prewarmCodeModeRuntime, resolveCodeModeRuntimeDiagnostic, resolveCodeModeRuntimeDiagnosticAsync, type AcpMcpServer, type CodeModeOptions, type CodeModeRuntimeDiagnostic, type McpForwardOptions } from "./code-mode-config.js";
 import { CodeModeHost, type CodeModeLiveToolEvent } from "./code-mode-host.js";
 import { normalizePathKey } from "./mcp-http.js";
@@ -19,7 +19,7 @@ import {
   SkillBridgeHost, buildOpenCodeSkillsInstructionBlockAsync, hasManualOpenCodeSkills, isOpenCodeSkillToolName,
   normalizeSkillId, resolveOpenCodeSkills, type OpenCodeSkillEntry, type ResolvedOpenCodeSkill,
 } from "./skill-bridge.js";
-import type { AgyBlockState } from "./rpc.js";
+import type { AgyBlockState, AgyCooldownInfo } from "./rpc.js";
 import type { SubagentBroker } from "./subagent-broker.js";
 import {
   ACP_PROVIDER_ID, ACP_STREAM_API_ERROR_NOTICE_PATTERN, ACP_STREAM_UNKNOWN_MODEL_KEY_PATTERN, ACP_STREAM_WARNING_RATE_LIMIT_PATTERN,
@@ -75,6 +75,12 @@ interface AgyBridgeOptions {
   readonly warmProcIdleMs?: number;
   readonly resolveCodeModeRuntimeDiagnostic?: () => CodeModeRuntimeDiagnostic;
   readonly onBlockStateChanged?: (state: AgyBlockState) => void;
+  readonly fetchQuotaForRecovery?: (input: {
+    readonly auth?: { readonly method?: string; readonly apiKey?: string; readonly identity?: string };
+    readonly signal?: AbortSignal;
+    readonly timeoutMs: number;
+  }) => Promise<AgyQuotaSnapshot>;
+  readonly quotaRecoveryCheckIntervalMs?: number;
   readonly btwTimeoutMs?: number;
   readonly reloadDisposalWaitMs?: number;
   readonly resumeRetryDelayMs?: number;
@@ -143,8 +149,18 @@ interface StoredSystemPromptInstructions {
 }
 
 type CooldownBucket = QuotaBucket | "global";
-interface CooldownEntry { readonly until: number; readonly reason: string; readonly kind?: QuotaErrorKind; readonly retrySeconds?: number; }
+interface CooldownEntry {
+  readonly until: number;
+  readonly reason: string;
+  readonly kind?: QuotaErrorKind;
+  readonly retrySeconds?: number;
+  readonly startedAt?: number;
+  readonly lastQuotaCheckAt?: number;
+}
 export const COOLDOWN_MIN_MS = 60_000, COOLDOWN_MAX_MS = 24 * 60 * 60 * 1000;
+export const QUOTA_RECOVERY_PROBE_INTERVAL_MS = 5 * 60_000;
+const NON_GLOBAL_COOLDOWN_BUCKETS: readonly QuotaBucket[] = ["claude-gpt", "gemini", "other"];
+const quotaBucketForAgyQuotaRow = (bucket: AgyQuotaBucket): QuotaBucket => quotaBucketForModel(`${bucket.group} ${bucket.window}`);
 const MAX_STREAMED_CODE_MODE_INNER_CALLS = 10;
 const SILENT_COMPACTION_MIN_PREV_TOKENS = 64_000;
 const SILENT_COMPACTION_MIN_DROP_TOKENS = 32_000;
@@ -1791,6 +1807,7 @@ export class AgySessionBridge {
   private sessions = new Map<string, BridgeSession>();
   private catalog: readonly AcpDiscoveredModel[] = [];
   private cooldownsByBucket = new Map<CooldownBucket, CooldownEntry>();
+  private quotaRecoveryProbeByBucket = new Map<QuotaBucket, Promise<void>>();
   private tosDisabledState?: { readonly identity: string; readonly reason: string };
   private authStatusReported = false;
   private orphanSweepPromise?: Promise<void>;
@@ -3065,10 +3082,7 @@ export class AgySessionBridge {
         permissionWaits: (target.permissionWaits ?? []).slice(-3).map((w) => ({ tool: w.tool, durationText: this.formatWaitDuration(w.durationMs), outcome: w.outcome })),
       };
     }
-    const cooldowns = COOLDOWN_BUCKETS.flatMap((bucket) => {
-      const c = this.cooldownsByBucket.get(bucket);
-      return c && c.until > now ? [{ bucket, remainingSec: Math.ceil((c.until - now) / 1000), reason: scrubSecrets(c.reason), ...(c.kind ? { kind: c.kind } : {}) }] : [];
-    });
+    const cooldowns = this.getActiveCooldowns(now);
     const tosDisabled = this.getTosDisabledState();
     const apiKeyMissing = authSummary.method === "gemini-api-key" && !authSummary.apiKeyFingerprint && !hasEnvGeminiApiKey();
     const activeTurns = [...this.sessions.values()].filter((sess) => Boolean(sess.activeTurn)).length;
@@ -3108,6 +3122,8 @@ export class AgySessionBridge {
             until: val.until, reason: typeof val.reason === "string" ? val.reason : "upstream error",
             ...(val.kind === "unavailable" || val.kind === "allowance" || val.kind === "burst" ? { kind: val.kind } : {}),
             ...(typeof val.retrySeconds === "number" && Number.isFinite(val.retrySeconds) && val.retrySeconds > 0 ? { retrySeconds: val.retrySeconds } : {}),
+            ...(typeof val.startedAt === "number" && Number.isFinite(val.startedAt) && val.startedAt > 0 ? { startedAt: val.startedAt } : {}),
+            ...(typeof val.lastQuotaCheckAt === "number" && Number.isFinite(val.lastQuotaCheckAt) && val.lastQuotaCheckAt > 0 ? { lastQuotaCheckAt: val.lastQuotaCheckAt } : {}),
           });
         }
       }
@@ -3129,7 +3145,13 @@ export class AgySessionBridge {
     if (this.lastAuthIdentity) this.persistedCooldownIdentity = this.lastAuthIdentity;
     const now = Date.now(), parsedMs = bucket !== "global" && c?.kind !== "unavailable" && typeof c?.retrySeconds === "number" && Number.isFinite(c.retrySeconds) && c.retrySeconds > 0 ? Math.round(c.retrySeconds * 1000) : 0;
     const durationMs = Math.min(COOLDOWN_MAX_MS, Math.max(COOLDOWN_MIN_MS, parsedMs)), existing = this.cooldownsByBucket.get(bucket);
-    const entry: CooldownEntry = { until: existing && existing.until > now ? Math.max(existing.until, now + durationMs) : now + durationMs, reason: reason.trim().slice(0, 180), ...(c ? { kind: c.kind } : {}), ...(c?.retrySeconds !== undefined ? { retrySeconds: c.retrySeconds } : {}) };
+    const entry: CooldownEntry = {
+      until: existing && existing.until > now ? Math.max(existing.until, now + durationMs) : now + durationMs,
+      reason: reason.trim().slice(0, 180),
+      startedAt: now,
+      ...(c ? { kind: c.kind } : {}),
+      ...(c?.retrySeconds !== undefined ? { retrySeconds: c.retrySeconds } : {}),
+    };
     this.cooldownsByBucket.set(bucket, entry); this.persistCooldowns(now);
     if (bucket === "global") { void this.disposeWarmProc(); void this.disposeBtwWarmProc(); this.notifyBlockStateChanged(); }
     return entry;
@@ -3181,6 +3203,138 @@ export class AgySessionBridge {
     else return this.getGlobalBlockState();
     this.notifyBlockStateChanged();
     return this.getGlobalBlockState();
+  }
+
+  getActiveCooldowns(now = Date.now()): readonly AgyCooldownInfo[] {
+    return COOLDOWN_BUCKETS.flatMap((bucket) => {
+      const c = this.cooldownsByBucket.get(bucket);
+      return c && c.until > now
+        ? [{ bucket, remainingSec: Math.max(1, Math.ceil((c.until - now) / 1000)), untilMs: c.until, reason: scrubSecrets(c.reason), ...(c.kind ? { kind: c.kind } : {}) }]
+        : [];
+    });
+  }
+
+  needsFreshQuotaForCooldownReconciliation(lastSeenFetchedAtMs?: number, now = Date.now()): boolean {
+    if (this.getGlobalBlockState().kind !== "none") return false;
+    return NON_GLOBAL_COOLDOWN_BUCKETS.some((bucket) => {
+      const c = this.cooldownsByBucket.get(bucket);
+      if (!c || c.until <= now || c.kind === "unavailable") return false;
+      const pastFloor = c.startedAt === undefined || now >= c.startedAt + COOLDOWN_MIN_MS;
+      const staleSnapshot = lastSeenFetchedAtMs === undefined || (c.startedAt !== undefined && lastSeenFetchedAtMs < c.startedAt + COOLDOWN_MIN_MS);
+      return pastFloor && staleSnapshot;
+    });
+  }
+
+  reconcileCooldownsFromQuota(
+    buckets: readonly AgyQuotaBucket[],
+    options?: { readonly fetchedAtMs?: number; readonly nowMs?: number },
+  ): readonly QuotaBucket[] {
+    if (this.getGlobalBlockState().kind !== "none") return [];
+    const now = options?.nowMs ?? Date.now();
+    const fetchedAtMs = options?.fetchedAtMs;
+    const grouped = new Map<QuotaBucket, AgyQuotaBucket[]>();
+    for (const row of buckets) {
+      const bucket = quotaBucketForAgyQuotaRow(row);
+      let list = grouped.get(bucket);
+      if (!list) { list = []; grouped.set(bucket, list); }
+      list.push(row);
+    }
+    const cleared: QuotaBucket[] = [];
+    for (const bucket of NON_GLOBAL_COOLDOWN_BUCKETS) {
+      const c = this.cooldownsByBucket.get(bucket);
+      if (!c || c.until <= now || c.kind === "unavailable") continue;
+      if (c.startedAt !== undefined) {
+        const floorAt = c.startedAt + COOLDOWN_MIN_MS;
+        if (now < floorAt || fetchedAtMs === undefined || fetchedAtMs < floorAt) continue;
+      }
+      const matching = grouped.get(bucket) ?? [];
+      if (matching.length > 0 && matching.every((b) => Number.isFinite(b.percentRemaining) && b.percentRemaining > 0)) {
+        this.cooldownsByBucket.delete(bucket);
+        cleared.push(bucket);
+      }
+    }
+    if (cleared.length > 0) this.persistCooldowns(now);
+    return cleared;
+  }
+
+  private async maybeRecoverBucketCooldown(
+    modelID: string,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<(CooldownEntry & { readonly bucket: CooldownBucket }) | undefined> {
+    if (options?.signal?.aborted) return undefined;
+    const initial = this.cooldownForModel(modelID);
+    if (!initial) return undefined;
+    if (
+      initial.bucket === "global"
+      || initial.kind === "unavailable"
+      || this.getGlobalBlockState().kind !== "none"
+      || !this.bridgeOptions.fetchQuotaForRecovery
+    ) {
+      return initial;
+    }
+    const waitForProbe = async (p: Promise<void>): Promise<void> => {
+      const sig = options?.signal;
+      if (!sig) {
+        await p;
+        return;
+      }
+      if (sig.aborted) return;
+      let onAbort!: () => void;
+      try {
+        await new Promise<void>((resolve) => {
+          onAbort = () => resolve();
+          sig.addEventListener("abort", onAbort, { once: true });
+          p.then(() => resolve(), () => resolve());
+        });
+      } finally {
+        sig.removeEventListener("abort", onAbort);
+      }
+    };
+    const bucket = initial.bucket;
+    const existingProbe = this.quotaRecoveryProbeByBucket.get(bucket);
+    if (existingProbe) {
+      await waitForProbe(existingProbe);
+      if (options?.signal?.aborted) return undefined;
+      return this.cooldownForModel(modelID);
+    }
+    const now = Date.now();
+    const intervalMs = this.bridgeOptions.quotaRecoveryCheckIntervalMs ?? QUOTA_RECOVERY_PROBE_INTERVAL_MS;
+    if (initial.startedAt !== undefined && now < initial.startedAt + COOLDOWN_MIN_MS) return initial;
+    if (initial.lastQuotaCheckAt !== undefined && now - initial.lastQuotaCheckAt < intervalMs) return initial;
+    let probe!: Promise<void>;
+    probe = (async () => {
+      try {
+        const auth = await this.resolveAuth().catch(() => undefined);
+        if (this.disposed) return;
+        if (this.getGlobalBlockState(auth?.identity).kind !== "none") return;
+        const current = this.cooldownsByBucket.get(bucket);
+        const stampAt = Date.now();
+        if (!current || current.until <= stampAt || current.kind === "unavailable") return;
+        this.cooldownsByBucket.set(bucket, { ...current, lastQuotaCheckAt: stampAt });
+        this.persistCooldowns(stampAt);
+        try {
+          const snap = await this.bridgeOptions.fetchQuotaForRecovery!({
+            auth,
+            signal: this.disposeAbort.signal,
+            timeoutMs: 10_000,
+          });
+          if (this.disposed) return;
+          if (auth?.identity && this.lastAuthIdentity && auth.identity !== this.lastAuthIdentity) return;
+          this.reconcileCooldownsFromQuota(snap.buckets, { fetchedAtMs: snap.fetchedAtMs ?? Date.now() });
+        } catch (err) {
+          if (this.disposed || this.disposeAbort.signal.aborted || isAbortError(err)) return;
+          this.recordUsageFailure(err, { authMethod: auth?.method, apiKey: auth?.apiKey });
+        }
+      } finally {
+        if (this.quotaRecoveryProbeByBucket.get(bucket) === probe) {
+          this.quotaRecoveryProbeByBucket.delete(bucket);
+        }
+      }
+    })();
+    this.quotaRecoveryProbeByBucket.set(bucket, probe);
+    await waitForProbe(probe);
+    if (options?.signal?.aborted) return undefined;
+    return this.cooldownForModel(modelID);
   }
 
   private cooldownForModel(modelID: string): (CooldownEntry & { readonly bucket: CooldownBucket }) | undefined {
@@ -5809,7 +5963,8 @@ export class AgySessionBridge {
     if (abortSignal?.aborted) return { stream: this.immediateErrorStream(new Error("Aborted"), "error") };
     const tosDisabled = this.getTosDisabledState(this.sessions.get(sessionID)?.authIdentity ?? this.lastAuthIdentity);
     if (tosDisabled) return { stream: this.immediateErrorStream(new Error(`Google disabled Antigravity on this account for a Terms of Service violation (${tosDisabled.reason}). Switch accounts or API keys with /connect, or reload after appeal.`), "tos_disabled") };
-    const cooldown = this.cooldownForModel(modelID);
+    const cooldown = await this.maybeRecoverBucketCooldown(modelID, { signal: abortSignal });
+    if (abortSignal?.aborted) return { stream: this.immediateErrorStream(new Error("Aborted"), "error") };
     if (cooldown) return { stream: this.immediateErrorStream(new Error(formatCircuitOpenMessage(cooldown)), "circuit_open") };
     if ((this.btwQueuedCounts.get(sessionID) ?? 0) >= BTW_MAX_QUEUED_PER_SESSION) return { stream: this.immediateErrorStream(new Error("Too many concurrent side questions for this session. Wait for one to finish and try again."), "btw_queue_full") };
 
@@ -5885,7 +6040,8 @@ export class AgySessionBridge {
             if (abortSignal?.aborted) throw new Error("Aborted");
             const tosAfterQueue = this.getTosDisabledState(this.sessions.get(sessionID)?.authIdentity ?? this.lastAuthIdentity);
             if (tosAfterQueue) throw new Error(`Google disabled Antigravity on this account for a Terms of Service violation (${tosAfterQueue.reason}). Switch accounts or API keys with /connect, or reload after appeal.`);
-            const cooldownAfterQueue = this.cooldownForModel(modelID);
+            const cooldownAfterQueue = await this.maybeRecoverBucketCooldown(modelID, { signal: combinedAbort.signal });
+            if (combinedAbort.signal.aborted) throw new Error("Aborted");
             if (cooldownAfterQueue) throw new Error(formatCircuitOpenMessage(cooldownAfterQueue));
             const auth = await raceAbort(this.resolveAuth());
             secrets = auth.apiKey ? [auth.apiKey] : undefined;
@@ -6218,7 +6374,8 @@ export class AgySessionBridge {
         if (tosDisabled) {
           return { stream: bridge.immediateErrorStream(createAcpApiCallError({ message: `Google disabled Antigravity on this account for a Terms of Service violation (${tosDisabled.reason}). Switch accounts or API keys with /connect, or reload after appeal.`, statusCode: 403, errorCode: "permission_denied" }), "tos_disabled") };
         }
-        const cooldown = bridge.cooldownForModel(modelID);
+        const cooldown = await bridge.maybeRecoverBucketCooldown(modelID, { signal: abortSignal });
+        if (abortSignal?.aborted) return { stream: bridge.immediateErrorStream(new Error("Aborted"), "error") };
         if (cooldown) {
           const isG = cooldown.bucket === "global", code = isG ? "permission_denied" : cooldown.kind === "allowance" || cooldown.kind === "unavailable" ? "insufficient_quota" : "rate_limit_exceeded";
           return { stream: bridge.immediateErrorStream(createAcpApiCallError({ message: formatCircuitOpenMessage(cooldown), statusCode: isG ? 403 : 429, retryAfterSeconds: Math.max(1, Math.ceil((cooldown.until - Date.now()) / 1000)), errorCode: code }), "circuit_open") };

@@ -44,7 +44,7 @@ export interface AgyStatusSnapshot {
   };
   readonly tosDisabled?: { readonly reason: string };
   readonly warnings: readonly { readonly category: string; readonly message: string }[];
-  readonly cooldowns: readonly { readonly bucket: StatusCooldownBucket; readonly remainingSec: number; readonly reason: string; readonly kind?: QuotaErrorKind }[];
+  readonly cooldowns: readonly { readonly bucket: StatusCooldownBucket; readonly remainingSec: number; readonly untilMs?: number; readonly reason: string; readonly kind?: QuotaErrorKind }[];
 }
 
 type StatusBridgeKey = "codeMode" | "skills" | "worktrees" | "subagents" | "forwardedMcp";

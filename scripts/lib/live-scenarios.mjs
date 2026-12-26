@@ -1093,6 +1093,32 @@ function isExplicit(ctx, name) {
   return false;
 }
 
+const VALID_COOLDOWN_BUCKETS = new Set(["global", "claude-gpt", "gemini", "other"]);
+
+function assertStatusCooldowns(status, label) {
+  if (!Array.isArray(status?.cooldowns)) {
+    throw new Error(`${label}: AgyRpc.status cooldowns must be an array`);
+  }
+  for (let i = 0; i < status.cooldowns.length; i += 1) {
+    const entry = status.cooldowns[i];
+    if (!entry || typeof entry !== "object") {
+      throw new Error(`${label}: AgyRpc.status cooldowns[${i}] must be an object`);
+    }
+    if (!VALID_COOLDOWN_BUCKETS.has(entry.bucket)) {
+      throw new Error(`${label}: AgyRpc.status cooldowns[${i}].bucket=${JSON.stringify(entry.bucket)} is invalid`);
+    }
+    if (typeof entry.remainingSec !== "number" || !Number.isFinite(entry.remainingSec)) {
+      throw new Error(`${label}: AgyRpc.status cooldowns[${i}].remainingSec=${JSON.stringify(entry.remainingSec)} is not finite`);
+    }
+    if (typeof entry.untilMs !== "number" || !Number.isFinite(entry.untilMs)) {
+      throw new Error(`${label}: AgyRpc.status cooldowns[${i}].untilMs=${JSON.stringify(entry.untilMs)} is not finite`);
+    }
+    if (typeof entry.reason !== "string") {
+      throw new Error(`${label}: AgyRpc.status cooldowns[${i}].reason is not a string`);
+    }
+  }
+}
+
 async function scenarioBootstrap(ctx) {
   const harness = ctx.harness;
   const plugin = await waitForPlugin(ctx);
@@ -1122,6 +1148,7 @@ async function scenarioBootstrap(ctx) {
   if (!status || typeof status !== "object" || typeof status.summary !== "string" || !status.summary.trim()) {
     throw new Error("bootstrap: AgyRpc.status({ verbose: true }) returned no summary");
   }
+  assertStatusCooldowns(status, "bootstrap");
   const commandRes = await harness.api("GET", `/api/command?${locationQuery(harness)}`);
   if (!commandRes.ok) {
     throw new Error(`bootstrap: GET /api/command failed: HTTP ${commandRes.status}${commandRes.text ? `: ${truncate(commandRes.text, 300)}` : ""}`);
@@ -1243,6 +1270,7 @@ async function scenarioSmoke(ctx) {
     const turn = await runTurnAsserted(ctx, sessionID, prompt, {}, "smoke turn");
     const status = await rpcCall(ctx, "status", { sessionID });
     if (!status || typeof status !== "object") throw new Error("smoke: AgyRpc.status returned no output");
+    assertStatusCooldowns(status, "smoke");
     return {
       status: "ok",
       sessionID,

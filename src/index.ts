@@ -4,7 +4,7 @@ import type { Integration, Provider } from "@opencode/plugin";
 import type { RpcCallContext, RpcRegistration } from "@opencode/plugin/promise/rpc";
 import type { AcpDiscoveredModel } from "./acp-client.js";
 import { SubagentBroker } from "./subagent-broker.js";
-import { abortError, clearAgyQuotaCache, fetchAgyQuotaStructured, formatAgyQuotaBuckets, isAbortError, resolveAgyBinaryDiagnosticAsync, scrubSecrets } from "./binary.js";
+import { abortError, clearAgyQuotaCache, fetchAgyQuotaStructured, formatAgyQuotaBuckets, getLastSeenAgyQuota, isAbortError, resolveAgyBinaryDiagnosticAsync, scrubSecrets } from "./binary.js";
 import { isValidQuotaBridgeToken, parseEnvQuotaBridgePort, QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV, startAgyQuotaBridge, toQuotaV1Payload, type AgyQuotaBridgeHandle } from "./quota-bridge.js";
 import { ACP_PROVIDER_ID, defaultContextLimitForModel, flagAcpToolErrors, PLUGIN_ID, sanitizeForAcpModel, sanitizeForNonAcpModel, summarizeTitleFromMessages } from "./prompt-guard.js";
 import { AgySessionBridge, clearReloadHandoverForLocation, extractOpenCodeDate, extractOpenCodeInstructionsAsync, isTempDirectory, resolveAgentSystem, writeAcpTurnContext } from "./session-bridge.js";
@@ -158,6 +158,20 @@ export default Plugin.define({
       isTodoToolEnabled: () => todoToolEnabled,
       subagentBroker, subagentWarning, resolveSessionProviderID,
       onBlockStateChanged: (state: AgyBlockState) => { void rpcRegistration?.events.emit("state_changed", { ...state }).catch(() => {}); },
+      fetchQuotaForRecovery: async (input) => {
+        const snap = await fetchAgyQuotaStructured({
+          authMethod: input.auth?.method ?? (effectiveSettings.authMethod || undefined),
+          apiKey: input.auth?.apiKey,
+          agyVersion: bridgeRef?.getAgyVersion(),
+          timeoutMs: input.timeoutMs,
+          forceRefresh: true,
+          signal: input.signal,
+        });
+        const text = snap.text ?? formatAgyQuotaBuckets(snap.buckets);
+        const entries = toQuotaV1Payload(snap.buckets).entries.map((e) => ({ name: e.name, percentRemaining: e.percentRemaining, label: e.label, ...(e.resetTimeIso !== undefined ? { resetTimeIso: e.resetTimeIso } : {}) }));
+        void emitQuotaUpdated(entries, text).catch(() => {});
+        return snap;
+      },
     });
     bridgeRef = bridge;
     if (legacyOptionsNotice) bridge.addStartupWarning("config", legacyOptionsNotice);
@@ -261,13 +275,15 @@ export default Plugin.define({
       if (block.kind !== "none") return { ok: false as const, blocked: true as const, block, message: block.message ?? "Antigravity quota check is paused." };
       const authMethod = auth?.method ?? (effectiveSettings.authMethod || undefined);
       const force = options?.force === true;
+      const lastSeen = getLastSeenAgyQuota({ authMethod, apiKey: auth?.apiKey });
+      const forceForCooldown = !force && bridge.needsFreshQuotaForCooldownReconciliation(lastSeen?.fetchedAtMs);
       try {
         const snap = await fetchAgyQuotaStructured({
           authMethod,
           apiKey: auth?.apiKey,
           agyVersion: bridge.getAgyVersion(),
           ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-          ...(force
+          ...(force || forceForCooldown
             ? { forceRefresh: true }
             : {
                 staleWhileRevalidateMs: QUOTA_RPC_SWR_MS,
@@ -275,6 +291,7 @@ export default Plugin.define({
               }),
           signal: options?.signal,
         });
+        bridge.reconcileCooldownsFromQuota(snap.buckets, { fetchedAtMs: snap.fetchedAtMs ?? Date.now() });
         const text = snap.text ?? formatAgyQuotaBuckets(snap.buckets);
         const entries = toQuotaV1Payload(snap.buckets).entries.map((e) => ({ name: e.name, percentRemaining: e.percentRemaining, label: e.label, ...(e.resetTimeIso !== undefined ? { resetTimeIso: e.resetTimeIso } : {}) }));
         await emitQuotaUpdated(entries, text);
@@ -550,6 +567,7 @@ export default Plugin.define({
                 activeSessionCount: bridge.getActiveSessionCount(), apiKeyAuth: bridge.isApiKeyAuth(),
                 tui: { enabled: true, commands: effectiveSettings.tui.commands, quotaIndicator: effectiveSettings.tui.quotaIndicator, sidebar: effectiveSettings.tui.sidebar },
                 block,
+                cooldowns: bridge.getActiveCooldowns(),
               };
               if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
               return result;

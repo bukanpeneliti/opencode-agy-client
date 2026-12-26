@@ -4,6 +4,8 @@ import { AGY_RPC_ID } from "./rpc-events.js";
 export { AGY_RPC_EVENT_TYPES, AGY_RPC_ID, QUOTA_BRIDGE_TOKEN_MIN_LENGTH } from "./rpc-events.js";
 
 const BLOCK_KINDS = ["cooldown", "tos_disabled", "none"] as const;
+const COOLDOWN_BUCKETS = ["global", "claude-gpt", "gemini", "other"] as const;
+const COOLDOWN_KINDS = ["allowance", "burst", "unavailable"] as const;
 export const AUTH_METHODS = ["", "oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"] as const;
 const GUI_QUOTA_PILL_MODES = ["auto", "always", "off"] as const;
 const TOKEN_SOURCES = ["env", "storage", "none"] as const;
@@ -28,6 +30,14 @@ export interface AgyBlockState {
   readonly kind: AgyBlockKind;
   readonly untilMs?: number;
   readonly message?: string;
+}
+
+export interface AgyCooldownInfo {
+  readonly bucket: (typeof COOLDOWN_BUCKETS)[number];
+  readonly remainingSec: number;
+  readonly untilMs: number;
+  readonly reason: string;
+  readonly kind?: (typeof COOLDOWN_KINDS)[number];
 }
 
 export interface AgyTuiSettings {
@@ -134,6 +144,10 @@ const obj = <const P extends Record<string, unknown>, const R extends readonly s
 const QUOTA_ENTRY_SCHEMA = obj({ name: str, percentRemaining: num, label: str, resetTimeIso: str }, ["name", "percentRemaining", "label"]);
 const BLOCK_KIND_SCHEMA = enu(BLOCK_KINDS);
 const BLOCK_STATE_SCHEMA = obj({ kind: BLOCK_KIND_SCHEMA, untilMs: num, message: str }, ["kind"]);
+const COOLDOWN_INFO_SCHEMA = obj(
+  { bucket: enu(COOLDOWN_BUCKETS), remainingSec: num, untilMs: num, reason: str, kind: enu(COOLDOWN_KINDS) },
+  ["bucket", "remainingSec", "untilMs", "reason"],
+);
 const QUOTA_INDICATOR_SCHEMA = { anyOf: [bool, enu(["auto"])] } as const;
 const GUI_QUOTA_PILL_SCHEMA = enu(GUI_QUOTA_PILL_MODES);
 const GUI_QUOTA_PILL_INPUT_SCHEMA = { anyOf: [GUI_QUOTA_PILL_SCHEMA, bool] } as const;
@@ -232,6 +246,7 @@ export const AgyRpc = Rpc.define({
           apiKeyAuth: bool,
           tui: obj({ enabled: bool, commands: bool, quotaIndicator: QUOTA_INDICATOR_SCHEMA, sidebar: bool }, ["enabled", "commands", "quotaIndicator"]),
           block: BLOCK_STATE_SCHEMA,
+          cooldowns: { type: "array", items: COOLDOWN_INFO_SCHEMA },
         },
         ["summary", "modelCount", "activeSessionCount", "apiKeyAuth"],
       ),

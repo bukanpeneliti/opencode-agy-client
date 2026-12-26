@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.12.3 - 2026-12-26
+
+### Highlights
+
+- **Code Mode External-Path Permission Gating**: Allows Code Mode `read`, `glob`, and `grep` to access paths outside the workspace when OpenCode V2 `external_directory` and tool permissions permit, keeping relative paths workspace-anchored, hard-blocking sensitive files, and canonicalizing Windows 8.3 paths. ([`18d8e6f`](https://github.com/bukanpeneliti/opencode-agy-client/commit/18d8e6f), [`5e32e8d`](https://github.com/bukanpeneliti/opencode-agy-client/commit/5e32e8d))
+- **Live Quota Cooldown Recovery and Reload Continuity**: Clears stale per-group quota cooldowns when fresh `agy usage` shows recovered quota, re-injects lost instructions after silent native compaction, preserves skill titles across reloads, and detaches reloaded non-`agy-client` subagents cleanly. ([`4329ae6`](https://github.com/bukanpeneliti/opencode-agy-client/commit/4329ae6), [`e106901`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e106901), [`b71e208`](https://github.com/bukanpeneliti/opencode-agy-client/commit/b71e208), [`e7e35c2`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e7e35c2))
+- **Bridge, Code Mode, and UI Performance Upgrades**: Shards session event queues, defers Code Mode prewarming, decays burst workers to 2 idle processes, optimizes `grep`/`read` and async subagent path checks, deduplicates TUI and Rune quota refreshes, and updates minimum requirements to `agy` 1.6.4+. ([`a1d7dbd`](https://github.com/bukanpeneliti/opencode-agy-client/commit/a1d7dbd), [`27b6562`](https://github.com/bukanpeneliti/opencode-agy-client/commit/27b6562), [`e2c086b`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e2c086b), [`365663d`](https://github.com/bukanpeneliti/opencode-agy-client/commit/365663d), [`cbf5854`](https://github.com/bukanpeneliti/opencode-agy-client/commit/cbf5854))
+- **Search-Pattern and Permission Guard Fixes**: Exempts search patterns and fallback UI titles from false-positive sensitive-path and shell save-pattern blocks while keeping secret-file globs blocked and mapping ACP `grep`/`glob` permission metadata accurately. ([`8814aa6`](https://github.com/bukanpeneliti/opencode-agy-client/commit/8814aa6), [`e297977`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e297977), [`f3eea25`](https://github.com/bukanpeneliti/opencode-agy-client/commit/f3eea25))
+
 ### Provider
 
 #### Improvements
@@ -14,16 +23,20 @@
 #### Bug fixes
 
 - Re-injected lost custom agent and file instructions after silent native compaction, preserved instructions and skill titles across reloads, raised fresh reload handoff context to 256,000 characters, and hardened `session/resume` retry handling. ([`e106901`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e106901), [`e868b03`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e868b03), [`b71e208`](https://github.com/bukanpeneliti/opencode-agy-client/commit/b71e208))
+- Exempted search-pattern arguments (`rg`, `grep`, `egrep`, `fgrep`, `findstr`, `Select-String`, `git grep`) from shell save-pattern path checks while keeping target paths, file flags, and dangerous flags enforced. ([`f3eea25`](https://github.com/bukanpeneliti/opencode-agy-client/commit/f3eea25))
+- Cleared stale per-group quota cooldowns when fresh `agy usage` data shows remaining quota across all windows (with a throttled pre-refusal check on `doStream` and `/btw` and structured `cooldowns` in `AgyRpc.status`), preserving the 60-second floor, 24-hour cap, and global or ToS block isolation. ([`4329ae6`](https://github.com/bukanpeneliti/opencode-agy-client/commit/4329ae6))
 
 ### Code Mode
 
 #### Improvements
 
+- Gated Code Mode `read`, `glob`, and `grep` access outside the workspace behind OpenCode V2 `external_directory` and tool permissions (without `save`), keeping relative paths anchored to the workspace, hard-blocking sensitive paths, and re-verifying canonical `realpath` boundaries in both worker and host. ([`18d8e6f`](https://github.com/bukanpeneliti/opencode-agy-client/commit/18d8e6f))
 - Decayed warm-worker burst depth back to 2 idle workers when active workspace executions drop to zero, pre-checked multiline `grep` matches before line splitting, bounded `read` newline indexing to the requested window, and skipped redundant pretty-printing for primitive results. ([`27b6562`](https://github.com/bukanpeneliti/opencode-agy-client/commit/27b6562))
 
 #### Bug fixes
 
 - Probed stdio MCP tool annotations accurately and hardened Code Mode tool validation and error handling. ([`94d10bf`](https://github.com/bukanpeneliti/opencode-agy-client/commit/94d10bf))
+- Broke warm-worker selection ties deterministically by monotonic spawn sequence and canonicalized Windows 8.3 short paths with `fs.realpath.native` on external-path boundaries and targets. ([`5e32e8d`](https://github.com/bukanpeneliti/opencode-agy-client/commit/5e32e8d))
 
 ### Subagents
 
@@ -34,6 +47,7 @@
 #### Bug fixes
 
 - Detached reloaded non-`agy-client` subagents cleanly and hardened subagent reload resume and disposal barriers. ([`e7e35c2`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e7e35c2), [`b6f5f33`](https://github.com/bukanpeneliti/opencode-agy-client/commit/b6f5f33))
+- Exempted `grep` patterns, `websearch` queries, and fallback UI titles from subagent filesystem-path checks while blocking secret-file globs, mapping ACP `grep`/`glob` permissions with structured metadata, and keeping unknown-path title fallbacks out of auto-allow. ([`8814aa6`](https://github.com/bukanpeneliti/opencode-agy-client/commit/8814aa6), [`e297977`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e297977))
 
 ## 0.12.2 - 2026-12-24
 

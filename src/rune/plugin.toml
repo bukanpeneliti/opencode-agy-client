@@ -1,7 +1,7 @@
 #:schema ../../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
 id = "opencode-agy-client"
 name = "Antigravity"
-version = "0.12.2"
+version = "0.12.3"
 contract = "1.22"
 description = "Antigravity settings, quota pill, and commands for OpenCode Rune"
 entry = "init.js"

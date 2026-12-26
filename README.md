@@ -50,8 +50,8 @@ Install and verify opencode-agy-client for me.
 - **Code Mode runtime (optional)**: Code Mode uses Node.js `24+` or Bun `1.4+`. If neither is installed, chat and all other features still work normally, and `/agy-status` shows how to enable Code Mode later.
 - **Pin a version or install from GitHub**:
   ```sh
-  opencode plugin add opencode-agy-client@0.12.2
-  opencode plugin add github:bukanpeneliti/opencode-agy-client#0.12.2
+  opencode plugin add opencode-agy-client@0.12.3
+  opencode plugin add github:bukanpeneliti/opencode-agy-client#0.12.3
   ```
 - **Legacy Electron Desktop**: Pin version `0.8.0`.
 - **Platform**: Automated tests run on Linux, macOS, and Windows; live `agy` CLI testing is currently verified on Windows. See [docs/advanced.md](https://github.com/bukanpeneliti/opencode-agy-client/blob/main/docs/advanced.md#binary-resolution-and-cli-versions) for binary search paths and `AGY_BIN`.

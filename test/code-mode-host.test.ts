@@ -9,6 +9,7 @@ import { CodeModeHost, isTransientMcpError, summarizeProcessStderr, type CodeMod
 import {
   CODE_MODE_BACKGROUND_TIMEOUT_MS,
   CODE_MODE_MAX_OUTPUT_BYTES,
+  CODE_MODE_PLUGIN_TOOL_TARGET,
   CODE_MODE_TIMEOUT_MS,
   buildForwardedMcpServers,
   clearCodeModeRuntimeCache,
@@ -7960,5 +7961,183 @@ describe("CodeModeHost Round 2 perf and reliability invariants", () => {
     expect(out).not.toContain("abcdefghijklmnop");
     expect(out).not.toContain(extraSecret);
     expect(out).toBe("Error: failed with [REDACTED] and [REDACTED]");
+  });
+});
+
+describe("namespace-less OpenCode plugin tools", () => {
+  test("discovers bare plugin tools through the reserved sentinel target with permission gating and read-only blocking", async () => {
+    const cwd = process.cwd();
+    const sentinel = CODE_MODE_PLUGIN_TOOL_TARGET;
+    const executed: string[] = [];
+    const permissionCalls: any[] = [];
+    let denyPermission = false;
+    const handlers: any[] = [
+      {
+        id: "openchamber",
+        name: "openchamber",
+        description: "OpenChamber control",
+        options: { codemode: true },
+        input: { type: "object", properties: { action: { type: "string" } } },
+        execute: async () => {
+          executed.push("openchamber");
+          return { output: { ok: true, tool: "openchamber" } };
+        },
+      },
+      {
+        name: "openchamber_memory",
+        description: "OpenChamber memory",
+        options: { codemode: { annotations: { readOnlyHint: true } } },
+        input: { type: "object", properties: {} },
+        execute: async () => {
+          executed.push("openchamber_memory");
+          return { output: { ok: true, tool: "openchamber_memory" } };
+        },
+      },
+      {
+        name: "hidden",
+        description: "Hidden tool",
+        options: { codemode: false },
+        input: { type: "object", properties: {} },
+        execute: async () => ({ output: { ok: true } }),
+      },
+      {
+        name: "plain_tool",
+        description: "Plain tool",
+        input: { type: "object", properties: {} },
+        execute: async () => ({ output: { ok: true } }),
+      },
+      {
+        name: "read",
+        description: "Builtin collision",
+        options: { codemode: true },
+        input: { type: "object", properties: {} },
+        execute: async () => ({ output: { ok: true } }),
+      },
+      {
+        name: "opencode_worktree",
+        description: "Reserved flattened collision",
+        options: { codemode: true },
+        input: { type: "object", properties: {} },
+        execute: async () => ({ output: { ok: true } }),
+      },
+      {
+        id: "custom_id",
+        name: "with_permission",
+        description: "Custom permission tool",
+        options: { codemode: true, permission: "custom_action" },
+        input: { type: "object", properties: {} },
+        execute: async () => {
+          executed.push("with_permission");
+          return { output: { ok: true, tool: "with_permission" } };
+        },
+      },
+    ];
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true },
+      () => [],
+      // SAFETY: minimal test context provides the tool and permission domains exercised by CodeModeHost.
+      {
+        tool: { list: async () => handlers },
+        permission: {
+          assert: async (req: any) => {
+            permissionCalls.push(req);
+            if (denyPermission) throw new Error("Denied by permission policy");
+          },
+        },
+      } as any,
+      () => "build",
+      (sid) => sid === "s-ro",
+    );
+    try {
+      // SAFETY: test probes private CodeModeHost discovery and proxied-call helpers.
+      const hostAny = host as any;
+      const registered = await hostAny.getOpenCodeRegisteredTools();
+      expect(registered).toHaveLength(handlers.length);
+      const targets = hostAny.resolveMcpTargets();
+      expect(targets).toContainEqual({ type: "registered", name: sentinel });
+      const proxiedNames = host.getProxiedMcpNames();
+      expect(proxiedNames).not.toContain(sentinel);
+      expect(proxiedNames).toEqual([]);
+      const found = hostAny.findOpenCodeMcpTools({ type: "registered", name: sentinel }, handlers);
+      expect(found.hasRegisteredTools).toBe(true);
+      expect(found.tools.map((tool: any) => tool.name)).toEqual(["openchamber", "openchamber_memory", "with_permission"]);
+      expect(found.readOnlyNames.has("openchamber_memory")).toBe(true);
+
+      await host.buildMcpServer("s-rw", cwd);
+      await host.buildMcpServer("s-ro", cwd);
+      const rwCap = hostAny.server.capabilities.get("s-rw");
+      const roCap = hostAny.server.capabilities.get("s-ro");
+      const deadline = Date.now() + 5_000;
+
+      const search = await hostAny.handleProxiedSearch({ server: sentinel }, deadline, undefined, undefined, false);
+      expect(search.map((record: any) => record.tool)).toEqual(["openchamber", "openchamber_memory", "with_permission"]);
+      expect(search.every((record: any) => record.server === sentinel)).toBe(true);
+
+      await expect(
+        hostAny.handleProxiedCall(rwCap, { server: sentinel, tool: "openchamber", args: { action: "models.list" } }, deadline),
+      ).resolves.toEqual({ ok: true, tool: "openchamber" });
+      expect(permissionCalls).toHaveLength(1);
+      expect(permissionCalls[0]).toEqual({
+        sessionID: "s-rw",
+        agent: "build",
+        action: "openchamber",
+        resources: ["openchamber"],
+        metadata: { server: sentinel, tool: "openchamber", codemode: true },
+      });
+      expect("save" in permissionCalls[0]).toBe(false);
+
+      await expect(
+        hostAny.handleProxiedCall(rwCap, { server: sentinel, tool: "openchamber_memory", args: {} }, deadline),
+      ).resolves.toEqual({ ok: true, tool: "openchamber_memory" });
+      expect(permissionCalls).toHaveLength(1);
+
+      await expect(
+        hostAny.handleProxiedCall(rwCap, { server: sentinel, tool: "with_permission", args: {} }, deadline),
+      ).resolves.toEqual({ ok: true, tool: "with_permission" });
+      expect(permissionCalls).toHaveLength(2);
+      expect(permissionCalls[1]).toEqual({
+        sessionID: "s-rw",
+        agent: "build",
+        action: "custom_action",
+        resources: ["custom_id"],
+        metadata: { server: sentinel, tool: "with_permission", codemode: true },
+      });
+      expect("save" in permissionCalls[1]).toBe(false);
+
+      denyPermission = true;
+      const beforeDeny = executed.length;
+      await expect(
+        hostAny.handleProxiedCall(rwCap, { server: sentinel, tool: "with_permission", args: {} }, deadline),
+      ).rejects.toThrow("Denied by permission policy");
+      expect(executed).toHaveLength(beforeDeny);
+      denyPermission = false;
+      const permissionCountAfterDeny = permissionCalls.length;
+      const executedBeforeReadOnly = executed.length;
+
+      await expect(
+        hostAny.handleProxiedCall(roCap, { server: sentinel, tool: "openchamber", args: { action: "models.list" } }, deadline),
+      ).rejects.toThrow(`Tool "openchamber" on "${sentinel}" is blocked in read-only subagent sessions`);
+      expect(executed).toHaveLength(executedBeforeReadOnly);
+      expect(permissionCalls).toHaveLength(permissionCountAfterDeny);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("resolveCodeModeMcpTargets applies mcpAllow and mcpDeny to the plugin tool sentinel", () => {
+    const registeredNamespaces = [CODE_MODE_PLUGIN_TOOL_TARGET, "darkline"];
+    const allowAll = resolveCodeModeMcpTargets([], { enabled: true }, registeredNamespaces);
+    expect(allowAll.map((target) => target.name)).toEqual(["darkline", CODE_MODE_PLUGIN_TOOL_TARGET]);
+    expect(allowAll).toContainEqual({ type: "registered", name: CODE_MODE_PLUGIN_TOOL_TARGET });
+    expect(resolveCodeModeMcpTargets([], { enabled: true, mcpAllow: [CODE_MODE_PLUGIN_TOOL_TARGET] }, registeredNamespaces)).toEqual([
+      { type: "registered", name: CODE_MODE_PLUGIN_TOOL_TARGET },
+    ]);
+    expect(resolveCodeModeMcpTargets([], { enabled: true, mcpDeny: [CODE_MODE_PLUGIN_TOOL_TARGET] }, registeredNamespaces)).toEqual([
+      { type: "registered", name: "darkline" },
+    ]);
+    expect(resolveCodeModeMcpTargets([], { enabled: true, mcpAllow: ["darkline"] }, registeredNamespaces)).toEqual([
+      { type: "registered", name: "darkline" },
+    ]);
   });
 });

@@ -23,6 +23,7 @@ const FIXTURE_MCP_LOG_FILE_NAME = "fixture-mcp-write.log";
 const FIXTURE_MCP_READ_NONCE = "FIXTURE-READ-OK";
 const FIXTURE_MCP_WRITE_NONCE = "FIXTURE-WRITE-OK";
 const FIXTURE_MCP_OP_NONCE = "FIXTURE-OP-OK";
+const BARE_PLUGIN_TOOL_NONCE = "BARE-PLUGIN-TOOL-OK";
 const NO_LLM_SCENARIOS = new Set(["bootstrap", "quota-bridge", "rune-ui", "tui-ui"]);
 const UI_SCENARIO_NAMES = ["rune-ui", "tui-ui"];
 const FULL_SCENARIOS = [
@@ -49,7 +50,7 @@ export const SCENARIO_DESCRIPTIONS = {
   "quota-bridge": "Enable the quota bridge with a temporary token, check quota RPC, verify bearer 200/401 responses on /quota, and clear the token override.",
   smoke: "Run one minimal generation turn on the chosen agy-client model and assert a non-empty reply, succeeded idle state, and status RPC.",
   "session-core": "Drive one persistent session through variant, image attachment, native edit permission, question form, refresh recall, compact, and fork turns.",
-  "bridges-core": "Drive Code Mode with fixture MCP tools, forwarded MCP reads, explicit manual skill load, and opencode-worktree listing turns.",
+  "bridges-core": "Drive Code Mode with fixture MCP tools, a bare namespace-less plugin tool, forwarded MCP reads, explicit manual skill load, and opencode-worktree listing turns.",
   subagents: "Delegate a workspace file read to a read-only agy-client subagent, assert the broker permission, child session, nonce reply, and follow-up turn.",
   "permission-guards": "Verify shell search save patterns, ACP grep/glob permission metadata, and subagent secret-glob permission denial.",
   "cross-provider": "Exercise provider switches, agy-client parent to cross-provider child delegation, and cross-provider parent to agy-client child delegation.",
@@ -134,12 +135,14 @@ function normalizeAgyModelRef(ref) {
   return text.includes("/") ? text : `agy-client/${text}`;
 }
 
-export function buildInitialConfig({ scenarioNames = [], probeRoot, fixtureMcpPath, chosenModelRef, crossModelRef } = {}) {
+export function buildInitialConfig({ scenarioNames = [], probeRoot, fixtureMcpPath, pluginPackage, fixtureBarePluginPath, chosenModelRef, crossModelRef } = {}) {
   const names = new Set(Array.isArray(scenarioNames) ? scenarioNames : []);
   const config = {};
   if (names.has("bridges-core")) {
     if (!fixtureMcpPath) throw new Error("buildInitialConfig requires fixtureMcpPath when bridges-core is selected");
+    if (!fixtureBarePluginPath) throw new Error("buildInitialConfig requires fixtureBarePluginPath when bridges-core is selected");
     const resolvedFixtureMcpPath = path.resolve(fixtureMcpPath);
+    config.plugins = [...(pluginPackage ? [{ package: pluginPackage }] : []), { package: path.resolve(fixtureBarePluginPath).replaceAll("\\", "/") }];
     const logFile = probeRoot ? path.join(probeRoot, FIXTURE_MCP_LOG_FILE_NAME) : undefined;
     config.mcp = {
       servers: {
@@ -1535,8 +1538,9 @@ async function scenarioBridgesCore(ctx) {
           `const r = await tools["fixture-mcp"].fixture_read({});`,
           `const w = await tools["fixture-mcp"].fixture_write({ token: ${JSON.stringify(writeToken)} });`,
           `const op = await tools["fixture-mcp"].fixture_unannotated_op({ note: "probe" });`,
-          `return { file, ext, hasModels: Boolean(models), r, w, op };`,
-          "After execute returns, reply with the exact contents of cm-nonce.txt, ext-nonce.txt, the fixture_read nonce, the fixture_write nonce, and the fixture_unannotated_op opNonce.",
+          `const bare = await tools.openchamber_probe({});`,
+          `return { file, ext, hasModels: Boolean(models), r, w, op, bare };`,
+          "After execute returns, reply with the exact contents of cm-nonce.txt, ext-nonce.txt, the fixture_read nonce, the fixture_write nonce, the fixture_unannotated_op opNonce, and the bare plugin tool nonce.",
         ].join("\n");
         const turn = await runTurnAsserted(ctx, sessionID, prompt, {}, "bridges-core code mode turn");
         await watcher.stop();
@@ -1552,7 +1556,7 @@ async function scenarioBridgesCore(ctx) {
         if (!writeSeen || !extDirSeen || !extReadSeen || !unannotatedOpSeen) {
           throw new SoftMissError(`bridges-core code mode turn missed required permissions (execute=${execSeen}, fixture_write=${writeSeen}, extDir=${extDirSeen}, extRead=${extReadSeen}, unannotatedOp=${unannotatedOpSeen}, actions=${JSON.stringify(infos.map((i) => i.action))}, reply=${truncate(turn.reply, 200)})`);
         }
-        const missing = [cmNonce, extNonce, FIXTURE_MCP_READ_NONCE, FIXTURE_MCP_WRITE_NONCE, FIXTURE_MCP_OP_NONCE].filter((value) => !turn.reply.includes(value));
+        const missing = [cmNonce, extNonce, FIXTURE_MCP_READ_NONCE, FIXTURE_MCP_WRITE_NONCE, FIXTURE_MCP_OP_NONCE, BARE_PLUGIN_TOOL_NONCE].filter((value) => !turn.reply.includes(value));
         if (missing.length > 0) {
           throw new Error(`bridges-core code mode reply missing expected values: ${missing.map((value) => (value === cmNonce ? "<cm-nonce>" : value === extNonce ? "<ext-nonce>" : value)).join(", ")}; reply=${truncate(turn.reply, 300)}`);
         }

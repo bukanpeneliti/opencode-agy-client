@@ -13,8 +13,9 @@ export const CODE_MODE_MAX_FOREGROUND_TIMEOUT_MS = 170_000;
 export const CODE_MODE_BACKGROUND_TIMEOUT_MS = 900_000;
 export const CODE_MODE_MAX_OUTPUT_BYTES = 512 * 1024;
 export const CODE_MODE_MAX_FILE_BYTES = 2 * 1024 * 1024;
-export const RESERVED_MCP_NAMES: ReadonlySet<string> = new Set([CODE_MODE_SERVER_NAME, "opencode", "opencode-code-mode", "opencode-skill", "opencode-subagent", "opencode-delegate", "opencode-worktree"]);
-const CODE_MODE_BUILTIN_NAMES = new Set(["search", "read", "glob", "grep", "webfetch", "fetch", "builtin"]);
+export const CODE_MODE_PLUGIN_TOOL_TARGET = "opencode-plugin-tools";
+export const RESERVED_MCP_NAMES: ReadonlySet<string> = new Set([CODE_MODE_SERVER_NAME, "opencode", "opencode-code-mode", "opencode-skill", "opencode-subagent", "opencode-delegate", "opencode-worktree", CODE_MODE_PLUGIN_TOOL_TARGET]);
+export const CODE_MODE_BUILTIN_NAMES: ReadonlySet<string> = new Set(["search", "read", "glob", "grep", "webfetch", "fetch", "builtin"]);
 
 export function getRootMcpNamespace(name: string): string {
   const trimmed = name.trim();
@@ -610,6 +611,11 @@ export function resolveCodeModeMcpTargets(
 
   const seen = new Set(staticTargets.map((t) => t.name));
   const combined: CodeModeProxiedMcpTarget[] = [...staticTargets];
+  const hasPluginToolTarget = (registeredNamespaces ?? []).some((rawNs) => typeof rawNs === "string" && rawNs.trim() === CODE_MODE_PLUGIN_TOOL_TARGET);
+  if (hasPluginToolTarget && (allowAll || allowSet.has(CODE_MODE_PLUGIN_TOOL_TARGET)) && !denySet.has(CODE_MODE_PLUGIN_TOOL_TARGET)) {
+    seen.add(CODE_MODE_PLUGIN_TOOL_TARGET);
+    combined.push({ type: "registered", name: CODE_MODE_PLUGIN_TOOL_TARGET });
+  }
   for (const rawNs of registeredNamespaces ?? []) {
     if (typeof rawNs !== "string") continue;
     const ns = rawNs.trim(), rootNs = getSafeRootMcpNamespace(rawNs);

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Code Mode Namespace-less Plugin Tools**: Exposes OpenCode plugin tools registered without a `namespace` when they opt in with `codemode: true` or codemode metadata, preserving native `tools.<toolName>(args)` calls through the reserved `opencode-plugin-tools` target with built-in/reserved collision filtering, `mcpAllow`/`mcpDeny` control, and fail-closed `ctx.permission.assert` gating for non-read-only tools. ([#6](https://github.com/bukanpeneliti/opencode-agy-client/issues/6))
+
 ## 0.12.5 - 2026-12-27
 
 ### Highlights

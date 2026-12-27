@@ -8,10 +8,10 @@ import { promisify } from "node:util";
 import type { Plugin } from "@opencode/plugin";
 import { terminateProcessTree } from "./binary.js";
 import {
-  CODE_MODE_BACKGROUND_TIMEOUT_MS, CODE_MODE_CANCEL_TOOL_NAME, CODE_MODE_MAX_FILE_BYTES, CODE_MODE_MAX_FOREGROUND_TIMEOUT_MS,
-  CODE_MODE_MAX_OUTPUT_BYTES, CODE_MODE_SERVER_NAME,
+  CODE_MODE_BACKGROUND_TIMEOUT_MS, CODE_MODE_BUILTIN_NAMES, CODE_MODE_CANCEL_TOOL_NAME, CODE_MODE_MAX_FILE_BYTES, CODE_MODE_MAX_FOREGROUND_TIMEOUT_MS,
+  CODE_MODE_MAX_OUTPUT_BYTES, CODE_MODE_PLUGIN_TOOL_TARGET, CODE_MODE_SERVER_NAME,
   CODE_MODE_TIMEOUT_MS, CODE_MODE_TOOL_NAME, getRootMcpNamespace, getSafeRootMcpNamespace, isSafeMcpIdentifier, normalizeCodeModeOptions, normalizeMcpNamespace, parseClampedTimeoutMs,
-  resolveCodeModeMcpTargets, resolveNodeBinaryAsync, resolveValidatedProxiedMcpCwd,
+  RESERVED_MCP_NAMES, resolveCodeModeMcpTargets, resolveNodeBinaryAsync, resolveValidatedProxiedMcpCwd,
   type AcpHttpMcpServer, type CodeModeOptions, type CodeModeProxiedMcpTarget, type CodeModeStdioMcpTarget, type NormalizedCodeModeOptions,
 } from "./code-mode-config.js";
 import {
@@ -82,13 +82,23 @@ const CODE_MODE_MAX_WAIT_MS = 270_000;
 const CODE_MODE_DEFAULT_WAIT_MS = 120_000;
 const CODE_MODE_COMPLETED_JOB_TTL_MS = 5 * 60_000;
 const CODE_MODE_MAX_COMPLETED_JOBS = 128;
+function isBlockedBarePluginToolName(name: string): boolean {
+  const lower = name.trim().toLowerCase();
+  if (!lower) return true;
+  return lower === "opencode" || CODE_MODE_BUILTIN_NAMES.has(lower) || RESERVED_MCP_NAMES.has(lower) || RESERVED_MCP_NAMES.has(lower.replace(/_/g, "-"));
+}
 function extractRegisteredNamespaces(tools: readonly RegisteredOpenCodeTool[]): string[] {
   const seen = new Set<string>();
+  let hasEligibleBarePluginTool = false;
   for (const tool of tools) {
     if (tool?.options?.codemode === false) continue;
     const rootNs = getSafeRootMcpNamespace(tool?.options?.namespace);
-    if (rootNs) seen.add(rootNs);
+    if (rootNs) { seen.add(rootNs); continue; }
+    const toolNs = typeof tool?.options?.namespace === "string" ? tool.options.namespace.trim() : "";
+    if (toolNs) continue;
+    if (tool?.options?.codemode === true || isPlainObject(tool?.options?.codemode)) hasEligibleBarePluginTool = true;
   }
+  if (hasEligibleBarePluginTool) seen.add(CODE_MODE_PLUGIN_TOOL_TARGET);
   return [...seen].sort((a, b) => a.localeCompare(b));
 }
 const ALLOWED_MODEL_TYPES = ["chat", "image", "video", "decision", "realtime", "embedding", "transcription", "speech"] as const;
@@ -1004,7 +1014,7 @@ export class CodeModeHost {
 
   get workerPath() { return WORKER_PATH; }
   get nodeBinary() { return this.lastResolvedNodeBinary; }
-  getProxiedMcpNames = () => (this.limits.enabled ? this.resolveMcpTargets().map((t) => t.name) : []);
+  getProxiedMcpNames = () => (this.limits.enabled ? this.resolveMcpTargets().map((t) => t.name).filter((name) => name !== CODE_MODE_PLUGIN_TOOL_TARGET) : []);
   async refreshProxiedMcpNames(): Promise<string[]> {
     this.refreshActiveWarmWorkerPools();
     await this.getOpenCodeRegisteredTools().catch(() => []);
@@ -1501,8 +1511,14 @@ export class CodeModeHost {
     const namespace = target.type === "registered" ? target.name : normalizeMcpNamespace(target.name), resolvedSecrets = secrets ?? this.collectProxiedEnvSecrets();
     const cachedAnnotations = this.getCachedStdioAnnotations(target);
     const matchSubNamespaces = target.type === "registered";
+    const isPluginToolTarget = target.name === CODE_MODE_PLUGIN_TOOL_TARGET;
     const rawMatched = registeredTools.filter((tool) => {
       const toolNs = typeof tool?.options?.namespace === "string" ? tool.options.namespace.trim() : "";
+      if (isPluginToolTarget) {
+        if (toolNs) return false;
+        const codemodeOpt = tool?.options?.codemode;
+        return codemodeOpt === true || isPlainObject(codemodeOpt);
+      }
       if (!toolNs) return false;
       return toolNs === namespace || (matchSubNamespaces && toolNs.startsWith(`${namespace}.`));
     });
@@ -1517,6 +1533,7 @@ export class CodeModeHost {
       if (/[\x00-\x1f\x7f]/.test(rawToolName)) continue;
       const baseName = rawToolName.trim();
       if (!baseName || !isSafeMcpIdentifier(baseName)) continue;
+      if (isPluginToolTarget && isBlockedBarePluginToolName(baseName)) continue;
       const annotations = toolAnnotations ?? cachedAnnotations?.get(baseName);
       const readOnly = isReadOnlyMcpTool({ name: tool.name, annotations });
       const toolNs = typeof tool.options?.namespace === "string" ? tool.options.namespace.trim() : "";
@@ -1536,7 +1553,7 @@ export class CodeModeHost {
       tools.push(buildProxiedToolRecord(name, description, rawInput, titleRaw, annotations, resolvedSecrets));
     }
     tools.sort((a, b) => a.name.localeCompare(b.name));
-    return { hasRegisteredTools: rawMatched.length > 0, tools, handlers, readOnlyNames, unannotatedNonReadOnlyNames };
+    return { hasRegisteredTools: isPluginToolTarget ? tools.length > 0 : rawMatched.length > 0, tools, handlers, readOnlyNames, unannotatedNonReadOnlyNames };
   }
 
   private async getRegisteredMcpToolsForTarget(target: CodeModeProxiedMcpTarget, secrets?: readonly string[]): Promise<OpenCodeMcpToolMatch | undefined> {
@@ -2085,10 +2102,12 @@ export class CodeModeHost {
         throw new Error(`Tool "${tool.name}" on "${target.name}" requires OpenCode permission approval, which is unavailable`);
       }
       const toolNs = typeof tool.options?.namespace === "string" ? tool.options.namespace.trim() : "";
-      const actionNamespace = target.type === "registered" && toolNs.startsWith(`${target.name}.`) ? toolNs : target.name;
-      const action = typeof tool.options?.permission === "string" && tool.options.permission.trim() ? tool.options.permission.trim() : `${actionNamespace}_${tool.name}`;
+      const isPluginTool = target.name === CODE_MODE_PLUGIN_TOOL_TARGET;
+      const actionNamespace = isPluginTool ? "" : target.type === "registered" && toolNs.startsWith(`${target.name}.`) ? toolNs : target.name;
+      const defaultPermissionName = actionNamespace ? `${actionNamespace}_${tool.name}` : tool.name;
+      const action = typeof tool.options?.permission === "string" && tool.options.permission.trim() ? tool.options.permission.trim() : defaultPermissionName;
       const agent = this.getSessionAgent?.(cap.sessionID);
-      const resource = typeof tool.id === "string" && tool.id.trim() ? tool.id.trim() : `${actionNamespace}_${tool.name}`;
+      const resource = typeof tool.id === "string" && tool.id.trim() ? tool.id.trim() : defaultPermissionName;
       await this.assertPermissionAbortable(
         cap.sessionID,
         {
@@ -2587,6 +2606,16 @@ export class CodeModeHost {
       return { targets: cachedRunTargets, secrets: cachedRunSecrets };
     };
     const mcpServerNames = [...(this.getOpenCodeVirtualTools().length > 0 ? [OPENCODE_NAMESPACE] : []), ...cachedRunTargets.map((t) => t.name)], deadlineMs = Date.now() + CODE_MODE_BACKGROUND_TIMEOUT_MS;
+    const sentinelRunTarget = cachedRunTargets.find((target) => target.name === CODE_MODE_PLUGIN_TOOL_TARGET);
+    let bareMcpToolNames: string[] = [];
+    if (sentinelRunTarget) {
+      const sentinelMatch = await this.getRegisteredMcpToolsForTarget(sentinelRunTarget, cachedRunSecrets);
+      const activeRunTargetNames = new Set(cachedRunTargets.map((target) => target.name));
+      bareMcpToolNames = (sentinelMatch?.tools ?? [])
+        .map((tool) => tool.name)
+        .filter((name) => isSafeMcpIdentifier(name) && !isBlockedBarePluginToolName(name) && !activeRunTargetNames.has(name))
+        .sort((a, b) => a.localeCompare(b));
+    }
     const workspaceRoot = path.resolve(cap.cwd), workspaceKey = normalizePathKey(workspaceRoot);
     const { child, workerSpawnedAt, workerSpawnSeq } = (() => {
       try {
@@ -2805,7 +2834,7 @@ export class CodeModeHost {
         child.off("exit", onChildExit);
       };
       if (child.exitCode !== null || child.signalCode !== null) return finish(new Error("Code Mode worker exited before starting"));
-      writeLine({ type: "run", code, mcpServerNames, sessionID: cap.sessionID, keepAlive: true, allowExternalPaths });
+      writeLine({ type: "run", code, mcpServerNames, bareMcpToolNames, sessionID: cap.sessionID, keepAlive: true, allowExternalPaths });
       if (options.background) {
         foregroundTimer = setTimeout(() => {
           if (!prepared) finish(new Error("Code Mode worker timed out before preparing script"));

@@ -1681,8 +1681,9 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
 
   const builtinTools = { read: makeTool("read"), glob: makeTool("glob"), grep: makeTool("grep"), webfetch: makeTool("webfetch"), search: searchTool };
   const mcpServerSet = new Set((options.mcpServerNames ?? []).filter((s) => typeof s === "string" && s.length > 0 && (s === "search" || !Object.hasOwn(builtinTools, s))));
+  const bareToolSet = new Set((options.bareMcpToolNames ?? []).filter((s) => typeof s === "string" && s.length > 0));
   const searchOwnedByProxied = mcpServerSet.has("search");
-  const topLevelNames = [...new Set([...Object.keys(builtinTools), ...mcpServerSet])];
+  const topLevelNames = [...new Set([...Object.keys(builtinTools), ...mcpServerSet, ...bareToolSet])];
   const formatToolsListing = (shownNames) => {
     const shown = [...new Set(shownNames)].slice(0, 3);
     const remaining = Math.max(0, topLevelNames.length - shown.length);
@@ -1693,6 +1694,7 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
     resolve: (p) => {
       if (p.length === 1 && p[0] === "search" && !searchOwnedByProxied) return searchTool;
       if (p.length === 1 && Object.hasOwn(builtinTools, p[0]) && !(p[0] === "search" && searchOwnedByProxied)) return builtinTools[p[0]];
+      if (p.length === 1 && bareToolSet.has(p[0])) return Host.fn(async ([args], call) => runStep("__mcp_call", { server: "opencode-plugin-tools", tool: p[0], args: args ?? {} }, call?.signal), { type: "async" });
       if (p.length === 1 && mcpServerSet.has(p[0])) return Host.fail("UnknownTool", "tools." + p[0] + " is an MCP namespace; call tools." + p[0] + ".<tool>(args) or await search({ server: \"" + p[0] + "\" })", ["search({ server: \"" + p[0] + "\" })"]);
       if (p.length >= 2 && p.length <= 4 && mcpServerSet.has(p[0])) {
         const toolPath = p.slice(1).join(".");
@@ -1846,6 +1848,7 @@ function startCodeModeWorker() {
       if (typeof msg.code !== "string") return writeNdjson({ type: "done", ok: false, reusable: false, error: "code must be a string" }, () => process.exit(0));
       if (Buffer.byteLength(msg.code, "utf8") > MAX_INPUT_BYTES) return writeNdjson({ type: "done", ok: false, reusable: false, error: "Code Mode input exceeds the 4 MB limit" }, () => process.exit(0));
       const mcpServerNames = Array.isArray(msg.mcpServerNames) ? msg.mcpServerNames.filter((s) => typeof s === "string" && s.length > 0) : [];
+      const bareMcpToolNames = Array.isArray(msg.bareMcpToolNames) ? msg.bareMcpToolNames.filter((s) => typeof s === "string" && s.length > 0) : [];
       let toolEventCount = 0;
       const maxToolEvents = 256;
       const onToolEvent = (event) => { if (toolEventCount >= maxToolEvents) return; toolEventCount += 1; writeNdjson({ type: "tool_event", ...event }); };
@@ -1856,7 +1859,7 @@ function startCodeModeWorker() {
       const ready = warmPromise ?? Promise.resolve();
       const runAbort = new AbortController();
       activeRunAbort = runAbort;
-      void ready.then(() => getCanonicalWorkspaceRoot()).then((canonicalRoot) => runCodeMode({ ...limits, canonicalWorkspaceRoot: canonicalRoot, code: msg.code, mcpServerNames, sessionID: typeof msg.sessionID === "string" && msg.sessionID ? msg.sessionID : undefined, signal: runAbort.signal, onPrepared: () => writeNdjson({ type: "prepared" }), onOutputJson: (json) => { outputJson = json; } }, runHostBridge, onToolEvent)).then(
+      void ready.then(() => getCanonicalWorkspaceRoot()).then((canonicalRoot) => runCodeMode({ ...limits, canonicalWorkspaceRoot: canonicalRoot, code: msg.code, mcpServerNames, bareMcpToolNames, sessionID: typeof msg.sessionID === "string" && msg.sessionID ? msg.sessionID : undefined, signal: runAbort.signal, onPrepared: () => writeNdjson({ type: "prepared" }), onOutputJson: (json) => { outputJson = json; } }, runHostBridge, onToolEvent)).then(
         ({ output, toolCalls }) => {
           if (activeRunAbort === runAbort) activeRunAbort = null;
           runsCompleted += 1;

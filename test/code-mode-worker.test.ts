@@ -28,7 +28,7 @@ import {
   webfetchTool,
 } from "../src/code-mode-mcp.mjs";
 import { scrubSecrets } from "../src/security.mjs";
-import { resolveCodeModeRuntimeDiagnostic } from "../src/code-mode-config.js";
+import { CODE_MODE_PLUGIN_TOOL_TARGET, resolveCodeModeRuntimeDiagnostic } from "../src/code-mode-config.js";
 import { withCodeModeHostSession, withTempDir } from "./helpers/mcp-harness.js";
 
 const safeSegment = gen.constantFrom("src", "lib", "*.ts", "*.md", "a b", "file.txt", "sub", "**");
@@ -5430,4 +5430,78 @@ describe("code-mode-mcp Round 1 regressions", () => {
       expect(scanReadLineWindow(text, offset, limit)).toEqual(refScan(text, offset, limit));
     }
   });
+});
+
+describe("namespace-less bare MCP plugin tools", () => {
+  test(
+    "bare plugin tool calls proxy to the opencode-plugin-tools sentinel server",
+    async () => {
+      await withWorkerFixture(async (worker) => {
+        worker.send({
+          type: "run",
+          mcpServerNames: [CODE_MODE_PLUGIN_TOOL_TARGET],
+          bareMcpToolNames: ["openchamber"],
+          code: "return await tools.openchamber({ action: 'models.list' });",
+        });
+        const call = await worker.next((message) => message.type === "mcp_call");
+        expect(call.server).toBe(CODE_MODE_PLUGIN_TOOL_TARGET);
+        expect(call.tool).toBe("openchamber");
+        expect(call.args.action).toBe("models.list");
+        worker.send({ type: "mcp_response", id: call.id, ok: true, value: { ok: true } });
+        const done = await worker.next((message) => message.type === "done");
+        const exit = await worker.exited;
+        expect(exit.timedOut).toBe(false);
+        expect(exit.code).toBe(0);
+        expect(done.ok).toBe(true);
+        expect(done.output.result.ok).toBe(true);
+        const calls = worker.messages.filter((message) => message.type === "mcp_call");
+        expect(calls).toHaveLength(1);
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "builtin tools take precedence over bare plugin tool names without MCP calls",
+    async () => {
+      await withWorkerFixture(async (worker) => {
+        worker.send({
+          type: "run",
+          mcpServerNames: [],
+          bareMcpToolNames: ["read"],
+          code: "return typeof tools.read;",
+        });
+        const done = await worker.next((message) => message.type === "done");
+        const exit = await worker.exited;
+        expect(exit.timedOut).toBe(false);
+        expect(exit.code).toBe(0);
+        expect(done.ok).toBe(true);
+        expect(done.output.result).toBe("function");
+        expect(worker.messages.some((message) => message.type === "mcp_call")).toBe(false);
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "calling an MCP server name as a bare tool keeps the namespace error",
+    async () => {
+      await withWorkerFixture(async (worker) => {
+        worker.send({
+          type: "run",
+          mcpServerNames: ["mcp"],
+          bareMcpToolNames: [],
+          code: "return await tools.mcp({});",
+        });
+        const done = await worker.next((message) => message.type === "done");
+        const exit = await worker.exited;
+        expect(exit.timedOut).toBe(false);
+        expect(exit.code).toBe(0);
+        expect(done.ok).toBe(false);
+        expect(typeof done.error).toBe("string");
+        expect(done.error).toContain("is an MCP namespace");
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
 });

@@ -223,6 +223,8 @@ async function main() {
       scenarioNames,
       probeRoot: harness.probeRoot,
       fixtureMcpPath: path.join(worktreePath, "scripts", "lib", "fixture-mcp.mjs"),
+      pluginPackage: worktreePath.replaceAll("\\", "/"),
+      fixtureBarePluginPath: path.join(worktreePath, "scripts", "lib", "fixture-bare-plugin"),
       chosenModelRef,
       crossModelRef,
     });

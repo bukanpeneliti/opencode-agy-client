@@ -5,6 +5,7 @@ import type { AcpDiscoveredModel } from "./acp-client.js";
 import { SubagentBroker } from "./subagent-broker.js";
 import { abortError, clearAgyQuotaCache, fetchAgyQuotaStructured, formatAgyQuotaBuckets, getLastSeenAgyQuotaAsync, isAbortError, resolveAgyBinaryDiagnosticAsync, scrubSecrets } from "./binary.js";
 import { isGeneratedQuotaBridgeToken, isValidQuotaBridgeToken, parseEnvQuotaBridgePort, QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV, startAgyQuotaBridge, toQuotaV1Payload, type AgyQuotaBridgeHandle } from "./quota-bridge.js";
+import { CODE_MODE_PLUGIN_TOOL_TARGET } from "./code-mode-config.js";
 import { setBoundedMapEntry } from "./mcp-http.js";
 import { ACP_PROVIDER_ID, defaultContextLimitForModel, flagAcpToolErrors, PLUGIN_ID, sanitizeForAcpModel, sanitizeForNonAcpModel, summarizeTitleFromMessages } from "./prompt-guard.js";
 import { AgySessionBridge, clearReloadHandoverForLocation, extractOpenCodeDate, extractOpenCodeInstructionsAsync, handoverLocationKey, isTempDirectory, resolveAgentSystem, writeAcpTurnContext } from "./session-bridge.js";
@@ -238,7 +239,8 @@ export default Plugin.define({
       const liveToolNamespaces = [...new Set(
         (Array.isArray(liveTools) ? liveTools : [])
           .filter((tool: any) => tool?.options?.codemode !== false && typeof tool?.options?.namespace === "string" && tool.options.namespace.trim())
-          .map((tool: any) => tool.options.namespace.trim()),
+          .map((tool: any) => tool.options.namespace.trim())
+          .filter((ns: string) => ns !== CODE_MODE_PLUGIN_TOOL_TARGET),
       )];
       if (signal?.aborted) throw abortError(signal);
       return {

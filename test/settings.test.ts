@@ -310,9 +310,9 @@ afterEach(() => {
 });
 
 describe("reserved MCP server names shared between code-mode config and settings store", () => {
-  test("RESERVED_MCP_NAMES holds the canonical 7 entries and settings filtering excludes each one", () => {
-    expect(RESERVED_MCP_NAMES.size).toBe(7);
-    expect([...RESERVED_MCP_NAMES].sort()).toEqual(["code", "opencode", "opencode-code-mode", "opencode-delegate", "opencode-skill", "opencode-subagent", "opencode-worktree"]);
+  test("RESERVED_MCP_NAMES holds the canonical 8 entries and settings filtering excludes each one", () => {
+    expect(RESERVED_MCP_NAMES.size).toBe(8);
+    expect([...RESERVED_MCP_NAMES].sort()).toEqual(["code", "opencode", "opencode-code-mode", "opencode-delegate", "opencode-plugin-tools", "opencode-skill", "opencode-subagent", "opencode-worktree"]);
     const entries = [...RESERVED_MCP_NAMES].map((name) => [name.toUpperCase(), { type: "local", command: ["node", "srv.js"] }] as const);
     entries.push(["realsrv", { type: "local", command: ["node", "srv.js"] }] as const);
     const result = buildAvailableMcpServers(entries as any, []);

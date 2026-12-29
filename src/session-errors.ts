@@ -98,15 +98,11 @@ function classifySpecificUpstreamError(msg: string, retryAfter?: number): ErrorM
   return status5xx ? classifyStructuredStatus(Number(status5xx[1]), msg) : undefined;
 }
 
+const STRUCTURED_STATUS_CODES: Readonly<Record<number, string>> = { 413: "request_too_large", 403: "permission_denied", 401: "authentication_error", 503: "overloaded_error", 529: "overloaded_error", 408: "server_error", 504: "server_error", 404: "model_not_found" };
 function classifyStructuredStatus(statusCode: number, signal: string, retryAfter?: number): ErrorMatch {
-  if (statusCode === 413) return { statusCode: 413, errorCode: "request_too_large" };
-  if (statusCode === 403) return { statusCode: 403, errorCode: "permission_denied", ...(retryAfter !== undefined ? { retryAfter } : {}) };
-  if (statusCode === 401) return { statusCode: 401, errorCode: "authentication_error" };
   if (statusCode === 429) return quota429Match(signal, retryAfter);
-  if (statusCode === 503 || statusCode === 529) return { statusCode, errorCode: "overloaded_error", ...(retryAfter !== undefined ? { retryAfter } : {}) };
-  if (statusCode === 408 || statusCode === 504) return { statusCode, errorCode: "server_error" };
-  if (statusCode === 404) return { statusCode: 404, errorCode: "model_not_found" };
-  return { statusCode, errorCode: statusCode >= 500 ? "server_error" : "invalid_request_error" };
+  const errorCode = STRUCTURED_STATUS_CODES[statusCode] ?? (statusCode >= 500 ? "server_error" : "invalid_request_error");
+  return { statusCode, errorCode, ...(retryAfter !== undefined && (statusCode === 403 || statusCode === 503 || statusCode === 529) ? { retryAfter } : {}) };
 }
 
 function classifyUpstreamError(msg: string, retryAfter?: number, structured?: StructuredAcpError, acpCode?: unknown, isTimeout = false): ErrorMatch {
@@ -114,7 +110,6 @@ function classifyUpstreamError(msg: string, retryAfter?: number, structured?: St
   if (specific) return specific;
   if (structured?.statusCode !== undefined) return classifyStructuredStatus(structured.statusCode, msg, retryAfter);
   if (isTimeout) return { statusCode: 504, errorCode: "server_error" };
-  if (acpCode === -32800) return { statusCode: 499, errorCode: "request_cancelled" };
   if (acpCode === -32000) return { statusCode: 401, errorCode: "authentication_error" };
   if (acpCode === -32002) return { statusCode: 404, errorCode: "invalid_request_error" };
   if (acpCode === -32602 || acpCode === -32600) return { statusCode: 400, errorCode: "invalid_request_error" };

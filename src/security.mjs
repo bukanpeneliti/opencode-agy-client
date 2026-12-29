@@ -52,22 +52,16 @@ export function sanitizeProcessEnv(extraAllowedKeys = []) {
 
 const sortedSecretsCache = new WeakMap();
 
+const sortSecrets = (secrets) => [...secrets].filter((s) => typeof s === "string" && s.length > 0).sort((a, b) => b.length - a.length);
 function sortedSecretsFor(secrets) {
   if (!secrets) return undefined;
   const isArray = Array.isArray(secrets);
-  if (isArray || secrets instanceof Set) {
-    const cached = sortedSecretsCache.get(secrets);
-    if (cached) {
-      const matches = isArray
-        ? cached.raw.length === secrets.length && cached.raw.every((v, i) => v === secrets[i])
-        : cached.raw.length === secrets.size && cached.raw.every((v) => secrets.has(v));
-      if (matches) return cached.sorted;
-    }
-    const raw = [...secrets], sorted = raw.filter((s) => typeof s === "string" && s.length > 0).sort((a, b) => b.length - a.length);
-    sortedSecretsCache.set(secrets, { raw, sorted });
-    return sorted;
-  }
-  return [...secrets].filter((s) => typeof s === "string" && s.length > 0).sort((a, b) => b.length - a.length);
+  if (!isArray && !(secrets instanceof Set)) return sortSecrets(secrets);
+  const cached = sortedSecretsCache.get(secrets);
+  if (cached && cached.raw.length === (isArray ? secrets.length : secrets.size) && cached.raw.every((v, i) => isArray ? v === secrets[i] : secrets.has(v))) return cached.sorted;
+  const raw = [...secrets], sorted = sortSecrets(raw);
+  sortedSecretsCache.set(secrets, { raw, sorted });
+  return sorted;
 }
 
 export const PEM_TRIGGER_RE = /-----BEGIN/i;
@@ -132,48 +126,36 @@ export function utf8SafeSuffixStart(buffer, maxBytes) {
   return start;
 }
 
-/** Returns the longest prefix of `str` fitting within `maxBytes` UTF-8 bytes without splitting code points. */
-export function trimUtf8(str, maxBytes) {
+const isSurrogatePairAt = (str, i) => str.charCodeAt(i - 1) >= 0xd800 && str.charCodeAt(i - 1) <= 0xdbff && str.charCodeAt(i) >= 0xdc00 && str.charCodeAt(i) <= 0xdfff;
+function trimUtf8Side(str, maxBytes, fromTail) {
   if (maxBytes <= 0 || !str) return "";
-  let end = str.length > maxBytes ? maxBytes : str.length;
-  if (end > 0 && end < str.length && str.charCodeAt(end - 1) >= 0xd800 && str.charCodeAt(end - 1) <= 0xdbff && str.charCodeAt(end) >= 0xdc00 && str.charCodeAt(end) <= 0xdfff) end -= 1;
-  const capped = end < str.length ? str.slice(0, end) : str;
+  let idx = str.length > maxBytes ? (fromTail ? str.length - maxBytes : maxBytes) : (fromTail ? 0 : str.length);
+  if (idx > 0 && idx < str.length && isSurrogatePairAt(str, idx)) idx += fromTail ? 1 : -1;
+  const capped = fromTail ? (idx > 0 ? str.slice(idx) : str) : (idx < str.length ? str.slice(0, idx) : str);
   if (capped.length * 3 <= maxBytes) return capped;
   const buf = Buffer.from(capped, "utf8");
-  return buf.byteLength <= maxBytes ? capped : buf.subarray(0, utf8SafePrefixEnd(buf, maxBytes)).toString("utf8");
+  return (fromTail ? buf.subarray(utf8SafeSuffixStart(buf, maxBytes)) : buf.subarray(0, utf8SafePrefixEnd(buf, maxBytes))).toString("utf8");
 }
 
-/** Returns the longest suffix of `str` fitting within `maxBytes` UTF-8 bytes without splitting code points. */
-export function trimUtf8Tail(str, maxBytes) {
-  if (maxBytes <= 0 || !str) return "";
-  let start = str.length > maxBytes ? str.length - maxBytes : 0;
-  if (start > 0 && start < str.length && str.charCodeAt(start - 1) >= 0xd800 && str.charCodeAt(start - 1) <= 0xdbff && str.charCodeAt(start) >= 0xdc00 && str.charCodeAt(start) <= 0xdfff) start += 1;
-  const capped = start > 0 ? str.slice(start) : str;
-  if (capped.length * 3 <= maxBytes) return capped;
-  const buf = Buffer.from(capped, "utf8");
-  return buf.byteLength <= maxBytes ? capped : buf.subarray(utf8SafeSuffixStart(buf, maxBytes)).toString("utf8");
+/** Returns the longest prefix or suffix of `str` fitting within `maxBytes` UTF-8 bytes without splitting code points. */
+export function trimUtf8(str, maxBytes) { return trimUtf8Side(str, maxBytes, false); }
+export function trimUtf8Tail(str, maxBytes) { return trimUtf8Side(str, maxBytes, true); }
+
+function truncateAroundMarker(text, limit, marker, fallback, roundHeadUp) {
+  const avail = limit - Buffer.byteLength(marker, "utf8");
+  if (avail <= 0) return trimUtf8(fallback, limit);
+  const head = roundHeadUp ? Math.ceil(avail / 2) : Math.floor(avail / 2);
+  return `${trimUtf8(text, head)}${marker}${trimUtf8Tail(text, avail - head)}`;
 }
 
 /** Truncates `body` in the middle around `marker` within `maxBytes` UTF-8 bytes; returns `trimUtf8(marker, maxBytes)` when `marker` leaves no room. */
-export function truncateMiddleUtf8(body, maxBytes, marker) {
-  const markerBytes = Buffer.byteLength(marker, "utf8");
-  const avail = Math.max(0, maxBytes - markerBytes);
-  if (avail === 0) return trimUtf8(marker, maxBytes);
-  const headBudget = Math.floor(avail / 2);
-  const tailBudget = avail - headBudget;
-  return `${trimUtf8(body, headBudget)}${marker}${trimUtf8Tail(body, tailBudget)}`;
-}
+export function truncateMiddleUtf8(body, maxBytes, marker) { return truncateAroundMarker(body, maxBytes, marker, marker, false); }
 
 /** Returns `text` unchanged if it fits within `maxBytes` UTF-8 bytes, or truncates the middle around `marker` (or truncates `text` when `maxBytes <= markerBytes`). */
 export function truncateUtf8(text, maxBytes, marker = "\n...[truncated middle]...\n") {
   const limit = Math.max(0, maxBytes);
   if (text.length * 3 <= limit || Buffer.byteLength(text, "utf8") <= limit) return text;
-  const markerBytes = Buffer.byteLength(marker, "utf8");
-  if (limit <= markerBytes) return trimUtf8(text, limit);
-  const contentBudget = limit - markerBytes;
-  const headBudget = Math.ceil(contentBudget / 2);
-  const tailBudget = contentBudget - headBudget;
-  return `${trimUtf8(text, headBudget)}${marker}${trimUtf8Tail(text, tailBudget)}`;
+  return truncateAroundMarker(text, limit, marker, text, true);
 }
 
 function redactSensitiveQueryParams(text) {

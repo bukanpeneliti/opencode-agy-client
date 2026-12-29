@@ -183,11 +183,12 @@ function finishRuntimeProbe(binaryPath: string, cacheKey: string | undefined, st
   return result;
 }
 
+const statOrUndefinedSync = (p: string): fs.Stats | undefined => { try { return fs.statSync(p); } catch { return undefined; } };
+const statOrUndefinedAsync = async (p: string): Promise<fs.Stats | undefined> => { try { return await fs.promises.stat(p); } catch { return undefined; } };
+
 /** Probes a Node.js or Bun executable for Code Mode minimum version compatibility. */
 function probeCodeModeRuntime(binaryPath: string): CodeModeRuntimeProbeResult {
-  let stat: fs.Stats | undefined;
-  try { stat = fs.statSync(binaryPath); } catch {}
-  const { key, cached } = lookupRuntimeProbe(binaryPath, stat);
+  const { key, cached } = lookupRuntimeProbe(binaryPath, statOrUndefinedSync(binaryPath));
   if (cached) return cached;
   const res = spawnSync(binaryPath, ["--version"], { encoding: "utf8", timeout: 3_000, windowsHide: true, shell: false });
   return finishRuntimeProbe(binaryPath, key, res.stdout, res.status === 0);
@@ -195,9 +196,7 @@ function probeCodeModeRuntime(binaryPath: string): CodeModeRuntimeProbeResult {
 
 /** Asynchronously probes a Node.js or Bun executable for Code Mode minimum version compatibility. */
 async function probeCodeModeRuntimeAsync(binaryPath: string): Promise<CodeModeRuntimeProbeResult> {
-  let stat: fs.Stats | undefined;
-  try { stat = await fs.promises.stat(binaryPath); } catch {}
-  const { key, cached } = lookupRuntimeProbe(binaryPath, stat);
+  const { key, cached } = lookupRuntimeProbe(binaryPath, await statOrUndefinedAsync(binaryPath));
   if (cached) return cached;
   const outcome = await new Promise<{ readonly stdout: unknown; readonly ok: boolean }>((resolve) => {
     execFile(binaryPath, ["--version"], { encoding: "utf8", timeout: 3_000, windowsHide: true, shell: false, maxBuffer: 64 * 1024 }, (error, stdout) => resolve({ stdout, ok: !error }));
@@ -229,9 +228,6 @@ function validateDiagnosticStat(cache: Map<string, CachedCodeModeRuntimeDiagnost
   if (!stat || stat.mtimeMs !== entry.mtimeMs || stat.size !== entry.size) { cache.delete(key); return undefined; }
   return { ...entry.diagnostic };
 }
-
-const statOrUndefinedSync = (p: string): fs.Stats | undefined => { try { return fs.statSync(p); } catch { return undefined; } };
-const statOrUndefinedAsync = async (p: string): Promise<fs.Stats | undefined> => { try { return await fs.promises.stat(p); } catch { return undefined; } };
 
 function finishRuntimeDiagnostic(probeFn: object, key: string, diagnostic: CodeModeRuntimeDiagnostic, stat?: fs.Stats): CodeModeRuntimeDiagnostic {
   rememberRuntimeDiagnostic(probeFn, key, diagnostic, stat?.mtimeMs, stat?.size); return diagnostic;
@@ -434,24 +430,12 @@ export function getSafeRootMcpNamespace(rawNs: unknown): string | undefined {
   return rootNs && isSafeMcpIdentifier(rootNs) && !isReservedOrBuiltinMcpName(rootNs) ? rootNs : undefined;
 }
 
-function collectEligibleMcpEntries(
+function collectEligibleMcpEntries<T extends boolean>(
   entries: ReadonlyArray<readonly [string, any]>,
   allowSet: ReadonlySet<string>,
   denySet: ReadonlySet<string>,
-  options: { readonly remoteCodeMode: true; readonly respectCodeModeFlag: boolean; readonly allowAll?: boolean },
-): CodeModeProxiedMcpTarget[];
-function collectEligibleMcpEntries(
-  entries: ReadonlyArray<readonly [string, any]>,
-  allowSet: ReadonlySet<string>,
-  denySet: ReadonlySet<string>,
-  options: { readonly remoteCodeMode?: false; readonly respectCodeModeFlag: boolean; readonly allowAll?: boolean },
-): Array<CodeModeStdioMcpTarget | EligibleHttpMcpEntry>;
-function collectEligibleMcpEntries(
-  entries: ReadonlyArray<readonly [string, any]>,
-  allowSet: ReadonlySet<string>,
-  denySet: ReadonlySet<string>,
-  options: { readonly remoteCodeMode?: boolean; readonly respectCodeModeFlag: boolean; readonly allowAll?: boolean },
-): Array<CodeModeProxiedMcpTarget | EligibleHttpMcpEntry> {
+  options: { readonly remoteCodeMode: T; readonly respectCodeModeFlag: boolean; readonly allowAll?: boolean },
+): Array<T extends true ? CodeModeProxiedMcpTarget : CodeModeStdioMcpTarget | EligibleHttpMcpEntry> {
   const targets: Array<CodeModeProxiedMcpTarget | EligibleHttpMcpEntry> = [];
   for (const [name, config] of entries) {
     if (typeof name !== "string" || !name || !isSafeMcpIdentifier(name) || matchesReservedMcpName(name) || denySet.has(name) || (!options.allowAll && !allowSet.has(name))) continue;
@@ -479,8 +463,7 @@ function collectEligibleMcpEntries(
       }
     }
   }
-  targets.sort((a, b) => a.name.localeCompare(b.name));
-  return targets;
+  return targets.sort((a, b) => a.name.localeCompare(b.name)) as Array<T extends true ? CodeModeProxiedMcpTarget : CodeModeStdioMcpTarget | EligibleHttpMcpEntry>;
 }
 
 export function resolveCodeModeMcpTargets(

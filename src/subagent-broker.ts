@@ -157,12 +157,22 @@ interface LatestAssistantScan {
   readonly assistantCount: number;
 }
 
+function isLocalStatusMessage(message: any): boolean {
+  return message?.[ACP_PROVIDER_ID]?.localStatus === true
+    || message?.metadata?.[ACP_PROVIDER_ID]?.localStatus === true
+    || message?.metadata?.localStatus === true
+    || message?.native?.[ACP_PROVIDER_ID]?.localStatus === true
+    || message?.native?.localStatus === true
+    || message?.providerMetadata?.[ACP_PROVIDER_ID]?.localStatus === true
+    || message?.providerOptions?.[ACP_PROVIDER_ID]?.localStatus === true;
+}
+
 function scanLatestAssistant(messages: readonly any[], priorAssistantCount: number): LatestAssistantScan {
   let assistantCount = 0;
   let latest: any | undefined;
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const message = messages[i];
-    if (message?.type === "assistant") {
+    if (message?.type === "assistant" && !isLocalStatusMessage(message)) {
       assistantCount += 1;
       latest ??= message;
     }
@@ -1510,7 +1520,6 @@ export class SubagentBroker {
           .then((r: any) => (Array.isArray(r) ? r : Array.isArray(r?.data) ? r.data : []))
           .catch(() => []);
     const contextMsgs: any[] = Array.isArray(contextRaw) ? contextRaw : Array.isArray((contextRaw as any)?.data) ? (contextRaw as any).data : [];
-    const isLocalStatusMsg = (m: any) => m?.native?.[ACP_PROVIDER_ID]?.localStatus === true || m?.native?.localStatus === true || m?.providerMetadata?.[ACP_PROVIDER_ID]?.localStatus === true;
     const extractText = (m: any): string => {
       if (typeof m?.text === "string") return m.text;
       if (typeof m?.content === "string") return m.content;
@@ -1520,7 +1529,7 @@ export class SubagentBroker {
     let lastAssistantIdx = -1;
     for (let i = contextMsgs.length - 1; i >= 0; i--) {
       const m = contextMsgs[i];
-      if (m?.type === "assistant" && !isLocalStatusMsg(m)) { lastAssistantIdx = i; break; }
+      if (m?.type === "assistant" && !isLocalStatusMessage(m)) { lastAssistantIdx = i; break; }
     }
     const lastMsg = lastAssistantIdx >= 0 ? contextMsgs[lastAssistantIdx] : undefined;
     const lastAssistantTs = [lastMsg?.time?.created, lastMsg?.time?.completed, lastMsg?.time?.updated, lastMsg?.createdAt]
@@ -1897,26 +1906,43 @@ export class SubagentBroker {
     if (!storage) return;
     const now = Date.now();
     const reason: "reload" | "shutdown" = options?.reason === "shutdown" || this.persistedInterruptedRunsReason === "shutdown" ? "shutdown" : "reload";
-    const activeRuns = [...this.runs.values()].filter((r) => r.childSessionID && r.promptDispatched === true && !r.childSettled && !r.controller.signal.aborted);
+    const isPersistableRun = (r: SubagentRun): boolean =>
+      this.runs.get(r.runID) === r
+      && Boolean(r.childSessionID)
+      && r.promptDispatched === true
+      && !r.childSettled
+      && !r.controller.signal.aborted
+      && !r.succeeded
+      && r.abortCode === undefined;
+    const candidateRuns = [...this.runs.values()].filter(isPersistableRun);
     const storageKey = this.interruptedRunsStorageKey();
     const existingRec = await this.readStoredInterruptedRuns(storageKey);
     const existing = existingRec.status === "ok" ? existingRec : undefined;
+    const activeRuns = candidateRuns.filter(isPersistableRun);
+    const droppedChildIDs = new Set(candidateRuns.filter((r) => !activeRuns.includes(r)).map((r) => r.childSessionID!));
     const mergedReason: "reload" | "shutdown" = reason === "shutdown" || existing?.reason === "shutdown" ? "shutdown" : "reload";
     const mergedByChild = new Map<string, Record<string, unknown>>();
     if (existing) {
       for (const item of existing.runs) {
         if (!isRecord(item)) continue;
         const cid = nonEmpty(item.childSessionID);
-        if (cid) mergedByChild.set(cid, item);
+        if (cid && !droppedChildIDs.has(cid)) mergedByChild.set(cid, item);
       }
     }
+    const activeChildIDs = new Set(activeRuns.map((r) => r.childSessionID!));
     for (const r of activeRuns) {
       if (!shouldDetachWithoutInterrupt(r, reason)) this.reloadCancelledChildren.set(r.childSessionID!, now);
       const serializedBgJobs = r.awaitingBackground ? this.serializeBackgroundJobs(r) : undefined;
+      const existingItem = existing ? mergedByChild.get(r.childSessionID!) : undefined;
+      const existingSameRun = existingItem && nonEmpty(existingItem.runID) === r.runID ? existingItem : undefined;
+      const savedAt = r.persistedSavedAt
+        ?? (existingSameRun
+          ? (typeof existingSameRun.savedAt === "number" && Number.isFinite(existingSameRun.savedAt) ? existingSameRun.savedAt : undefined)
+          : existing ? now : undefined);
       mergedByChild.set(r.childSessionID!, {
         runID: r.runID, parentSessionID: r.parentSessionID, childSessionID: r.childSessionID!,
         parentCwd: r.parentCwd, description: r.description, agent: r.agent, model: r.model, readOnly: r.readOnly,
-        ...(r.persistedSavedAt !== undefined ? { savedAt: r.persistedSavedAt } : {}),
+        ...(savedAt !== undefined ? { savedAt } : {}),
         ...(r.promptHash ? { promptHash: r.promptHash } : {}),
         ...(r.awaitingBackground
           ? {
@@ -1927,12 +1953,15 @@ export class SubagentBroker {
           : {}),
       });
     }
-    const mergedRuns = [...mergedByChild.values()];
+    const mergedRuns = [...mergedByChild.values()].map((item) => {
+      if (!existing || activeChildIDs.has(nonEmpty(item.childSessionID))) return item;
+      return typeof item.savedAt === "number" && Number.isFinite(item.savedAt) ? item : { ...item, savedAt: existing.savedAt };
+    });
     const payload = JSON.stringify(mergedRuns);
     if (mergedRuns.length === 0) {
-      const hadPersistedRuns = Boolean(this.persistedInterruptedRunsPayload && this.persistedInterruptedRunsPayload !== "[]");
+      const hadPersistedRuns = Boolean(existing) || Boolean(this.persistedInterruptedRunsPayload && this.persistedInterruptedRunsPayload !== "[]");
       this.persistedInterruptedRunsReason = mergedReason;
-      if (!existing && hadPersistedRuns) {
+      if (hadPersistedRuns) {
         this.persistedInterruptedRunsPayload = "[]";
         await storage.remove(storageKey).catch(() => {});
       } else {
@@ -2032,7 +2061,7 @@ export class SubagentBroker {
         for (const item of candidates) {
           if (this.disposed) return;
           if (!isRecord(item)) { dropItem(item); continue; }
-          const itemSavedAt = typeof item.savedAt === "number" && Number.isFinite(item.savedAt) ? Math.min(item.savedAt, rec.savedAt) : rec.savedAt;
+          const itemSavedAt = typeof item.savedAt === "number" && Number.isFinite(item.savedAt) ? item.savedAt : rec.savedAt;
           if (Date.now() - itemSavedAt > ttlMs) { dropItem(item); continue; }
           const parentSessionID = nonEmpty(item.parentSessionID), childSessionID = nonEmpty(item.childSessionID), parentCwd = nonEmpty(item.parentCwd), agent = nonEmpty(item.agent), model = parseModelObject(item.model);
           if (!parentSessionID || !childSessionID || !parentCwd || !agent || !model || !isAllowedSubagentModel(model) || seen.has(childSessionID) || this.childRuns.has(childSessionID) || this.settledChildren.has(childSessionID)) { dropItem(item); continue; }
@@ -2070,7 +2099,7 @@ export class SubagentBroker {
           const awaitingBackground = item.awaitingBackground === true;
           const existingMessages = (await this.ctx.session.context({ sessionID: childSessionID }).catch(() => [])) as any[];
           if (itemInvalidated()) { if (this.disposed) return; dropItem(item); continue; }
-          const assistantMessages = Array.isArray(existingMessages) ? existingMessages.filter((m) => m?.type === "assistant") : [];
+          const assistantMessages = Array.isArray(existingMessages) ? existingMessages.filter((m) => m?.type === "assistant" && !isLocalStatusMessage(m)) : [];
           const priorCount = assistantMessages.length;
           const run = this.beginRun({ parentSessionID, parentAgent: nonEmpty(parent.agent) || "build", cwd: parentCwd }, nonEmpty(item.description) || "Resumed subagent task", { id: agent, model, readOnly: isReadOnlySubagent(item.readOnly, agent), description: "" }, { runID: nonEmpty(item.runID) || undefined, continueSessionID: childSessionID, childSessionID, detached: true, awaitingBackground: awaitingBackground && !isShutdown, promptHash: nonEmpty(item.promptHash) || undefined, persistedSavedAt: itemSavedAt });
           run.promptDispatched = true;
@@ -2514,7 +2543,7 @@ export class SubagentBroker {
                       if (!shouldWake) {
                         const messages = await this.ctx.session.context({ sessionID: childSessionID }).catch(() => undefined);
                         if (settled || run.controller.signal.aborted) return;
-                        const assistantCount = Array.isArray(messages) ? messages.filter((m: any) => m?.type === "assistant").length : 0;
+                        const assistantCount = Array.isArray(messages) ? messages.filter((m: any) => m?.type === "assistant" && !isLocalStatusMessage(m)).length : 0;
                         if (assistantCount > (run.lastAssistantCount ?? turnPriorCount)) shouldWake = true;
                       }
                       if (shouldWake) {
@@ -2819,15 +2848,15 @@ export class SubagentBroker {
   private async settleChild(run: SubagentRun, options?: { readonly removeIfUnsettled?: boolean }): Promise<void> {
     const childID = run.childSessionID;
     if (!childID || run.childSettled) return;
-    if (run.settlePromise) return run.settlePromise;
     if (options?.removeIfUnsettled === false || (run.abortCode === "DISPOSED" && run.promptDispatched === true)) run.preserveUnsettled = true;
+    if (run.settlePromise) return run.settlePromise;
     run.settlePromise = (async () => {
       const removeIfUnsettled = run.preserveUnsettled ? false : (options?.removeIfUnsettled ?? (run.abortCode !== "DISPOSED" || run.promptDispatched !== true));
       await this.rejectPendingPermissions(childID, "Parent subagent run cancelled", undefined, 500);
       await this.withTimeout(Promise.resolve(this.ctx.session.interrupt({ sessionID: childID })), CHILD_INTERRUPT_MS).catch(() => {});
       const waitOutcome = await this.withTimeout(Promise.resolve(this.ctx.session.wait({ sessionID: childID })).then(() => true, () => false), CHILD_SETTLE_MS);
       const settled = waitOutcome === true;
-      if (!settled && removeIfUnsettled) await this.withTimeout(Promise.resolve(this.ctx.session.remove({ sessionID: childID })), CHILD_SETTLE_MS).catch(() => {});
+      if (!settled && removeIfUnsettled && !run.preserveUnsettled) await this.withTimeout(Promise.resolve(this.ctx.session.remove({ sessionID: childID })), CHILD_SETTLE_MS).catch(() => {});
       run.childSettled = true;
     })().finally(() => { run.settlePromise = undefined; });
     await run.settlePromise;

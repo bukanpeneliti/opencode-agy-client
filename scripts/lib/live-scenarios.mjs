@@ -4,7 +4,6 @@ import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { deflateSync } from "node:zlib";
 import {
   detectRpcFailure,
   extractAssistantText,
@@ -26,6 +25,7 @@ const FIXTURE_MCP_FORWARD_NONCE_FILE_NAME = "fixture-mcp-forward-nonce.txt";
 const FIXTURE_MCP_WRITE_NONCE = "FIXTURE-WRITE-OK";
 const FIXTURE_MCP_OP_NONCE = "FIXTURE-OP-OK";
 const BARE_PLUGIN_TOOL_NONCE = "BARE-PLUGIN-TOOL-OK";
+const SOLID_RED_PNG_DATA_URI = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC";
 const NO_LLM_SCENARIOS = new Set(["bootstrap", "quota-bridge", "rune-ui", "tui-ui"]);
 const UI_SCENARIO_NAMES = ["rune-ui", "tui-ui"];
 const FULL_SCENARIOS = [
@@ -210,6 +210,16 @@ async function pace(ms = 200) {
   await sleep(ms);
 }
 
+async function pollUntil(probe, timeoutMs, intervalMs = 200) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const hit = await probe();
+    if (hit !== undefined) return hit;
+    await sleep(intervalMs);
+  }
+  return undefined;
+}
+
 function freshNonce(prefix = "N") {
   return `${prefix}-${randomBytes(8).toString("hex")}`;
 }
@@ -274,29 +284,17 @@ async function rpcCall(ctx, method, input) {
   return raw;
 }
 
-async function getSettings(ctx) {
-  const snapshot = await rpcCall(ctx, "getSettings", {});
+async function settingsSnapshot(ctx, method, input) {
+  const snapshot = await rpcCall(ctx, method, input);
   if (!snapshot || typeof snapshot !== "object" || !snapshot.effective || typeof snapshot.effective !== "object") {
-    throw new Error("AgyRpc.getSettings did not return an effective settings snapshot");
+    throw new Error(`AgyRpc.${method} did not return an effective settings snapshot`);
   }
   return snapshot;
 }
 
-async function updateSettings(ctx, patch) {
-  const snapshot = await rpcCall(ctx, "updateSettings", patch);
-  if (!snapshot || typeof snapshot !== "object" || !snapshot.effective || typeof snapshot.effective !== "object") {
-    throw new Error("AgyRpc.updateSettings did not return an effective settings snapshot");
-  }
-  return snapshot;
-}
-
-async function resetSettings(ctx, input = {}) {
-  const snapshot = await rpcCall(ctx, "resetSettings", input);
-  if (!snapshot || typeof snapshot !== "object" || !snapshot.effective || typeof snapshot.effective !== "object") {
-    throw new Error("AgyRpc.resetSettings did not return an effective settings snapshot");
-  }
-  return snapshot;
-}
+const getSettings = (ctx) => settingsSnapshot(ctx, "getSettings", {});
+const updateSettings = (ctx, patch) => settingsSnapshot(ctx, "updateSettings", patch);
+const resetSettings = (ctx, input = {}) => settingsSnapshot(ctx, "resetSettings", input);
 
 async function waitForPlugin(ctx) {
   const result = await ctx.harness.waitForPlugin();
@@ -583,6 +581,13 @@ async function runTurnAsserted(ctx, sessionID, prompt, options, label) {
   return assertTurnSucceeded(turn, label);
 }
 
+async function runTurnExpecting(ctx, sessionID, prompt, options, label, { check, soft = false } = {}) {
+  const turn = await runTurnAsserted(ctx, sessionID, prompt, options, label);
+  const message = check?.(turn);
+  if (message) throw soft ? new SoftMissError(message) : new Error(message);
+  return turn;
+}
+
 async function sendPrompt(ctx, sessionID, text, options) {
   const payload = typeof text === "string"
     ? { text, ...(options ?? {}) }
@@ -605,13 +610,10 @@ async function waitForCommandSettled(ctx, sessionID, timeoutMs = 10_000) {
   try {
     await ctx.harness.waitForSession(sessionID, settleTimeout);
   } catch {
-    const deadline = Date.now() + Math.min(settleTimeout, 2000);
-    while (Date.now() < deadline) {
+    await pollUntil(async () => {
       const messages = await getMessages(ctx, sessionID).catch(() => []);
-      const idle = normalizeIdle(latestMessage(messages, "idle"), undefined);
-      if (idle?.outcome) break;
-      await sleep(150);
-    }
+      return normalizeIdle(latestMessage(messages, "idle"), undefined)?.outcome ? true : undefined;
+    }, Math.min(settleTimeout, 2000), 150);
   }
   await sleep(150);
 }
@@ -649,6 +651,11 @@ function permissionInfo(permission) {
 
 function formId(form) {
   return form?.id ?? form?.formID ?? form?.requestID ?? null;
+}
+
+function isAgyQuestionForm(form) {
+  const metadata = form?.metadata && typeof form.metadata === "object" ? form.metadata : {};
+  return metadata.kind === "question" && metadata.source === "agy-client";
 }
 
 function isFixtureWritePermission(info) {
@@ -780,47 +787,16 @@ function withWatcher(ctx, sessionID, options, body) {
   });
 }
 
-function makeSolidPngDataUri(size = 8, rgb = [255, 0, 0]) {
-  const table = new Uint32Array(256);
-  for (let i = 0; i < 256; i += 1) {
-    let value = i;
-    for (let bit = 0; bit < 8; bit += 1) value = (value & 1) ? (0xedb88320 ^ (value >>> 1)) : (value >>> 1);
-    table[i] = value >>> 0;
-  }
-  const crc32 = (buffer) => {
-    let crc = 0xffffffff;
-    for (let i = 0; i < buffer.length; i += 1) crc = table[(crc ^ buffer[i]) & 0xff] ^ (crc >>> 8);
-    return (crc ^ 0xffffffff) >>> 0;
-  };
-  const chunk = (type, data) => {
-    const typeBuffer = Buffer.from(type, "ascii");
-    const length = Buffer.alloc(4);
-    length.writeUInt32BE(data.length, 0);
-    const crc = Buffer.alloc(4);
-    crc.writeUInt32BE(crc32(Buffer.concat([typeBuffer, data])), 0);
-    return Buffer.concat([length, typeBuffer, data, crc]);
-  };
-  const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(size, 0);
-  ihdr.writeUInt32BE(size, 4);
-  ihdr[8] = 8;
-  ihdr[9] = 2;
-  ihdr[10] = 0;
-  ihdr[11] = 0;
-  ihdr[12] = 0;
-  const row = Buffer.alloc(1 + size * 3);
-  row[0] = 0;
-  for (let x = 0; x < size; x += 1) {
-    row[1 + x * 3] = rgb[0];
-    row[2 + x * 3] = rgb[1];
-    row[3 + x * 3] = rgb[2];
-  }
-  const raw = Buffer.concat(Array.from({ length: size }, () => row));
-  const idat = deflateSync(raw);
-  const png = Buffer.concat([signature, chunk("IHDR", ihdr), chunk("IDAT", idat), chunk("IEND", Buffer.alloc(0))]);
-  return `data:image/png;base64,${png.toString("base64")}`;
+async function withWatchedTurn(ctx, sessionID, watcherOptions, prompt, turnOptions, label, check) {
+  return await withWatcher(ctx, sessionID, watcherOptions, async ({ watcher, settle }) => {
+    const turn = await runTurnAsserted(ctx, sessionID, prompt, turnOptions, label);
+    await settle();
+    const infos = watcher.observed.permissions.map(permissionInfo);
+    return await check({ turn, watcher, infos });
+  });
 }
+
+const allowOnce = (test = () => true) => (permission) => (test(permissionInfo(permission)) ? "once" : null);
 
 async function listSessionsFor(ctx, options) {
   const raw = await ctx.harness.listSessions(options);
@@ -849,15 +825,24 @@ async function getChildSessions(ctx, parentID) {
   });
 }
 
+function childSessionPoller(ctx, sessionID, onChildren) {
+  const cache = { at: 0, ids: [] };
+  return async () => {
+    if (Date.now() - cache.at > 400) {
+      const children = await getChildSessions(ctx, sessionID).catch(() => []);
+      if (typeof onChildren === "function") onChildren(children);
+      cache.ids = children.map(sessionEntryId).filter(Boolean);
+      cache.at = Date.now();
+    }
+    return cache.ids;
+  };
+}
+
 async function waitForChildSessions(ctx, parentID, timeoutMs) {
-  const deadline = Date.now() + timeoutMs;
-  let last = [];
-  while (Date.now() < deadline) {
-    last = await getChildSessions(ctx, parentID);
-    if (last.length > 0) return last;
-    await sleep(200);
-  }
-  return last;
+  return (await pollUntil(async () => {
+    const children = await getChildSessions(ctx, parentID);
+    return children.length > 0 ? children : undefined;
+  }, timeoutMs, 200)) ?? [];
 }
 
 function messageTexts(raw) {
@@ -892,22 +877,15 @@ function messageTexts(raw) {
 }
 
 async function waitForAssistantTextContaining(ctx, sessionID, needle, timeoutMs) {
-  const deadline = Date.now() + timeoutMs;
-  let last = "";
-  while (Date.now() < deadline) {
-    const raw = await ctx.harness.getMessages(sessionID);
-    const texts = messageTexts(raw);
-    last = texts.join("\n");
-    if (last.includes(needle)) return last;
-    await sleep(300);
-  }
-  return undefined;
+  return await pollUntil(async () => {
+    const text = messageTexts(await ctx.harness.getMessages(sessionID)).join("\n");
+    return text.includes(needle) ? text : undefined;
+  }, timeoutMs, 300);
 }
 
 async function waitForMcpServer(ctx, serverName, timeoutMs) {
-  const deadline = Date.now() + timeoutMs;
   let lastEntry;
-  while (Date.now() < deadline) {
+  const entry = await pollUntil(async () => {
     const snapshot = await getSettings(ctx);
     const servers = Array.isArray(snapshot.availableMcpServers) ? snapshot.availableMcpServers : [];
     lastEntry = servers.find((entry) => entry?.name === serverName);
@@ -915,8 +893,9 @@ async function waitForMcpServer(ctx, serverName, timeoutMs) {
     if (lastEntry?.status === "failed") {
       throw new Error(`MCP server "${serverName}" failed to connect in the isolated server`);
     }
-    await sleep(250);
-  }
+    return undefined;
+  }, timeoutMs, 250);
+  if (entry) return entry;
   throw new Error(`MCP server "${serverName}" did not become connected (last status: ${JSON.stringify(lastEntry?.status ?? null)})`);
 }
 
@@ -1007,16 +986,7 @@ async function switchModel(ctx, sessionID, modelRefValue) {
 async function runDelegatedTask(ctx, options) {
   const { sessionID, prompt, nonce, label, onPermission, onChildren, isRequiredPermission, requireChild = true, promptOptions } = options;
   return await withSoftMissRetry(async () => {
-    const childCache = { at: 0, ids: [] };
-    const extraSessionIds = async () => {
-      if (Date.now() - childCache.at > 400) {
-        const children = await getChildSessions(ctx, sessionID).catch(() => []);
-        if (typeof onChildren === "function") onChildren(children);
-        childCache.ids = children.map(sessionEntryId).filter(Boolean);
-        childCache.at = Date.now();
-      }
-      return childCache.ids;
-    };
+    const extraSessionIds = childSessionPoller(ctx, sessionID, onChildren);
     const watcher = startInteractionWatcher(ctx, { sessionID, extraSessionIds, onPermission });
     try {
       const turn = await runTurnAsserted(ctx, sessionID, prompt, promptOptions ?? {}, label);
@@ -1173,22 +1143,12 @@ async function scenarioQuotaBridge(ctx) {
     if (updated.effective.quotaBridge?.enabled !== true) {
       throw new Error("quota-bridge: quotaBridge did not become enabled");
     }
-    let url;
     let lastStatusText = "";
-    const deadline = Date.now() + Math.min(timeoutOf(ctx), 15_000);
-    while (Date.now() < deadline) {
+    const url = await pollUntil(async () => {
       const status = await rpcCall(ctx, "status", { verbose: true });
-      const text = [status?.summary, status?.markdown]
-        .filter((value) => typeof value === "string")
-        .join("\n");
-      lastStatusText = text;
-      const match = text.match(/http:\/\/127\.0\.0\.1:\d+\/quota\b/);
-      if (match) {
-        url = match[0];
-        break;
-      }
-      await sleep(300);
-    }
+      lastStatusText = [status?.summary, status?.markdown].filter((value) => typeof value === "string").join("\n");
+      return lastStatusText.match(/http:\/\/127\.0\.0\.1:\d+\/quota\b/)?.[0];
+    }, Math.min(timeoutOf(ctx), 15_000), 300);
     if (!url) throw new Error(`quota-bridge: AgyRpc.status did not report a bound /quota URL: ${truncate(lastStatusText, 400)}`);
     const quota = await rpcCall(ctx, "quota", {});
     if (!quota || typeof quota !== "object" || !Array.isArray(quota.entries)) {
@@ -1280,64 +1240,39 @@ async function scenarioSessionCore(ctx) {
   ];
   return await withSession(ctx, { title: "[TEST] session-core", model, permissions, agent: "probe-primary-alpha" }, async (sessionID) => {
     try {
-      await withSoftMissRetry(async () => {
-        const turn = await runTurnAsserted(ctx, sessionID, "Reply with SESSION-READY and your primary agent tag.", {}, "session-core turn 1");
-        if (!/SESSION-READY/i.test(turn.reply) || !/PRIMARY-AGENT-LIVE-OK/.test(turn.reply)) {
-          throw new SoftMissError(`session-core turn 1: reply missing SESSION-READY or PRIMARY-AGENT-LIVE-OK: ${truncate(turn.reply, 160)}`);
-        }
-        return turn;
-      });
+      await withSoftMissRetry(() => runTurnExpecting(ctx, sessionID, "Reply with SESSION-READY and your primary agent tag.", {}, "session-core turn 1", {
+        soft: true,
+        check: (turn) => (!/SESSION-READY/i.test(turn.reply) || !/PRIMARY-AGENT-LIVE-OK/.test(turn.reply)
+          ? `session-core turn 1: reply missing SESSION-READY or PRIMARY-AGENT-LIVE-OK: ${truncate(turn.reply, 160)}`
+          : undefined),
+      }));
       await pace();
 
-      const pngUri = makeSolidPngDataUri(8, [255, 0, 0]);
-      await withSoftMissRetry(async () => {
-        const turn = await runTurnAsserted(
-          ctx,
-          sessionID,
-          "What color is the attached image? Answer with the color name.",
-          { files: [{ uri: pngUri, name: "red-square.png", source: { type: "inline" } }] },
-          "session-core turn 2",
-        );
-        const isRefusal = /cannot\s+(?:see|view)|unable\s+to\s+(?:see|view)|no\s+image/i.test(turn.reply);
-        if (isRefusal || !/\b(?:red|crimson|scarlet)\b/i.test(turn.reply)) {
-          throw new SoftMissError(`session-core turn 2: reply did not identify red color or refused image: ${truncate(turn.reply, 160)}`);
-        }
-        return turn;
-      });
+      await withSoftMissRetry(() => runTurnExpecting(
+        ctx, sessionID, "What color is the attached image? Answer with the color name.",
+        { files: [{ uri: SOLID_RED_PNG_DATA_URI, name: "red-square.png", source: { type: "inline" } }] },
+        "session-core turn 2",
+        {
+          soft: true,
+          check: (turn) => (/cannot\s+(?:see|view)|unable\s+to\s+(?:see|view)|no\s+image/i.test(turn.reply) || !/\b(?:red|crimson|scarlet)\b/i.test(turn.reply)
+            ? `session-core turn 2: reply did not identify red color or refused image: ${truncate(turn.reply, 160)}`
+            : undefined),
+        },
+      ));
       await pace();
 
       const permNonce = freshNonce("PERM");
       const permPath = path.join(harness.wsDir, "perm-check.txt");
-      await withWatcher(ctx, sessionID, {
-        onPermission: (permission) => {
-          const info = permissionInfo(permission);
-          const flat = `${info.action} ${info.tool}`.toLowerCase();
-          if (/edit|shell|write|patch/.test(flat) || info.action === "read") return "once";
-          return null;
-        },
-      }, async ({ watcher, settle }) => {
-        await runTurnAsserted(
-          ctx,
-          sessionID,
-          `Use your shell / command execution tool (do not use file write tools) to run this exact command in the workspace: node -e "require('fs').writeFileSync('perm-check.txt','${permNonce}')"`,
-          {},
-          "session-core turn 3",
-        );
-        await settle();
-        const infos = watcher.observed.permissions.map(permissionInfo);
+      await withWatchedTurn(ctx, sessionID, {
+        onPermission: allowOnce((info) => /edit|shell|write|patch/.test(`${info.action} ${info.tool}`.toLowerCase()) || info.action === "read"),
+      }, `Use your shell / command execution tool (do not use file write tools) to run this exact command in the workspace: node -e "require('fs').writeFileSync('perm-check.txt','${permNonce}')"`, {}, "session-core turn 3", async ({ infos }) => {
         const editOrShell = infos.filter((info) => /edit|shell|write|patch/i.test(`${info.action} ${info.tool}`));
         const fileExists = existsSync(permPath);
         if (editOrShell.length === 0 && !fileExists) {
           throw new SoftMissError("session-core turn 3: model finished without edit/shell permission or perm-check.txt");
         }
         if (editOrShell.length === 0) throw new Error("session-core turn 3: perm-check.txt exists but no edit/shell permission was observed");
-        if (!fileExists) {
-          const pollDeadline = Date.now() + 3000;
-          while (Date.now() < pollDeadline) {
-            if (existsSync(permPath) && readFileSync(permPath, "utf8").trim().length > 0) break;
-            await sleep(150);
-          }
-        }
+        if (!fileExists) await pollUntil(() => (existsSync(permPath) && readFileSync(permPath, "utf8").trim().length > 0 ? true : undefined), 3000, 150);
         const finalContent = existsSync(permPath) ? readFileSync(permPath, "utf8") : "";
         if (!finalContent.includes(permNonce)) {
           throw new Error(`session-core turn 3: perm-check.txt does not contain the requested nonce (content=${truncate(finalContent, 120)})`);
@@ -1346,10 +1281,9 @@ async function scenarioSessionCore(ctx) {
       await pace();
 
       const questionNonce = freshNonce("QFORM");
-      await withWatcher(ctx, sessionID, {
+      await withWatchedTurn(ctx, sessionID, {
         onForm: (form) => {
-          const metadata = form?.metadata && typeof form.metadata === "object" ? form.metadata : {};
-          if (metadata.kind !== "question" || metadata.source !== "agy-client") return null;
+          if (!isAgyQuestionForm(form)) return null;
           const fields = Array.isArray(form.fields) ? form.fields : [];
           const answer = {};
           for (const field of fields) {
@@ -1357,18 +1291,9 @@ async function scenarioSessionCore(ctx) {
             if (!key) continue;
             answer[key] = field.type === "multiselect" ? [questionNonce] : questionNonce;
           }
-          if (Object.keys(answer).length === 0) return null;
-          return answer;
+          return Object.keys(answer).length > 0 ? answer : null;
         },
-      }, async ({ watcher, settle }) => {
-        const turn = await runTurnAsserted(
-          ctx,
-          sessionID,
-          "Call the ask_question tool to ask me for a one-word confirmation code. After I answer, reply with exactly the confirmation code I gave you.",
-          {},
-          "session-core turn 4",
-        );
-        await settle();
+      }, "Call the ask_question tool to ask me for a one-word confirmation code. After I answer, reply with exactly the confirmation code I gave you.", {}, "session-core turn 4", ({ turn, watcher }) => {
         if (watcher.observed.forms.length === 0) throw new SoftMissError("session-core turn 4: model finished without asking a question form");
         if (!turn.reply.includes(questionNonce)) {
           throw new Error(`session-core turn 4: reply did not contain submitted form answer: ${truncate(turn.reply, 200)}`);
@@ -1378,16 +1303,9 @@ async function scenarioSessionCore(ctx) {
 
       await sendCommand(ctx, sessionID, "agy-refresh", "");
       await waitForCommandSettled(ctx, sessionID);
-      const refreshTurn = await runTurnAsserted(
-        ctx,
-        sessionID,
-        "What was the confirmation code I gave you earlier? Reply with just that code.",
-        {},
-        "session-core turn 5",
-      );
-      if (!refreshTurn.reply.includes(questionNonce)) {
-        throw new Error("session-core turn 5: conversation history did not survive /agy-refresh");
-      }
+      const refreshTurn = await runTurnExpecting(ctx, sessionID, "What was the confirmation code I gave you earlier? Reply with just that code.", {}, "session-core turn 5", {
+        check: (turn) => (turn.reply.includes(questionNonce) ? undefined : "session-core turn 5: conversation history did not survive /agy-refresh"),
+      });
       await pace();
 
       const compactResult = await harness.compactSession(sessionID);
@@ -1412,19 +1330,15 @@ async function scenarioSessionCore(ctx) {
       forkSessionID = extractSessionId(forkResult);
       if (!forkSessionID) throw new Error("session-core turn 6: forkSession returned no session id");
       if (forkSessionID === sessionID) throw new Error("session-core turn 6: forkSession returned the original session id");
-      const forkedTurn = await withSoftMissRetry(async () => {
-        const turn = await runTurnAsserted(
-          ctx,
-          forkSessionID,
-          "Reply with FORK-OK and your required primary-agent tag.",
-          {},
-          "session-core forked turn",
-        );
-        if (!/FORK-OK/i.test(turn.reply) || !/PRIMARY-AGENT-LIVE-OK/.test(turn.reply)) {
-          throw new SoftMissError(`session-core forked turn: reply missing FORK-OK or PRIMARY-AGENT-LIVE-OK: ${truncate(turn.reply, 200)}`);
-        }
-        return turn;
-      });
+      const forkedTurn = await withSoftMissRetry(() => runTurnExpecting(
+        ctx, forkSessionID, "Reply with FORK-OK and your required primary-agent tag.", {}, "session-core forked turn",
+        {
+          soft: true,
+          check: (turn) => (!/FORK-OK/i.test(turn.reply) || !/PRIMARY-AGENT-LIVE-OK/.test(turn.reply)
+            ? `session-core forked turn: reply missing FORK-OK or PRIMARY-AGENT-LIVE-OK: ${truncate(turn.reply, 200)}`
+            : undefined),
+        },
+      ));
       return {
         status: "ok",
         sessionID,
@@ -1482,7 +1396,19 @@ async function scenarioBridgesCore(ctx) {
     await waitForMcpServer(ctx, "fixture-mcp", Math.min(timeoutOf(ctx), 15_000));
     await waitForMcpServer(ctx, FIXTURE_MCP_FORWARD_SERVER, Math.min(timeoutOf(ctx), 15_000));
 
-    await withWatcher(ctx, sessionID, {
+    const codeModePrompt = [
+      "Call the Code Mode `execute` tool (do not use built-in file read tools) with this exact JavaScript code:",
+      `const file = await tools.read({ path: "cm-nonce.txt" });`,
+      `const ext = await tools.read({ path: ${JSON.stringify(extFilePosix)} });`,
+      `const models = await tools.opencode.models({});`,
+      `const r = await tools["fixture-mcp"].fixture_read({});`,
+      `const w = await tools["fixture-mcp"].fixture_write({ token: ${JSON.stringify(writeToken)} });`,
+      `const op = await tools["fixture-mcp"].fixture_unannotated_op({ note: "probe" });`,
+      `const bare = await tools.openchamber_probe({});`,
+      `return { file, ext, hasModels: Boolean(models), r, w, op, bare };`,
+      "After execute returns, reply with the exact contents of cm-nonce.txt, ext-nonce.txt, the fixture_read nonce, the fixture_write nonce, the fixture_unannotated_op opNonce, and the bare plugin tool nonce.",
+    ].join("\n");
+    await withWatchedTurn(ctx, sessionID, {
       onPermission: (permission) => {
         const info = permissionInfo(permission);
         if (info.action === "antigravity.opencode_execute") {
@@ -1505,22 +1431,7 @@ async function scenarioBridgesCore(ctx) {
         if (isFixtureWritePermission(info) || isFixtureUnannotatedOpPermission(info)) return "once";
         return null;
       },
-    }, async ({ watcher, settle }) => {
-      const prompt = [
-        "Call the Code Mode `execute` tool (do not use built-in file read tools) with this exact JavaScript code:",
-        `const file = await tools.read({ path: "cm-nonce.txt" });`,
-        `const ext = await tools.read({ path: ${JSON.stringify(extFilePosix)} });`,
-        `const models = await tools.opencode.models({});`,
-        `const r = await tools["fixture-mcp"].fixture_read({});`,
-        `const w = await tools["fixture-mcp"].fixture_write({ token: ${JSON.stringify(writeToken)} });`,
-        `const op = await tools["fixture-mcp"].fixture_unannotated_op({ note: "probe" });`,
-        `const bare = await tools.openchamber_probe({});`,
-        `return { file, ext, hasModels: Boolean(models), r, w, op, bare };`,
-        "After execute returns, reply with the exact contents of cm-nonce.txt, ext-nonce.txt, the fixture_read nonce, the fixture_write nonce, the fixture_unannotated_op opNonce, and the bare plugin tool nonce.",
-      ].join("\n");
-      const turn = await runTurnAsserted(ctx, sessionID, prompt, {}, "bridges-core code mode turn");
-      await settle();
-      const infos = watcher.observed.permissions.map(permissionInfo);
+    }, codeModePrompt, {}, "bridges-core code mode turn", ({ turn, infos }) => {
       const execSeen = infos.some((info) => info.action === "antigravity.opencode_execute");
       const writeSeen = infos.some(isFixtureWritePermission);
       const extDirSeen = infos.some((info) => info.action === "external_directory" && info.metadata.codemode === true);
@@ -1549,44 +1460,21 @@ async function scenarioBridgesCore(ctx) {
     }
     await sendCommand(ctx, sessionID, "agy-refresh", "");
     await waitForCommandSettled(ctx, sessionID);
-    await withWatcher(ctx, sessionID, {
-      onPermission: (permission) => {
-        const info = permissionInfo(permission);
-        if (isFixtureReadPermission(info) || info.action === "read") return "once";
-        return null;
-      },
-    }, async ({ settle }) => {
-      const turn = await runTurnAsserted(
-        ctx,
-        sessionID,
-        `Use the forwarded ${FIXTURE_MCP_FORWARD_SERVER} server directly (do not use Code Mode) to call its fixture_read tool, then reply with the nonce it returns.`,
-        {},
-        "bridges-core MCP forwarding turn",
-      );
-      await settle();
+    await withWatchedTurn(ctx, sessionID, {
+      onPermission: allowOnce((info) => isFixtureReadPermission(info) || info.action === "read"),
+    }, `Use the forwarded ${FIXTURE_MCP_FORWARD_SERVER} server directly (do not use Code Mode) to call its fixture_read tool, then reply with the nonce it returns.`, {}, "bridges-core MCP forwarding turn", ({ turn }) => {
       if (!turn.reply.includes(mcpForwardNonce)) {
         throw new SoftMissError(`bridges-core MCP forwarding reply did not include the forwarded fixture_read nonce: ${truncate(turn.reply, 200)}`);
       }
     });
     await pace();
 
-    await withWatcher(ctx, sessionID, {
-      onPermission: (permission) => {
-        const info = permissionInfo(permission);
+    await withWatchedTurn(ctx, sessionID, {
+      onPermission: allowOnce((info) => {
         const flat = `${info.action} ${info.tool}`.toLowerCase();
-        if (info.action === "skill" || flat.includes("opencode-skill") || flat.includes("opencode_skill")) return "once";
-        return null;
-      },
-    }, async ({ watcher, settle }) => {
-      const turn = await runTurnAsserted(
-        ctx,
-        sessionID,
-        'Call the opencode-skill MCP tool "load" with {"id":"probe-manual"} to explicitly load the manual skill probe-manual. Then reply with exactly the nonce contained in that skill.',
-        {},
-        "bridges-core skills turn",
-      );
-      await settle();
-      const infos = watcher.observed.permissions.map(permissionInfo);
+        return info.action === "skill" || flat.includes("opencode-skill") || flat.includes("opencode_skill");
+      }),
+    }, 'Call the opencode-skill MCP tool "load" with {"id":"probe-manual"} to explicitly load the manual skill probe-manual. Then reply with exactly the nonce contained in that skill.', {}, "bridges-core skills turn", ({ turn, infos }) => {
       const skillSeen = infos.some((info) => info.action === "skill" || `${info.action} ${info.tool}`.toLowerCase().includes("opencode-skill") || `${info.action} ${info.tool}`.toLowerCase().includes("opencode_skill"));
       if (!skillSeen) throw new SoftMissError(`bridges-core skills turn finished without requesting the skill permission (actions=${JSON.stringify(infos.map((i) => i.action))}, reply=${truncate(turn.reply, 200)})`);
       if (!turn.reply.includes(skillNonces.manualNonce)) {
@@ -1597,22 +1485,9 @@ async function scenarioBridgesCore(ctx) {
 
     ensureGitRepo(harness.wsDir);
     const wsBaseName = path.basename(harness.wsDir);
-    const worktreeReply = await withWatcher(ctx, sessionID, {
-      onPermission: (permission) => {
-        const info = permissionInfo(permission);
-        const flat = `${info.action} ${info.tool} ${info.server}`.toLowerCase();
-        if (flat.includes("worktree") || info.action === "read") return "once";
-        return null;
-      },
-    }, async ({ settle }) => {
-      const turn = await runTurnAsserted(
-        ctx,
-        sessionID,
-        "Call the opencode-worktree tool to list the Git worktrees for this workspace, then reply with a short summary of the result.",
-        {},
-        "bridges-core worktree turn",
-      );
-      await settle();
+    const worktreeReply = await withWatchedTurn(ctx, sessionID, {
+      onPermission: allowOnce((info) => `${info.action} ${info.tool} ${info.server}`.toLowerCase().includes("worktree") || info.action === "read"),
+    }, "Call the opencode-worktree tool to list the Git worktrees for this workspace, then reply with a short summary of the result.", {}, "bridges-core worktree turn", ({ turn }) => {
       const isRefusal = /\b(?:cannot|unable to|failed to|error|unavailable)\b/i.test(turn.reply);
       const mentionsWorktree = new RegExp(`worktree|\\bmain\\b|${escapeRegExp(wsBaseName)}`, "i").test(turn.reply);
       if (!turn.reply.trim() || isRefusal || !mentionsWorktree) {
@@ -1762,22 +1637,13 @@ async function scenarioPermissionGuards(ctx) {
 
   return await withSession(ctx, { title: "[TEST] permission-guards", model, permissions }, async (sessionID) => {
     try {
-      const searchOutcome = await withWatcher(ctx, sessionID, {
-        onPermission: () => "once",
-      }, async ({ watcher, settle }) => {
-        await runTurnAsserted(
-          ctx,
-          sessionID,
-          [
-            "Using your shell command tool, run this exact command in the workspace:",
-            shellSearchCmd,
-            "When the command finishes, reply with exactly PERM-GUARD-DONE.",
-          ].join("\n"),
-          {},
-          "permission-guards search turn",
-        );
-        await settle();
-        const infos = watcher.observed.permissions.map(permissionInfo);
+      const searchOutcome = await withWatchedTurn(ctx, sessionID, {
+        onPermission: allowOnce(),
+      }, [
+        "Using your shell command tool, run this exact command in the workspace:",
+        shellSearchCmd,
+        "When the command finishes, reply with exactly PERM-GUARD-DONE.",
+      ].join("\n"), {}, "permission-guards search turn", ({ infos }) => {
         const targetShell = infos.filter((info) => {
           const flat = `${info.action} ${info.tool}`.toLowerCase();
           const cmd = shellCommandFromPermission(info);
@@ -1798,19 +1664,11 @@ async function scenarioPermissionGuards(ctx) {
       });
 
       await pace();
-      const childCache = { at: 0, ids: [] };
       const escapedGlobPrompts = [];
       let secretGlobDenied = false;
       try {
         await withWatcher(ctx, sessionID, {
-          extraSessionIds: async () => {
-            if (Date.now() - childCache.at > 400) {
-              const children = await getChildSessions(ctx, sessionID).catch(() => []);
-              childCache.ids = children.map(sessionEntryId).filter(Boolean);
-              childCache.at = Date.now();
-            }
-            return childCache.ids;
-          },
+          extraSessionIds: childSessionPoller(ctx, sessionID),
           onPermission: (permission, sid) => {
             const info = permissionInfo(permission);
             if (sid !== sessionID && (info.action === "glob" || info.action === "grep")) {
@@ -1954,17 +1812,15 @@ async function scenarioCrossProvider(ctx) {
     await runTurnAsserted(ctx, sessionID, `Remember this verification code: ${switchNonce}. Reply with the single word: STORED`, {}, "cross-provider switch setup");
     await pace();
     await switchModel(ctx, sessionID, crossModel);
-    const crossTurn = await runTurnAsserted(ctx, sessionID, "What verification code did I ask you to remember? Reply with just that code.", {}, "cross-provider switch recall on cross model");
-    if (!crossTurn.reply.includes(switchNonce)) {
-      throw new Error("cross-provider: cross-provider model did not recall the code from the agy-client turn");
-    }
+    const crossTurn = await runTurnExpecting(ctx, sessionID, "What verification code did I ask you to remember? Reply with just that code.", {}, "cross-provider switch recall on cross model", {
+      check: (turn) => (turn.reply.includes(switchNonce) ? undefined : "cross-provider: cross-provider model did not recall the code from the agy-client turn"),
+    });
     await assertTurnAssistantProvider(ctx, sessionID, crossTurn, cross.providerID, "cross-provider switch recall on cross model");
     await pace();
     await switchModel(ctx, sessionID, agyModel);
-    const agyTurn = await runTurnAsserted(ctx, sessionID, "Confirm the verification code from my first message and summarize your previous answer. Include the verification code.", {}, "cross-provider switch recall back on agy-client");
-    if (!agyTurn.reply.includes(switchNonce)) {
-      throw new Error("cross-provider: agy-client model did not recall the code after switching back");
-    }
+    const agyTurn = await runTurnExpecting(ctx, sessionID, "Confirm the verification code from my first message and summarize your previous answer. Include the verification code.", {}, "cross-provider switch recall back on agy-client", {
+      check: (turn) => (turn.reply.includes(switchNonce) ? undefined : "cross-provider: agy-client model did not recall the code after switching back"),
+    });
     await assertTurnAssistantProvider(ctx, sessionID, agyTurn, "agy-client", "cross-provider switch recall back on agy-client");
   });
 
@@ -2119,17 +1975,7 @@ async function scenarioMidTurnAndRestart(ctx) {
         sessionID,
         "Call the ask_question tool to ask me for a one-word confirmation code, then wait for my answer.",
       );
-      let observedForm;
-      const formDeadline = Date.now() + timeoutOf(ctx);
-      while (Date.now() < formDeadline) {
-        const forms = await listFormsFor(ctx, sessionID);
-        observedForm = forms.find((form) => {
-          const metadata = form?.metadata && typeof form.metadata === "object" ? form.metadata : {};
-          return metadata.kind === "question" && metadata.source === "agy-client";
-        });
-        if (observedForm) break;
-        await sleep(200);
-      }
+      const observedForm = await pollUntil(async () => (await listFormsFor(ctx, sessionID)).find(isAgyQuestionForm), timeoutOf(ctx), 200);
       if (!observedForm) {
         throw new SoftMissError("mid-turn-and-restart: timed out waiting for a pending question form before restarting the server");
       }
@@ -2142,10 +1988,7 @@ async function scenarioMidTurnAndRestart(ctx) {
       throw new Error(`mid-turn-and-restart: authMethod after restart was ${JSON.stringify(settingsAfter.effective.authMethod)}; expected "oauth-personal"`);
     }
     const formsAfterRestart = await listFormsFor(ctx, sessionID);
-    const stuckForm = formsAfterRestart.find((form) => {
-      const metadata = form?.metadata && typeof form.metadata === "object" ? form.metadata : {};
-      return metadata.kind === "question" && metadata.source === "agy-client";
-    });
+    const stuckForm = formsAfterRestart.find(isAgyQuestionForm);
     if (stuckForm) {
       throw new Error(`mid-turn-and-restart: stuck pending agy-client question form remained after restart (id=${JSON.stringify(formId(stuckForm))})`);
     }
@@ -2185,6 +2028,22 @@ function runProcessSync(command, args, options = {}) {
   });
   if (res.error && res.error.code === "ENOENT") return { ...res, notFound: true };
   return res;
+}
+
+function parseScriptResult(res, { label, redact = (text) => String(text ?? ""), failureDetail = (parsed) => JSON.stringify(parsed) } = {}) {
+  if (res.error) throw new Error(`${label}: failed to run: ${truncate(redact(res.error.message), 500)}`);
+  const stdout = String(res.stdout || "").trim();
+  const stderr = String(res.stderr || "").trim();
+  let parsed;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    throw new Error(`${label}: returned invalid JSON (exit ${res.status}): stdout=${truncate(redact(stdout), 500)} stderr=${truncate(redact(stderr), 500)}`);
+  }
+  if (res.status !== 0 || parsed?.ok !== true) {
+    throw new Error(`${label}: failed (exit ${res.status}): ${truncate(redact(failureDetail(parsed)), 1200)}`);
+  }
+  return parsed;
 }
 
 async function scenarioRuneUi(ctx) {
@@ -2232,26 +2091,11 @@ async function scenarioRuneUi(ctx) {
   if (res.notFound) {
     res = runProcessSync("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", verifyScript, ...commonVerifyArgs], { cwd: worktreeRoot, timeout });
   }
-  if (res.error) throw new Error(`rune-ui: verify-rune-gui.ps1 failed to run: ${res.error.message}`);
-  let parsed;
-  try {
-    parsed = JSON.parse(String(res.stdout || "").trim());
-  } catch (error) {
-    throw new Error(`rune-ui: verify-rune-gui.ps1 returned invalid JSON (exit ${res.status}): ${truncate(res.stdout, 500)}`);
-  }
-  if (res.status !== 0 || parsed?.ok !== true) {
-    const failures = Array.isArray(parsed?.failures) && parsed.failures.length > 0
-      ? parsed.failures.join("; ")
-      : `exit=${res.status}, ok=${String(parsed?.ok)}`;
-    throw new Error(`rune-ui: verify-rune-gui.ps1 failed: ${truncate(failures, 800)}`);
-  }
-  return {
-    status: "ok",
-    mode: "verify-rune-gui",
-    pluginDir,
-    serverUrl,
-    screenshot: parsed.screenshot ?? null,
-  };
+  const parsed = parseScriptResult(res, {
+    label: "rune-ui: verify-rune-gui.ps1",
+    failureDetail: (result) => (Array.isArray(result?.failures) && result.failures.length > 0 ? result.failures.join("; ") : `ok=${String(result?.ok)}`),
+  });
+  return { status: "ok", mode: "verify-rune-gui", pluginDir, serverUrl, screenshot: parsed.screenshot ?? null };
 }
 
 async function scenarioTuiUi(ctx) {
@@ -2283,22 +2127,7 @@ async function scenarioTuiUi(ctx) {
       if (existsSync(inputPath)) unlinkSync(inputPath);
     } catch {}
   }
-  if (res.error) {
-    throw new Error(`tui-ui: tui-verify subprocess failed to run: ${truncate(redact(res.error.message), 500)}`);
-  }
-  const stdout = String(res.stdout || "").trim();
-  const stderr = String(res.stderr || "").trim();
-  let result;
-  try {
-    result = JSON.parse(stdout);
-  } catch {
-    throw new Error(
-      `tui-ui: tui-verify returned invalid JSON (exit ${res.status}): stdout=${truncate(redact(stdout), 500)} stderr=${truncate(redact(stderr), 500)}`,
-    );
-  }
-  if (res.status !== 0 || result?.ok !== true) {
-    throw new Error(`tui-ui: TUI verification failed (exit ${res.status}): ${truncate(redact(JSON.stringify(result)), 1200)}`);
-  }
+  const result = parseScriptResult(res, { label: "tui-ui: tui-verify", redact });
   return { status: "ok", tui: result };
 }
 

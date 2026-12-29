@@ -58,6 +58,13 @@ interface WarmWorkspacePool {
   targetDepth: number;
 }
 
+class LastKeyCache<T> {
+  private entry?: { readonly key: string; readonly value: T };
+  get(key: string): T | undefined { const entry = this.entry; return entry?.key === key ? entry.value : undefined; }
+  set(key: string, value: T): T { this.entry = { key, value }; return value; }
+  clear(): void { this.entry = undefined; }
+}
+
 interface IndexedSearchTool {
   readonly server: string;
   readonly serverLc: string;
@@ -463,24 +470,14 @@ const stemToolWordCache = new Map<string, string>();
 function splitToolWords(text: string): readonly string[] {
   const cached = splitToolWordsCache.get(text);
   if (cached !== undefined) return touchMapEntry(splitToolWordsCache, text, cached);
-  let words: string[];
-  if (ASCII_ONLY_RE.test(text)) {
-    const spaced = text.replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2").replace(/([a-z0-9])([A-Z])/g, "$1 $2");
-    words = spaced.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
-  } else {
-    const normalized = text.normalize("NFC"), chunks: string[] = [];
-    if (ASCII_ONLY_RE.test(normalized)) chunks.push(normalized);
-    else {
-      const segmenter = getWordSegmenter();
-      if (segmenter) { for (const part of segmenter.segment(normalized)) if (part.isWordLike) chunks.push(part.segment); }
-      else chunks.push(...normalized.split(/[^\p{L}\p{N}]+/u));
-    }
-    words = [];
-    for (const chunk of chunks) {
-      const spaced = chunk.replace(/([\p{Lu}]+)([\p{Lu}][\p{Ll}])/gu, "$1 $2").replace(/([\p{Ll}\p{N}])([\p{Lu}])/gu, "$1 $2");
-      for (const word of spaced.toLowerCase().split(/[^\p{L}\p{N}]+/u)) if (word) words.push(word);
-    }
+  const normalized = text.normalize("NFC"), chunks: string[] = [];
+  if (ASCII_ONLY_RE.test(normalized)) chunks.push(normalized);
+  else {
+    const segmenter = getWordSegmenter();
+    if (segmenter) for (const part of segmenter.segment(normalized)) if (part.isWordLike) chunks.push(part.segment);
+    else chunks.push(...normalized.split(/[^\p{L}\p{N}]+/u));
   }
+  const words = chunks.flatMap((chunk) => chunk.replace(/([\p{Lu}]+)([\p{Lu}][\p{Ll}])/gu, "$1 $2").replace(/([\p{Ll}\p{N}])([\p{Lu}])/gu, "$1 $2").toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean));
   const frozen = Object.freeze(words);
   setBoundedMapEntry(splitToolWordsCache, text, frozen, MAX_TOOL_WORD_CACHE_ENTRIES);
   return frozen;
@@ -994,11 +991,11 @@ export class CodeModeHost {
   private readonly openCodeAgentsListCache = new Map<string, { expiresAt: number; promise: Promise<unknown> }>();
   private reaperTimer?: ReturnType<typeof setInterval>; private lastResolvedNodeBinary?: string; private disposePromise?: Promise<void>;
   private websearchStateInitialized = false; private websearchEnabled = false; private websearchProviders: Array<{ readonly id: string; readonly name: string }> = []; private websearchRefreshSeq = 0; private websearchRefreshPromise?: Promise<boolean>;
-  private openCodeVirtualToolsCache?: { readonly key: string; readonly tools: McpToolRecord[] };
-  private toolDefinitionCache?: { readonly key: string; readonly definition: CodeModeToolDefinitionRecord };
+  private readonly openCodeVirtualToolsCache = new LastKeyCache<McpToolRecord[]>();
+  private readonly toolDefinitionCache = new LastKeyCache<CodeModeToolDefinitionRecord>();
   private waitToolDefinitionCache?: { readonly definition: CodeModeToolDefinitionRecord };
   private cancelToolDefinitionCache?: { readonly definition: CodeModeToolDefinitionRecord };
-  private instructionBlockCache?: { readonly key: string; readonly block: string };
+  private readonly instructionBlockCache = new LastKeyCache<string>();
   private readonly searchCatalogIdentityIds = new WeakMap<object, number>();
   private searchCatalogIdentitySeq = 0;
 
@@ -1033,18 +1030,14 @@ export class CodeModeHost {
     this.proxiedTargetsCache = undefined;
     this.registeredMcpToolsCache.clear();
     this.clearSearchCaches();
-    this.openCodeVirtualToolsCache = undefined;
-    this.toolDefinitionCache = undefined;
-    this.instructionBlockCache = undefined;
+    this.openCodeVirtualToolsCache.clear(); this.toolDefinitionCache.clear(); this.instructionBlockCache.clear();
   }
   updateOptions = (rawOptions: CodeModeOptions | undefined) => {
     this.limits = normalizeCodeModeOptions(rawOptions);
     this.searchCatalogOptionsVersion += 1;
     this.clearDerivedToolCaches();
     this.clearOpenCodeListCaches();
-    if (!this.limits.enabled) {
-      for (const w of this.evictAllWarmWorkers()) void this.trackTermination(terminateProcessTree(w, 0));
-    }
+    if (!this.limits.enabled) this.terminateWorkers(this.evictAllWarmWorkers());
   };
   getOpenCodeToolNames = () => this.getOpenCodeVirtualTools().map((t) => t.name);
   getDiagnostics = () => ({
@@ -1137,8 +1130,7 @@ export class CodeModeHost {
       typeof ctx?.worktree?.list === "function" && nonEmptyStr(ctx.projectID) ? ctx.projectID : "", vcsActions.join(","), typeof ctx?.reference?.list === "function",
       typeof ctx?.skill?.list === "function", typeof ctx?.agent?.list === "function", websearchEnabledNow, websearchEnabledNow ? this.websearchProviders.map((p) => p.id).join(",") : "",
     ].join("|");
-    const cachedVirtualTools = this.openCodeVirtualToolsCache;
-    if (cachedVirtualTools && cachedVirtualTools.key === cacheKey) return cachedVirtualTools.tools;
+    const cachedVirtualTools = this.openCodeVirtualToolsCache.get(cacheKey); if (cachedVirtualTools) return cachedVirtualTools;
     const tools: McpToolRecord[] = [], add = (name: string, description: string, inputSchema: Record<string, unknown>) => { tools.push({ name, description, inputSchema }); };
     if (typeof ctx?.model?.list === "function") add("models", "Search the models available to use. Use this to turn a model name the user mentions into an exact reference (providerID/modelID and optional #variant) for a tool that takes a model. Check your own provider first. Prefer the standard offering unless the user explicitly requests another tier. Use the listed pricing to compare costs when available; missing pricing does not mean free.", mcpObjectSchema({
       query: strProp("Text to search for in model names and IDs."), provider: strProp("Provider ID or name to filter by."),
@@ -1165,8 +1157,7 @@ export class CodeModeHost {
         limit: intProp(1, 20, "Maximum number of results to return. Defaults to 10."), maxContentChars: intProp(100, 20000, "Maximum characters per result content snippet. Defaults to 4000."),
       }, ["query"]));
     }
-    this.openCodeVirtualToolsCache = { key: cacheKey, tools };
-    return tools;
+    return this.openCodeVirtualToolsCache.set(cacheKey, tools);
   }
 
   private catalogIdentityId = (identity: object): number => {
@@ -1182,14 +1173,10 @@ export class CodeModeHost {
   }
 
   private getMemoizedInstructionBlock = (): string => {
-    const proxiedNames = this.getProxiedMcpNames();
-    const openCodeNames = this.getOpenCodeToolNames();
-    const key = this.catalogCacheKey(proxiedNames, openCodeNames);
-    const cached = this.instructionBlockCache;
-    if (cached && cached.key === key) return cached.block;
-    const block = buildCodeModeInstructionBlock(proxiedNames, openCodeNames);
-    this.instructionBlockCache = { key, block };
-    return block;
+    const proxiedNames = this.getProxiedMcpNames(), openCodeNames = this.getOpenCodeToolNames();
+    const key = this.catalogCacheKey(proxiedNames, openCodeNames), cached = this.instructionBlockCache.get(key);
+    if (cached !== undefined) return cached;
+    return this.instructionBlockCache.set(key, buildCodeModeInstructionBlock(proxiedNames, openCodeNames));
   };
 
   async buildMcpServer(sessionID: string, cwd: string): Promise<AcpHttpMcpServer | undefined> {
@@ -1247,7 +1234,7 @@ export class CodeModeHost {
     const toTerminate: ChildProcess[] = [];
     if (workers) { this.activeWorkers.delete(sessionID); toTerminate.push(...workers); }
     const warmWorkers = revokedWorkspaceKey && !this.hasActiveCapabilityForWorkspace(revokedWorkspaceKey) ? this.evictWarmWorker(revokedWorkspaceKey) : [];
-    for (const warmWorker of warmWorkers) void this.trackTermination(terminateProcessTree(warmWorker, 0));
+    this.terminateWorkers(warmWorkers);
     if (toTerminate.length > 0) await Promise.allSettled(toTerminate.map((w) => this.trackTermination(terminateProcessTree(w, 0))));
     if (jobs.length > 0) await Promise.allSettled([...this.pendingTerminations]);
   }
@@ -1277,10 +1264,8 @@ export class CodeModeHost {
   }
 
   private buildToolDefinition = (proxiedNames: readonly string[]): CodeModeToolDefinitionRecord => {
-    const openCodeNames = this.getOpenCodeToolNames();
-    const cacheKey = this.catalogCacheKey(proxiedNames, openCodeNames);
-    const cachedDefinition = this.toolDefinitionCache;
-    if (cachedDefinition && cachedDefinition.key === cacheKey) return cachedDefinition.definition;
+    const openCodeNames = this.getOpenCodeToolNames(), cacheKey = this.catalogCacheKey(proxiedNames, openCodeNames), cachedDefinition = this.toolDefinitionCache.get(cacheKey);
+    if (cachedDefinition) return cachedDefinition;
     const definition = {
     name: CODE_MODE_TOOL_NAME, title: "Code Mode", description:
       "Execute read-only JavaScript for batched exploration and lookup. Use `return` or a final expression for a compact JSON-serializable value. Send plain JavaScript without markdown code fences or JSON wrappers; erasable TypeScript syntax is accepted. `sessionID` is a read-only global. " +
@@ -1302,8 +1287,7 @@ export class CodeModeHost {
     }, ["code"]) },
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     };
-    this.toolDefinitionCache = { key: cacheKey, definition };
-    return definition;
+    return this.toolDefinitionCache.set(cacheKey, definition);
   };
 
   private buildCancelToolDefinition = (): CodeModeToolDefinitionRecord => {
@@ -1314,8 +1298,7 @@ export class CodeModeHost {
     inputSchema: { $schema: "https://json-schema.org/draft/2020-12/schema", ...mcpObjectSchema({ jobId: strProp("Background Code Mode job ID returned by execute, for example cm-1.") }, ["jobId"]) },
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     };
-    this.cancelToolDefinitionCache = { definition };
-    return definition;
+    return (this.cancelToolDefinitionCache = { definition }).definition;
   };
 
   private buildWaitToolDefinition = (): CodeModeToolDefinitionRecord => {
@@ -1329,8 +1312,7 @@ export class CodeModeHost {
     }) },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     };
-    this.waitToolDefinitionCache = { definition };
-    return definition;
+    return (this.waitToolDefinitionCache = { definition }).definition;
   };
 
   private formatCompletedJobResult(completed: CompletedCodeModeJob, cachedSecrets?: readonly string[]) {
@@ -1340,28 +1322,16 @@ export class CodeModeHost {
   }
 
   private waitForBackgroundJob(cap: SessionCapability, targetJobId: string | undefined, timeoutMs: number, abortSignal: AbortSignal): Promise<CompletedCodeModeJob | undefined> {
-    if (abortSignal.aborted) return Promise.reject(new Error("Code Mode wait was cancelled"));
-    return new Promise<CompletedCodeModeJob | undefined>((resolve, reject) => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      let onAbort = () => {};
-      const cleanup = () => {
-        if (timer) { clearTimeout(timer); timer = undefined; }
-        abortSignal.removeEventListener("abort", onAbort);
-      };
-      const waiter: JobWaiter = {
-        sessionID: cap.sessionID,
-        ...(targetJobId !== undefined ? { jobId: targetJobId } : {}),
-        finish: (completed) => { cleanup(); resolve(completed); },
-        reject: (err) => { cleanup(); reject(err); },
-        cleanup,
-      };
+    let timer: ReturnType<typeof setTimeout> | undefined, cleanup = () => {};
+    const wait = new Promise<CompletedCodeModeJob | undefined>((resolve, reject) => {
+      const waiter: JobWaiter = { sessionID: cap.sessionID, ...(targetJobId !== undefined ? { jobId: targetJobId } : {}),
+        finish: (completed) => { cleanup(); resolve(completed); }, reject: (err) => { cleanup(); reject(err); }, cleanup: () => cleanup() };
+      cleanup = () => { if (timer) { clearTimeout(timer); timer = undefined; } this.jobWaiters.delete(waiter); };
       this.jobWaiters.add(waiter);
-      timer = setTimeout(() => { this.jobWaiters.delete(waiter); cleanup(); resolve(undefined); }, timeoutMs);
+      timer = setTimeout(() => { cleanup(); resolve(undefined); }, timeoutMs);
       timer.unref?.();
-      onAbort = () => { this.jobWaiters.delete(waiter); cleanup(); reject(new Error("Code Mode wait was cancelled")); };
-      if (abortSignal.aborted) onAbort();
-      else abortSignal.addEventListener("abort", onAbort, { once: true });
     });
+    return raceWithAbort(wait, abortSignal, "Code Mode wait was cancelled", cleanup).finally(cleanup);
   }
 
   private formatToolResult(payload: unknown, isError = false, cachedSecrets?: readonly string[]) {
@@ -1387,6 +1357,8 @@ export class CodeModeHost {
     this.pendingTerminations.add(wrapped); void wrapped.finally(() => this.pendingTerminations.delete(wrapped));
     return wrapped;
   }
+  private terminateWorker = (child: ChildProcess): Promise<void> => this.trackTermination(terminateProcessTree(child, 0));
+  private terminateWorkers = (children: readonly ChildProcess[]): void => { for (const child of children) void this.terminateWorker(child); };
 
   async reconcileProxiedClients(): Promise<void> {
     this.invalidateOpenCodeToolListCache();
@@ -1908,7 +1880,9 @@ export class CodeModeHost {
   }
 
   private async handleProxiedSearch(input: { readonly query?: unknown; readonly server?: unknown; readonly namespace?: unknown; readonly tool?: unknown; readonly includeSchema?: unknown; readonly limit?: unknown; readonly offset?: unknown }, deadlineMs: number, cachedTargets?: readonly CodeModeProxiedMcpTarget[], cachedSecrets?: readonly string[], readOnlyOnly = false, abortSignal?: AbortSignal) {
-    if (abortSignal?.aborted) throw new Error("Code Mode search was aborted");
+    const searchAbortedMessage = "Code Mode search was aborted", throwIfSearchAborted = () => { if (abortSignal?.aborted) throw new Error(searchAbortedMessage); };
+    const searchStep = async <T>(step: () => Promise<T>): Promise<T> => { throwIfSearchAborted(); const value = await raceWithAbort(step(), abortSignal, searchAbortedMessage); throwIfSearchAborted(); return value; };
+    throwIfSearchAborted();
     const targets = cachedTargets ?? this.resolveMcpTargets(), secrets = cachedSecrets ?? this.collectSecretsFromTargets(targets), openCodeTools = this.getOpenCodeVirtualTools(), serverFilter = nonEmptyStr(input.server) ?? nonEmptyStr(input.namespace) ?? "";
     const rawQuery = typeof input.query === "string" ? input.query.trim() : "";
     const queryFilter = rawQuery.toLowerCase(), queryTokens = rawQuery ? rawQuery.split(/\s+/).filter(Boolean) : [];
@@ -1932,16 +1906,12 @@ export class CodeModeHost {
       ...(includeBuiltin ? [{ server: BUILTIN_NAMESPACE, tools: CodeModeHost.BUILTIN_TOOL_RECORDS, identity: CodeModeHost.BUILTIN_TOOL_RECORDS }] : []), ...(includeOpenCode ? [{ server: OPENCODE_NAMESPACE, tools: openCodeTools, identity: openCodeTools }] : []),
     ];
     const searchSettledPromise = Promise.allSettled(selected.map(async (t) => {
-      if (abortSignal?.aborted) throw new Error("Code Mode search was aborted");
-      const match = await this.getRegisteredMcpToolsForTarget(t, secrets);
-      if (abortSignal?.aborted) throw new Error("Code Mode search was aborted");
+      const match = await searchStep(() => this.getRegisteredMcpToolsForTarget(t, secrets));
       if (match?.hasRegisteredTools) {
         let effectiveMatch = match;
         if (readOnlyOnly && t.type === "stdio" && effectiveMatch.unannotatedNonReadOnlyNames.size > 0) {
-          if (abortSignal?.aborted) throw new Error("Code Mode search was aborted");
-          const refreshed = await this.ensureStdioToolAnnotations(t, deadlineMs);
-          if (abortSignal?.aborted) throw new Error("Code Mode search was aborted");
-          if (refreshed) effectiveMatch = (await this.getRegisteredMcpToolsForTarget(t, secrets)) ?? effectiveMatch;
+          const refreshed = await searchStep(() => this.ensureStdioToolAnnotations(t, deadlineMs));
+          if (refreshed) effectiveMatch = (await searchStep(() => this.getRegisteredMcpToolsForTarget(t, secrets))) ?? effectiveMatch;
         }
         const filtered = effectiveMatch.tools.filter((tool) => (!readOnlyOnly || effectiveMatch.readOnlyNames.has(tool.name)) && (!toolSubPrefix || tool.name.startsWith(toolSubPrefix)));
         return { server: t.name, tools: filtered, identity: effectiveMatch };
@@ -1951,18 +1921,13 @@ export class CodeModeHost {
       try {
         const existing = this.proxiedClients.get(t.name), cachedCatalog = this.proxiedCatalogCache.get(t.name);
         if (!existing && !serverFilter && cachedCatalog && cachedCatalog.tools.length > 0) return { server: t.name, tools: cachedCatalog.tools, identity: cachedCatalog.tools };
-        if (abortSignal?.aborted) throw new Error("Code Mode search was aborted");
-        const c = existing ?? (await this.proxiedSearchConnectLimit(() => {
-          if (abortSignal?.aborted) throw new Error("Code Mode search was aborted");
-          return this.getOrConnectProxiedClient(t);
-        }));
-        if (abortSignal?.aborted) throw new Error("Code Mode search was aborted");
-        await c.ensureToolsFresh(Math.max(1_000, deadlineMs - Date.now()));
-        if (abortSignal?.aborted) throw new Error("Code Mode search was aborted");
+        throwIfSearchAborted();
+        const c = existing ?? (await searchStep(() => this.proxiedSearchConnectLimit(() => { throwIfSearchAborted(); return this.getOrConnectProxiedClient(t); })));
+        await searchStep(() => c.ensureToolsFresh(Math.max(1_000, deadlineMs - Date.now())));
         this.cacheProxiedCatalog(t, c.tools);
         return { server: t.name, tools: c.tools, identity: c.tools };
       } catch (error) {
-        if (abortSignal?.aborted) throw new Error("Code Mode search was aborted");
+        throwIfSearchAborted();
         const cached = this.proxiedCatalogCache.get(t.name);
         const cachedTools = cached?.tools;
         const clientTools = this.proxiedClients.get(t.name)?.tools;
@@ -1971,8 +1936,8 @@ export class CodeModeHost {
         throw error;
       }
     }));
-    const settled = await raceWithAbort(searchSettledPromise, abortSignal, "Code Mode search was aborted");
-    if (abortSignal?.aborted) throw new Error("Code Mode search was aborted");
+    const settled = await raceWithAbort(searchSettledPromise, abortSignal, searchAbortedMessage);
+    throwIfSearchAborted();
     const failures: Array<{ readonly server: string; readonly error: string }> = [];
     settled.forEach((out, i) => out.status === "fulfilled" ? resolved.push(out.value) : failures.push({ server: selected[i].name, error: formatError(out.reason, secrets) }));
     if ((selected.length === 1 && !includeOpenCode && !includeBuiltin && failures.length === 1) || (failures.length > 0 && resolved.length === 0)) throw new Error(failures.map((f) => "MCP server \"" + f.server + "\" failed: " + f.error).join("; "));
@@ -2399,11 +2364,9 @@ export class CodeModeHost {
 
   private createWarmWorkerTimer(key: string, child: ChildProcessWithoutNullStreams): ReturnType<typeof setTimeout> {
     const timer = setTimeout(() => {
-      const currentPool = this.warmWorkers.get(key);
-      const target = currentPool?.slots.find((s) => s.child === child);
-      if (!currentPool || !target) return;
-      this.removeWarmSlot(key, target);
-      void this.trackTermination(terminateProcessTree(child, 0));
+      const pool = this.warmWorkers.get(key), target = pool?.slots.find((s) => s.child === child);
+      if (!pool || !target) return;
+      this.removeWarmSlot(key, target); void this.terminateWorker(child);
     }, WARM_WORKER_IDLE_MS);
     timer.unref?.();
     return timer;
@@ -2412,8 +2375,7 @@ export class CodeModeHost {
   private removeWarmSlot(key: string, slot: WarmWorkerSlot): void {
     const pool = this.warmWorkers.get(key);
     if (!pool) return;
-    const idx = pool.slots.indexOf(slot);
-    if (idx !== -1) pool.slots.splice(idx, 1);
+    const idx = pool.slots.indexOf(slot); if (idx !== -1) pool.slots.splice(idx, 1);
     this.disposeWarmSlot(slot);
     if (pool.slots.length === 0 && (this.activeWorkspaceExecutions.get(key) ?? 0) === 0) { pool.targetDepth = 1; this.warmWorkers.delete(key); }
   }
@@ -2426,9 +2388,7 @@ export class CodeModeHost {
   }
 
   private evictAllWarmWorkers(): ChildProcessWithoutNullStreams[] {
-    const children: ChildProcessWithoutNullStreams[] = [];
-    for (const key of [...this.warmWorkers.keys()]) children.push(...this.evictWarmWorker(key));
-    return children;
+    return [...this.warmWorkers.keys()].flatMap((key) => this.evictWarmWorker(key));
   }
 
   private ensureWarmPool(key: string, targetDepth: number): WarmWorkspacePool {
@@ -2436,29 +2396,18 @@ export class CodeModeHost {
     if (!pool) {
       if (this.warmWorkers.size >= MAX_WARM_WORKERS) {
         const oldest = this.warmWorkers.keys().next().value as string | undefined;
-        if (oldest !== undefined) for (const evicted of this.evictWarmWorker(oldest)) void this.trackTermination(terminateProcessTree(evicted, 0));
+        if (oldest !== undefined) this.terminateWorkers(this.evictWarmWorker(oldest));
       }
       pool = { slots: [], targetDepth }; this.warmWorkers.set(key, pool);
     }
     return pool;
   }
 
-  private registerWarmSlot(
-    key: string,
-    pool: WarmWorkspacePool,
-    child: ChildProcessWithoutNullStreams,
-    nodeBinary: string,
-    spawnedAt: number,
-    spawnSeq: number,
-  ): void {
-    const onStdinError = () => {};
-    child.stdin.on("error", onStdinError);
-    const onIdleExit = () => { this.removeWarmSlot(key, slot); };
-    child.on("exit", onIdleExit);
-    child.on("error", onIdleExit);
+  private registerWarmSlot(key: string, pool: WarmWorkspacePool, child: ChildProcessWithoutNullStreams, nodeBinary: string, spawnedAt: number, spawnSeq: number): void {
+    const onStdinError = () => {}, onIdleExit = () => { this.removeWarmSlot(key, slot); };
+    child.stdin.on("error", onStdinError); child.on("exit", onIdleExit); child.on("error", onIdleExit);
     const detach = () => { child.off("exit", onIdleExit); child.off("error", onIdleExit); child.stdin.off("error", onStdinError); };
-    const timer = this.createWarmWorkerTimer(key, child);
-    const slot: WarmWorkerSlot = { child, nodeBinary, spawnedAt, spawnSeq, timer, detach };
+    const slot: WarmWorkerSlot = { child, nodeBinary, spawnedAt, spawnSeq, timer: this.createWarmWorkerTimer(key, child), detach };
     pool.slots.push(slot);
   }
 
@@ -2473,8 +2422,7 @@ export class CodeModeHost {
         void terminateProcessTree(child, 0).catch(() => {}).finally(resolve);
       }, graceMs);
       graceTimer.unref?.();
-      if (child.exitCode !== null || child.signalCode !== null) onExit();
-      else child.once("exit", onExit);
+      if (child.exitCode !== null || child.signalCode !== null) onExit(); else child.once("exit", onExit);
     }));
   }
 
@@ -2486,9 +2434,7 @@ export class CodeModeHost {
   }
 
   private takeWarmWorker(workspaceRoot: string, nodeBinary: string): { child: ChildProcessWithoutNullStreams; spawnedAt: number; spawnSeq: number } | undefined {
-    const key = normalizePathKey(workspaceRoot);
-    const pool = this.warmWorkers.get(key);
-    const active = this.activeWorkspaceExecutions.get(key) ?? 0;
+    const key = normalizePathKey(workspaceRoot), pool = this.warmWorkers.get(key), active = this.activeWorkspaceExecutions.get(key) ?? 0;
     const burstTarget = active > 0 ? Math.min(MAX_BURST_WARM_DEPTH, Math.max(MAX_WARM_DEPTH, active + 1)) : 0;
     if (pool) {
       this.touchWarmWorkerPool(key, pool);
@@ -2496,16 +2442,11 @@ export class CodeModeHost {
       for (let i = pool.slots.length - 1; i >= 0; i -= 1) {
         const slot = pool.slots[i]!;
         if (slot.nodeBinary === nodeBinary && !slot.child.killed && slot.child.exitCode === null && slot.child.signalCode === null && !slot.child.stdin.destroyed) continue;
-        pool.slots.splice(i, 1);
-        void this.trackTermination(terminateProcessTree(this.disposeWarmSlot(slot), 0));
+        pool.slots.splice(i, 1); void this.terminateWorker(this.disposeWarmSlot(slot));
       }
       if (pool.slots.length > 0) {
-        let chosen = pool.slots[0]!;
-        for (const candidate of pool.slots) {
-          if (candidate.spawnedAt < chosen.spawnedAt || (candidate.spawnedAt === chosen.spawnedAt && candidate.spawnSeq < chosen.spawnSeq)) chosen = candidate;
-        }
-        pool.slots.splice(pool.slots.indexOf(chosen), 1);
-        this.disposeWarmSlot(chosen);
+        const chosen = pool.slots.reduce((a, b) => b.spawnedAt < a.spawnedAt || (b.spawnedAt === a.spawnedAt && b.spawnSeq < a.spawnSeq) ? b : a);
+        pool.slots.splice(pool.slots.indexOf(chosen), 1); this.disposeWarmSlot(chosen);
         return { child: chosen.child, spawnedAt: chosen.spawnedAt, spawnSeq: chosen.spawnSeq };
       }
     }
@@ -2513,33 +2454,21 @@ export class CodeModeHost {
     return undefined;
   }
 
-  private returnWarmWorker(
-    workspaceRoot: string,
-    nodeBinary: string,
-    child: ChildProcessWithoutNullStreams,
-    spawnedAt: number,
-    spawnSeq = ++this.warmWorkerSpawnSeq,
-  ): boolean {
+  private returnWarmWorker(workspaceRoot: string, nodeBinary: string, child: ChildProcessWithoutNullStreams, spawnedAt: number, spawnSeq = ++this.warmWorkerSpawnSeq): boolean {
     const key = normalizePathKey(workspaceRoot);
     if (this.server.disposed || !this.limits.enabled || !this.hasActiveCapabilityForWorkspace(key)) return false;
     if (child.killed || child.exitCode !== null || child.signalCode !== null || child.stdin.destroyed || !child.stdin.writable) return false;
     const pool = this.ensureWarmPool(key, 1);
     if (pool.slots.length >= pool.targetDepth) return false;
-    this.registerWarmSlot(key, pool, child, nodeBinary, spawnedAt, spawnSeq);
-    this.touchWarmWorkerPool(key, pool);
+    this.registerWarmSlot(key, pool, child, nodeBinary, spawnedAt, spawnSeq); this.touchWarmWorkerPool(key, pool);
     return true;
   }
 
   private scheduleWarmWorker(workspaceRoot: string, nodeBinary: string, targetDepth?: number): void {
-    if (this.server.disposed || !this.limits.enabled) return;
     const key = normalizePathKey(workspaceRoot);
-    if (!this.hasActiveCapabilityForWorkspace(key)) return;
-    const existed = this.warmWorkers.has(key);
-    const pool = this.ensureWarmPool(key, Math.min(MAX_BURST_WARM_DEPTH, targetDepth ?? 1));
-    if (existed) {
-      if (targetDepth !== undefined) pool.targetDepth = Math.min(MAX_BURST_WARM_DEPTH, Math.max(pool.targetDepth, targetDepth));
-      if (pool.slots.length > 0) this.refreshWarmWorkerPool(key, pool);
-    }
+    if (this.server.disposed || !this.limits.enabled || !this.hasActiveCapabilityForWorkspace(key)) return;
+    const existed = this.warmWorkers.has(key), pool = this.ensureWarmPool(key, Math.min(MAX_BURST_WARM_DEPTH, targetDepth ?? 1));
+    if (existed) { if (targetDepth !== undefined) pool.targetDepth = Math.min(MAX_BURST_WARM_DEPTH, Math.max(pool.targetDepth, targetDepth)); if (pool.slots.length > 0) this.refreshWarmWorkerPool(key, pool); }
     const inFlight = this.activeWorkspaceExecutions.get(key) ?? 0;
     if (inFlight > 1) return;
     while (pool.slots.length + inFlight < pool.targetDepth) {
@@ -2547,6 +2476,15 @@ export class CodeModeHost {
       try { child = this.spawnWorkerProcess(nodeBinary, workspaceRoot); } catch { break; }
       this.registerWarmSlot(key, pool, child, nodeBinary, Date.now(), ++this.warmWorkerSpawnSeq);
     }
+  }
+
+  private shrinkWarmPool(key: string): void {
+    const pool = this.warmWorkers.get(key);
+    if (!pool) return;
+    if (!this.server.disposed && this.limits.enabled && this.hasActiveCapabilityForWorkspace(key)) {
+      pool.targetDepth = Math.min(MAX_WARM_DEPTH, Math.max(1, pool.targetDepth));
+      while (pool.slots.length > pool.targetDepth) void this.terminateWorker(this.disposeWarmSlot(pool.slots.pop()!));
+    } else if (pool.slots.length === 0) { pool.targetDepth = 1; this.warmWorkers.delete(key); }
   }
 
   private async runInWorker(cap: SessionCapability, code: string, abortSignal: AbortSignal, options: { readonly foregroundTimeoutMs: number; readonly background: boolean } = { foregroundTimeoutMs: CODE_MODE_TIMEOUT_MS, background: false }): Promise<unknown> {
@@ -2613,6 +2551,7 @@ export class CodeModeHost {
       queueMicrotask(() => this.scheduleWarmWorker(workspaceRoot, nodeBinary, MAX_WARM_DEPTH));
     } else this.raiseWarmDepth(workspaceKey, Math.min(MAX_BURST_WARM_DEPTH, Math.max(MAX_WARM_DEPTH, nextActive)));
     const executionId = "exec-" + ++this.executionSeq, executionCalls = new Map<string, CodeModeLiveToolCallRecord>(), startedAt = Date.now();
+    const emitToolEvent = (event: Omit<CodeModeLiveToolEvent, "sessionID" | "executionId">) => { try { this.onToolEvent?.({ sessionID: cap.sessionID, executionId, ...event }); } catch {} };
     this.activeCallsByExecution.set(executionId, executionCalls);
     const jobId = "cm-" + ++this.jobSeq;
 
@@ -2649,49 +2588,26 @@ export class CodeModeHost {
         const set = this.activeWorkers.get(cap.sessionID);
         if (set) { set.delete(child); if (set.size === 0) this.activeWorkers.delete(cap.sessionID); }
         const remainingWs = (this.activeWorkspaceExecutions.get(workspaceKey) ?? 1) - 1;
-        if (remainingWs <= 0) {
-          this.activeWorkspaceExecutions.delete(workspaceKey);
-          if (!this.server.disposed && this.limits.enabled && this.hasActiveCapabilityForWorkspace(workspaceKey)) {
-            const pool = this.warmWorkers.get(workspaceKey);
-            if (pool) {
-              pool.targetDepth = Math.min(MAX_WARM_DEPTH, Math.max(1, pool.targetDepth));
-              while (pool.slots.length > pool.targetDepth) void this.trackTermination(terminateProcessTree(this.disposeWarmSlot(pool.slots.pop()!), 0));
-            }
-          } else {
-            const pool = this.warmWorkers.get(workspaceKey);
-            if (pool && pool.slots.length === 0) { pool.targetDepth = 1; this.warmWorkers.delete(workspaceKey); }
-          }
-        } else {
-          this.activeWorkspaceExecutions.set(workspaceKey, remainingWs);
-        }
+        if (remainingWs <= 0) { this.activeWorkspaceExecutions.delete(workspaceKey); this.shrinkWarmPool(workspaceKey); }
+        else this.activeWorkspaceExecutions.set(workspaceKey, remainingWs);
         if (this.activeJobs.get(jobId) === job) this.activeJobs.delete(jobId);
         const { secrets: currentSecrets } = getRunTargetsAndSecrets();
         const finishedAt = Date.now();
         const rawToolCalls = Array.isArray(msgToolCalls) ? this.sanitizeToolCalls(msgToolCalls, currentSecrets) : this.sanitizeToolCalls([...executionCalls.values()], currentSecrets), errorText = err ? formatError(err, currentSecrets) : undefined;
         const toolCalls = err ? rawToolCalls.map((call) => call.status === "running" ? { ...call, status: "aborted" as const } : call) : rawToolCalls;
-        if (!job.backgrounded) {
-          try { this.onToolEvent?.({ sessionID: cap.sessionID, executionId, event: "detach", ...(errorText ? { error: errorText } : {}) }); } catch {}
-        }
+        if (!job.backgrounded) emitToolEvent({ event: "detach", ...(errorText ? { error: errorText } : {}) });
         this.recentExecutions.push({ sessionID: cap.sessionID, startedAt, finishedAt, ok: !err, durationMs: Math.max(0, finishedAt - startedAt), toolCalls, ...(errorText ? { error: errorText } : {}) });
         while (this.recentExecutions.length > 10) this.recentExecutions.shift();
         this.activeCallsByExecution.delete(executionId); this.releaseExecutionSlot();
         let returnedToPool = false;
-        if (cleanDone && reusable && !err && !job.backgrounded) {
-          returnedToPool = this.returnWarmWorker(workspaceRoot, nodeBinary, child, workerSpawnedAt, workerSpawnSeq);
-        }
+        if (cleanDone && reusable && !err && !job.backgrounded) returnedToPool = this.returnWarmWorker(workspaceRoot, nodeBinary, child, workerSpawnedAt, workerSpawnSeq);
         if (remainingWs <= 0) this.scheduleWarmWorker(workspaceRoot, nodeBinary);
         if (!returnedToPool) {
-          child.on("error", () => {});
-          child.stdin.on("error", () => {});
+          child.on("error", () => {}); child.stdin.on("error", () => {});
           if (!cleanDone || err) { try { if (child.stdin.writable) child.stdin.write('{"type":"abort"}\n'); } catch {} }
-          if (cleanDone && !reusable) {
-            this.waitForWorkerExit(child, CLEAN_WORKER_EXIT_GRACE_MS);
-          } else if (cleanDone && reusable) {
-            try { child.stdin.end(); } catch {}
-            this.waitForWorkerExit(child, 500);
-          } else {
-            void this.trackTermination(terminateProcessTree(child, 0));
-          }
+          if (cleanDone && !reusable) this.waitForWorkerExit(child, CLEAN_WORKER_EXIT_GRACE_MS);
+          else if (cleanDone && reusable) { try { child.stdin.end(); } catch {}; this.waitForWorkerExit(child, 500); }
+          else void this.terminateWorker(child);
         }
         if (job.backgrounded) {
           const claimed = [...this.jobWaiters].filter((w) => w.sessionID === cap.sessionID && (w.jobId === jobId || w.jobId === undefined));
@@ -2718,7 +2634,7 @@ export class CodeModeHost {
       const handoffToBackground = () => {
         if (workerSettled || job.backgrounded) return;
         job.backgrounded = true;
-        try { this.onToolEvent?.({ sessionID: cap.sessionID, executionId, event: "detach" }); } catch {}
+        emitToolEvent({ event: "detach" });
         if (foregroundTimer) { clearTimeout(foregroundTimer); foregroundTimer = undefined; }
         abortSignal.removeEventListener("abort", onAbort);
         backgroundTimer = setTimeout(() => finish(new Error("Code Mode background execution timed out after " + CODE_MODE_BACKGROUND_TIMEOUT_MS + "ms")), Math.max(1_000, deadlineMs - Date.now()));
@@ -2753,15 +2669,8 @@ export class CodeModeHost {
           if (msg.type === "tool_event") {
             const record = this.applyToolEvent(executionCalls, msg, getRunTargetsAndSecrets().secrets);
             if (!job.backgrounded && this.onToolEvent && record && typeof msg.callId === "number") {
-              try {
-                this.onToolEvent({
-                  sessionID: cap.sessionID, executionId,
-                  event: msg.event === "end" ? "end" : "start",
-                  callId: msg.callId, tool: record.tool, status: record.status, input: record.input,
-                  ...(record.durationMs !== undefined ? { durationMs: record.durationMs } : {}),
-                  ...(record.error !== undefined ? { error: record.error } : {}),
-                });
-              } catch {}
+              emitToolEvent({ event: msg.event === "end" ? "end" : "start", callId: msg.callId, tool: record.tool, status: record.status, input: record.input,
+                ...(record.durationMs !== undefined ? { durationMs: record.durationMs } : {}), ...(record.error !== undefined ? { error: record.error } : {}) });
             }
             return;
           }

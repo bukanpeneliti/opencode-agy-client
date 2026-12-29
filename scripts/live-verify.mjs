@@ -2,7 +2,7 @@
 // Runs ToS-safe isolated OpenCode live verification against a worktree.
 // Usage: node scripts/live-verify.mjs [--suite <smoke|no-llm|full|all>] [--scenarios <csv>] [--worktree <path>] [--model <id[#variant]>] [--cross-model <ref[#variant]>] [--timeout-ms <ms>]
 
-import { existsSync, statSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -11,7 +11,6 @@ import {
   extractSubagentsState,
   findOpenCodeExeOnWindows,
   resolveCrossModel,
-  samePath,
 } from "./lib/isolated-opencode.mjs";
 import {
   SCENARIO_DESCRIPTIONS,
@@ -421,7 +420,23 @@ function isCleanupOk(summary) {
   );
 }
 
-if (process.argv[1] && samePath(process.argv[1], fileURLToPath(import.meta.url))) {
+function canonicalEntryPath(filePath) {
+  const resolved = path.resolve(filePath);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function isMainEntry() {
+  if (!process.argv[1]) return false;
+  const entryPath = canonicalEntryPath(process.argv[1]);
+  const modulePath = canonicalEntryPath(fileURLToPath(import.meta.url));
+  return process.platform === "win32" ? entryPath.toLowerCase() === modulePath.toLowerCase() : entryPath === modulePath;
+}
+
+if (isMainEntry()) {
   const exitCode = await main();
   process.exit(exitCode);
 }

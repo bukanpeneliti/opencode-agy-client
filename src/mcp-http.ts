@@ -493,6 +493,11 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
         return jsonErr(400, "Request stream error");
       }
 
+      const active = this.capabilities.get(sessionID);
+      if (!active || active.token !== cap.token || !verifyBearerAuthorization(req.headers.authorization, active.tokenHash)) {
+        return jsonErr(401, "Unauthorized");
+      }
+
       const bodyBuf = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalBytes);
       let message: any;
       try { message = JSON.parse(bodyBuf.toString("utf8")); } catch { return rpcErr(400, null, -32700, "Parse error"); }

@@ -2,6 +2,7 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -6323,6 +6324,114 @@ describe("LoopbackMcpHttpServer in-flight request cancellation", () => {
       await strReq;
     } finally {
       for (const s of signals) s.resolve();
+      await server.dispose().catch(() => {});
+    }
+  });
+});
+
+describe("LoopbackMcpHttpServer post-body capability re-verification (B36)", () => {
+  const cases = [
+    { dispatch: "onRpc", change: "revoke", label: "onRpc after revocation during body streaming" },
+    { dispatch: "onRpc", change: "rotate", label: "onRpc after token rotation during body streaming" },
+    { dispatch: "cancelled", change: "revoke", label: "notifications/cancelled after revocation during body streaming" },
+    { dispatch: "cancelled", change: "rotate", label: "notifications/cancelled after token rotation during body streaming" },
+  ] as const;
+
+  test.each(cases)("B36 rejects $label with 401 and does not dispatch", async ({ dispatch, change }) => {
+    const rpcCalls: Array<{ readonly method: string; readonly id: unknown }> = [];
+    let inFlightSignal: AbortSignal | undefined;
+    let releaseInFlight: (() => void) | undefined;
+    const server = new LoopbackMcpHttpServer<McpSessionCapability>({
+      label: `b36-${dispatch}-${change}`,
+      formatError: (err) => (err instanceof Error ? err.message : String(err)),
+      onRpc: async (_cap, message, signal) => {
+        rpcCalls.push({ method: String(message.method), id: message.id });
+        if (message.method === "tools/list" && message.id === 1) {
+          inFlightSignal = signal;
+          await new Promise<void>((resolve) => {
+            releaseInFlight = resolve;
+            if (signal.aborted) resolve();
+            else signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+          return { aborted: signal.aborted };
+        }
+        return { tools: [] };
+      },
+    });
+    let targetFetch: Promise<Response> | undefined;
+    try {
+      const issued = await server.issueSessionServer({ sessionID: "s1", serverName: "b36", create: (base) => base });
+      expect(issued).toBeDefined();
+      const url = issued!.url;
+      const auth = issued!.headers?.[0]?.value ?? "";
+      const oldToken = server.capabilities.get("s1")!.token;
+
+      if (dispatch === "cancelled") {
+        targetFetch = fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: auth },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+        });
+        const startDeadline = Date.now() + 2_000;
+        while (!inFlightSignal && Date.now() < startDeadline) await sleep(5);
+        expect(inFlightSignal).toBeDefined();
+        expect(inFlightSignal!.aborted).toBe(false);
+      }
+
+      let markBodyStreaming!: () => void;
+      const bodyStreaming = new Promise<void>((resolve) => { markBodyStreaming = resolve; });
+      (server as unknown as { readonly server: http.Server }).server.once("request", () => markBodyStreaming());
+
+      const body = dispatch === "onRpc"
+        ? JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })
+        : JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1 } });
+
+      let clientReq!: http.ClientRequest;
+      const responsePromise = new Promise<{ status: number; payload: any }>((resolve, reject) => {
+        clientReq = http.request(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: auth, "Transfer-Encoding": "chunked" },
+        }, (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (chunk: Buffer) => chunks.push(chunk));
+          res.on("end", () => {
+            const text = Buffer.concat(chunks).toString("utf8");
+            let payload: any = text;
+            try { payload = JSON.parse(text); } catch {}
+            resolve({ status: res.statusCode ?? 0, payload });
+          });
+        });
+        clientReq.on("error", reject);
+        clientReq.flushHeaders();
+      });
+
+      await bodyStreaming;
+      if (change === "revoke") {
+        expect(server.revokeSession("s1")).toBe(true);
+      } else {
+        const rotated = await server.issueCapability({ sessionID: "s1", canReuse: () => false, create: (base) => base });
+        expect(rotated.token).not.toBe(oldToken);
+      }
+      clientReq.write(body);
+      clientReq.end();
+
+      const response = await responsePromise;
+      expect(response.status).toBe(401);
+      expect(response.payload).toEqual({ error: "Unauthorized" });
+      if (dispatch === "onRpc") {
+        expect(rpcCalls).toHaveLength(0);
+      } else {
+        const targetAborted = change === "revoke";
+        expect(rpcCalls).toHaveLength(1);
+        expect(inFlightSignal!.aborted).toBe(targetAborted);
+        releaseInFlight?.();
+        const targetRes = await targetFetch!;
+        expect(targetRes.status).toBe(200);
+        expect(await targetRes.json()).toEqual({ jsonrpc: "2.0", id: 1, result: { aborted: targetAborted } });
+      }
+    } finally {
+      releaseInFlight?.();
+      await targetFetch?.then((res) => res.text().catch(() => ""), () => "");
       await server.dispose().catch(() => {});
     }
   });

@@ -30,7 +30,9 @@ import {
   mapCodeModeInnerToolName,
   normalizeToolDisplayName,
   normalizeToolInput,
+  scrubAndTruncateToolOutput,
   serializeCappedToolInput,
+  TOOL_OUTPUT_MAX_CHARS,
   truncateToolOutput,
   unwrapLazyMcpToolCall,
 } from "../src/session-tools.js";
@@ -9853,6 +9855,71 @@ describe("pre-cap scrubbing margin and head/tail retention", () => {
     const failedLine = out.split("\n").find((line) => line.startsWith("Failed call:")) ?? "";
     expect(failedLine.length).toBeLessThanOrEqual(360);
     expect(failedLine).not.toContain("x".repeat(210));
+  });
+});
+
+describe("B26 scrub-before-cap and post-redaction re-cap", () => {
+  const pem = [
+    "-----BEGIN RSA PRIVATE KEY-----",
+    "MIIEowIBAAKCAQEAtestkeymaterial0123456789abcdef",
+    "-----END RSA PRIVATE KEY-----",
+  ].join("\n");
+  const pad = (ch: string, length: number) => ch.repeat(length);
+  const b26Cases: Array<{ name: string; raw: unknown; isError?: boolean; secrets: string[] }> = [
+    {
+      name: "JSON results (secret marker at head cap boundary)",
+      raw: { result: { pad: pad("j", 32_650), pem, suffix: pad("s", 40_000) } },
+      secrets: ["PRIVATE KEY", "testkeymaterial"],
+    },
+    {
+      name: "JSON results (secret key name at tail cap boundary)",
+      raw: { result: { pad: pad("j", 33_000), token: "B26JsonSecretValue", suffix: pad("s", 32_726) } },
+      secrets: ["B26JsonSecretValue"],
+    },
+    {
+      name: "logs",
+      raw: { result: 1, logs: [`${pad("l", 8_100)}${pem}${pad("z", 10_000)}`] },
+      secrets: ["PRIVATE KEY", "testkeymaterial"],
+    },
+    {
+      name: "string warnings",
+      raw: { result: "ok", warnings: [`${pad("w", 900)}${pem}${pad("x", 500)}`] },
+      secrets: ["PRIVATE KEY", "testkeymaterial"],
+    },
+    {
+      name: "structured warning messages",
+      raw: { result: "ok", warnings: [{ kind: "Warn", message: `${pad("m", 900)}${pem}${pad("y", 500)}` }] },
+      secrets: ["PRIVATE KEY", "testkeymaterial"],
+    },
+    {
+      name: "structured warning suggestions",
+      raw: { result: "ok", warnings: [{ kind: "Warn", message: "warn", suggestions: [`${pad("s", 4_000)}${pem}${pad("t", 500)}`] }] },
+      secrets: ["PRIVATE KEY", "testkeymaterial"],
+    },
+    {
+      name: "failed-call input",
+      raw: { error: "boom", kind: "ToolFailure", failedCall: { tool: "read", input: { pad: pad("f", 100), pem }, error: "ENOENT" } },
+      isError: true,
+      secrets: ["PRIVATE KEY", "testkeymaterial"],
+    },
+  ];
+
+  test.each(b26Cases)("scrub-before-cap applies to $name", ({ raw, isError, secrets }) => {
+    const output = formatCodeModeToolOutput(raw, isError ?? false);
+    expect(output.length).toBeLessThanOrEqual(TOOL_OUTPUT_MAX_CHARS);
+    expect(output).toContain("[REDACTED]");
+    for (const secret of secrets) expect(output).not.toContain(secret);
+  });
+
+  test("scrubAndTruncateToolOutput re-caps when redaction expands an input within TOOL_OUTPUT_MAX_CHARS", () => {
+    const segment = "&token=B26SECRET";
+    const input = segment.repeat(Math.floor(TOOL_OUTPUT_MAX_CHARS / segment.length));
+    expect(input.length).toBeLessThanOrEqual(TOOL_OUTPUT_MAX_CHARS);
+    expect(scrubSecrets(input).length).toBeGreaterThan(TOOL_OUTPUT_MAX_CHARS);
+    const output = scrubAndTruncateToolOutput(input);
+    expect(output.length).toBeLessThanOrEqual(TOOL_OUTPUT_MAX_CHARS);
+    expect(output).toContain("[REDACTED]");
+    expect(output).not.toContain("B26SECRET");
   });
 });
 

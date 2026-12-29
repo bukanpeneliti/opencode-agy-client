@@ -282,7 +282,10 @@ export function truncateToolOutput(text: string): string {
 }
 
 export function scrubAndTruncateToolOutput(text: string): string {
-  if (text.length <= TOOL_OUTPUT_MAX_CHARS) return scrubSecrets(text);
+  if (text.length <= TOOL_OUTPUT_MAX_CHARS) {
+    const scrubbed = scrubSecrets(text);
+    return scrubbed.length <= TOOL_OUTPUT_MAX_CHARS ? scrubbed : truncateToolOutput(scrubbed);
+  }
   if (text.length <= SCRUB_HEAD_TAIL_THRESHOLD) return truncateToolOutput(scrubSecrets(text));
   const headEnd = safeHeadEnd(text, HALF_OUTPUT_MAX_CHARS + SCRUB_BOUNDARY_MARGIN_CHARS);
   const tailStart = safeTailStart(text, text.length - (HALF_OUTPUT_MAX_CHARS + SCRUB_BOUNDARY_MARGIN_CHARS));
@@ -388,12 +391,12 @@ const collectSuggestions = (value: unknown): string[] => Array.isArray(value) ? 
 function formatCodeModeWarnings(rawWarnings: unknown): string {
   if (!Array.isArray(rawWarnings)) return "";
   const lines = rawWarnings.slice(0, 20).flatMap((entry) => {
-    if (typeof entry === "string") { const text = entry.trim(); return text ? [`- ${text.slice(0, 1_000)}`] : []; }
+    if (typeof entry === "string") { const text = scrubSecrets(entry).trim(); return text ? [`- ${text.slice(0, 1_000)}`] : []; }
     const record = parseJsonRecord(entry);
     if (!record) return [];
-    const kind = strField(record, "kind"), message = strField(record, "message");
+    const kind = scrubSecrets(strField(record, "kind")), message = scrubSecrets(strField(record, "message"));
     if (!kind && !message) return [];
-    const suggestions = collectSuggestions(record.suggestions);
+    const suggestions = collectSuggestions(record.suggestions).map((s) => scrubSecrets(s));
     const suggestionText = suggestions.length > 0 ? ` Suggestions: ${suggestions.join(", ")}`.slice(0, 4_096) : "";
     return [`- ${kind ? `[${kind}] ` : ""}${message.slice(0, 1_000)}${formatLocationSuffix(record.location)}${suggestionText}`.trim()];
   });
@@ -408,7 +411,7 @@ function capTextBudget(text: string, budget: number): string {
 
 const formatCodeModeLogs = (rawLogs: unknown, truncated: boolean): string => {
   const all = Array.isArray(rawLogs) ? rawLogs.filter((s): s is string => typeof s === "string") : [], logs = all.slice(0, 200);
-  return logs.length > 0 || truncated ? `Logs:\n${capTextBudget(logs.join("\n"), 16_384)}${all.length > 200 || truncated ? "\n...[logs truncated]" : ""}` : "";
+  return logs.length > 0 || truncated ? `Logs:\n${capTextBudget(scrubSecrets(logs.join("\n")), 16_384)}${all.length > 200 || truncated ? "\n...[logs truncated]" : ""}` : "";
 };
 
 const formatCallLine = (tool: string, status: string, durationMs: number | undefined, error: string | undefined): string =>
@@ -421,7 +424,7 @@ export function formatCodeModeToolOutput(raw: unknown, isError = false): string 
     if (error !== undefined && (isError || typeof obj.kind === "string" || Array.isArray(obj.completedCalls) || Array.isArray(obj.suggestions) || obj.failedCall !== undefined)) {
       let text = `${typeof obj.kind === "string" && obj.kind ? `[${obj.kind}] ` : ""}${error}${formatLocationSuffix(obj.location)}`;
       const suggestions = collectSuggestions(obj.suggestions);
-      if (suggestions.length > 0) text += `\nSuggestions: ${capTextBudget(suggestions.join(", "), 4_096)}`;
+      if (suggestions.length > 0) text += `\nSuggestions: ${capTextBudget(scrubSecrets(suggestions.join(", ")), 4_096)}`;
       const callLines: string[] = [], abortedLines: string[] = [];
       if (Array.isArray(obj.completedCalls)) {
         for (const entry of obj.completedCalls) {
@@ -434,7 +437,8 @@ export function formatCodeModeToolOutput(raw: unknown, isError = false): string 
         }
       }
       const failedCall = parseJsonRecord(obj.failedCall), failedError = truthyString(failedCall?.error);
-      const failedLine = failedCall ? `Failed call: ${truthyString(failedCall.tool) ?? "tool"}(${(JSON.stringify(failedCall.input ?? {}) ?? "{}").slice(0, 200)})${failedError ? ` -> ${failedError}` : ""}`.slice(0, 360) : "";
+      const failedInput = failedCall ? scrubSecrets(JSON.stringify(failedCall.input ?? {}) ?? "{}") : "";
+      const failedLine = failedCall ? scrubSecrets(`Failed call: ${truthyString(failedCall.tool) ?? "tool"}(${failedInput.slice(0, 200)})${failedError ? ` -> ${failedError}` : ""}`).slice(0, 360) : "";
       if (failedLine) text += `\n\n${failedLine}`;
       if (callLines.length > 0) text += `\n\nCompleted calls:\n${callLines.join("\n")}`;
       if (abortedLines.length > 0) text += `\n\nAborted calls:\n${abortedLines.join("\n")}`;
@@ -445,7 +449,7 @@ export function formatCodeModeToolOutput(raw: unknown, isError = false): string 
     }
     if ("result" in obj && Object.keys(obj).every((k) => k === "result" || k === "logs" || k === "logsTruncated" || k === "warnings")) {
       const logsText = formatCodeModeLogs(obj.logs, obj.logsTruncated === true), warningsText = formatCodeModeWarnings(obj.warnings);
-      const body = typeof obj.result === "string" ? obj.result : obj.result === null || obj.result === undefined ? (logsText || warningsText ? "" : "null") : capTextBudget(JSON.stringify(obj.result) ?? "null", TOOL_OUTPUT_MAX_CHARS);
+      const body = typeof obj.result === "string" ? obj.result : obj.result === null || obj.result === undefined ? (logsText || warningsText ? "" : "null") : capTextBudget(scrubSecrets(JSON.stringify(obj.result) ?? "null"), TOOL_OUTPUT_MAX_CHARS);
       return scrubAndTruncateToolOutput([body, warningsText, logsText].filter((section) => section.length > 0).join("\n\n"));
     }
   }

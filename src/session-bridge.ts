@@ -950,13 +950,16 @@ async function extractSilentCompactionFileInstructionReplayAsync(
   const [priorKeys, trailingKeys] = await Promise.all([Promise.all(priorEvents.map(eventKey)), Promise.all(trailingEvents.map(eventKey))]);
 
   const entries = new Map<string, FoldedInstructionEntry>();
+  const cwdKeys = new Set<string>();
+  const dropCwdEntries = () => { for (const key of cwdKeys) entries.delete(key); cwdKeys.clear(); };
   let clearAllNotice = false, clearCwdNotice = false;
   for (const [i, ev] of priorEvents.entries()) {
-    if (ev.kind === "clear-all") { entries.clear(); clearAllNotice = true; continue; }
-    if (ev.kind === "clear-cwd") { clearCwdNotice = true; continue; }
+    if (ev.kind === "clear-all") { entries.clear(); cwdKeys.clear(); clearAllNotice = true; continue; }
+    if (ev.kind === "clear-cwd") { dropCwdEntries(); clearCwdNotice = true; continue; }
     const key = priorKeys[i]!;
     if (ev.kind === "replace") {
       entries.delete(key); entries.set(key, { kind: "replace", rawPath: ev.rawPath, ...(ev.header ? { header: ev.header } : {}), body: ev.body, diffs: [] });
+      if (ev.isCwd) cwdKeys.add(key); else cwdKeys.delete(key);
       clearAllNotice = false; if (ev.isCwd) clearCwdNotice = false;
     } else if (ev.kind === "remove") { entries.delete(key); entries.set(key, { kind: "remove", rawPath: ev.rawPath }); }
     else {
@@ -965,7 +968,14 @@ async function extractSilentCompactionFileInstructionReplayAsync(
       else { entries.delete(key); entries.set(key, { kind: "diff", rawPath: ev.rawPath, diffs: [ev.body] }); }
     }
   }
-  for (const [i, ev] of trailingEvents.entries()) if ((ev.kind === "replace" || ev.kind === "remove") && trailingKeys[i] !== undefined) entries.delete(trailingKeys[i]!);
+  for (const [i, ev] of trailingEvents.entries()) {
+    if (ev.kind === "clear-all") { entries.clear(); cwdKeys.clear(); continue; }
+    if (ev.kind === "clear-cwd") { dropCwdEntries(); continue; }
+    if ((ev.kind === "replace" || ev.kind === "remove") && trailingKeys[i] !== undefined) {
+      entries.delete(trailingKeys[i]!);
+      cwdKeys.delete(trailingKeys[i]!);
+    }
+  }
 
   const nativeEntry = await getNativeRuleCacheEntryAsync(cwd, homeDir);
   const parts: string[] = [];
@@ -1251,10 +1261,11 @@ export async function resolveAgentSystem(agentApi: AgentSystemApi | undefined, a
   const id = agentID.trim();
   if (!id || typeof agentApi?.get !== "function") return undefined;
   const key = `${id}\0${cwd ?? ""}`;
+  const generation = agentSystemCacheGeneration;
   let perApi = agentSystemCaches.get(agentApi);
   if (perApi) {
     const cached = perApi.get(key);
-    if (cached && cached.gen === agentSystemCacheGeneration) return cached.value;
+    if (cached && cached.gen === generation) return cached.value;
   }
   try {
     const res = await agentApi.get({ agentID: id, ...(cwd ? { location: { directory: cwd } } : {}) });
@@ -1262,11 +1273,13 @@ export async function resolveAgentSystem(agentApi: AgentSystemApi | undefined, a
     const value = entry && ["primary", "subagent", "all"].includes(entry.mode) && typeof entry.system === "string" && entry.system.trim()
       ? entry.system.trim().slice(0, 64_000)
       : undefined;
-    if (!perApi) {
-      perApi = new Map();
-      agentSystemCaches.set(agentApi, perApi);
+    if (generation === agentSystemCacheGeneration) {
+      if (!perApi) {
+        perApi = new Map();
+        agentSystemCaches.set(agentApi, perApi);
+      }
+      setBoundedMapEntry(perApi, key, { value, gen: generation }, AGENT_SYSTEM_CACHE_MAX);
     }
-    setBoundedMapEntry(perApi, key, { value, gen: agentSystemCacheGeneration }, AGENT_SYSTEM_CACHE_MAX);
     return value;
   } catch { return undefined; }
 }
@@ -1864,6 +1877,7 @@ export class AgySessionBridge {
   private storedInterruptedTurnIdsByKey = new Map<string, Set<string>>();
   private loadedInterruptedTurnKeys = new Set<string>();
   private persistedInterruptedReason: "reload" | "shutdown" = "reload";
+  private interruptedTurnsPersistenceChain: Promise<void> = Promise.resolve();
   private integrationMigrationMigrated?: boolean;
   private codeModeRuntimePrewarmed = false;
   private resumeChain: Promise<void> = Promise.resolve();
@@ -4799,10 +4813,13 @@ export class AgySessionBridge {
         }
         if (this.disposed || !s.deferredRestartWaiting || s.activeTurn || this.bridgeOptions.subagentBroker?.hasActiveRuns?.(s.sessionID)) return;
         const noticeText = s.deferredRestartNoticeText || "The server restarted while you were working. Continue from where you left off without repeating completed work.";
+        try {
+          await this.ctx.session.synthetic({ sessionID: s.sessionID, text: noticeText, delivery: "queue", resume: true }, { signal: this.disposeAbort.signal });
+        } catch { return; }
+        if (this.disposed || s.deleted || !s.deferredRestartWaiting) return;
         s.deferredRestartWaiting = false;
         s.deferredRestartNoticeText = undefined;
         s.bypassNextRestartSubagentWait = true;
-        void this.ctx.session.synthetic({ sessionID: s.sessionID, text: noticeText, delivery: "queue", resume: true }, { signal: this.disposeAbort.signal }).catch(() => {});
       })();
     }, delayMs);
     s.deferredRestartTimer.unref?.();
@@ -4872,57 +4889,71 @@ export class AgySessionBridge {
     return false;
   }
 
+  private enqueueInterruptedTurnsPersistence(task: () => Promise<void>): Promise<void> {
+    const run = this.interruptedTurnsPersistenceChain.then(() => task(), () => task());
+    this.interruptedTurnsPersistenceChain = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
   async clearPersistedInterruptedTurn(sessionID: string): Promise<void> {
     if (!sessionID) return;
     const hasActiveSession = this.sessions.has(sessionID);
     const trackedPersisted = this.persistedInterruptedIds.has(sessionID) || this.isStoredInterruptedTurn(sessionID);
     this.markExplicitlyCancelled(sessionID);
-    if (!hasActiveSession && !trackedPersisted) {
-      await this.ensureStoredInterruptedTurnIdsLoaded();
-      if (!this.isStoredInterruptedTurn(sessionID)) return;
-    }
-    const keys = [this.interruptedTurnsStorageKey(), INTERRUPTED_TURNS_STORAGE_KEY], now = Date.now();
-    const raws = await Promise.all(keys.map((key) => this.storeGet(key)));
-    for (let i = 0; i < keys.length; i++) {
-      const key = keys[i], parsed = parseInterruptedTurnsRecord(raws[i], now);
-      if (!parsed.hasSessionsArray) { this.cacheStoredInterruptedTurnIds(key, []); continue; }
-      if (!parsed.sessions.includes(sessionID)) { this.cacheStoredInterruptedTurnIds(key, parsed.sessions); continue; }
-      const filtered = parsed.sessions.filter((id) => id !== sessionID);
-      this.cacheStoredInterruptedTurnIds(key, filtered);
-      if (filtered.length === 0) await this.storeDel(key);
-      else await this.storeSet(key, { ...(parsed.savedAt !== undefined ? { savedAt: parsed.savedAt } : {}), ...(parsed.updatedAt !== undefined ? { updatedAt: parsed.updatedAt } : {}), ...(parsed.reason ? { reason: parsed.reason } : {}), sessions: filtered });
-    }
+    await this.enqueueInterruptedTurnsPersistence(async () => {
+      if (!hasActiveSession && !trackedPersisted) {
+        await this.ensureStoredInterruptedTurnIdsLoaded();
+        if (!this.isStoredInterruptedTurn(sessionID)) return;
+      }
+      const keys = [this.interruptedTurnsStorageKey(), INTERRUPTED_TURNS_STORAGE_KEY], now = Date.now();
+      const raws = await Promise.all(keys.map((key) => this.storeGet(key)));
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i], parsed = parseInterruptedTurnsRecord(raws[i], now);
+        if (!parsed.hasSessionsArray) { this.cacheStoredInterruptedTurnIds(key, []); continue; }
+        if (!parsed.sessions.includes(sessionID)) { this.cacheStoredInterruptedTurnIds(key, parsed.sessions); continue; }
+        const filtered = parsed.sessions.filter((id) => id !== sessionID);
+        this.cacheStoredInterruptedTurnIds(key, filtered);
+        if (filtered.length === 0) await this.storeDel(key);
+        else await this.storeSet(key, { ...(parsed.savedAt !== undefined ? { savedAt: parsed.savedAt } : {}), ...(parsed.updatedAt !== undefined ? { updatedAt: parsed.updatedAt } : {}), ...(parsed.reason ? { reason: parsed.reason } : {}), sessions: filtered });
+      }
+    });
   }
 
   async persistInterruptedTurns(options?: { readonly reason?: "reload" | "shutdown"; readonly extraSessionIds?: readonly string[]; readonly onlyExtra?: boolean }): Promise<void> {
-    const onlyExtra = options?.onlyExtra === true;
-    const activeIds = onlyExtra ? [] : [...this.sessions.values()]
-      .filter((s) => !this.bridgeOptions.subagentBroker?.isChildSession?.(s.sessionID) && ((s.activeTurn && !s.activeTurn.abortedOnApiError && !(s.activeTurn.cancelled && !s.activeTurn.steerPivotFired)) || (s.preparingTurn && !s.preparingTurn.cancelled && !s.preparingTurn.abortSignal?.aborted) || (s.deferredRestartWaiting === true && !s.deleted && !this.explicitlyCancelledIds.has(s.sessionID))))
-      .map((s) => s.sessionID);
-    for (const rawId of options?.extraSessionIds ?? []) {
-      const id = typeof rawId === "string" ? rawId.trim() : "";
-      if (!id || this.explicitlyCancelledIds.has(id) || this.bridgeOptions.subagentBroker?.isChildSession?.(id)) continue;
-      const local = this.sessions.get(id), at = local?.activeTurn;
-      if ((at && (at.abortedOnApiError || (at.cancelled && !at.steerPivotFired))) || local?.preparingTurn?.cancelled) continue;
-      activeIds.push(id);
-    }
-    const key = this.interruptedTurnsStorageKey(), now = Date.now();
-    const existing = parseInterruptedTurnsRecord(await this.storeGet(key), now);
-    const existingSessions = existing.valid ? existing.sessions.filter((id) => !this.explicitlyCancelledIds.has(id)) : [];
-    if (!onlyExtra) for (const id of activeIds) this.persistedInterruptedIds.add(id);
-    const merged = new Set<string>(onlyExtra ? [...existingSessions, ...activeIds] : [...existingSessions, ...this.persistedInterruptedIds]);
-    for (const id of this.explicitlyCancelledIds) merged.delete(id);
-    const nextReason: "reload" | "shutdown" = options?.reason === "shutdown" || this.persistedInterruptedReason === "shutdown" || (existing.valid && existing.reason === "shutdown") ? "shutdown" : "reload";
-    this.persistedInterruptedReason = nextReason;
-    if (merged.size === 0) return;
-    if (existing.valid && existing.reason === nextReason && existingSessions.length === merged.size && existingSessions.every((id) => merged.has(id))) {
+    await this.enqueueInterruptedTurnsPersistence(async () => {
+      const onlyExtra = options?.onlyExtra === true;
+      const activeIds = onlyExtra ? [] : [...this.sessions.values()]
+        .filter((s) => !this.bridgeOptions.subagentBroker?.isChildSession?.(s.sessionID) && ((s.activeTurn && !s.activeTurn.abortedOnApiError && !(s.activeTurn.cancelled && !s.activeTurn.steerPivotFired)) || (s.preparingTurn && !s.preparingTurn.cancelled && !s.preparingTurn.abortSignal?.aborted) || (s.deferredRestartWaiting === true && !s.deleted && !this.explicitlyCancelledIds.has(s.sessionID))))
+        .map((s) => s.sessionID);
+      for (const rawId of options?.extraSessionIds ?? []) {
+        const id = typeof rawId === "string" ? rawId.trim() : "";
+        if (!id || this.explicitlyCancelledIds.has(id) || this.bridgeOptions.subagentBroker?.isChildSession?.(id)) continue;
+        const local = this.sessions.get(id), at = local?.activeTurn;
+        if ((at && (at.abortedOnApiError || (at.cancelled && !at.steerPivotFired))) || local?.preparingTurn?.cancelled) continue;
+        activeIds.push(id);
+      }
+      const key = this.interruptedTurnsStorageKey(), now = Date.now();
+      const existing = parseInterruptedTurnsRecord(await this.storeGet(key), now);
+      const existingSessions = existing.valid ? existing.sessions.filter((id) => !this.explicitlyCancelledIds.has(id)) : [];
+      if (!onlyExtra) for (const id of activeIds) this.persistedInterruptedIds.add(id);
+      const merged = new Set<string>(onlyExtra ? [...existingSessions, ...activeIds] : [...existingSessions, ...this.persistedInterruptedIds]);
+      for (const id of this.explicitlyCancelledIds) merged.delete(id);
+      const nextReason: "reload" | "shutdown" = options?.reason === "shutdown" || this.persistedInterruptedReason === "shutdown" || (existing.valid && existing.reason === "shutdown") ? "shutdown" : "reload";
+      this.persistedInterruptedReason = nextReason;
+      if (merged.size === 0) {
+        await this.storeDel(key);
+        if (this.loadedInterruptedTurnKeys.has(key)) this.storedInterruptedTurnIdsByKey.set(key, new Set());
+        return;
+      }
+      if (existing.valid && existing.reason === nextReason && existingSessions.length === merged.size && existingSessions.every((id) => merged.has(id))) {
+        if (this.loadedInterruptedTurnKeys.has(key)) this.storedInterruptedTurnIdsByKey.set(key, new Set(merged));
+        return;
+      }
+      const savedAt = existing.valid && existing.savedAt !== undefined ? Math.min(existing.savedAt, now) : now;
+      const payload: Record<string, unknown> = { savedAt, reason: nextReason, sessions: [...merged], ...(existing.valid && existing.savedAt !== undefined && existing.savedAt < now ? { updatedAt: now } : {}) };
+      await this.storeSet(key, payload);
       if (this.loadedInterruptedTurnKeys.has(key)) this.storedInterruptedTurnIdsByKey.set(key, new Set(merged));
-      return;
-    }
-    const savedAt = existing.valid && existing.savedAt !== undefined ? Math.min(existing.savedAt, now) : now;
-    const payload: Record<string, unknown> = { savedAt, reason: nextReason, sessions: [...merged], ...(existing.valid && existing.savedAt !== undefined && existing.savedAt < now ? { updatedAt: now } : {}) };
-    await this.storeSet(key, payload);
-    if (this.loadedInterruptedTurnKeys.has(key)) this.storedInterruptedTurnIdsByKey.set(key, new Set(merged));
+    });
   }
 
   disposeAll(options?: { readonly allowHandover?: boolean; readonly reason?: "reload" | "shutdown" }): Promise<void> {
@@ -5091,6 +5122,7 @@ export class AgySessionBridge {
       catch {}
       if (this.bridgeOptions.subagentBroker) {
         await this.bridgeOptions.subagentBroker.reconcileActiveRuns?.(sessionID).catch(() => {});
+        if (this.disposed || ttlExpired()) return;
         if ((this.bridgeOptions.subagentBroker.listActiveRuns?.(sessionID)?.length ?? 0) > 0) {
           const liveSess = this.getOrCreateSession(sessionID), notice = reason === "shutdown" ? "The server restarted while you were working. Continue from where you left off without repeating completed work." : "[OpenCode plugin reloaded; continue from where you left off.]";
           this.clearDeferredRestartWaiting(liveSess); liveSess.deferredRestartWaiting = true; liveSess.deferredRestartNoticeText = notice; dropIds.add(sessionID); return;

@@ -10909,3 +10909,268 @@ describe("session bridge regression fixes B9 B10 B13", () => {
     }
   });
 });
+
+describe("session bridge regression fixes B11 B12", () => {
+  const settle = (ms = 10) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+  const waitFor = async (fn: () => boolean, tries = 100): Promise<void> => {
+    for (let i = 0; i < tries; i++) {
+      if (fn()) return;
+      await new Promise<void>((resolve) => setTimeout(resolve, 2));
+    }
+    expect(fn()).toBe(true);
+  };
+  const extractReplayBlock = (text: string): string => {
+    const start = text.indexOf("[OpenCode instruction updates re-applied after compaction]");
+    if (start === -1) return "";
+    const endTag = "[End OpenCode instruction updates]";
+    const end = text.indexOf(endTag, start);
+    return end === -1 ? text.slice(start) : text.slice(start, end + endTag.length);
+  };
+
+  test("B11(a) resolveAgentSystem skips caching a lookup invalidated in flight", async () => {
+    invalidateAgentSystemCache();
+    let releaseLookup: ((value: unknown) => void) | undefined;
+    let calls = 0;
+    const api: AgentSystemApi = {
+      get: async () => {
+        calls += 1;
+        if (calls === 1) return await new Promise((resolve) => { releaseLookup = resolve; });
+        return { data: { mode: "primary", system: "Fresh agent system" } };
+      },
+    };
+    try {
+      const first = resolveAgentSystem(api, "builder", "/repo");
+      invalidateAgentSystemCache();
+      releaseLookup?.({ data: { mode: "primary", system: "Stale agent system" } });
+      expect(await first).toBe("Stale agent system");
+      expect(await resolveAgentSystem(api, "builder", "/repo")).toBe("Fresh agent system");
+      expect(calls).toBe(2);
+    } finally {
+      invalidateAgentSystemCache();
+    }
+  });
+
+  test.each([
+    {
+      name: "prior clear-cwd",
+      priorUpdates: [[
+        "<system-update>",
+        "New instructions apply from:",
+        "Instructions from: {{keep}}",
+        "KEEP RULE B11",
+        "",
+        "Instructions from: {{stale}}",
+        "STALE CWD RULE B11",
+        "",
+        "The previous working directory instructions no longer apply.",
+        "</system-update>",
+      ].join("\n")],
+      trailingText: "continue after prior clear-cwd",
+      present: ["KEEP RULE B11", "The previous working directory instructions no longer apply."],
+      absent: ["STALE CWD RULE B11"],
+    },
+    {
+      name: "trailing clear-cwd",
+      priorUpdates: [[
+        "<system-update>",
+        "Instructions from: {{stale}}",
+        "STALE TRAILING CWD B11",
+        "</system-update>",
+      ].join("\n")],
+      trailingText: "<system-update>\nThe previous working directory instructions no longer apply.\n</system-update>\n\ncontinue after trailing clear-cwd",
+      present: [],
+      absent: ["STALE TRAILING CWD B11"],
+    },
+    {
+      name: "trailing clear-all",
+      priorUpdates: [[
+        "<system-update>",
+        "New instructions apply from:",
+        "Instructions from: {{stale}}",
+        "STALE PRIOR RULE B11",
+        "</system-update>",
+      ].join("\n")],
+      trailingText: "<system-update>\nPreviously loaded instructions no longer apply.\n</system-update>\n\ncontinue after trailing clear-all",
+      present: [],
+      absent: ["STALE PRIOR RULE B11"],
+    },
+  ])("B11(b) silent compaction replay drops stale entries: $name", async ({ priorUpdates, trailingText, present, absent }) => {
+    await withTempDir("agy-b11-replay-", async (directory) => {
+      clearInstructionRuleCache();
+      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+      const sessionID = "ses_b11_replay";
+      const files = {
+        keep: path.join(directory, "docs", "keep.md"),
+        stale: path.join(directory, "docs", "stale.md"),
+      };
+      const assistantOk = { role: "assistant", content: [{ type: "text", text: "Completed" }] };
+      try {
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const opts = { [ACP_PROVIDER_ID]: { agent: "build", instructions: "BASE INS" } };
+        const runTurn = async (prompt: readonly any[]) => {
+          const before = harness.promptCalls.length;
+          // SAFETY: test passes minimal OpenCode stream options accepted by doStream.
+          await drainStream((await model.doStream({
+            prompt,
+            headers: primaryHeaders(sessionID, "build"),
+            providerOptions: opts,
+          } as any)).stream);
+          return promptText(harness.promptCalls.slice(before));
+        };
+        await runTurn(userPrompt);
+        // SAFETY: test inspects private silent-compaction replay state and invokes private ACP update handling.
+        const internal = harness.bridge as any;
+        const s = internal.sessions.get(sessionID);
+        let history: any[] = [...userPrompt];
+        for (const update of priorUpdates) {
+          const text = update.replaceAll("{{keep}}", files.keep).replaceAll("{{stale}}", files.stale);
+          history = [...history, assistantOk, { role: "user", content: [{ type: "text", text }] }];
+          await runTurn(history);
+        }
+        internal.handleAcpUpdate(s, { sessionUpdate: "compaction_update", status: "completed" });
+        expect(s.pendingSilentCompactionInstructionReplay).toBe(true);
+        history = [...history, assistantOk, { role: "user", content: [{ type: "text", text: trailingText }] }];
+        const replay = extractReplayBlock(await runTurn(history));
+        for (const text of present) expect(replay).toContain(text);
+        for (const text of absent) expect(replay).not.toContain(text);
+        if (present.length === 0) expect(replay).toBe("");
+      } finally {
+        clearInstructionRuleCache();
+        await harness.bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("B12(a) resume precheck stops cleanly when disposed during reconcileActiveRuns", async () => {
+    await withTempDir("agy-b12a-precheck-dispose-", async (directory) => {
+      const storage = createStorage();
+      const sid = "ses_b12_precheck_dispose";
+      const reconcileCalls: string[] = [];
+      const syntheticCalls: any[] = [];
+      let disposeBridge: () => Promise<void> = async () => {};
+      const broker: Record<string, any> = {
+        isEnabled: true,
+        isChildSession: () => false,
+        ownsChildSession: () => false,
+        hasActiveRuns: () => true,
+        listActiveRuns: () => [{ sessionID: "ses_b12_child_active", agent: "explore", description: "active" }],
+        reconcileActiveRuns: async (sessionID: string) => {
+          reconcileCalls.push(sessionID);
+          await disposeBridge();
+        },
+        revokeSession: async () => {},
+      };
+      const bridge = minimalTrackedBridge(directory, storage, { subagentBroker: broker }, {
+        session: {
+          get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: ACP_PROVIDER_ID, id: "gemini-4-neon" }, location: { directory } }),
+          wait: async () => {},
+          context: async () => [],
+          synthetic: async (input: any) => { syntheticCalls.push(input); },
+        },
+      });
+      disposeBridge = () => bridge.disposeAll({ allowHandover: false, reason: "reload" });
+      // SAFETY: test inspects private interrupted-turns key and session map state.
+      const internal = bridge as any;
+      const key = internal.interruptedTurnsStorageKey();
+      await storage.set(key, { savedAt: Date.now(), reason: "reload", sessions: [sid] });
+      await bridge.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0, settleTimeoutMs: 10 });
+      expect(reconcileCalls).toEqual([sid]);
+      expect(internal.sessions.has(sid)).toBe(false);
+      expect(syntheticCalls).toEqual([]);
+      expect((await storage.get(key) as { sessions?: string[] } | undefined)?.sessions).toEqual([sid]);
+    });
+  });
+
+  test("B12(b) deferred restart fallback commits only after synthetic succeeds", async () => {
+    await withTempDir("agy-b12b-deferred-fallback-", async (directory) => {
+      const syntheticCalls: any[] = [];
+      let settleSynthetic: ((ok: boolean) => void) | undefined;
+      const bridge = minimalTrackedBridge(directory, createStorage(), { batchFlushGraceMs: 0 }, {
+        session: {
+          get: async () => ({ location: { directory } }),
+          context: async () => [],
+          synthetic: (input: any) => new Promise<void>((resolve, reject) => {
+            syntheticCalls.push(input);
+            settleSynthetic = (ok) => { if (ok) resolve(); else reject(new Error("synthetic failed")); };
+          }),
+        },
+      });
+      // SAFETY: test inspects private deferred-restart session state.
+      const internal = bridge as any;
+      const sid = "ses_b12_deferred_fallback";
+      const s = internal.getOrCreateSession(sid);
+      s.deferredRestartWaiting = true;
+      s.deferredRestartNoticeText = "restart notice";
+      bridge.notifySubagentRunsDrained(sid);
+      await waitFor(() => syntheticCalls.length === 1);
+      expect(s.deferredRestartWaiting).toBe(true);
+      expect(s.deferredRestartNoticeText).toBe("restart notice");
+      expect(s.bypassNextRestartSubagentWait).toBeFalsy();
+      settleSynthetic?.(false);
+      await settle();
+      expect(s.deferredRestartWaiting).toBe(true);
+      expect(s.deferredRestartNoticeText).toBe("restart notice");
+      expect(s.bypassNextRestartSubagentWait).toBeFalsy();
+      bridge.notifySubagentRunsDrained(sid);
+      await waitFor(() => syntheticCalls.length === 2);
+      settleSynthetic?.(true);
+      await waitFor(() => !s.deferredRestartWaiting);
+      expect(s.deferredRestartNoticeText).toBeUndefined();
+      expect(s.bypassNextRestartSubagentWait).toBe(true);
+    });
+  });
+
+  test("B12(c) persistInterruptedTurns deletes stored record when merged set is empty", async () => {
+    await withTempDir("agy-b12c-empty-merge-", async (directory) => {
+      const storage = createStorage();
+      const bridge = minimalTrackedBridge(directory, storage);
+      // SAFETY: test inspects private interrupted-turns key and cancellation tracking.
+      const internal = bridge as any;
+      const key = internal.interruptedTurnsStorageKey();
+      await storage.set(key, { savedAt: Date.now(), reason: "reload", sessions: ["ses_b12_cancelled"] });
+      internal.markExplicitlyCancelled("ses_b12_cancelled");
+      await bridge.persistInterruptedTurns({ reason: "reload" });
+      expect(storage.data.has(key)).toBe(false);
+    });
+  });
+
+  test("B12(c) clearPersistedInterruptedTurn and persistInterruptedTurns share one persistence queue", async () => {
+    await withTempDir("agy-b12c-persist-serial-", async (directory) => {
+      const data = new Map<string, unknown>();
+      let targetKey = "";
+      let markRemoveStarted: () => void = () => {};
+      const removeStarted = new Promise<void>((resolve) => { markRemoveStarted = resolve; });
+      let releaseRemove: () => void = () => {};
+      const removeGate = new Promise<void>((resolve) => { releaseRemove = resolve; });
+      let gated = false;
+      const storage = {
+        data,
+        get: async (key: string) => data.get(key),
+        set: async (key: string, value: unknown) => { data.set(key, value); },
+        remove: async (key: string) => {
+          if (key === targetKey && !gated) {
+            gated = true;
+            markRemoveStarted();
+            await removeGate;
+          }
+          data.delete(key);
+        },
+      };
+      const bridge = minimalTrackedBridge(directory, storage);
+      // SAFETY: test inspects private interrupted-turns key and session state.
+      const internal = bridge as any;
+      const key = internal.interruptedTurnsStorageKey();
+      targetKey = key;
+      await storage.set(key, { savedAt: Date.now(), reason: "reload", sessions: ["ses_b12_clear"] });
+      const keep = internal.getOrCreateSession("ses_b12_keep");
+      keep.deferredRestartWaiting = true;
+      const clearP = bridge.clearPersistedInterruptedTurn("ses_b12_clear");
+      await removeStarted;
+      const persistP = bridge.persistInterruptedTurns({ reason: "reload" });
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      releaseRemove();
+      await Promise.all([clearP, persistP]);
+      expect(storage.data.get(key)).toEqual({ savedAt: expect.any(Number), reason: "reload", sessions: ["ses_b12_keep"] });
+    });
+  });
+});

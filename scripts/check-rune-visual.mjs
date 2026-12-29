@@ -8,39 +8,28 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { preflightGeminiApi, runGeminiDecide } from "./check-copy.mjs";
+import { fileURLToPath } from "node:url";
+import { preflightGeminiApi, runCliMain, runGeminiDecide } from "./check-copy.mjs";
 
 const VISUAL_NOUL_PASS_THRESHOLD = 0.8;
 const VISUAL_SCORE_PASS_THRESHOLD = 1.5;
 const VISUAL_CONFIDENCE_MIN_THRESHOLD = 0.7;
 
+const BASE_REQUIRED_QUESTIONS = ["no_overlap_or_clipping", "clean_layout_render", "contrast_and_legibility"];
 const SURFACE_REQUIRED_QUESTIONS = {
-  default: ["no_overlap_or_clipping", "clean_layout_render", "contrast_and_legibility"],
-  popover: [
-    "no_overlap_or_clipping",
-    "clean_layout_render",
-    "contrast_and_legibility",
-    "popover_visible",
-    "popover_updated_timestamp",
-    "popover_pace_footer_separation",
-  ],
+  default: BASE_REQUIRED_QUESTIONS,
+  popover: [...BASE_REQUIRED_QUESTIONS, "popover_visible", "popover_updated_timestamp", "popover_pace_footer_separation"],
 };
 
-const BOOLEAN_FLAGS = new Map([
-  ["h", "help"], ["help", "help"], ["dryrun", "dryRun"], ["dry-run", "dryRun"],
-  ["realtime", "realtime"], ["skipservicestatus", "skipServiceStatus"], ["skip-service-status", "skipServiceStatus"],
+const toFlagMap = (rows) => new Map(rows.flatMap(([key, ...names]) => names.map((name) => [name, key])));
+const BOOLEAN_FLAGS = toFlagMap([
+  ["help", "h", "help"], ["dryRun", "dryrun", "dry-run"], ["realtime", "realtime"], ["skipServiceStatus", "skipservicestatus", "skip-service-status"],
 ]);
-
-const VALUE_FLAGS = new Map([
-  ["serverurl", "serverUrl"], ["server-url", "serverUrl"],
-  ["scene", "scene"], ["at", "at"],
-  ["script", "scriptPath"], ["scriptpath", "scriptPath"], ["script-path", "scriptPath"],
-  ["surface", "surface"],
-  ["screenshotpath", "screenshotPath"], ["screenshot-path", "screenshotPath"],
-  ["plugindir", "pluginDir"], ["plugin-dir", "pluginDir"],
-  ["verifyscriptpath", "verifyScriptPath"], ["verify-script", "verifyScriptPath"], ["verify-script-path", "verifyScriptPath"],
-  ["size", "size"], ["theme", "theme"],
+const VALUE_FLAGS = toFlagMap([
+  ["serverUrl", "serverurl", "server-url"], ["scene", "scene"], ["at", "at"],
+  ["scriptPath", "script", "scriptpath", "script-path"], ["surface", "surface"],
+  ["screenshotPath", "screenshotpath", "screenshot-path"], ["pluginDir", "plugindir", "plugin-dir"],
+  ["verifyScriptPath", "verifyscriptpath", "verify-script", "verify-script-path"], ["size", "size"], ["theme", "theme"],
 ]);
 
 const VISUAL_QUESTION_RULES = {
@@ -53,20 +42,11 @@ function isFlagToken(value) {
 }
 
 function takeFlagValue(argv, idx, inlineVal) {
-  if (inlineVal !== undefined) {
-    if (isFlagToken(inlineVal)) {
-      throw new Error(`Missing value for flag: ${argv[idx]}`);
-    }
-    return { value: inlineVal, nextIdx: idx };
-  }
-  if (idx + 1 >= argv.length) {
+  const value = inlineVal !== undefined ? inlineVal : argv[idx + 1];
+  if (value === undefined || isFlagToken(value)) {
     throw new Error(`Missing value for flag: ${argv[idx]}`);
   }
-  const next = argv[idx + 1];
-  if (isFlagToken(next)) {
-    throw new Error(`Missing value for flag: ${argv[idx]}`);
-  }
-  return { value: next, nextIdx: idx + 1 };
+  return { value, nextIdx: inlineVal !== undefined ? idx : idx + 1 };
 }
 
 let visualRunCounter = 0;
@@ -87,17 +67,8 @@ export function parseVisualArgs(argv, env = process.env, repoRoot = process.cwd(
     pluginDir: path.join(repoRoot, "src", "rune"),
     screenshotPath: makeVisualScreenshotPath(tempRoot),
     specPath: path.join(repoRoot, "scripts", "rune-visual-checks.json"),
-    surface: "default",
-    serverUrl: "",
-    scene: "",
-    realtime: false,
-    at: "",
-    scriptPath: "",
-    size: "",
-    theme: "",
-    skipServiceStatus: false,
-    dryRun: false,
-    help: false,
+    surface: "default", serverUrl: "", scene: "", realtime: false, at: "",
+    scriptPath: "", size: "", theme: "", skipServiceStatus: false, dryRun: false, help: false,
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -136,9 +107,8 @@ export function buildVerifyRuneArgs(opts, { useLegacyPowerShell = false } = {}) 
 
   args.push("-PluginDir", opts.pluginDir, "-IncludePluginIndex", "-ExpectPlugin", "opencode-agy-client", "-ScreenshotPath", opts.screenshotPath);
   const optionalFlags = [
-    ["-ServerUrl", opts.serverUrl], ["-Scene", opts.scene], ["-Realtime", opts.realtime, true],
-    ["-At", opts.at], ["-ScriptPath", opts.scriptPath], ["-Size", opts.size],
-    ["-Theme", opts.theme], ["-SkipServiceStatus", opts.skipServiceStatus, true],
+    ["-ServerUrl", opts.serverUrl], ["-Scene", opts.scene], ["-Realtime", opts.realtime, true], ["-At", opts.at],
+    ["-ScriptPath", opts.scriptPath], ["-Size", opts.size], ["-Theme", opts.theme], ["-SkipServiceStatus", opts.skipServiceStatus, true],
   ];
   for (const [flag, value, isBoolean] of optionalFlags) {
     if (!value) continue;
@@ -242,6 +212,15 @@ function formatDecisionLine(item) {
   return `  [${tag}/${status}] ${item.key} (${item.type}=${valText}, conf=${item.confidence.toFixed(2)})`;
 }
 
+function keepScreenshot(screenshotPath) {
+  if (existsSync(screenshotPath)) console.error(`Kept screenshot: ${screenshotPath}`);
+}
+
+function removeScreenshot(screenshotPath) {
+  if (existsSync(screenshotPath)) rmSync(screenshotPath, { force: true });
+  return !existsSync(screenshotPath);
+}
+
 async function main(argv = process.argv.slice(2)) {
   const scriptDir = path.dirname(fileURLToPath(import.meta.url));
   const repoRoot = path.resolve(scriptDir, "..");
@@ -278,9 +257,7 @@ async function main(argv = process.argv.slice(2)) {
   console.log(`check:rune-visual: gemini-api ${preflight.version} (${preflight.authSource}); surface=${opts.surface}`);
 
   mkdirSync(path.dirname(opts.screenshotPath), { recursive: true });
-  if (existsSync(opts.screenshotPath)) {
-    rmSync(opts.screenshotPath, { force: true });
-  }
+  removeScreenshot(opts.screenshotPath);
 
   const verifyRun = defaultSpawnPowerShell(opts);
   const gate1 = parseVerifyRuneOutput(verifyRun.stdout, verifyRun.exitCode);
@@ -294,9 +271,7 @@ async function main(argv = process.argv.slice(2)) {
     } else if (verifyRun.stderr.trim()) {
       console.error(verifyRun.stderr.trim().split(/\r?\n/).slice(-10).join("\n"));
     }
-    if (existsSync(opts.screenshotPath)) {
-      console.error(`Kept screenshot: ${opts.screenshotPath}`);
-    }
+    keepScreenshot(opts.screenshotPath);
     return 1;
   }
 
@@ -314,9 +289,7 @@ async function main(argv = process.argv.slice(2)) {
     });
   } catch (err) {
     console.error(`check:rune-visual error during gemini-api decide: ${err.message}`);
-    if (existsSync(opts.screenshotPath)) {
-      console.error(`Kept screenshot: ${opts.screenshotPath}`);
-    }
+    keepScreenshot(opts.screenshotPath);
     return 1;
   }
 
@@ -328,16 +301,11 @@ async function main(argv = process.argv.slice(2)) {
   if (!evalResult.ok) {
     for (const msg of evalResult.failures) console.error(`FAIL ${msg}`);
     for (const msg of evalResult.lowConfidence) console.error(`LOW-CONF ${msg}`);
-    if (existsSync(opts.screenshotPath)) {
-      console.error(`Kept screenshot: ${opts.screenshotPath}`);
-    }
+    keepScreenshot(opts.screenshotPath);
     return 1;
   }
 
-  if (existsSync(opts.screenshotPath)) {
-    rmSync(opts.screenshotPath, { force: true });
-  }
-  if (existsSync(opts.screenshotPath)) {
+  if (!removeScreenshot(opts.screenshotPath)) {
     console.error(`Failed to delete temporary screenshot: ${opts.screenshotPath}`);
     return 1;
   }
@@ -346,12 +314,4 @@ async function main(argv = process.argv.slice(2)) {
   return 0;
 }
 
-const isMain = process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
-if (isMain) {
-  main()
-    .then((code) => process.exit(code))
-    .catch((err) => {
-      console.error(`check:rune-visual error: ${err instanceof Error ? err.message : String(err)}`);
-      process.exit(1);
-    });
-}
+runCliMain(main, "check:rune-visual", import.meta.url);

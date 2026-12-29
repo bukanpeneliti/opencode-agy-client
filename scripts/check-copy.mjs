@@ -40,8 +40,7 @@ function normalizeRelPath(filePath) {
 
 export function parseSemver(text) {
   const match = /(\d+)\.(\d+)\.(\d+)/.exec(String(text || ""));
-  if (!match) return null;
-  return [Number(match[1]), Number(match[2]), Number(match[3])];
+  return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null;
 }
 
 export function isVersionAtLeast(version, minimum = MIN_GEMINI_API_VERSION) {
@@ -72,49 +71,38 @@ function formatExecError(err, label) {
   return `${label} failed${code}: ${detail}`;
 }
 
+function runExec(label, run) {
+  try {
+    return run();
+  } catch (err) {
+    throw new Error(formatExecError(err, label));
+  }
+}
+
 /**
  * Verifies `gemini-api >= 0.8.0`, `decide` subcommand presence, and active auth via `whoami`.
  */
 export function preflightGeminiApi(execFn = defaultExec) {
-  let versionOut = "";
-  try {
-    versionOut = execFn("gemini-api", ["--version"]);
-  } catch (err) {
-    throw new Error(formatExecError(err, "gemini-api --version"));
-  }
+  const versionOut = runExec("gemini-api --version", () => execFn("gemini-api", ["--version"]));
   const version = parseSemver(versionOut);
   if (!version || !isVersionAtLeast(version, MIN_GEMINI_API_VERSION)) {
     throw new Error(
       `gemini-api >= ${MIN_GEMINI_API_VERSION.join(".")} is required (found: ${String(versionOut).trim() || "unknown"}).`,
     );
   }
-
-  try {
-    execFn("gemini-api", ["decide", "--help"]);
-  } catch (err) {
-    throw new Error(formatExecError(err, "gemini-api decide --help"));
-  }
-
-  let whoamiRaw = "";
-  try {
-    whoamiRaw = execFn("gemini-api", ["whoami", "-o", "json"]);
-  } catch (err) {
-    throw new Error(formatExecError(err, "gemini-api whoami -o json"));
-  }
-
+  runExec("gemini-api decide --help", () => execFn("gemini-api", ["decide", "--help"]));
+  const whoamiRaw = runExec("gemini-api whoami -o json", () => execFn("gemini-api", ["whoami", "-o", "json"]));
   let whoami;
   try {
     whoami = JSON.parse(whoamiRaw);
   } catch (err) {
     throw new Error(`gemini-api whoami -o json returned invalid JSON: ${err.message}`);
   }
-
   const apiKeySource = whoami?.credentials?.["api-key"]?.source || "unset";
   const tokenSource = whoami?.credentials?.["access-token"]?.source || "unset";
   if (apiKeySource === "unset" && tokenSource === "unset") {
     throw new Error("gemini-api has no active credentials (api-key and access-token are unset).");
   }
-
   return {
     version: version.join("."),
     authSource: apiKeySource !== "unset" ? `api-key:${apiKeySource}` : `access-token:${tokenSource}`,
@@ -129,15 +117,12 @@ export function runGeminiDecide({ args, input, cwd, execFn = defaultExec }) {
   if (!fullArgs.includes("-o") && !fullArgs.includes("--output-format")) {
     fullArgs.push("-o", "json");
   }
-  let stdout = "";
-  try {
-    stdout = execFn("gemini-api", fullArgs, {
+  const stdout = runExec("gemini-api decide", () =>
+    execFn("gemini-api", fullArgs, {
       ...(cwd ? { cwd } : {}),
       ...(input !== undefined ? { input } : {}),
-    });
-  } catch (err) {
-    throw new Error(formatExecError(err, "gemini-api decide"));
-  }
+    }),
+  );
   try {
     return JSON.parse(stdout);
   } catch (err) {
@@ -155,68 +140,57 @@ function parseTomlKeyValue(line) {
   return { key: match[1], value: unquoteTomlString(match[2]) };
 }
 
+function scanToml(text) {
+  const strings = [];
+  const entries = [];
+  let current = null;
+  let section = "root";
+  const lines = String(text).split(/\r?\n/);
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const trimmed = lines[idx].trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    if (trimmed.startsWith("[")) {
+      if (trimmed === "[[settings_search]]") {
+        if (current) entries.push(current);
+        current = { line: idx + 1, id: "", title: "", description: "" };
+      } else if (current) {
+        entries.push(current);
+        current = null;
+      }
+      if (trimmed.startsWith("[[") && trimmed.endsWith("]]")) section = trimmed.slice(2, -2).trim();
+      else if (trimmed.startsWith("[") && trimmed.endsWith("]")) section = trimmed.slice(1, -1).trim();
+      continue;
+    }
+    const kv = parseTomlKeyValue(trimmed);
+    if (!kv) continue;
+    if (section === "root" && kv.key === "description") {
+      strings.push({ line: idx + 1, text: kv.value, kind: "toml.description" });
+    } else if (section === "settings_search" && (kv.key === "title" || kv.key === "description")) {
+      strings.push({ line: idx + 1, text: kv.value, kind: `toml.settings_search.${kv.key}` });
+    }
+    if (!current) continue;
+    if (kv.key === "id") current.id = kv.value;
+    else if (kv.key === "title") current.title = kv.value;
+    else if (kv.key === "description") current.description = kv.value;
+  }
+  if (current) entries.push(current);
+  return { strings, entries: entries.filter((entry) => entry.id !== "") };
+}
+
 /**
  * Extracts user-facing strings (description/title) from `src/rune/plugin.toml`.
  */
 export function extractPluginTomlStrings(text, filePath = "src/rune/plugin.toml") {
   const rel = normalizeRelPath(filePath);
   if (EXCLUDED_FILES.has(rel)) return [];
-  const items = [];
-  let section = "root";
-  const lines = String(text).split(/\r?\n/);
-  for (let idx = 0; idx < lines.length; idx += 1) {
-    const trimmed = lines[idx].trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    if (trimmed.startsWith("[[") && trimmed.endsWith("]]")) {
-      section = trimmed.slice(2, -2).trim();
-      continue;
-    }
-    if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
-      section = trimmed.slice(1, -1).trim();
-      continue;
-    }
-    const kv = parseTomlKeyValue(trimmed);
-    if (!kv) continue;
-    if (section === "root" && kv.key === "description") {
-      items.push({ file: rel, line: idx + 1, text: kv.value, kind: "toml.description" });
-    } else if (section === "settings_search" && (kv.key === "title" || kv.key === "description")) {
-      items.push({ file: rel, line: idx + 1, text: kv.value, kind: `toml.settings_search.${kv.key}` });
-    }
-  }
-  return items;
+  return scanToml(text).strings.map((item) => ({ file: rel, ...item }));
 }
 
 /**
  * Extracts structured `[[settings_search]]` entries from `src/rune/plugin.toml`.
  */
 function extractPluginTomlSearchEntries(text) {
-  const entries = [];
-  let current = null;
-  const lines = String(text).split(/\r?\n/);
-  for (let idx = 0; idx < lines.length; idx += 1) {
-    const trimmed = lines[idx].trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    if (trimmed === "[[settings_search]]") {
-      if (current) entries.push(current);
-      current = { line: idx + 1, id: "", title: "", description: "" };
-      continue;
-    }
-    if (trimmed.startsWith("[")) {
-      if (current) {
-        entries.push(current);
-        current = null;
-      }
-      continue;
-    }
-    if (!current) continue;
-    const kv = parseTomlKeyValue(trimmed);
-    if (!kv) continue;
-    if (kv.key === "id") current.id = kv.value;
-    else if (kv.key === "title") current.title = kv.value;
-    else if (kv.key === "description") current.description = kv.value;
-  }
-  if (current) entries.push(current);
-  return entries.filter((entry) => entry.id !== "");
+  return scanToml(text).entries;
 }
 
 function readStaticString(node) {
@@ -238,6 +212,7 @@ export function extractSettingsControlRows(text, filePath = "src/tui-helpers.ts"
   let rowsInitializer = null;
   const metaLines = new Map();
   const metaEndLines = new Map();
+  const lineOf = (pos) => sf.getLineAndCharacterOfPosition(pos).line + 1;
 
   function readProps(objLit, allowedNames) {
     const fields = {};
@@ -267,47 +242,39 @@ export function extractSettingsControlRows(text, filePath = "src/tui-helpers.ts"
     for (const prop of metaInitializer.properties) {
       if (ts.isPropertyAssignment(prop) && ts.isStringLiteral(prop.name) && ts.isObjectLiteralExpression(prop.initializer)) {
         metaSearchDesc.set(prop.name.text, readProps(prop.initializer, ["searchDesc"]).searchDesc ?? null);
-        metaLines.set(prop.name.text, sf.getLineAndCharacterOfPosition(prop.getStart(sf)).line + 1);
-        metaEndLines.set(prop.name.text, sf.getLineAndCharacterOfPosition(prop.getEnd()).line + 1);
+        metaLines.set(prop.name.text, lineOf(prop.getStart(sf)));
+        metaEndLines.set(prop.name.text, lineOf(prop.getEnd()));
       }
     }
   }
-  for (const el of rowsInitializer ? rowsInitializer.elements : []) {
-    const line = sf.getLineAndCharacterOfPosition(el.getStart(sf)).line + 1;
-    const endLine = sf.getLineAndCharacterOfPosition(el.getEnd()).line + 1;
-    if (ts.isCallExpression(el) && el.expression.getText(sf) === "rsw") {
+  for (const el of rowsInitializer?.elements ?? []) {
+    const line = lineOf(el.getStart(sf));
+    const endLine = lineOf(el.getEnd());
+    const isRsw = ts.isCallExpression(el) && el.expression.getText(sf) === "rsw";
+    let fields;
+    if (isRsw) {
       const args = el.arguments;
       const id = readStaticString(args[2]);
-      const title = readStaticString(args[3]);
-      const description = readStaticString(args[4]);
-      const searchDesc = metaSearchDesc.get(id) ?? null;
-      if (id) {
-        rows.push({
-          line,
-          endLine,
-          metaLine: metaLines.get(id) ?? line,
-          metaEndLine: metaEndLines.get(id) ?? endLine,
-          id,
-          title: title ?? "",
-          description: description ?? "",
-          searchDesc,
-        });
-      }
+      fields = {
+        id,
+        title: readStaticString(args[3]),
+        description: readStaticString(args[4]),
+        searchDesc: metaSearchDesc.get(id) ?? null,
+      };
     } else if (ts.isObjectLiteralExpression(el)) {
-      const fields = readProps(el, ["id", "title", "description", "searchDesc"]);
-      if (fields.id) {
-        rows.push({
-          line,
-          endLine,
-          metaLine: metaLines.get(fields.id) ?? line,
-          metaEndLine: metaEndLines.get(fields.id) ?? endLine,
-          id: fields.id,
-          title: fields.title ?? "",
-          description: fields.description ?? "",
-          searchDesc: fields.searchDesc ?? metaSearchDesc.get(fields.id) ?? null,
-        });
-      }
+      fields = readProps(el, ["id", "title", "description", "searchDesc"]);
     }
+    if (!fields?.id) continue;
+    rows.push({
+      line,
+      endLine,
+      metaLine: metaLines.get(fields.id) ?? line,
+      metaEndLine: metaEndLines.get(fields.id) ?? endLine,
+      id: fields.id,
+      title: fields.title ?? "",
+      description: fields.description ?? "",
+      searchDesc: fields.searchDesc ?? (isRsw ? null : metaSearchDesc.get(fields.id) ?? null),
+    });
   }
   return rows;
 }
@@ -319,35 +286,17 @@ export function buildSettingsDriftPairs(controlRows, tomlEntries) {
   const byId = new Map(tomlEntries.map((entry) => [entry.id, entry]));
   return controlRows.map((row) => {
     const match = byId.get(row.id);
-    const tuiEndLine = row.endLine ?? row.line;
-    if (!match) {
-      return {
-        id: row.id,
-        tuiFile: "src/tui-helpers.ts",
-        tuiLine: row.line,
-        tuiEndLine,
-        tuiTitle: row.title,
-        tuiDescription: row.searchDesc ?? row.description,
-        tomlFile: "src/rune/plugin.toml",
-        tomlLine: null,
-        tomlTitle: "",
-        tomlDescription: "",
-        missingInToml: true,
-      };
-    }
-    return {
+    const base = {
       id: row.id,
       tuiFile: "src/tui-helpers.ts",
       tuiLine: row.line,
-      tuiEndLine,
+      tuiEndLine: row.endLine ?? row.line,
       tuiTitle: row.title,
       tuiDescription: row.searchDesc ?? row.description,
       tomlFile: "src/rune/plugin.toml",
-      tomlLine: match.line,
-      tomlTitle: match.title,
-      tomlDescription: match.description,
-      missingInToml: false,
     };
+    if (!match) return { ...base, tomlLine: null, tomlTitle: "", tomlDescription: "", missingInToml: true };
+    return { ...base, tomlLine: match.line, tomlTitle: match.title, tomlDescription: match.description, missingInToml: false };
   });
 }
 
@@ -566,12 +515,9 @@ function getChangedLinesVsBase(repoRoot, baseRef, files, execFn = defaultExec) {
     }
   }
 
-  let diffText = "";
-  try {
-    diffText = execFn("git", ["diff", "-U0", "--no-color", resolvedRef, "--", ...files], { cwd: repoRoot });
-  } catch (err) {
-    throw new Error(formatExecError(err, `git diff ${resolvedRef}`));
-  }
+  const diffText = runExec(`git diff ${resolvedRef}`, () =>
+    execFn("git", ["diff", "-U0", "--no-color", resolvedRef, "--", ...files], { cwd: repoRoot }),
+  );
   return { resolvedRef, changedByFile: parseChangedLinesByFile(diffText) };
 }
 
@@ -579,22 +525,23 @@ function pad2(n) {
   return String(n).padStart(2, "0");
 }
 
-function makeCopyQuestions(batchSize) {
+function numberedQuestions(batchSize, prefix, build) {
   const questions = {};
-  for (let i = 1; i <= batchSize; i += 1) {
-    const num = pad2(i);
-    questions[`jargon_${num}`] = {
+  for (let i = 1; i <= batchSize; i += 1) questions[`${prefix}_${pad2(i)}`] = build(i);
+  return questions;
+}
+
+function makeCopyQuestions(batchSize) {
+  return {
+    ...numberedQuestions(batchSize, "jargon", (i) => ({
       type: "noul",
       instructions: `Does UI string #${i} contain unexplained internal engineering jargon, protocol acronyms, or raw code identifiers (such as ACP, RPC, stdio, NDJSON, SSE, Psychoscript, or internal key names) that would confuse a typical user?`,
       criteria: {
         true_description: "Contains unexplained internal protocol acronyms, internal API terms, or raw code identifiers aimed at developers instead of end users.",
         false_description: "Uses plain user-facing wording or standard user-known names (OpenCode, Antigravity, MCP, Code Mode, TUI, Desktop, Git, npm, localhost, opencode-quota, opencode.json(c), explicit environment variable names in read-only notices, {…} value placeholders, or unused slot placeholders).",
       },
-    };
-  }
-  for (let i = 1; i <= batchSize; i += 1) {
-    const num = pad2(i);
-    questions[`clarity_${num}`] = {
+    })),
+    ...numberedQuestions(batchSize, "clarity", (i) => ({
       type: "score",
       instructions: `Rate UI string #${i} for plain-English readability (ASD-STE100 style) in a developer tool UI. Short labels, status titles, product names (Antigravity, OpenCode, MCP, Code Mode, TUI, Desktop, quota), {…} placeholders, and unused slots are normal and clear.`,
       criteria: [
@@ -602,9 +549,8 @@ function makeCopyQuestions(batchSize) {
         "Needs rewrite: significantly wordy, convoluted, heavily passive, or awkwardly phrased enough to impede quick reading.",
         "Clear: plain, direct, concise UI label or sentence that a non-native English reader understands right away.",
       ],
-    };
-  }
-  return questions;
+    })),
+  };
 }
 
 function packDecideBatches(entries, batchSize, templateQuestions, keyName, formatSlot) {
@@ -612,13 +558,7 @@ function packDecideBatches(entries, batchSize, templateQuestions, keyName, forma
   for (let start = 0; start < entries.length; start += batchSize) {
     const slice = entries.slice(start, start + batchSize);
     const lines = Array.from({ length: batchSize }, (_, slot) => `${slot + 1}. ${formatSlot(slice[slot])}`);
-    batches.push({
-      batchIndex: batches.length,
-      [keyName]: slice,
-      slots: batchSize,
-      stdinText: lines.join("\n") + "\n",
-      body: { model: "gemini-decision-2", questions: templateQuestions },
-    });
+    batches.push({ batchIndex: batches.length, [keyName]: slice, slots: batchSize, stdinText: lines.join("\n") + "\n", body: { model: "gemini-decision-2", questions: templateQuestions } });
   }
   return batches;
 }
@@ -637,19 +577,14 @@ export function packCopyBatches(items, batchSize = COPY_BATCH_SIZE) {
 }
 
 function makeDriftQuestions(batchSize) {
-  const questions = {};
-  for (let i = 1; i <= batchSize; i += 1) {
-    const num = pad2(i);
-    questions[`drift_${num}`] = {
-      type: "noul",
-      instructions: `Has pair #${i} drifted so the TUI setting title or description disagrees in meaning, scope, or feature name with the Rune plugin.toml search title or description?`,
-      criteria: {
-        true_description: "The TUI title or description describes a different behavior, scope, or setting name than the Rune settings_search entry.",
-        false_description: "Both describe the same setting and meaning (minor trailing punctuation differences, capitalization, or concise wording differences are acceptable; unused slots are identical).",
-      },
-    };
-  }
-  return questions;
+  return numberedQuestions(batchSize, "drift", (i) => ({
+    type: "noul",
+    instructions: `Has pair #${i} drifted so the TUI setting title or description disagrees in meaning, scope, or feature name with the Rune plugin.toml search title or description?`,
+    criteria: {
+      true_description: "The TUI title or description describes a different behavior, scope, or setting name than the Rune settings_search entry.",
+      false_description: "Both describe the same setting and meaning (minor trailing punctuation differences, capitalization, or concise wording differences are acceptable; unused slots are identical).",
+    },
+  }));
 }
 
 /**
@@ -686,17 +621,14 @@ export function evaluateCopyItem(item, jargonAnswer, clarityAnswer) {
   const clarityRaw = readGateAnswer(clarityAnswer, "score");
   const jargonGate = evaluateAnswerGate(jargonRaw.value, jargonRaw.confidence, (v) => v >= JARGON_FLAG_THRESHOLD);
   const clarityGate = evaluateAnswerGate(clarityRaw.value, clarityRaw.confidence, (v) => v < CLARITY_FLAG_THRESHOLD);
-  const missingAnswer = jargonGate.missing || clarityGate.missing;
-  const uncertain = jargonGate.uncertain || clarityGate.uncertain;
-
   return {
     item, jargon: jargonRaw.value, jargonConf: jargonRaw.confidence,
     clarity: clarityRaw.value, clarityConf: clarityRaw.confidence,
     jargonFlag: jargonGate.flag, clarityFlag: clarityGate.flag,
     jargonUncertain: jargonGate.uncertain, clarityUncertain: clarityGate.uncertain,
-    uncertain,
-    failed: missingAnswer || (jargonGate.flag && !jargonGate.uncertain) || (clarityGate.flag && !clarityGate.uncertain),
-    shouldPrint: missingAnswer || jargonGate.flag || clarityGate.flag || uncertain,
+    uncertain: jargonGate.uncertain || clarityGate.uncertain,
+    failed: jargonGate.failed || clarityGate.failed,
+    shouldPrint: jargonGate.shouldPrint || clarityGate.shouldPrint,
   };
 }
 
@@ -716,13 +648,7 @@ export function evaluateDriftPair(pair, driftAnswer) {
 }
 
 function parseCopyCliArgs(argv) {
-  const opts = {
-    changed: false,
-    dryRun: false,
-    baseRef: "main",
-    batchSize: COPY_BATCH_SIZE,
-    files: ALL_COPY_FILES,
-  };
+  const opts = { changed: false, dryRun: false, baseRef: "main", batchSize: COPY_BATCH_SIZE, files: ALL_COPY_FILES };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--changed") opts.changed = true;
@@ -752,8 +678,25 @@ function createTempDir(env = process.env) {
 function removeTempDir(dirPath) {
   if (!dirPath) return;
   rmSync(dirPath, { recursive: true, force: true });
-  if (existsSync(dirPath)) {
-    throw new Error(`Failed to remove temporary directory: ${dirPath}`);
+  if (existsSync(dirPath)) throw new Error(`Failed to remove temporary directory: ${dirPath}`);
+}
+
+function withTempDir(fn) {
+  const dir = createTempDir();
+  try {
+    return fn(dir);
+  } finally {
+    removeTempDir(dir);
+  }
+}
+
+function runDecideBatches(batches, tempDir, repoRoot, kind, keyName, evaluate, results) {
+  for (const batch of batches) {
+    const bodyFile = path.join(tempDir, `${kind}-batch-${batch.batchIndex}.json`);
+    writeFileSync(bodyFile, JSON.stringify(batch.body), "utf8");
+    const answers = runGeminiDecide({ args: ["--stdin", "--body", `@${bodyFile}`], input: batch.stdinText, cwd: repoRoot })?.answers || {};
+    const entries = batch[keyName];
+    for (let idx = 0; idx < entries.length; idx += 1) results.push(evaluate(entries[idx], answers, idx));
   }
 }
 
@@ -761,36 +704,28 @@ function truncateText(text, maxLen = 110) {
   return text.length <= maxLen ? text : `${text.slice(0, maxLen - 1)}…`;
 }
 
+function metricText(value) {
+  return value === null ? "n/a" : value.toFixed(2);
+}
+
 function formatCopyFinding(res) {
-  const reasons = [];
-  if (res.jargonFlag) reasons.push("jargon");
-  if (res.clarityFlag) reasons.push("clarity");
-  if (res.uncertain) reasons.push("uncertain");
-  if (res.jargon === null || res.clarity === null) reasons.push("missing_answer");
-  const tag = res.failed ? "FAIL" : "WARN";
-  const jargonText = res.jargon === null ? "n/a" : res.jargon.toFixed(2);
-  const clarityText = res.clarity === null ? "n/a" : res.clarity.toFixed(2);
-  return (
-    `[${tag}] ${res.item.file}:${res.item.line} (${reasons.join(",")}) ` +
-    `jargon=${jargonText} (conf=${res.jargonConf.toFixed(2)}) ` +
-    `clarity=${clarityText} (conf=${res.clarityConf.toFixed(2)}) | "${truncateText(res.item.text)}"`
-  );
+  const reasons = [
+    res.jargonFlag && "jargon",
+    res.clarityFlag && "clarity",
+    res.uncertain && "uncertain",
+    (res.jargon === null || res.clarity === null) && "missing_answer",
+  ].filter(Boolean).join(",");
+  return `[${res.failed ? "FAIL" : "WARN"}] ${res.item.file}:${res.item.line} (${reasons}) jargon=${metricText(res.jargon)} (conf=${res.jargonConf.toFixed(2)}) clarity=${metricText(res.clarity)} (conf=${res.clarityConf.toFixed(2)}) | "${truncateText(res.item.text)}"`;
 }
 
 function formatDriftFinding(res) {
-  if (res.missingInToml) {
-    return `[FAIL] ${res.pair.tuiFile}:${res.pair.tuiLine} (missing_toml_entry) id=${res.pair.id} missing in src/rune/plugin.toml`;
-  }
-  const reasons = [];
-  if (res.driftFlag) reasons.push("drift");
-  if (res.uncertain) reasons.push("uncertain");
-  if (res.drift === null) reasons.push("missing_answer");
-  const tag = res.failed ? "FAIL" : "WARN";
-  const driftText = res.drift === null ? "n/a" : res.drift.toFixed(2);
-  return (
-    `[${tag}] ${res.pair.tuiFile}:${res.pair.tuiLine} <-> ${res.pair.tomlFile}:${res.pair.tomlLine} ` +
-    `(${reasons.join(",")}) id=${res.pair.id} drift=${driftText} (conf=${res.confidence.toFixed(2)})`
-  );
+  if (res.missingInToml) return `[FAIL] ${res.pair.tuiFile}:${res.pair.tuiLine} (missing_toml_entry) id=${res.pair.id} missing in src/rune/plugin.toml`;
+  const reasons = [
+    res.driftFlag && "drift",
+    res.uncertain && "uncertain",
+    res.drift === null && "missing_answer",
+  ].filter(Boolean).join(",");
+  return `[${res.failed ? "FAIL" : "WARN"}] ${res.pair.tuiFile}:${res.pair.tuiLine} <-> ${res.pair.tomlFile}:${res.pair.tomlLine} (${reasons}) id=${res.pair.id} drift=${metricText(res.drift)} (conf=${res.confidence.toFixed(2)})`;
 }
 
 function changedLinesIntersectRange(changedLines, startLine, endLine) {
@@ -917,41 +852,10 @@ async function main(argv = process.argv.slice(2)) {
   const copyResults = [];
   const driftResults = missingTomlPairs.map((pair) => evaluateDriftPair(pair, null));
 
-  let tempDir = "";
-  try {
-    tempDir = createTempDir();
-    for (const batch of copyBatches) {
-      const bodyFile = path.join(tempDir, `copy-batch-${batch.batchIndex}.json`);
-      writeFileSync(bodyFile, JSON.stringify(batch.body), "utf8");
-      const response = runGeminiDecide({
-        args: ["--stdin", "--body", `@${bodyFile}`],
-        input: batch.stdinText,
-        cwd: repoRoot,
-      });
-      const answers = response?.answers || {};
-      for (let idx = 0; idx < batch.items.length; idx += 1) {
-        const num = pad2(idx + 1);
-        copyResults.push(evaluateCopyItem(batch.items[idx], answers[`jargon_${num}`], answers[`clarity_${num}`]));
-      }
-    }
-
-    for (const batch of driftBatches) {
-      const bodyFile = path.join(tempDir, `drift-batch-${batch.batchIndex}.json`);
-      writeFileSync(bodyFile, JSON.stringify(batch.body), "utf8");
-      const response = runGeminiDecide({
-        args: ["--stdin", "--body", `@${bodyFile}`],
-        input: batch.stdinText,
-        cwd: repoRoot,
-      });
-      const answers = response?.answers || {};
-      for (let idx = 0; idx < batch.pairs.length; idx += 1) {
-        const num = pad2(idx + 1);
-        driftResults.push(evaluateDriftPair(batch.pairs[idx], answers[`drift_${num}`]));
-      }
-    }
-  } finally {
-    removeTempDir(tempDir);
-  }
+  withTempDir((tempDir) => {
+    runDecideBatches(copyBatches, tempDir, repoRoot, "copy", "items", (item, answers, idx) => evaluateCopyItem(item, answers[`jargon_${pad2(idx + 1)}`], answers[`clarity_${pad2(idx + 1)}`]), copyResults);
+    runDecideBatches(driftBatches, tempDir, repoRoot, "drift", "pairs", (pair, answers, idx) => evaluateDriftPair(pair, answers[`drift_${pad2(idx + 1)}`]), driftResults);
+  });
 
   const printedCopy = copyResults.filter((res) => res.shouldPrint);
   const printedDrift = driftResults.filter((res) => res.shouldPrint);
@@ -972,12 +876,15 @@ async function main(argv = process.argv.slice(2)) {
   return highConfFails > 0 ? 1 : 0;
 }
 
-const isMain = process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
-if (isMain) {
-  main()
+export function runCliMain(mainFn, label, metaUrl) {
+  const isMain = process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === metaUrl;
+  if (!isMain) return;
+  mainFn()
     .then((code) => process.exit(code))
     .catch((err) => {
-      console.error(`check:copy error: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(`${label} error: ${err instanceof Error ? err.message : String(err)}`);
       process.exit(1);
     });
 }
+
+runCliMain(main, "check:copy", import.meta.url);

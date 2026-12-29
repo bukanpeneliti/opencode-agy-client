@@ -74,13 +74,24 @@ import {
 import { QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV, startAgyQuotaBridge, toQuotaV1Payload, type AgyQuotaBridgeHandle } from "../src/quota-bridge.js";
 import { SETTINGS_MIGRATED_STORAGE_KEY, SETTINGS_STORAGE_KEY } from "../src/settings-store.js";
 import {
+  completeSteerPivotTool,
+  createNativeRuleFixture,
   createReloadTestBridge,
   createReloadTestStorage,
   drainStreamSummary as drainStream,
+  fakeAcpProcFactory,
+  installFakeTurnController,
   makeFakeAcpProc,
+  makeFakeSubagentBroker,
+  makeStubAcpProc,
   makeTestActiveTurn,
+  runPermissionAssertScenario,
+  runToolResultScenario,
+  streamTurn,
   type ReloadTestStorage,
+  withEventQueuePlugin,
   withPluginServices,
+  withTempBridge,
 } from "./helpers/bridge-harness.js";
 import { jsonUsage, withTempDir } from "./helpers/mcp-harness.js";
 
@@ -315,51 +326,28 @@ async function withReloadHarness(
   });
 }
 
-function instructionSystem(instructions: any[], baseText = "base") {
-  return [
-    { text: baseText },
-    { metadata: { experimental: { instructions } } },
-  ];
-}
-
-function makeInstructionsFixture(root: string) {
-  const repoRoot = path.join(root, "repo");
-  const homeDir = path.join(root, "home");
-  fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
-  fs.mkdirSync(homeDir, { recursive: true });
-  return { repoRoot, homeDir };
-}
-
 function makeHandoverProcFactory() {
   const procs: Array<{ id: number; disposed: boolean; resumedIds: string[] }> = [];
-  let nextProcId = 0;
-  const makeProc = (options: any): any => {
-    const id = ++nextProcId;
-    const handlers = { onUpdate: options?.onUpdate, onExit: options?.onExit };
-    const rec = { id, disposed: false, resumedIds: [] as string[] };
-    procs.push(rec);
-    const proc: any = makeFakeAcpProc({
-      id,
-      newSession: async () => ({ sessionId: `acp-${id}`, models: { currentModelId: "gemini-4-neon" } }),
-      resumeSession: async (sid: string) => {
+  const factory = fakeAcpProcFactory({
+    promptText: "ok",
+    decorate: (proc, { index, handlers }) => {
+      const rec = { id: index, disposed: false, resumedIds: [] as string[] };
+      const baseResume = proc.resumeSession;
+      proc.id = rec.id;
+      proc.resumeSession = async (sid: string) => {
         rec.resumedIds.push(sid);
-        return { sessionId: sid, models: { currentModelId: "gemini-4-neon" } };
-      },
-      prompt: async () => {
-        handlers.onUpdate?.("acp-1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
-        return { stopReason: "end_turn" };
-      },
-      rebindHandlers: (next: any) => Object.assign(handlers, next),
-      dispose: async () => {
+        return await baseResume(sid);
+      };
+      proc.dispose = async () => {
         if (rec.disposed) return;
         rec.disposed = true;
         proc.isClosed = true;
         handlers.onExit?.(0, null, "");
-      },
-    });
-    return proc;
-  };
-  return { procs, makeProc };
+      };
+      procs.push(rec);
+    },
+  });
+  return { procs, makeProc: factory.createProc };
 }
 
 async function runBridgeTurn(bridge: AgySessionBridge, sessionID: string, historyTurns: number) {
@@ -369,44 +357,15 @@ async function runBridgeTurn(bridge: AgySessionBridge, sessionID: string, histor
     prompt.push({ role: "assistant", content: [{ type: "text", text: "ok" }] });
   }
   prompt.push({ role: "user", content: [{ type: "text", text: `turn-${historyTurns}` }] });
-  const model = bridge.createLanguageModel("gemini-4-neon");
-  const { stream } = await model.doStream({
-    prompt,
-    headers: { "x-opencode-session-id": sessionID, "x-opencode-request-kind": "primary", "x-opencode-agent": "build" },
-  } as Loose);
-  const reader = stream.getReader();
-  for (;;) {
-    const { done } = await reader.read();
-    if (done) break;
-  }
+  await streamTurn(bridge.createLanguageModel("gemini-4-neon"), sessionID, { prompt });
 }
 
 function createCodeModeResultBridge(directory: string): AgySessionBridge {
-  const ctx = {
-    location: { directory, project: { id: "proj_code_mode_result" } },
-    storage: createReloadTestStorage(),
-    permission: { assert: async () => {} },
-    provider: { reload: async () => {} },
-    session: { get: async () => ({}) },
-  } as Loose;
-  return new AgySessionBridge(ctx, directory, {
-    disableHandover: true,
-    codeMode: { enabled: false },
-    skills: false,
-    worktrees: false,
-    isTodoToolEnabled: () => false,
-  });
-}
-
-async function withCodeModeBridge(prefix: string, fn: (bridge: AgySessionBridge) => Promise<void> | void): Promise<void> {
-  await withTempDir(prefix, async (root) => {
-    const bridge = createCodeModeResultBridge(root);
-    try {
-      await fn(bridge);
-    } finally {
-      await bridge.disposeAll({ allowHandover: false });
-    }
-  });
+  return new AgySessionBridge(
+    makeBridgeContext({ directory, projectID: "proj_code_mode_result" }) as Loose,
+    directory,
+    { ...DISABLED_BRIDGE_OPTIONS, isTodoToolEnabled: () => false },
+  );
 }
 
 async function runTransformFixture(options: {
@@ -460,6 +419,23 @@ async function runTransformFixture(options: {
 
 const DISABLED_BRIDGE_OPTIONS = { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false };
 
+function makePluginSetupCtx(options: {
+  readonly root: string;
+  readonly storage: ReloadTestStorage;
+  readonly projectID: string;
+  readonly transform?: (fn: (editor: any) => void) => Promise<void> | void;
+  readonly sessionHook?: (name: string, fn: any, filter?: any) => Promise<void> | void;
+}) {
+  return {
+    location: { directory: options.root, project: { id: options.projectID } },
+    options: { quotaBridge: { enabled: false }, codeMode: { enabled: false }, skills: false, worktrees: false },
+    storage: options.storage,
+    provider: { transform: options.transform ?? (async () => {}), reload: async () => {} },
+    aisdk: { hook: async () => {} },
+    session: { hook: options.sessionHook ?? (async () => {}), get: async () => ({}) },
+  };
+}
+
 function makeBridgeContext(options: {
   readonly directory: string;
   readonly projectID: string;
@@ -481,17 +457,10 @@ function makeBridgeContext(options: {
 
 async function withBridge(
   prefix: string,
-  create: (root: string) => AgySessionBridge,
+  create: (root: string) => AgySessionBridge | Promise<AgySessionBridge>,
   fn: (bridge: AgySessionBridge, root: string) => Promise<void> | void,
 ): Promise<void> {
-  await withTempDir(prefix, async (root) => {
-    const bridge = create(root);
-    try {
-      await fn(bridge, root);
-    } finally {
-      await bridge.disposeAll({ allowHandover: false });
-    }
-  });
+  await withTempBridge(prefix, create, fn);
 }
 
 function makeHandoverBridge(
@@ -511,49 +480,6 @@ function makeHandoverBridge(
     directory,
     { codeMode: { enabled: false }, skills: false, worktrees: false, ...extraOptions, createProc: makeProc },
   );
-}
-
-function makePluginTestCtx(options: {
-  readonly root: string;
-  readonly storage: ReloadTestStorage;
-  readonly projectID: string;
-  readonly transform?: (fn: (editor: any) => void) => Promise<void> | void;
-  readonly sessionHook?: (name: string, fn: any, filter?: any) => Promise<void> | void;
-}) {
-  return {
-    location: { directory: options.root, project: { id: options.projectID } },
-    options: { quotaBridge: { enabled: false }, codeMode: { enabled: false }, skills: false, worktrees: false },
-    storage: options.storage,
-    provider: {
-      transform: options.transform ?? (async () => {}),
-      reload: async () => {},
-    },
-    aisdk: { hook: async () => {} },
-    session: {
-      hook: options.sessionHook ?? (async () => {}),
-      get: async () => ({}),
-    },
-  };
-}
-
-async function withCapturedBridge(
-  ctx: any,
-  fn: (bridge: AgySessionBridge) => Promise<void>,
-  cleanup?: () => void | Promise<void>,
-): Promise<void> {
-  let capturedBridge: AgySessionBridge | undefined;
-  const hydrateSpy = spyOn(AgySessionBridge.prototype, "hydrateCatalog").mockImplementation(async function (this: AgySessionBridge) {
-    capturedBridge = this;
-  });
-  let dispose: (() => Promise<void>) | undefined;
-  try {
-    dispose = (await plugin.setup(withPluginServices(ctx))) as () => Promise<void>;
-    await fn(capturedBridge!);
-  } finally {
-    hydrateSpy.mockRestore();
-    await cleanup?.();
-    await dispose?.();
-  }
 }
 
 async function runModelStream(bridge: AgySessionBridge, modelID: string, sessionID: string, text: string) {
@@ -940,19 +866,7 @@ describe("AgySessionBridge reload auto-resume", () => {
       markInterruptedTurn(ownerSteered, "ses_steered_pivot");
       const steeredSession = (ownerSteered as any).getOrCreateSession("ses_steered_pivot");
       const steeredTurn = steeredSession.activeTurn;
-      (ownerSteered as any).handleAcpUpdate(steeredSession, {
-        sessionUpdate: "tool_call",
-        toolCallId: "tc_reload_steer",
-        name: "read",
-        title: "Read README.md",
-        rawInput: { path: "README.md" },
-      });
-      (ownerSteered as any).handleAcpUpdate(steeredSession, {
-        sessionUpdate: "tool_call_update",
-        toolCallId: "tc_reload_steer",
-        status: "completed",
-        rawOutput: "reload steer tool done",
-      });
+      completeSteerPivotTool(ownerSteered, steeredSession, "tc_reload_steer", { rawOutput: "reload steer tool done" });
       expect(steeredTurn.activeNativeTools.size).toBe(0);
       steeredTurn.cancelled = true;
       steeredTurn.steerPivotFired = true;
@@ -1283,19 +1197,7 @@ describe("AgySessionBridge reload auto-resume", () => {
         markInterruptedTurn(bridge1, "ses_steer_then_stop");
         const steerSession = (bridge1 as any).getOrCreateSession("ses_steer_then_stop");
         const steerTurn = steerSession.activeTurn;
-        (bridge1 as any).handleAcpUpdate(steerSession, {
-          sessionUpdate: "tool_call",
-          toolCallId: "tc_stop_steer",
-          name: "read",
-          title: "Read README.md",
-          rawInput: { path: "README.md" },
-        });
-        (bridge1 as any).handleAcpUpdate(steerSession, {
-          sessionUpdate: "tool_call_update",
-          toolCallId: "tc_stop_steer",
-          status: "completed",
-          rawOutput: "stop steer tool done",
-        });
+        completeSteerPivotTool(bridge1, steerSession, "tc_stop_steer", { rawOutput: "stop steer tool done" });
         expect(steerTurn.activeNativeTools.size).toBe(0);
         steerTurn.cancelled = true;
         steerTurn.steerPivotFired = true;
@@ -1463,29 +1365,13 @@ describe("ACP MCP server hash-suffix normalization and reload handover", () => {
     });
 
     test("maps suffixed Code Mode, skill, and worktree permission requests to canonical actions and omits Code Mode script", async () => {
-      const asserted: any[] = [];
       const directory = process.cwd();
-      const bridge = new AgySessionBridge(
-        makeBridgeContext({
-          directory,
-          projectID: "proj_perm",
-          permission: {
-            assert: async (req: any) => {
-              asserted.push(req);
-            },
-          },
-          session: { get: async () => ({ data: { id: "ses_perm" } }) },
-        }) as unknown as Loose,
+      await runPermissionAssertScenario({
         directory,
-        DISABLED_BRIDGE_OPTIONS,
-      );
-
-      try {
-        const s = (bridge as any).getOrCreateSession("ses_perm");
-        s.cwd = directory;
-        s.agent = "build";
-        const permOpts = [{ optionId: "allow_once", kind: "allow_once", name: "Allow" }];
-
+        projectID: "proj_perm",
+        sessionID: "ses_perm",
+        permissionOptions: [{ optionId: "allow_once", kind: "allow_once", name: "Allow" }],
+      }, async ({ asserted, permissionOptions, runPermission }) => {
         for (const toolCall of [
           {
             toolCallId: "c1",
@@ -1518,7 +1404,7 @@ describe("ACP MCP server hash-suffix normalization and reload handover", () => {
             },
           },
         ]) {
-          await (bridge as Loose).handlePermissionRequest(s, { sessionId: "acp-1", options: permOpts, toolCall });
+          await runPermission(toolCall, permissionOptions, "acp-1");
         }
 
         expect(asserted[0].action).toBe("antigravity.opencode_execute");
@@ -1531,9 +1417,7 @@ describe("ACP MCP server hash-suffix normalization and reload handover", () => {
         expect(asserted[2].action).toBe("antigravity.opencode_worktree");
         expect(asserted[2].resources).toEqual(["feat-hash"]);
         expect(asserted[2].save).toBeUndefined();
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
+      });
     });
 
     test("cold-spawns agy acp on reload when plugin-hosted loopback MCP servers rotate and still resumes saved session ID", async () => {
@@ -1620,14 +1504,18 @@ describe("ACP MCP server hash-suffix normalization and reload handover", () => {
 
 describe("extractOpenCodeInstructions filtering and deduplication", () => {
   test("skips core/codemode-agents and core/secrets while preserving non-core and allowed core entries", async () => {
-    const system = instructionSystem([
-      { key: "core/date", text: "Today is 2026-12-12" },
-      { key: "core/codemode", text: "Code Mode catalog" },
-      { key: "core/codemode-agents", text: "## llm() in Code Mode\nUse await llm(...)" },
-      { key: "core/secrets", text: "<env-secrets>\n  - MY_SECRET (project)\n</env-secrets>" },
-      { key: "core/reference-guidance", text: "Project reference: docs/arch.md" },
-      { key: "plugin/custom", text: "Custom plugin note" },
-    ], "base harness prompt");
+    const system = [{
+      text: "base harness prompt",
+    }, {
+      metadata: { experimental: { instructions: [
+        { key: "core/date", text: "Today is 2026-12-12" },
+        { key: "core/codemode", text: "Code Mode catalog" },
+        { key: "core/codemode-agents", text: "## llm() in Code Mode\nUse await llm(...)" },
+        { key: "core/secrets", text: "<env-secrets>\n  - MY_SECRET (project)\n</env-secrets>" },
+        { key: "core/reference-guidance", text: "Project reference: docs/arch.md" },
+        { key: "plugin/custom", text: "Custom plugin note" },
+      ] } },
+    }];
 
     const extracted = await extractOpenCodeInstructionsAsync(system);
     expect(extracted).toBe("Custom plugin note\n\nProject reference: docs/arch.md");
@@ -1637,19 +1525,17 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
 
   test("forwards core/mcp-guidance when includeMcpGuidance is omitted or true and skips it when false", async () => {
     await withTempDir("agy-instr-mcp-", async (root) => {
-      const homeDir = path.join(root, "home");
-      const extraRules = path.join(root, "EXTRA.md");
-      fs.mkdirSync(homeDir, { recursive: true });
-      fs.writeFileSync(extraRules, "Extra workspace rule", "utf8");
+      const fixture = createNativeRuleFixture(root);
+      const extraRules = fixture.writeRule(path.join(root, "EXTRA.md"), "Extra workspace rule");
       const mcpText = '<mcp_instructions><server name="darkline">Use darkline for PDF annotations.</server></mcp_instructions>';
-      const system = instructionSystem([
+      const system = fixture.system([
         { key: "core/mcp-guidance", text: mcpText },
-        { key: "core/instructions", text: `Instructions from: ${extraRules}\nExtra workspace rule` },
+        fixture.instructionsFrom(extraRules, "Extra workspace rule"),
       ], "base harness prompt");
 
-      expect(await extractOpenCodeInstructionsAsync(system, { cwd: root, homeDir })).toContain(mcpText);
-      expect(await extractOpenCodeInstructionsAsync(system, { cwd: root, homeDir, includeMcpGuidance: true })).toContain(mcpText);
-      const disabled = await extractOpenCodeInstructionsAsync(system, { cwd: root, homeDir, includeMcpGuidance: false });
+      expect(await extractOpenCodeInstructionsAsync(system, { cwd: root, homeDir: fixture.homeDir })).toContain(mcpText);
+      expect(await extractOpenCodeInstructionsAsync(system, { cwd: root, homeDir: fixture.homeDir, includeMcpGuidance: true })).toContain(mcpText);
+      const disabled = await extractOpenCodeInstructionsAsync(system, { cwd: root, homeDir: fixture.homeDir, includeMcpGuidance: false });
       expect(disabled).toContain("Extra workspace rule");
       expect(disabled).not.toContain("darkline");
     });
@@ -1705,29 +1591,20 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
 
   test("deduplicates workspace, ancestor, always-on rules, global, and symlinked native Antigravity rules while keeping OpenCode-only files", async () => {
     await withTempDir("agy-instr-dedup-", async (root) => {
-      const { repoRoot, homeDir } = makeInstructionsFixture(root);
+      const fixture = createNativeRuleFixture(root);
+      const { repoRoot, homeDir } = fixture;
       const subDir = path.join(repoRoot, "packages", "app");
-      fs.mkdirSync(subDir, { recursive: true });
-      fs.mkdirSync(path.join(repoRoot, ".agents", "rules"), { recursive: true });
       fs.mkdirSync(path.join(homeDir, ".gemini", "config", "rules"), { recursive: true });
       fs.mkdirSync(path.join(homeDir, ".config", "opencode"), { recursive: true });
 
-      const rootAgents = path.join(repoRoot, "AGENTS.md");
-      const subAgents = path.join(subDir, "AGENTS.md");
-      const alwaysOnRule = path.join(repoRoot, ".agents", "rules", "always.md");
-      const manualRule = path.join(repoRoot, ".agents", "rules", "manual.md");
-      const globalAgents = path.join(homeDir, ".gemini", "AGENTS.md");
-      const claudeMd = path.join(repoRoot, "CLAUDE.md");
-      const customRule = path.join(subDir, "custom-opencode.md");
+      const rootAgents = fixture.writeRule("AGENTS.md", "root agents rule");
+      const subAgents = fixture.writeRule("packages/app/AGENTS.md", "sub agents rule");
+      const alwaysOnRule = fixture.writeRule(".agents/rules/always.md", "---\ntrigger: always_on\n---\nAlways active rule");
+      const manualRule = fixture.writeRule(".agents/rules/manual.md", "---\ntrigger: manual\n---\nManual checklist rule");
+      const globalAgents = fixture.writeRule(path.join(homeDir, ".gemini", "AGENTS.md"), "global gemini rule");
+      const claudeMd = fixture.writeRule("CLAUDE.md", "claude-only rule");
+      const customRule = fixture.writeRule("packages/app/custom-opencode.md", "custom opencode rule");
       const linkedGeminiDir = path.join(homeDir, ".config", "opencode", "linked-gemini");
-
-      fs.writeFileSync(rootAgents, "root agents rule", "utf8");
-      fs.writeFileSync(subAgents, "sub agents rule", "utf8");
-      fs.writeFileSync(alwaysOnRule, "---\ntrigger: always_on\n---\nAlways active rule", "utf8");
-      fs.writeFileSync(manualRule, "---\ntrigger: manual\n---\nManual checklist rule", "utf8");
-      fs.writeFileSync(globalAgents, "global gemini rule", "utf8");
-      fs.writeFileSync(claudeMd, "claude-only rule", "utf8");
-      fs.writeFileSync(customRule, "custom opencode rule", "utf8");
       fs.symlinkSync(path.join(homeDir, ".gemini"), linkedGeminiDir, process.platform === "win32" ? "junction" : "dir");
       const linkedGlobalAgents = path.join(linkedGeminiDir, "AGENTS.md");
 
@@ -1742,7 +1619,7 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
 
       const cwdInstructionsText = `Instructions from: AGENTS.md\nsub agents rule`;
 
-      const system = instructionSystem([
+      const system = fixture.system([
         { key: "core/instructions", text: coreInstructionsText },
         { key: "core/cwd-instructions", text: cwdInstructionsText },
       ]);
@@ -1761,33 +1638,28 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
 
   test("returns undefined when every core/instructions file is natively loaded by Antigravity", async () => {
     await withTempDir("agy-instr-empty-", async (root) => {
-      const { repoRoot, homeDir } = makeInstructionsFixture(root);
-      const rootAgents = path.join(repoRoot, "AGENTS.md");
-      fs.writeFileSync(rootAgents, "only native rule", "utf8");
+      const fixture = createNativeRuleFixture(root);
+      const rootAgents = fixture.writeRule("AGENTS.md", "only native rule");
 
-      const system = instructionSystem([
-        { key: "core/instructions", text: `Instructions from: ${rootAgents}\nonly native rule` },
+      const system = fixture.system([
+        fixture.instructionsFrom(rootAgents, "only native rule"),
         { key: "core/codemode-agents", text: "## llm() in Code Mode" },
         { key: "core/secrets", text: "<env-secrets>\n  - TOKEN (global)\n</env-secrets>" },
       ]);
 
-      expect(await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir })).toBeUndefined();
+      expect(await extractOpenCodeInstructionsAsync(system, { cwd: fixture.repoRoot, homeDir: fixture.homeDir })).toBeUndefined();
     });
   });
 
   test("does not walk above cwd when no .git repository ancestor exists", async () => {
     await withTempDir("agy-instr-nogit-", async (root) => {
+      const fixture = createNativeRuleFixture(root);
       const parentDir = path.join(root, "parent");
       const childDir = path.join(parentDir, "child");
-      const homeDir = path.join(root, "home");
-      fs.mkdirSync(childDir, { recursive: true });
-      fs.mkdirSync(homeDir, { recursive: true });
-      const parentAgents = path.join(parentDir, "AGENTS.md");
-      const childAgents = path.join(childDir, "AGENTS.md");
-      fs.writeFileSync(parentAgents, "parent rule outside git", "utf8");
-      fs.writeFileSync(childAgents, "child rule", "utf8");
+      const parentAgents = fixture.writeRule(path.join(parentDir, "AGENTS.md"), "parent rule outside git");
+      const childAgents = fixture.writeRule(path.join(childDir, "AGENTS.md"), "child rule");
 
-      const system = instructionSystem([{
+      const system = fixture.system([{
         key: "core/instructions",
         text: [
           `Instructions from: ${parentAgents}\nparent rule outside git`,
@@ -1795,7 +1667,7 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
         ].join("\n\n"),
       }]);
 
-      const extracted = await extractOpenCodeInstructionsAsync(system, { cwd: childDir, homeDir });
+      const extracted = await extractOpenCodeInstructionsAsync(system, { cwd: childDir, homeDir: fixture.homeDir });
       expect(extracted).toContain("parent rule outside git");
       expect(extracted).not.toContain("child rule");
     });
@@ -1803,21 +1675,19 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
 
   test("deduplicates a native AGENTS.md at or below ANTIGRAVITY_NATIVE_RULE_MAX_BYTES", async () => {
     await withTempDir("agy-instr-at-max-", async (root) => {
-      const { repoRoot, homeDir } = makeInstructionsFixture(root);
-      const rootAgents = path.join(repoRoot, "AGENTS.md");
+      const fixture = createNativeRuleFixture(root);
       const body = "x".repeat(ANTIGRAVITY_NATIVE_RULE_MAX_BYTES);
-      fs.writeFileSync(rootAgents, body, "utf8");
+      const rootAgents = fixture.writeRule("AGENTS.md", body);
 
-      const system = instructionSystem([{ key: "core/instructions", text: `Instructions from: ${rootAgents}\n${body}` }]);
+      const system = fixture.system([fixture.instructionsFrom(rootAgents, body)]);
 
-      expect(await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir })).toBeUndefined();
+      expect(await extractOpenCodeInstructionsAsync(system, { cwd: fixture.repoRoot, homeDir: fixture.homeDir })).toBeUndefined();
     });
   });
 
   test("forwards a line-aligned tail continuation when a native AGENTS.md exceeds ANTIGRAVITY_NATIVE_RULE_MAX_BYTES", async () => {
     await withTempDir("agy-instr-tail-", async (root) => {
-      const { repoRoot, homeDir } = makeInstructionsFixture(root);
-      const rootAgents = path.join(repoRoot, "AGENTS.md");
+      const fixture = createNativeRuleFixture(root);
       const overlapStart = ANTIGRAVITY_NATIVE_RULE_MAX_BYTES - ANTIGRAVITY_NATIVE_RULE_OVERLAP_BYTES;
       const prefix = `EARLY_MARKER\n${"a".repeat(overlapStart - 20)}\n`;
       const body = `${prefix}line-before\nOVERLAP_MARKER\n${"b".repeat(2_000)}\nTAIL_MARKER`;
@@ -1825,11 +1695,11 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
       expect(overlapOffset).toBeGreaterThanOrEqual(overlapStart);
       expect(overlapOffset).toBeLessThan(ANTIGRAVITY_NATIVE_RULE_MAX_BYTES);
       expect(Buffer.byteLength(body, "utf8")).toBeGreaterThan(ANTIGRAVITY_NATIVE_RULE_MAX_BYTES);
-      fs.writeFileSync(rootAgents, body, "utf8");
+      const rootAgents = fixture.writeRule("AGENTS.md", body);
 
-      const system = instructionSystem([{ key: "core/instructions", text: `Instructions from: ${rootAgents}\n${body}` }]);
+      const system = fixture.system([fixture.instructionsFrom(rootAgents, body)]);
 
-      const extracted = await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir });
+      const extracted = await extractOpenCodeInstructionsAsync(system, { cwd: fixture.repoRoot, homeDir: fixture.homeDir });
       expect(extracted).toBeDefined();
       expect(extracted!.startsWith(`Continuation of ${rootAgents} (truncated by Antigravity native rule loader):\n`)).toBe(true);
       expect(extracted).not.toContain("EARLY_MARKER");
@@ -1840,17 +1710,16 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
 
   test("slices a single-line oversized multibyte UTF-8 native rule file on a valid code-point boundary", async () => {
     await withTempDir("agy-instr-utf8-", async (root) => {
-      const { repoRoot, homeDir } = makeInstructionsFixture(root);
-      const rootAgents = path.join(repoRoot, "AGENTS.md");
+      const fixture = createNativeRuleFixture(root);
       const body = "界".repeat(8_500);
       expect(Buffer.byteLength(body, "utf8")).toBeGreaterThan(ANTIGRAVITY_NATIVE_RULE_MAX_BYTES);
       const rawStart = ANTIGRAVITY_NATIVE_RULE_MAX_BYTES - ANTIGRAVITY_NATIVE_RULE_OVERLAP_BYTES;
       expect((Buffer.from(body, "utf8")[rawStart]! & 0xc0)).toBe(0x80);
-      fs.writeFileSync(rootAgents, body, "utf8");
+      const rootAgents = fixture.writeRule("AGENTS.md", body);
 
-      const system = instructionSystem([{ key: "core/instructions", text: `Instructions from: ${rootAgents}\n${body}` }]);
+      const system = fixture.system([fixture.instructionsFrom(rootAgents, body)]);
 
-      const extracted = await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir });
+      const extracted = await extractOpenCodeInstructionsAsync(system, { cwd: fixture.repoRoot, homeDir: fixture.homeDir });
       const header = `Continuation of ${rootAgents} (truncated by Antigravity native rule loader):\n`;
       expect(extracted).toBeDefined();
       expect(extracted!.startsWith(`${header}界`)).toBe(true);
@@ -1861,18 +1730,14 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
 
   test("deduplicates always-on and frontmatter-free plugin rules while keeping manual plugin rules", async () => {
     await withTempDir("agy-instr-plugins-", async (root) => {
-      const { repoRoot, homeDir } = makeInstructionsFixture(root);
-      const pluginRulesDir = path.join(homeDir, ".gemini", "config", "plugins", "sample-plugin", "rules");
-      fs.mkdirSync(pluginRulesDir, { recursive: true });
+      const fixture = createNativeRuleFixture(root);
+      const pluginRulesDir = path.join(fixture.homeDir, ".gemini", "config", "plugins", "sample-plugin", "rules");
 
-      const alwaysOnRule = path.join(pluginRulesDir, "always.md");
-      const plainRule = path.join(pluginRulesDir, "plain.md");
-      const manualRule = path.join(pluginRulesDir, "manual.md");
-      fs.writeFileSync(alwaysOnRule, "---\ntrigger: always_on\n---\nPlugin always-on rule", "utf8");
-      fs.writeFileSync(plainRule, "Plugin frontmatter-free rule", "utf8");
-      fs.writeFileSync(manualRule, "---\ntrigger: manual\n---\nPlugin manual rule", "utf8");
+      const alwaysOnRule = fixture.writeRule(path.join(pluginRulesDir, "always.md"), "---\ntrigger: always_on\n---\nPlugin always-on rule");
+      const plainRule = fixture.writeRule(path.join(pluginRulesDir, "plain.md"), "Plugin frontmatter-free rule");
+      const manualRule = fixture.writeRule(path.join(pluginRulesDir, "manual.md"), "---\ntrigger: manual\n---\nPlugin manual rule");
 
-      const system = instructionSystem([{
+      const system = fixture.system([{
         key: "core/instructions",
         text: [
           `Instructions from: ${alwaysOnRule}\nPlugin always-on rule`,
@@ -1881,7 +1746,7 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
         ].join("\n\n"),
       }]);
 
-      const extracted = await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir });
+      const extracted = await extractOpenCodeInstructionsAsync(system, { cwd: fixture.repoRoot, homeDir: fixture.homeDir });
       expect(extracted).toBeDefined();
       expect(extracted).not.toContain("Plugin always-on rule");
       expect(extracted).not.toContain("Plugin frontmatter-free rule");
@@ -1891,29 +1756,22 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
 
   test("deduplicates matching Markdown sections across different paths without splitting fenced code blocks", async () => {
     await withTempDir("agy-instr-sec-dedup-", async (root) => {
-      const { repoRoot, homeDir } = makeInstructionsFixture(root);
+      const fixture = createNativeRuleFixture(root);
 
       const sharedSection = "## Shared Rules\n```bash\n# comment inside fence\necho ok\n```\nAfter fence line.";
-      const nativeAgents = path.join(repoRoot, "AGENTS.md");
       const mirroredFile = path.join(root, "other", "MIRROR.md");
-      fs.mkdirSync(path.dirname(mirroredFile), { recursive: true });
-
-      fs.writeFileSync(
-        nativeAgents,
-        `Shared preamble.\n\n${sharedSection}\n\n## Modified Section\nOriginal native body.`,
-        "utf8",
-      );
+      fixture.writeRule("AGENTS.md", `Shared preamble.\n\n${sharedSection}\n\n## Modified Section\nOriginal native body.`);
       const mirroredBody = [
         "Shared preamble.",
         sharedSection,
         "## Modified Section\nDivergent mirror body.",
         "## Mirror Only\nUnique mirror content.",
       ].join("\n\n");
-      fs.writeFileSync(mirroredFile, mirroredBody, "utf8");
+      fixture.writeRule(mirroredFile, mirroredBody);
 
-      const system = instructionSystem([{ key: "core/instructions", text: `Instructions from: ${mirroredFile}\n${mirroredBody}` }]);
+      const system = fixture.system([fixture.instructionsFrom(mirroredFile, mirroredBody)]);
 
-      const extracted = await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir });
+      const extracted = await extractOpenCodeInstructionsAsync(system, { cwd: fixture.repoRoot, homeDir: fixture.homeDir });
       expect(extracted).toBeDefined();
       expect(extracted).toContain(`Instructions from: ${mirroredFile} (sections not already in Antigravity native rules):`);
       expect(extracted).not.toContain("Shared preamble.");
@@ -1926,40 +1784,35 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
 
   test("drops an exact mirror file at a different path completely", async () => {
     await withTempDir("agy-instr-mirror-exact-", async (root) => {
-      const { repoRoot, homeDir } = makeInstructionsFixture(root);
+      const fixture = createNativeRuleFixture(root);
 
-      const nativeAgents = path.join(repoRoot, "AGENTS.md");
       const mirroredFile = path.join(root, "mirror", "AGENTS.md");
-      fs.mkdirSync(path.dirname(mirroredFile), { recursive: true });
       const body = "# Root Policy\nAlways follow exact rules.\n\n## Details\nLine two.";
-      fs.writeFileSync(nativeAgents, `---\ntrigger: always_on\n---\n${body}`, "utf8");
-      fs.writeFileSync(mirroredFile, body, "utf8");
+      fixture.writeRule("AGENTS.md", `---\ntrigger: always_on\n---\n${body}`);
+      fixture.writeRule(mirroredFile, body);
 
-      const system = instructionSystem([{ key: "core/instructions", text: `Instructions from: ${mirroredFile}\n${body}` }]);
+      const system = fixture.system([fixture.instructionsFrom(mirroredFile, body)]);
 
-      expect(await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir })).toBeUndefined();
+      expect(await extractOpenCodeInstructionsAsync(system, { cwd: fixture.repoRoot, homeDir: fixture.homeDir })).toBeUndefined();
     });
   });
 
   test("preserves a mirrored section that only appears after ANTIGRAVITY_NATIVE_RULE_MAX_BYTES in a native rule file", async () => {
     await withTempDir("agy-instr-sec-after-max-", async (root) => {
-      const { repoRoot, homeDir } = makeInstructionsFixture(root);
+      const fixture = createNativeRuleFixture(root);
 
-      const nativeAgents = path.join(repoRoot, "AGENTS.md");
       const otherFile = path.join(root, "other", "EXTRA.md");
-      fs.mkdirSync(path.dirname(otherFile), { recursive: true });
-
       const earlySection = "## Early Section\nLoaded within native window.";
       const padding = `## Padding\n${"p".repeat(ANTIGRAVITY_NATIVE_RULE_MAX_BYTES)}`;
       const lateSection = "## Late Section\nBeyond native truncation window.";
-      fs.writeFileSync(nativeAgents, `${earlySection}\n\n${padding}\n\n${lateSection}`, "utf8");
+      fixture.writeRule("AGENTS.md", `${earlySection}\n\n${padding}\n\n${lateSection}`);
 
       const otherBody = `${earlySection}\n\n${lateSection}`;
-      fs.writeFileSync(otherFile, otherBody, "utf8");
+      fixture.writeRule(otherFile, otherBody);
 
-      const system = instructionSystem([{ key: "core/instructions", text: `Instructions from: ${otherFile}\n${otherBody}` }]);
+      const system = fixture.system([fixture.instructionsFrom(otherFile, otherBody)]);
 
-      const extracted = await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir });
+      const extracted = await extractOpenCodeInstructionsAsync(system, { cwd: fixture.repoRoot, homeDir: fixture.homeDir });
       expect(extracted).toBeDefined();
       expect(extracted).not.toContain("## Early Section");
       expect(extracted).toContain("## Late Section\nBeyond native truncation window.");
@@ -1968,7 +1821,11 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
 
   test("appends an explicit truncation notice within OPENCODE_INSTRUCTIONS_MAX_CHARS when output overflows", async () => {
     const oversized = "x".repeat(OPENCODE_INSTRUCTIONS_MAX_CHARS + 500);
-    const system = instructionSystem([{ key: "plugin/oversized", text: oversized }]);
+    const system = [{
+      text: "base",
+    }, {
+      metadata: { experimental: { instructions: [{ key: "plugin/oversized", text: oversized }] } },
+    }];
 
     const extracted = await extractOpenCodeInstructionsAsync(system);
     expect(extracted).toBeDefined();
@@ -2348,15 +2205,6 @@ describe("ToS fail-stop hardening", () => {
 
 
 describe("Code Mode tool result wire format", () => {
-  function collectToolResultParts(bridge: AgySessionBridge, sessionID: string, updates: any[]): any[] {
-    const session = (bridge as any).getOrCreateSession(sessionID);
-    const parts: any[] = [];
-    session.activeTurn = makeTestActiveTurn({ modelID: "gemini-4-neon", controller: { enqueue: (part: any) => parts.push(part) }, codeModeExecutions: new Map() });
-    for (const update of updates) (bridge as any).handleAcpUpdate(session, update);
-    session.activeTurn = undefined;
-    return parts;
-  }
-
   function collectLiveInnerParts(bridge: AgySessionBridge, sessionID: string, events: any[], turnPatch: Record<string, unknown> = {}): { readonly parts: any[]; readonly session: any } {
     const session = (bridge as any).getOrCreateSession(sessionID);
     const parts: any[] = [];
@@ -2370,8 +2218,8 @@ describe("Code Mode tool result wire format", () => {
   }
 
   test("wraps non-error Code Mode string results as text so OpenCode dev does not JSON-stringify them twice", async () => {
-    await withCodeModeBridge("agy-code-mode-result-", async (bridge) => {
-        const parts = collectToolResultParts(bridge, "ses_cm_text", [
+    await withTempBridge("agy-code-mode-result-", createCodeModeResultBridge, async (bridge) => {
+        const { parts } = runToolResultScenario(bridge, "ses_cm_text", [
           {
             sessionUpdate: "tool_call",
             toolCallId: "tc_cm_text",
@@ -2395,8 +2243,8 @@ describe("Code Mode tool result wire format", () => {
   });
 
   test("passes failed Code Mode results through as error strings so OpenCode core emits type error", async () => {
-    await withCodeModeBridge("agy-code-mode-error-", async (bridge) => {
-        const parts = collectToolResultParts(bridge, "ses_cm_error", [
+    await withTempBridge("agy-code-mode-error-", createCodeModeResultBridge, async (bridge) => {
+        const { parts } = runToolResultScenario(bridge, "ses_cm_error", [
           {
             sessionUpdate: "tool_call",
             toolCallId: "tc_cm_error",
@@ -2418,7 +2266,7 @@ describe("Code Mode tool result wire format", () => {
   });
 
   test("streams live inner Code Mode tool parts and settles open calls on background detach", async () => {
-    await withCodeModeBridge("agy-cm-live-inner-", async (bridge) => {
+    await withTempBridge("agy-cm-live-inner-", createCodeModeResultBridge, async (bridge) => {
         const { parts } = collectLiveInnerParts(bridge, "ses_cm_live", [
           { sessionID: "ses_cm_live", executionId: "exec-1", event: "start", callId: 1, tool: "read", status: "running", input: { path: "README.md" } },
           { sessionID: "ses_cm_live", executionId: "exec-1", event: "end", callId: 1, tool: "read", status: "completed", input: { path: "README.md" }, durationMs: 12 },
@@ -2440,7 +2288,7 @@ describe("Code Mode tool result wire format", () => {
   });
 
   test("settles open inner calls as errors on error detach and failed ends", async () => {
-    await withCodeModeBridge("agy-cm-live-detach-error-", async (bridge) => {
+    await withTempBridge("agy-cm-live-detach-error-", createCodeModeResultBridge, async (bridge) => {
         const { parts } = collectLiveInnerParts(bridge, "ses_cm_live_err", [
           { sessionID: "ses_cm_live_err", executionId: "exec-2", event: "start", callId: 1, tool: "grep", status: "running", input: { pattern: "x" } },
           { sessionID: "ses_cm_live_err", executionId: "exec-2", event: "end", callId: 1, tool: "grep", status: "error", input: { pattern: "x" }, error: "grep exploded" },
@@ -2457,7 +2305,7 @@ describe("Code Mode tool result wire format", () => {
   });
 
   test("caps streamed inner calls at 10 per execution and ignores duplicate starts and late ends", async () => {
-    await withCodeModeBridge("agy-cm-live-cap-", async (bridge) => {
+    await withTempBridge("agy-cm-live-cap-", createCodeModeResultBridge, async (bridge) => {
         const events: any[] = [];
         for (let callId = 1; callId <= 12; callId += 1) {
           events.push({ sessionID: "ses_cm_cap", executionId: "exec-3", event: "start", callId, tool: "read", status: "running", input: { path: `f${callId}.txt` } });
@@ -2475,7 +2323,7 @@ describe("Code Mode tool result wire format", () => {
   });
 
   test("ignores live inner events with no active turn or a cancelled turn", async () => {
-    await withCodeModeBridge("agy-cm-live-noturn-", async (bridge) => {
+    await withTempBridge("agy-cm-live-noturn-", createCodeModeResultBridge, async (bridge) => {
         const session = (bridge as any).getOrCreateSession("ses_cm_noturn");
         session.activeTurn = undefined;
         expect(() => (bridge as any).handleCodeModeToolEvent({ sessionID: "ses_cm_noturn", executionId: "exec-4", event: "start", callId: 1, tool: "read", status: "running", input: {} })).not.toThrow();
@@ -2488,9 +2336,9 @@ describe("Code Mode tool result wire format", () => {
   });
 
   test("leaves non-error object tool results unwrapped", async () => {
-    await withCodeModeBridge("agy-object-result-", async (bridge) => {
+    await withTempBridge("agy-object-result-", createCodeModeResultBridge, async (bridge) => {
         const expected = { file: "README.md", lines: 3 };
-        const parts = collectToolResultParts(bridge, "ses_obj_result", [
+        const { parts } = runToolResultScenario(bridge, "ses_obj_result", [
           { sessionUpdate: "tool_call", toolCallId: "tc_obj_result", name: "read", rawInput: { path: "README.md" } },
           { sessionUpdate: "tool_call_update", toolCallId: "tc_obj_result", status: "completed", rawOutput: expected },
         ]);
@@ -2502,11 +2350,11 @@ describe("Code Mode tool result wire format", () => {
   });
 
   test("preserves head and tail while scrubbing secrets in both halves of 200 KB non-Code-Mode string and JSON tool outputs", async () => {
-    await withCodeModeBridge("agy-huge-non-cm-result-", async (bridge) => {
+    await withTempBridge("agy-huge-non-cm-result-", createCodeModeResultBridge, async (bridge) => {
         const headSecret = `ghp_${"A".repeat(20)}`;
         const tailSecret = `ghp_${"B".repeat(20)}`;
         const hugeString = `HEAD_MARKER ${headSecret} ${"x".repeat(200_000)} ${tailSecret} TAIL_MARKER`;
-        const strParts = collectToolResultParts(bridge, "ses_huge_str", [
+        const { parts: strParts } = runToolResultScenario(bridge, "ses_huge_str", [
           { sessionUpdate: "tool_call", toolCallId: "tc_huge_str", name: "run_command", rawInput: { CommandLine: "cat huge.log" } },
           { sessionUpdate: "tool_call_update", toolCallId: "tc_huge_str", status: "completed", rawOutput: hugeString },
         ]);
@@ -2525,7 +2373,7 @@ describe("Code Mode tool result wire format", () => {
           payload: "y".repeat(200_000),
           tail: `${tailSecret} OBJ_TAIL`,
         };
-        const objParts = collectToolResultParts(bridge, "ses_huge_obj", [
+        const { parts: objParts } = runToolResultScenario(bridge, "ses_huge_obj", [
           { sessionUpdate: "tool_call", toolCallId: "tc_huge_obj", name: "read", rawInput: { path: "huge.json" } },
           { sessionUpdate: "tool_call_update", toolCallId: "tc_huge_obj", status: "completed", rawOutput: hugeObj },
         ]);
@@ -2567,7 +2415,7 @@ describe("provider model registration", () => {
         contextLimits: {},
       });
       const addedProviders: any[] = [];
-      const ctx: any = makePluginTestCtx({
+      const ctx: any = makePluginSetupCtx({
         root,
         storage,
         projectID: "proj_warming",
@@ -2575,7 +2423,6 @@ describe("provider model registration", () => {
           fn({ get: () => undefined, remove: () => {}, add: (entry: any) => { addedProviders.push(entry); } });
         },
       });
-
       const cleanup = await plugin.setup(withPluginServices(ctx));
       try {
         expect(addedProviders).toHaveLength(1);
@@ -2606,7 +2453,7 @@ describe("provider model registration", () => {
       const storage = createReloadTestStorage();
       const addedProviders: any[] = [];
       let compactionHook: ((input: any) => Promise<void> | void) | undefined;
-      const ctx: any = makePluginTestCtx({
+      const ctx: any = makePluginSetupCtx({
         root,
         storage,
         projectID: "proj_compaction",
@@ -2617,7 +2464,6 @@ describe("provider model registration", () => {
           if (name === "compaction" && filter?.providerID === "agy-client") compactionHook = fn;
         },
       });
-
       const cleanup = await plugin.setup(withPluginServices(ctx));
       try {
         expect(addedProviders).toHaveLength(1);
@@ -2649,7 +2495,7 @@ describe("provider model registration", () => {
     await withTempDir("agy-cross-provider-hooks-", async (root) => {
       const storage = createReloadTestStorage();
       const hooks: Record<string, ((input: any) => Promise<void> | void) | undefined> = {};
-      const ctx: any = makePluginTestCtx({
+      const ctx: any = makePluginSetupCtx({
         root,
         storage,
         projectID: "proj_cross_provider",
@@ -2657,7 +2503,6 @@ describe("provider model registration", () => {
           if (!filter?.providerID && (name === "compaction" || name === "generate" || name === "title")) hooks[name] = fn;
         },
       });
-
       const cleanup = await plugin.setup(withPluginServices(ctx));
       try {
         for (const hookName of ["compaction", "generate", "title"] as const) {
@@ -2720,45 +2565,6 @@ describe("provider model registration", () => {
 });
 
 describe("synchronous session fork hook", () => {
-  function createMockEventQueue() {
-    const queued: any[] = [];
-    let notify: (() => void) | undefined;
-    let closed = false;
-    return {
-      push(evt: any) {
-        queued.push(evt);
-        notify?.();
-        notify = undefined;
-      },
-      close() {
-        closed = true;
-        notify?.();
-        notify = undefined;
-      },
-      subscribe({ signal }: { signal?: AbortSignal } = {}) {
-        const onAbort = () => {
-          closed = true;
-          notify?.();
-          notify = undefined;
-        };
-        signal?.addEventListener("abort", onAbort, { once: true });
-        return {
-          async *[Symbol.asyncIterator]() {
-            while (!closed && !signal?.aborted) {
-              if (queued.length > 0) {
-                yield queued.shift();
-                continue;
-              }
-              await new Promise<void>((resolve) => {
-                notify = resolve;
-              });
-            }
-          },
-        };
-      },
-    };
-  }
-
   function createFakeForkProc(options?: { readonly onFork?: (acpSessionId: string, cwd: string) => Promise<{ sessionId: string }> }) {
     const forkCalls: Array<{ readonly acpSessionId: string; readonly cwd: string }> = [];
     const closeCalls: string[] = [];
@@ -2781,68 +2587,11 @@ describe("synchronous session fork hook", () => {
     return { proc, forkCalls, closeCalls };
   }
 
-  function createPluginSetupFixture(options: {
-    readonly root: string;
-    readonly storage: ReloadTestStorage;
-    readonly sessionsById: Record<string, any>;
-    readonly eventQueue?: ReturnType<typeof createMockEventQueue>;
-    readonly onForkHookRegister?: () => void | Promise<void>;
-  }) {
-    const sessionHooks = new Map<string, Array<(input: any) => any>>();
-    options.storage.data.set(SETTINGS_STORAGE_KEY, {
-      codeMode: { enabled: false },
-      skills: false,
-      worktrees: false,
-      quotaBridge: { enabled: false },
-    });
-    options.storage.data.set(SETTINGS_MIGRATED_STORAGE_KEY, { migratedAt: 0, version: 1 });
-    const ctx: any = {
-      location: { directory: options.root, project: { id: "proj_fork_test" } },
-      options: {},
-      storage: options.storage,
-      provider: {
-        transform: async (fn: any) => {
-          const map = new Map<string, any>();
-          fn({
-            get: (id: string) => map.get(id),
-            add: (entry: any) => map.set(entry?.info?.id, entry),
-            remove: (id: string) => map.delete(id),
-          });
-        },
-        reload: async () => {},
-      },
-      aisdk: {
-        hook: async () => ({ dispose: async () => {} }),
-      },
-      session: {
-        get: async ({ sessionID }: { sessionID: string }) => options.sessionsById[sessionID],
-        hook: async (name: string, cb: (input: any) => any) => {
-          if (name === "fork" && options.onForkHookRegister) {
-            await options.onForkHookRegister();
-          }
-          const list = sessionHooks.get(name) ?? [];
-          list.push(cb);
-          sessionHooks.set(name, list);
-          return { dispose: async () => {} };
-        },
-      },
-      ...(options.eventQueue
-        ? {
-            event: {
-              subscribe: (opts: any) => options.eventQueue!.subscribe(opts),
-            },
-          }
-        : {}),
-    };
-    return { ctx, sessionHooks };
-  }
-
   test("session.hook('fork') immediately forks and persists state, and subsequent session.forked event is a no-op", async () => {
     await withTempDir("agy-sync-fork-hook-", async (root) => {
       const storage = createReloadTestStorage();
       const forkCwd = path.join(root, "fork-worktree");
       fs.mkdirSync(forkCwd, { recursive: true });
-      const eventQueue = createMockEventQueue();
       const sessionsById: Record<string, any> = {
         ses_fork_1: {
           id: "ses_fork_1",
@@ -2853,14 +2602,13 @@ describe("synchronous session fork hook", () => {
           location: { directory: forkCwd },
         },
       };
-      const { ctx, sessionHooks } = createPluginSetupFixture({
-        root,
-        storage,
-        sessionsById,
-        eventQueue,
-      });
 
-      await withCapturedBridge(ctx, async (capturedBridge) => {
+      await withEventQueuePlugin({
+        directory: root,
+        storage,
+        projectID: "proj_fork_test",
+        sessionsById,
+      }, async ({ bridge: capturedBridge, sessionHooks, eventQueue }) => {
         expect(capturedBridge).toBeDefined();
         const forkHooks = sessionHooks.get("fork") ?? [];
         expect(forkHooks.length).toBe(1);
@@ -2911,7 +2659,7 @@ describe("synchronous session fork hook", () => {
 
         expect(forkCalls).toHaveLength(1);
         expect(closeCalls).toEqual(["acp_fork_1"]);
-      }, () => eventQueue.close());
+      });
     });
   });
 
@@ -2939,14 +2687,12 @@ describe("synchronous session fork hook", () => {
           location: { directory: root },
         },
       };
-      const { ctx, sessionHooks } = createPluginSetupFixture({
-        root,
+      await withEventQueuePlugin({
+        directory: root,
         storage,
+        projectID: "proj_fork_test",
         sessionsById,
-      });
-
-      let disposeThrowing: (() => Promise<void>) | undefined;
-      await withCapturedBridge(ctx, async (capturedBridge) => {
+      }, async ({ bridge: capturedBridge, sessionHooks }) => {
         const forkHook = (sessionHooks.get("fork") ?? [])[0];
         expect(forkHook).toBeDefined();
 
@@ -2983,29 +2729,34 @@ describe("synchronous session fork hook", () => {
           [SETTINGS_MIGRATED_STORAGE_KEY, SETTINGS_STORAGE_KEY, "opencode-agy-client:integration-migrated:v1"].sort(),
         );
 
-        // Plugin setup stays resilient if ctx.session.hook("fork", ...) rejects.
-        const throwingFixture = createPluginSetupFixture({
-          root,
-          storage: createReloadTestStorage(),
-          sessionsById: {},
-          onForkHookRegister: () => Promise.reject(new Error("unsupported fork hook")),
-        });
-        disposeThrowing = (await plugin.setup(withPluginServices(throwingFixture.ctx))) as () => Promise<void>;
-      }, async () => { await disposeThrowing?.(); });
+      });
+
+      // Plugin setup stays resilient if ctx.session.hook("fork", ...) rejects.
+      await withEventQueuePlugin({
+        directory: root,
+        storage: createReloadTestStorage(),
+        projectID: "proj_fork_test",
+        sessionsById: {},
+        onForkHookRegister: () => Promise.reject(new Error("unsupported fork hook")),
+      }, async () => {});
     });
   });
 
   test("session event queues shard per session and preserve broker-before-bridge ordering", async () => {
     await withTempDir("agy-event-queue-shard-", async (root) => {
       const storage = createReloadTestStorage();
-      const eventQueue = createMockEventQueue();
-      const { ctx } = createPluginSetupFixture({ root, storage, sessionsById: {}, eventQueue });
       const brokerSpy = spyOn(SubagentBroker.prototype, "handleEvent");
       let releaseBlocked!: () => void;
       const blockedGate = new Promise<void>((resolve) => { releaseBlocked = resolve; });
       const order: string[] = [];
       const deleted: string[] = [];
-      await withCapturedBridge(ctx, async (bridge) => {
+      try {
+        await withEventQueuePlugin({
+          directory: root,
+          storage,
+          projectID: "proj_fork_test",
+          sessionsById: {},
+        }, async ({ bridge, eventQueue }) => {
         brokerSpy.mockImplementation(async function (this: unknown, evt: any) {
           const sid = evt?.data?.sessionID;
           order.push(`broker:${sid}`);
@@ -3038,11 +2789,11 @@ describe("synchronous session fork hook", () => {
         expect(deleted).toContain("ses_shard_slow");
         expect(deleted).toHaveLength(3);
         expect(order.indexOf("broker:ses_shard_slow")).toBeLessThan(order.indexOf("bridge:ses_shard_slow"));
-      }, () => {
+        });
+      } finally {
         releaseBlocked();
         brokerSpy.mockRestore();
-        eventQueue.close();
-      });
+      }
     });
   });
 
@@ -3113,20 +2864,21 @@ describe("synchronous session fork hook", () => {
   test("inbox events route to the bridge and mid-text steer waits for a tool boundary before cancelling ACP directly without broker or OpenCode interrupt while manual interrupts still cancel broker runs", async () => {
     await withTempDir("agy-steer-index-routing-", async (root) => {
       const storage = createReloadTestStorage();
-      const eventQueue = createMockEventQueue();
-      const { ctx } = createPluginSetupFixture({ root, storage, sessionsById: {}, eventQueue });
-      ctx.agent ??= { list: async () => ({ data: [] }) };
-      ctx.model ??= { default: async () => undefined, list: async () => ({ data: [] }) };
       const interruptCalls: any[] = [];
-      ctx.session.interrupt = async (input: any) => {
-        interruptCalls.push(input);
-      };
-
       const brokerEvents: string[] = [];
       const brokerSpy = spyOn(SubagentBroker.prototype, "handleEvent").mockImplementation(async function (this: unknown, evt: any) {
         brokerEvents.push(String(evt?.type ?? ""));
       });
-      await withCapturedBridge(ctx, async (bridge) => {
+      try {
+        await withEventQueuePlugin({
+          directory: root,
+          storage,
+          projectID: "proj_fork_test",
+          sessionsById: {},
+        }, async ({ bridge, eventQueue, ctx }) => {
+          ctx.session.interrupt = async (input: any) => {
+            interruptCalls.push(input);
+          };
         expect(bridge).toBeDefined();
         const sid = "ses_steer_index";
         let resolveCurrentPrompt: (value: any) => void = () => {};
@@ -3162,19 +2914,7 @@ describe("synchronous session fork hook", () => {
         expect(turn1.cancelReason).toBeUndefined();
         expect(interruptCalls).toEqual([]);
         expect(notifyCalls).toEqual([]);
-        (bridge as any).handleAcpUpdate(s, {
-          sessionUpdate: "tool_call",
-          toolCallId: "tc_index_steer",
-          name: "read",
-          title: "Read README.md",
-          rawInput: { path: "README.md" },
-        });
-        (bridge as any).handleAcpUpdate(s, {
-          sessionUpdate: "tool_call_update",
-          toolCallId: "tc_index_steer",
-          status: "completed",
-          rawOutput: "index steer tool done",
-        });
+        completeSteerPivotTool(bridge!, s, "tc_index_steer", { rawOutput: "index steer tool done" });
         await new Promise((r) => setTimeout(r, 25));
         expect(turn1.steerPivotFired).toBe(true);
         expect(turn1.cancelled).toBe(true);
@@ -3191,26 +2931,26 @@ describe("synchronous session fork hook", () => {
         expect(turn2.cancelReason).toBe("Interrupted by user");
         expect(interruptCalls).toEqual([]);
         expect(notifyCalls.length).toBeGreaterThanOrEqual(2);
-      }, () => {
+        });
+      } finally {
         brokerSpy.mockRestore();
-        eventQueue.close();
-      });
+      }
     });
   });
 
   test("session.hook('prompt') admits idle prompts as ignored and mid-turn steers wait for a tool boundary without mutating input", async () => {
     await withTempDir("agy-prompt-hook-guard-", async (root) => {
       const storage = createReloadTestStorage();
-      const eventQueue = createMockEventQueue();
-      const { ctx, sessionHooks } = createPluginSetupFixture({ root, storage, sessionsById: {}, eventQueue });
-      ctx.agent ??= { list: async () => ({ data: [] }) };
-      ctx.model ??= { default: async () => undefined, list: async () => ({ data: [] }) };
       const interruptCalls: any[] = [];
-      ctx.session.interrupt = async (input: any) => {
-        interruptCalls.push(input);
-      };
-
-      await withCapturedBridge(ctx, async (bridge) => {
+      await withEventQueuePlugin({
+        directory: root,
+        storage,
+        projectID: "proj_fork_test",
+        sessionsById: {},
+      }, async ({ bridge, eventQueue, sessionHooks, ctx }) => {
+        ctx.session.interrupt = async (input: any) => {
+          interruptCalls.push(input);
+        };
         expect(bridge).toBeDefined();
         const promptHooks = sessionHooks.get("prompt") ?? [];
         expect(promptHooks).toHaveLength(1);
@@ -3261,19 +3001,7 @@ describe("synchronous session fork hook", () => {
         expect(turn.cancelReason).toBeUndefined();
         expect(s.pendingSteerInboxIds?.has("M3")).toBe(true);
         expect(s.ignoredInboxIds?.has("M3") ?? false).toBe(false);
-        (bridge as any).handleAcpUpdate(s, {
-          sessionUpdate: "tool_call",
-          toolCallId: "tc_prompt_hook_steer",
-          name: "read",
-          title: "Read README.md",
-          rawInput: { path: "README.md" },
-        });
-        (bridge as any).handleAcpUpdate(s, {
-          sessionUpdate: "tool_call_update",
-          toolCallId: "tc_prompt_hook_steer",
-          status: "completed",
-          rawOutput: "prompt hook steer tool done",
-        });
+        completeSteerPivotTool(bridge!, s, "tc_prompt_hook_steer", { rawOutput: "prompt hook steer tool done" });
         await new Promise((r) => setTimeout(r, 25));
         expect(turn.steerPivotFired).toBe(true);
         expect(turn.cancelled).toBe(true);
@@ -3294,7 +3022,7 @@ describe("synchronous session fork hook", () => {
         expect(interruptCalls).toHaveLength(0);
         expect(s.pendingSteerInboxIds?.has("MX") ?? false).toBe(false);
         expect(s.ignoredInboxIds?.has("MX") ?? false).toBe(false);
-      }, () => eventQueue.close());
+      });
     });
   });
 });
@@ -3677,17 +3405,18 @@ function makeFakeTurn(
   modelID: string,
   captured: { text: string; rawFinish?: string; unifiedFinish?: string; error?: unknown },
 ): any {
-  return makeTestActiveTurn({ modelID, controller: {
-      enqueue(part: any) {
-        if (part?.type === "text-delta" && typeof part.delta === "string") captured.text += part.delta;
-        if (part?.type === "error") captured.error = part.error;
-        if (part?.type === "finish") {
-          captured.rawFinish = part.finishReason?.raw;
-          captured.unifiedFinish = part.finishReason?.unified;
-        }
-      },
-      close() {},
-    } });
+  const turn = makeTestActiveTurn({ modelID });
+  installFakeTurnController(turn, {
+    onEnqueue(part) {
+      if (part?.type === "text-delta" && typeof part.delta === "string") captured.text += part.delta;
+      if (part?.type === "error") captured.error = part.error;
+      if (part?.type === "finish") {
+        captured.rawFinish = part.finishReason?.raw;
+        captured.unifiedFinish = part.finishReason?.unified;
+      }
+    },
+  });
+  return turn;
 }
 
 describe("quota error classification and bucket cooldown policy", () => {
@@ -4846,42 +4575,24 @@ const promptText = (blocks: any[]) =>
 const RESTART_PROMPT =
   "The server restarted while you were working. Continue from where you left off without repeating completed work.";
 
-const makeBatchProc = (sentPrompts: any[][], extra: Record<string, any> = {}): any => ({
-  alive: true,
-  isClosed: false,
-  supportsCloseSession: () => false,
-  stop: async () => {},
-  dispose: async () => {},
-  prompt: async (_acpId: string, blocks: any[]) => {
-    sentPrompts.push(blocks);
-    return { stopReason: "end_turn" };
-  },
-  ...extra,
-});
-
-const makeFakeBroker = (options: {
-  owned?: Iterable<string>;
-  active?: Set<string>;
-  suppressed?: Set<string>;
-  reasons?: Map<string, string | undefined>;
-  settled?: Set<string>;
-  extra?: Record<string, any>;
-} = {}): any => {
-  const owned = new Set(options.owned ?? []);
-  const active = options.active ?? new Set<string>();
-  const settled = options.settled ?? new Set<string>();
-  return {
-    ownsChildSession: (_parent: string, childId: string) => owned.has(childId),
-    hasOtherActiveRuns: (_parent: string, exclude: readonly string[]) => [...active].some((id) => !exclude.includes(id)),
-    countOtherActiveRuns: (_parent: string, exclude: readonly string[]) => [...active].filter((id) => !exclude.includes(id)).length,
-    consumeSettledChildIds: (ids: readonly string[]) => {
-      const hit = new Set<string>();
-      for (const id of ids) if (settled.delete(id)) hit.add(id);
-      return hit;
+const makeBatchProc = (sentPrompts: any[][], extra: Record<string, any> = {}): any =>
+  makeStubAcpProc({
+    prompt: async (_acpId: string, blocks: any[]) => {
+      sentPrompts.push(blocks);
+      return { stopReason: "end_turn" };
     },
-    cancelledNoticeSuppressionReason: (childId: string) =>
-      options.reasons ? options.reasons.get(childId) : options.suppressed?.has(childId) ? "cancelled" : undefined,
-    revokeSession: async () => {},
+    ...extra,
+  });
+
+const makeFakeBroker = (options: Parameters<typeof makeFakeSubagentBroker>[0] = {}): any => {
+  const broker = makeFakeSubagentBroker(options);
+  return {
+    ownsChildSession: broker.ownsChildSession,
+    hasOtherActiveRuns: broker.hasOtherActiveRuns,
+    countOtherActiveRuns: broker.countOtherActiveRuns,
+    consumeSettledChildIds: broker.consumeSettledChildIds,
+    cancelledNoticeSuppressionReason: broker.cancelledNoticeSuppressionReason,
+    revokeSession: broker.revokeSession,
     ...options.extra,
   };
 };
@@ -5000,137 +4711,71 @@ describe("TUI options and sidebar formatting", () => {
   });
 
   test("plugin RPC status returns markdown and block, and quota returns structured quota_failed when blocked", async () => {
-    const store = new Map<string, any>();
-    const untilMs = Date.now() + 120_000;
-    store.set("opencode-agy-client:cooldowns:v1", {
-      global: { until: untilMs, reason: "PERMISSION_DENIED test" },
-    });
-    const storage = {
-      get: async (k: string) => store.get(k),
-      set: async (k: string, v: any) => {
-        store.set(k, v);
-      },
-      remove: async (k: string) => {
-        store.delete(k);
-      },
-    };
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-rpc-state-"));
-    let registeredHandlers: Record<string, any> | undefined;
-    const rpcEvents: Array<{ name: string; data: any }> = [];
-    let pushEvent!: (evt: any) => void;
-    let closeEvents!: () => void;
-    const eventQueue: any[] = [];
-    let eventResolver: ((val: IteratorResult<any>) => void) | undefined;
-    let eventsClosed = false;
-    pushEvent = (evt: any) => {
-      if (eventResolver) {
-        const resolve = eventResolver;
-        eventResolver = undefined;
-        resolve({ value: evt, done: false });
-      } else {
-        eventQueue.push(evt);
-      }
-    };
-    closeEvents = () => {
-      eventsClosed = true;
-      if (eventResolver) {
-        const resolve = eventResolver;
-        eventResolver = undefined;
-        resolve({ value: undefined, done: true });
-      }
-    };
-
-    const ctx: any = {
-      options: {
-        quotaBridge: { enabled: false },
-        codeMode: { enabled: false },
-        skills: false,
-        worktrees: false,
-      },
-      location: { directory: root, project: { id: "proj_rpc_state" } },
-      storage,
-      provider: {
-        reload: async () => {},
-        transform: async (fn: (editor: any) => void) => {
-          fn({ get: () => undefined, remove: () => {}, add: () => {} });
-        },
-      },
-      aisdk: { hook: async () => {} },
-      session: { hook: async () => {}, get: async () => ({}) },
-      event: {
-        subscribe: ({ signal }: { signal?: AbortSignal }) => {
-          signal?.addEventListener("abort", closeEvents, { once: true });
-          return {
-            [Symbol.asyncIterator]() {
+    await withTempDir("agy-rpc-state-", async (root) => {
+      const storage = createReloadTestStorage();
+      const untilMs = Date.now() + 120_000;
+      storage.data.set("opencode-agy-client:cooldowns:v1", {
+        global: { until: untilMs, reason: "PERMISSION_DENIED test" },
+      });
+      let registeredHandlers: Record<string, any> | undefined;
+      const rpcEvents: Array<{ name: string; data: any }> = [];
+      await withEventQueuePlugin({
+        directory: root,
+        storage,
+        projectID: "proj_rpc_state",
+        ctx: {
+          rpc: {
+            register: async (_def: any, handlers: Record<string, any>) => {
+              registeredHandlers = handlers;
               return {
-                next: () => {
-                  if (eventQueue.length > 0) return Promise.resolve({ value: eventQueue.shift(), done: false });
-                  if (eventsClosed) return Promise.resolve({ value: undefined, done: true });
-                  return new Promise<IteratorResult<any>>((resolve) => {
-                    eventResolver = resolve;
-                  });
+                events: {
+                  emit: async (name: string, data: any) => {
+                    rpcEvents.push({ name, data });
+                  },
                 },
+                dispose: async () => {},
               };
             },
-          };
-        },
-      },
-      rpc: {
-        register: async (_def: any, handlers: Record<string, any>) => {
-          registeredHandlers = handlers;
-          return {
-            events: {
-              emit: async (name: string, data: any) => {
-                rpcEvents.push({ name, data });
-              },
-            },
-            dispose: async () => {},
-          };
-        },
-      },
-    };
-
-    const dispose = await (plugin as any).setup(withPluginServices(ctx));
-    try {
-      expect(registeredHandlers).toBeDefined();
-
-      const statusRes = await registeredHandlers!.status({});
-      expect(typeof statusRes.summary).toBe("string");
-      expect(typeof statusRes.markdown).toBe("string");
-      expect(statusRes.markdown).toContain("Antigravity");
-      expect(statusRes.block?.kind).toBe("cooldown");
-      expect(statusRes.block?.untilMs).toBe(untilMs);
-
-      const errorCalls: Array<{ type: string; message: string; data: any }> = [];
-      const quotaErr = await registeredHandlers!.quota(
-        {},
-        {
-          error: (type: string, message: string, data: any) => {
-            const payload = { type, message, data };
-            errorCalls.push(payload);
-            return payload;
           },
         },
-      );
-      expect(errorCalls).toHaveLength(1);
-      expect(quotaErr.type).toBe("quota_failed");
-      expect(quotaErr.data.kind).toBe("cooldown");
-      expect(quotaErr.data.untilMs).toBe(untilMs);
-      expect(typeof quotaErr.data.message).toBe("string");
+      }, async ({ eventQueue }) => {
+        expect(registeredHandlers).toBeDefined();
 
-      // credential.switched clears persisted cooldown and emits state_changed { kind: "none" }
-      pushEvent({ type: "credential.switched", data: { integrationID: "agy-client" } });
-      for (let i = 0; i < 40 && !rpcEvents.some((e) => e.name === "state_changed"); i += 1) {
-        await new Promise((r) => setTimeout(r, 10));
-      }
-      expect(rpcEvents).toContainEqual({ name: "state_changed", data: { kind: "none" } });
-      const clearedStatus = await registeredHandlers!.status({});
-      expect(clearedStatus.block).toEqual({ kind: "none" });
-    } finally {
-      closeEvents();
-      if (typeof dispose === "function") await dispose();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+        const statusRes = await registeredHandlers!.status({});
+        expect(typeof statusRes.summary).toBe("string");
+        expect(typeof statusRes.markdown).toBe("string");
+        expect(statusRes.markdown).toContain("Antigravity");
+        expect(statusRes.block?.kind).toBe("cooldown");
+        expect(statusRes.block?.untilMs).toBe(untilMs);
+
+        const errorCalls: Array<{ type: string; message: string; data: any }> = [];
+        const quotaErr = await registeredHandlers!.quota(
+          {},
+          {
+            error: (type: string, message: string, data: any) => {
+              const payload = { type, message, data };
+              errorCalls.push(payload);
+              return payload;
+            },
+          },
+        );
+        expect(errorCalls).toHaveLength(1);
+        expect(quotaErr.type).toBe("quota_failed");
+        expect(quotaErr.data.kind).toBe("cooldown");
+        expect(quotaErr.data.untilMs).toBe(untilMs);
+        expect(typeof quotaErr.data.message).toBe("string");
+
+        // credential.switched clears persisted cooldown and emits state_changed { kind: "none" }
+        eventQueue.push({ type: "credential.switched", data: { integrationID: "agy-client" } });
+        for (let i = 0; i < 40 && !rpcEvents.some((e) => e.name === "state_changed"); i += 1) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        expect(rpcEvents).toContainEqual({ name: "state_changed", data: { kind: "none" } });
+        const clearedStatus = await registeredHandlers!.status({});
+        expect(clearedStatus.block).toEqual({ kind: "none" });
+        eventQueue.close();
+      });
+    });
   });
 });
 
@@ -5207,32 +4852,12 @@ describe("typed APICallError emission for hard upstream failures", () => {
   test("plugin retry hook keeps { retry: false } even for typed APICallError failures", async () => {
     await withTempDir("agy-retry-hook-", async (root) => {
       const storage = createReloadTestStorage();
-      let retryHook: ((input: any) => void) | undefined;
-      const ctx: any = {
-        location: { directory: root, project: { id: "proj_retry" } },
-        options: {
-          quotaBridge: { enabled: false },
-          codeMode: { enabled: false },
-          skills: false,
-          worktrees: false,
-        },
+      await withEventQueuePlugin({
+        directory: root,
         storage,
-        provider: {
-          transform: async (fn: (editor: any) => void) => {
-            fn({ get: () => undefined, remove: () => {}, add: () => {} });
-          },
-          reload: async () => {},
-        },
-        aisdk: { hook: async () => {} },
-        session: {
-          get: async () => ({}),
-          hook: async (name: string, fn: any) => {
-            if (name === "retry") retryHook = fn;
-          },
-        },
-      };
-      const cleanup = (await plugin.setup(withPluginServices(ctx))) as (() => Promise<void>) | undefined;
-      try {
+        projectID: "proj_retry",
+      }, async ({ sessionHooks }) => {
+        const retryHook = sessionHooks.get("retry")?.[0];
         expect(typeof retryHook).toBe("function");
         const retryInput: any = {
           error: createAcpApiCallError({ message: "429 rate limited", statusCode: 429, retryAfterSeconds: 60 }),
@@ -5240,52 +4865,15 @@ describe("typed APICallError emission for hard upstream failures", () => {
         };
         retryHook!(retryInput);
         expect(retryInput.decision).toEqual({ retry: false });
-      } finally {
-        await cleanup?.();
-      }
+      });
     });
   });
 });
 
 describe("Code Mode MCP lifecycle, transforms, and LocalConfig options", () => {
-  function createPluginEventQueue() {
-    const queued: any[] = [];
-    let notify: (() => void) | undefined;
-    let closed = false;
-    return {
-      push(evt: any) {
-        queued.push(evt);
-        notify?.();
-        notify = undefined;
-      },
-      subscribe({ signal }: { signal?: AbortSignal } = {}) {
-        const onAbort = () => {
-          closed = true;
-          notify?.();
-          notify = undefined;
-        };
-        signal?.addEventListener("abort", onAbort, { once: true });
-        return {
-          async *[Symbol.asyncIterator]() {
-            while (!closed && !signal?.aborted) {
-              if (queued.length > 0) {
-                yield queued.shift();
-                continue;
-              }
-              await new Promise<void>((resolve) => {
-                notify = resolve;
-              });
-            }
-          },
-        };
-      },
-    };
-  }
-
   test("registers one persistent mcp, websearch, and tool transform, tracks later host re-applies, and disposes each once", async () => {
     await withTempDir("agy-transforms-", async (root) => {
       const storage = createReloadTestStorage();
-      const eventQueue = createPluginEventQueue();
       let mcpTransformCalls = 0;
       let mcpTransformDisposed = 0;
       let mcpTransformCallback: ((editor: any) => void) | undefined;
@@ -5306,14 +4894,6 @@ describe("Code Mode MCP lifecycle, transforms, and LocalConfig options", () => {
       ];
 
       const ctx: any = {
-        location: { directory: root, project: { id: "proj_transforms" } },
-        options: {
-          quotaBridge: { enabled: false },
-          codeMode: { enabled: true, mcpAllow: ["alpha"] },
-          skills: false,
-          worktrees: false,
-        },
-        storage,
         mcp: {
           transform: async (fn: (editor: any) => void) => {
             mcpTransformCalls += 1;
@@ -5373,13 +4953,15 @@ describe("Code Mode MCP lifecycle, transforms, and LocalConfig options", () => {
           hook: async () => {},
           get: async () => ({}),
         },
-        event: {
-          subscribe: (opts: any) => eventQueue.subscribe(opts),
-        },
       };
 
-      const cleanup = await plugin.setup(withPluginServices(ctx));
-      try {
+      await withEventQueuePlugin({
+        directory: root,
+        storage,
+        projectID: "proj_transforms",
+        settings: { codeMode: { enabled: true, mcpAllow: ["alpha"] } },
+        ctx,
+      }, async ({ eventQueue }) => {
         expect(mcpTransformCalls).toBe(1);
         expect(websearchTransformCalls).toBe(1);
         expect(toolTransformCalls).toBe(1);
@@ -5432,9 +5014,7 @@ describe("Code Mode MCP lifecycle, transforms, and LocalConfig options", () => {
         mcpTransformCallback?.({ list: () => currentMcpEntries });
         await new Promise((r) => setTimeout(r, 25));
         expect(mcpTransformCalls).toBe(1);
-      } finally {
-        await cleanup?.();
-      }
+      });
 
       expect(mcpTransformDisposed).toBe(1);
       expect(websearchTransformDisposed).toBe(1);
@@ -5450,29 +5030,22 @@ describe("Code Mode MCP lifecycle, transforms, and LocalConfig options", () => {
 
 
 describe("scoped permission save patterns", () => {
-  const callPermission = (
-    bridge: AgySessionBridge,
-    s: any,
-    toolCall: any,
-    options: any[],
-    sessionId = "acp-1",
-  ) => (bridge as Loose).handlePermissionRequest(s, { sessionId, options, toolCall });
-
   test("handlePermissionRequest passes scoped save, omits save on security warnings/destructive/unsafe ops, and always replies allow_once", async () => {
-    const asserted: any[] = [];
     const directory = process.cwd();
-    await withReloadBridge("proj_save", async (bridge) => {
-      const s = (bridge as any).getOrCreateSession("ses_save");
-      s.cwd = directory;
-      s.agent = "build";
+    // Note allow_always listed BEFORE allow_once to verify allow_once is always preferred
+    const allowBothOpts = [
+      { optionId: "allow_always", kind: "allow_always", name: "Allow always" },
+      { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
+      { optionId: "reject_once", kind: "reject_once", name: "Reject" },
+    ];
+    await runPermissionAssertScenario({
+      directory,
+      projectID: "proj_save",
+      sessionID: "ses_save",
+      permissionOptions: allowBothOpts,
+    }, async ({ asserted, session: s, permissionOptions, runPermission }) => {
       s.resolvedOpenCodeSkills = [{ id: "commit", name: "Git Commit", description: "Commit helper", content: "body" }];
 
-      // Note allow_always listed BEFORE allow_once to verify allow_once is always preferred
-      const allowBothOpts = [
-        { optionId: "allow_always", kind: "allow_always", name: "Allow always" },
-        { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
-        { optionId: "reject_once", kind: "reject_once", name: "Reject" },
-      ];
       const warningOpts = [
         {
           optionId: "allow_once",
@@ -5484,10 +5057,10 @@ describe("scoped permission save patterns", () => {
       const boolWarningOpts = [
         { optionId: "allow_once", kind: "allow_once", name: "Allow once", _meta: { "agy.security.warning": true } },
       ];
-      const permit = (toolCall: any, options = allowBothOpts) => callPermission(bridge, s, toolCall, options);
-      const shellCall = (toolCallId: string, rawInput: any, extra: any = {}, options = allowBothOpts) =>
+      const permit = (toolCall: any, options = permissionOptions) => runPermission(toolCall, options, "acp-1");
+      const shellCall = (toolCallId: string, rawInput: any, extra: any = {}, options = permissionOptions) =>
         permit({ toolCallId, kind: "execute", name: "run_command", rawInput, ...extra }, options);
-      const mcpCall = (toolCallId: string, server: string, tool: string, args: any, options = allowBothOpts) =>
+      const mcpCall = (toolCallId: string, server: string, tool: string, args: any, options = permissionOptions) =>
         permit({ toolCallId, name: "call_mcp_tool", rawInput: { ServerName: server, ToolName: tool, Arguments: args } }, options);
 
       // 1. Clean ACP shell command (CommandLine + in-workspace Cwd) -> safe command-prefix save + allow_once outcome
@@ -5544,29 +5117,26 @@ describe("scoped permission save patterns", () => {
       });
       expect(asserted.at(-1).action).toBe("edit");
       expect("save" in asserted.at(-1)).toBe(false);
-    }, {
-      ctx: {
-        permission: { assert: async (req: any) => { asserted.push(req); } },
-        session: { get: async () => ({ data: { id: "ses_save" } }) },
-      },
     });
   });
 
   test("handlePermissionRequest never selects allow_always or reject_always and attaches ACP-only edit metadata", async () => {
-    const asserted: any[] = [];
-    let shouldDeny = false;
     const directory = process.cwd();
-    await withReloadBridge("proj_perm_hardening", async (bridge) => {
-      const s = (bridge as any).getOrCreateSession("ses_perm_hardening");
-      s.cwd = directory;
-      s.agent = "build";
+    let shouldDeny = false;
+    const onceOpts = [
+      { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
+      { optionId: "reject_once", kind: "reject_once", name: "Reject" },
+    ];
+    await runPermissionAssertScenario({
+      directory,
+      projectID: "proj_perm_hardening",
+      sessionID: "ses_perm_hardening",
+      permissionOptions: onceOpts,
+      rejection: () => (shouldDeny ? new Error("Permission denied by test") : undefined),
+    }, async ({ asserted, session: s, permissionOptions, runPermission }) => {
       const filePath = path.join(directory, "src", "app.ts");
       const envPath = path.join(directory, ".env");
-      const onceOpts = [
-        { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
-        { optionId: "reject_once", kind: "reject_once", name: "Reject" },
-      ];
-      const permit = (toolCall: any, options = onceOpts) => callPermission(bridge, s, toolCall, options, "acp-hardening");
+      const permit = (toolCall: any, options = permissionOptions) => runPermission(toolCall, options, "acp-hardening");
       const editToolCall = (extra: Record<string, unknown>) => ({
         toolCallId: "edit-1",
         kind: "edit",
@@ -5655,16 +5225,6 @@ describe("scoped permission save patterns", () => {
       expect(asserted.at(-1).action).toBe("shell");
       expect("filepath" in asserted.at(-1).metadata).toBe(false);
       expect("diff" in asserted.at(-1).metadata).toBe(false);
-    }, {
-      ctx: {
-        permission: {
-          assert: async (req: any) => {
-            asserted.push(req);
-            if (shouldDeny) throw new Error("Permission denied by test");
-          },
-        },
-        session: { get: async () => ({ data: { id: "ses_perm_hardening" } }) },
-      },
     });
   });
 

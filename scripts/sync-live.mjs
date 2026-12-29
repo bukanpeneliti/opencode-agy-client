@@ -33,21 +33,18 @@ function fail(message) {
 
 function canonical(p) {
   const resolved = path.resolve(p);
-  try {
-    return realpathSync.native(resolved);
-  } catch {
-    return resolved;
-  }
+  try { return realpathSync.native(resolved); } catch { return resolved; }
 }
 
-function getRuntimeDependencyNames(text) {
+function parseDependencies(text) {
   const deps = JSON.parse(text)?.dependencies;
-  return deps && typeof deps === "object" ? Object.keys(deps).filter((name) => typeof name === "string" && name.length > 0) : [];
+  return deps && typeof deps === "object" ? deps : {};
+}
+function getRuntimeDependencyNames(text) {
+  return Object.keys(parseDependencies(text)).filter((name) => typeof name === "string" && name.length > 0);
 }
 function getDependenciesSignature(text) {
-  if (!text) return "";
-  const deps = JSON.parse(text)?.dependencies;
-  return JSON.stringify(Object.entries(deps && typeof deps === "object" ? deps : {}).sort(([a], [b]) => a.localeCompare(b)));
+  return text ? JSON.stringify(Object.entries(parseDependencies(text)).sort(([a], [b]) => a.localeCompare(b))) : "";
 }
 
 function isSafeDependencyName(name) {
@@ -83,9 +80,7 @@ process.stdout.write(JSON.stringify(failures));
 `;
   const result = runSync(process.execPath, ["--input-type=module", "-e", probeScript, JSON.stringify(depNames)], { cwd: targetDir });
   if (result.error || result.status !== 0) {
-    let errorText = result.error?.message ? String(result.error.message) : "";
-    if (!errorText && result.stderr) errorText = String(result.stderr).trim().split(/\r?\n/).filter(Boolean)[0] ?? "";
-    if (!errorText) errorText = `dependency verification probe exited with code ${result.status}`;
+    const errorText = (result.error?.message ? String(result.error.message) : "") || (result.stderr ? String(result.stderr).trim().split(/\r?\n/).filter(Boolean)[0] : "") || `dependency verification probe exited with code ${result.status}`;
     return depNames.map((dep) => ({ dep, error: errorText }));
   }
   try {
@@ -167,12 +162,8 @@ function ensureRuntimeDependenciesInstalled(targetDir, desiredPackageJsonText, o
 }
 
 function checkResult(result, label) {
-  if (result.error) {
-    fail(`${label} failed to run (${result.error.message})`);
-  }
-  if (result.status !== 0) {
-    fail(`${label} exited with code ${result.status}`);
-  }
+  if (result.error) fail(`${label} failed to run (${result.error.message})`);
+  if (result.status !== 0) fail(`${label} exited with code ${result.status}`);
 }
 
 function writeFileWithRetry(targetPath, content) {
@@ -193,20 +184,15 @@ function syncDirectoryInPlace(sourceDir, targetDir) {
   const sourceEntries = new Map(readdirSync(sourceDir, { withFileTypes: true }).map((entry) => [entry.name, entry]));
   for (const existing of readdirSync(targetDir, { withFileTypes: true })) {
     const next = sourceEntries.get(existing.name);
-    const targetPath = path.join(targetDir, existing.name);
-    if (!next || existing.isDirectory() !== next.isDirectory()) {
-      rmSync(targetPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-    }
+    if (!next || existing.isDirectory() !== next.isDirectory()) rmSync(path.join(targetDir, existing.name), { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
   for (const entry of sourceEntries.values()) {
     const sourcePath = path.join(sourceDir, entry.name);
     const targetPath = path.join(targetDir, entry.name);
-    if (entry.isDirectory()) {
-      syncDirectoryInPlace(sourcePath, targetPath);
-    } else if (entry.isFile()) {
+    if (entry.isDirectory()) syncDirectoryInPlace(sourcePath, targetPath);
+    else if (entry.isFile()) {
       const content = readFileSync(sourcePath);
-      if (existsSync(targetPath) && readFileSync(targetPath).equals(content)) continue;
-      writeFileWithRetry(targetPath, content);
+      if (!existsSync(targetPath) || !readFileSync(targetPath).equals(content)) writeFileWithRetry(targetPath, content);
     }
   }
 }
@@ -250,38 +236,34 @@ function resolveLiveTarget({ targetArg, envLiveDir, repoRoot: currentRepoRoot, r
   return siblingFallback;
 }
 
+function tryOrFail(fn) {
+  try { return fn(); } catch (err) { fail(err instanceof Error ? err.message : String(err)); }
+}
+
+function parseArgs(argv) {
+  const flagMap = new Map([["--working-tree", "workingTree"], ["--no-restart", "noRestart"], ["--dry-run", "dryRun"]]);
+  const options = { targetArg: undefined, workingTree: false, noRestart: false, dryRun: false };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--help" || arg === "-h") { console.log(USAGE); process.exit(0); }
+    if (arg === "--target") {
+      const value = argv[++i];
+      if (!value || value.startsWith("--")) fail("--target requires a path value");
+      options.targetArg = value;
+    } else if (flagMap.has(arg)) {
+      options[flagMap.get(arg)] = true;
+    } else {
+      console.error(`error: unknown flag "${arg}"`);
+      console.error(USAGE);
+      process.exit(1);
+    }
+  }
+  return options;
+}
+
 function main() {
 // --- Parse flags ---------------------------------------------------------------
-let targetArg;
-let workingTree = false;
-let noRestart = false;
-let dryRun = false;
-
-const argv = process.argv.slice(2);
-for (let i = 0; i < argv.length; i += 1) {
-  const arg = argv[i];
-  if (arg === "--help" || arg === "-h") {
-    console.log(USAGE);
-    process.exit(0);
-  } else if (arg === "--target") {
-    const value = argv[i + 1];
-    if (!value || value.startsWith("--")) {
-      fail("--target requires a path value");
-    }
-    targetArg = value;
-    i += 1;
-  } else if (arg === "--working-tree") {
-    workingTree = true;
-  } else if (arg === "--no-restart") {
-    noRestart = true;
-  } else if (arg === "--dry-run") {
-    dryRun = true;
-  } else {
-    console.error(`error: unknown flag "${arg}"`);
-    console.error(USAGE);
-    process.exit(1);
-  }
-}
+const { targetArg, workingTree, noRestart, dryRun } = parseArgs(process.argv.slice(2));
 
 const worktreesResult = runSync(gitCmd(), ["-C", repoRoot, "worktree", "list", "--porcelain"]);
 checkResult(worktreesResult, "git worktree list");
@@ -290,17 +272,12 @@ const registered = (worktreesResult.stdout || "")
   .filter((line) => line.startsWith("worktree "))
   .map((line) => canonical(line.slice("worktree ".length).trim()));
 
-let target;
-try {
-  target = resolveLiveTarget({
-    targetArg,
-    envLiveDir: process.env.OPENCODE_AGY_LIVE_DIR,
-    repoRoot,
-    registeredWorktrees: registered,
-  });
-} catch (err) {
-  fail(err instanceof Error ? err.message : String(err));
-}
+const target = tryOrFail(() => resolveLiveTarget({
+  targetArg,
+  envLiveDir: process.env.OPENCODE_AGY_LIVE_DIR,
+  repoRoot,
+  registeredWorktrees: registered,
+}));
 
 // --- Safety validation (before any write) ---------------------------------------
 if (!existsSync(target)) {
@@ -340,29 +317,21 @@ if (workingTree) {
 }
 
 if (dryRun) {
-  if (getRuntimeDependencyNames(desiredPackageJsonText).length > 0) {
-    console.log(`dry-run: verify runtime dependencies and run npm install --no-package-lock in ${target} if needed`);
-  }
+  const plan = [];
+  if (getRuntimeDependencyNames(desiredPackageJsonText).length > 0) plan.push(`dry-run: verify runtime dependencies and run npm install --no-package-lock in ${target} if needed`);
   if (workingTree) {
-    console.log(`dry-run: sync ${repoSrc} into ${targetSrc} in place and remove stale files`);
-    console.log(`dry-run: copy ${repoPackageJson} to ${targetPackageJson}`);
+    plan.push(`dry-run: sync ${repoSrc} into ${targetSrc} in place and remove stale files`);
+    plan.push(`dry-run: copy ${repoPackageJson} to ${targetPackageJson}`);
   } else {
-    console.log(`dry-run: git -C ${target} checkout --detach --force ${headSha}`);
-    console.log(`dry-run: git -C ${target} clean -fd -- src`);
+    plan.push(`dry-run: git -C ${target} checkout --detach --force ${headSha}`);
+    plan.push(`dry-run: git -C ${target} clean -fd -- src`);
   }
-  if (!noRestart) {
-    console.log("dry-run: would run opencode service restart (skipped in dry-run)");
-  } else {
-    console.log("dry-run: opencode service restart skipped (--no-restart)");
-  }
+  plan.push(noRestart ? "dry-run: opencode service restart skipped (--no-restart)" : "dry-run: would run opencode service restart (skipped in dry-run)");
+  console.log(plan.join("\n"));
   process.exit(0);
 }
 
-try {
-  ensureRuntimeDependenciesInstalled(target, desiredPackageJsonText, { restorePackageJsonOnFailure: !workingTree });
-} catch (err) {
-  fail(err instanceof Error ? err.message : String(err));
-}
+tryOrFail(() => ensureRuntimeDependenciesInstalled(target, desiredPackageJsonText, { restorePackageJsonOnFailure: !workingTree }));
 
 if (workingTree) {
   console.log(`Copying working-tree src/ and package.json into ${target}`);
@@ -388,23 +357,13 @@ if (!exe) {
   fail("opencode.exe was not found on PATH; cannot run opencode service restart");
 }
 console.log(`Running ${exe} service restart`);
-const restartResult = runSync(exe, ["service", "restart"], { stdio: "inherit" });
-if (restartResult.error) {
-  fail(`opencode service restart failed to run (${restartResult.error.message})`);
-}
-if (restartResult.status !== 0) {
-  fail(`opencode service restart exited with code ${restartResult.status}`);
-}
+checkResult(runSync(exe, ["service", "restart"], { stdio: "inherit" }), "opencode service restart");
 console.log("OpenCode service restart complete.");
 }
 
 function canonicalEntryPath(filePath) {
   const resolved = path.resolve(filePath);
-  try {
-    return realpathSync(resolved);
-  } catch {
-    return resolved;
-  }
+  try { return realpathSync(resolved); } catch { return resolved; }
 }
 
 function isMainEntry() {

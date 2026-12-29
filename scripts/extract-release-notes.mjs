@@ -18,26 +18,18 @@ const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 function markFenceLines(lines) {
   const inFence = new Array(lines.length).fill(false);
   const unclosedFenceLines = [];
-  let open = false;
   let openLine = -1;
   for (let i = 0; i < lines.length; i += 1) {
-    if (open && RELEASE_HEADING_RE.test(lines[i])) {
+    if (openLine !== -1 && RELEASE_HEADING_RE.test(lines[i])) {
       unclosedFenceLines.push(openLine);
-      open = false;
+      openLine = -1;
     }
     if (lines[i].trim().startsWith("```")) {
       inFence[i] = true;
-      if (open) {
-        open = false;
-      } else {
-        open = true;
-        openLine = i;
-      }
-    } else {
-      inFence[i] = open;
-    }
+      openLine = openLine === -1 ? i : -1;
+    } else inFence[i] = openLine !== -1;
   }
-  if (open) unclosedFenceLines.push(openLine);
+  if (openLine !== -1) unclosedFenceLines.push(openLine);
   return { inFence, unclosedFenceLines };
 }
 
@@ -70,32 +62,21 @@ export function extractReleaseNotes(changelogText, version) {
   const headingRe = new RegExp(`^## (?:\\[${versionPattern}\\]|${versionPattern})(?:\\s.*)?$`);
 
   let headingIndex = -1;
-  let heading = null;
   let duplicateCount = 0;
   for (let i = 0; i < lines.length; i += 1) {
-    if (inFence[i]) continue;
-    if (headingRe.test(lines[i])) {
-      duplicateCount += 1;
-      if (headingIndex === -1) {
-        headingIndex = i;
-        heading = lines[i];
-      }
-    }
+    if (inFence[i] || !headingRe.test(lines[i])) continue;
+    duplicateCount += 1;
+    if (headingIndex === -1) headingIndex = i;
   }
-
-  if (headingIndex === -1) {
-    return { found: false, heading: null, body: "", duplicateCount: 0 };
-  }
-
+  if (headingIndex === -1) return { found: false, heading: null, body: "", duplicateCount: 0 };
   const bodyLines = [];
   for (let i = headingIndex + 1; i < lines.length; i += 1) {
     if (!inFence[i] && /^## /.test(lines[i])) break;
     bodyLines.push(lines[i]);
   }
-  while (bodyLines.length > 0 && bodyLines[0].trim() === "") bodyLines.shift();
-  while (bodyLines.length > 0 && bodyLines[bodyLines.length - 1].trim() === "") bodyLines.pop();
-
-  return { found: true, heading, body: bodyLines.join("\n"), duplicateCount };
+  while (bodyLines[0]?.trim() === "") bodyLines.shift();
+  while (bodyLines.at(-1)?.trim() === "") bodyLines.pop();
+  return { found: true, heading: lines[headingIndex], body: bodyLines.join("\n"), duplicateCount };
 }
 
 export function validateReleaseNotes(body) {
@@ -276,22 +257,14 @@ function parseArgs(argv) {
   const options = { version: null, out: null, check: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === "--check") {
-      options.check = true;
-    } else if (arg === "--out") {
-      const value = argv[i + 1];
-      if (value === undefined || value === "" || value.startsWith("-")) {
-        fail("--out requires a path value");
-      }
+    if (arg === "--check") options.check = true;
+    else if (arg === "--out") {
+      const value = argv[++i];
+      if (!value || value.startsWith("-")) fail("--out requires a path value");
       options.out = value;
-      i += 1;
-    } else if (arg.startsWith("-")) {
-      fail(`unknown flag "${arg}"`);
-    } else if (options.version === null) {
-      options.version = arg;
-    } else {
-      fail(`unexpected extra argument "${arg}"`);
-    }
+    } else if (arg.startsWith("-")) fail(`unknown flag "${arg}"`);
+    else if (options.version === null) options.version = arg;
+    else fail(`unexpected extra argument "${arg}"`);
   }
   return options;
 }
@@ -352,11 +325,7 @@ function main() {
 
 function canonicalEntryPath(filePath) {
   const resolved = resolve(filePath);
-  try {
-    return realpathSync(resolved);
-  } catch {
-    return resolved;
-  }
+  try { return realpathSync(resolved); } catch { return resolved; }
 }
 
 function isMainEntry() {

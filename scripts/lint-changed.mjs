@@ -81,36 +81,21 @@ function isModuleMockCall(node) {
 
 function collectSafetyCommentLines(sourceFile, sourceText) {
   const safetyLines = new Set();
-  const seenRanges = new Set();
-
   const recordRange = (range) => {
-    const key = `${range.pos}:${range.end}`;
-    if (seenRanges.has(key)) return;
-    seenRanges.add(key);
-    const commentText = sourceText.slice(range.pos, range.end);
-    if (!commentText.includes(SAFETY_MARKER)) return;
+    if (!sourceText.slice(range.pos, range.end).includes(SAFETY_MARKER)) return;
     const startLine = sourceFile.getLineAndCharacterOfPosition(range.pos).line + 1;
-    const endPos = Math.max(range.pos, range.end - 1);
-    const endLine = sourceFile.getLineAndCharacterOfPosition(endPos).line + 1;
+    const endLine = sourceFile.getLineAndCharacterOfPosition(Math.max(range.pos, range.end - 1)).line + 1;
     for (let line = startLine; line <= endLine; line++) safetyLines.add(line);
   };
-
   const inspectPos = (node) => {
     if (node.pos >= 0 && node.pos <= sourceText.length) {
-      const leading = ts.getLeadingCommentRanges(sourceText, node.pos);
-      if (leading) for (const range of leading) recordRange(range);
+      for (const range of ts.getLeadingCommentRanges(sourceText, node.pos) ?? []) recordRange(range);
     }
     if (node.end >= 0 && node.end <= sourceText.length) {
-      const trailing = ts.getTrailingCommentRanges(sourceText, node.end);
-      if (trailing) for (const range of trailing) recordRange(range);
+      for (const range of ts.getTrailingCommentRanges(sourceText, node.end) ?? []) recordRange(range);
     }
   };
-
-  const walk = (node) => {
-    inspectPos(node);
-    ts.forEachChild(node, walk);
-  };
-
+  const walk = (node) => { inspectPos(node); ts.forEachChild(node, walk); };
   walk(sourceFile);
   inspectPos(sourceFile.endOfFileToken);
   return safetyLines;
@@ -235,30 +220,18 @@ function parseUnifiedDiffLines(diffText) {
   const fileLines = new Map();
   let currentFile;
   let inHunk = false;
-
   for (const line of diffText.split(/\r?\n/)) {
     if (line.startsWith("diff --git ")) {
       currentFile = undefined;
       inHunk = false;
-      continue;
-    }
-    if (!inHunk && line.startsWith("+++ ")) {
+    } else if (!inHunk && line.startsWith("+++ ")) {
       const target = line.slice(4);
-      if (target === "/dev/null") {
-        currentFile = undefined;
-      } else if (target.startsWith("b/")) {
-        const relPath = toPosixPath(target.slice(2));
-        currentFile = isEligibleRepoPath(relPath) ? relPath : undefined;
-        if (currentFile && !fileLines.has(currentFile)) fileLines.set(currentFile, new Set());
-      } else {
-        currentFile = undefined;
-      }
-      continue;
-    }
-    if (line.startsWith("@@ ")) {
+      const relPath = target.startsWith("b/") ? toPosixPath(target.slice(2)) : undefined;
+      currentFile = relPath && isEligibleRepoPath(relPath) ? relPath : undefined;
+      if (currentFile && !fileLines.has(currentFile)) fileLines.set(currentFile, new Set());
+    } else if (line.startsWith("@@ ")) {
       inHunk = true;
-      if (!currentFile) continue;
-      const match = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(line);
+      const match = currentFile && /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(line);
       if (!match) continue;
       const start = Number(match[1]);
       const count = match[2] === undefined ? 1 : Number(match[2]);
@@ -267,7 +240,6 @@ function parseUnifiedDiffLines(diffText) {
       for (let ln = start; ln < start + count; ln++) set.add(ln);
     }
   }
-
   return fileLines;
 }
 
@@ -406,11 +378,7 @@ function runCli(argv) {
 
 function canonicalEntryPath(filePath) {
   const resolved = path.resolve(filePath);
-  try {
-    return fs.realpathSync(resolved);
-  } catch {
-    return resolved;
-  }
+  try { return fs.realpathSync(resolved); } catch { return resolved; }
 }
 
 function isMainEntry() {

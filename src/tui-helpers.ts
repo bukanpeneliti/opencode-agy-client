@@ -95,14 +95,8 @@ interface BlockTransitionNotice { readonly transition: "blocked" | "unblocked"; 
 export function formatBlockTransitionNotice(previous: AgyBlockState | undefined, next: AgyBlockState | undefined, nowMs = Date.now()): BlockTransitionNotice | undefined {
   const wasBlocked = isBlockActive(previous, nowMs), blocked = isBlockActive(next, nowMs);
   if (wasBlocked === blocked) return undefined;
-  return blocked
-    ? {
-        transition: "blocked", title: "Antigravity paused",
-        message: next?.kind === "tos_disabled"
-          ? TOS_DISABLED_MESSAGE
-          : "Antigravity quota is paused during cooldown.",
-      }
-    : { transition: "unblocked", title: "Antigravity resumed", message: "Antigravity quota checks are active again." };
+  if (!blocked) return { transition: "unblocked", title: "Antigravity resumed", message: "Antigravity quota checks are active again." };
+  return { transition: "blocked", title: "Antigravity paused", message: next?.kind === "tos_disabled" ? TOS_DISABLED_MESSAGE : "Antigravity quota is paused during cooldown." };
 }
 
 interface BlockAlertTransition {
@@ -117,14 +111,8 @@ export function nextBlockAlertState(
 ): BlockAlertTransition {
   const prevBlock = previous?.block, wasBlocked = isBlockActive(prevBlock, nowMs);
   let block: AgyBlockState = { kind: "none" }, alert = "", notice: BlockTransitionNotice | undefined;
-  if (event.kind === "state_changed") {
-    block = event.block;
-    alert = block.kind === "none" ? "" : (block.message ?? "");
-    notice = formatBlockTransitionNotice(prevBlock, block, nowMs);
-  } else if ((event.kind === "session_reset" || event.kind === "quota_updated") && prevBlock?.kind === "tos_disabled") {
-    block = prevBlock;
-    alert = previous?.alert ?? block.message ?? "";
-  }
+  if (event.kind === "state_changed") { block = event.block; alert = block.kind === "none" ? "" : (block.message ?? ""); notice = formatBlockTransitionNotice(prevBlock, block, nowMs); }
+  else if ((event.kind === "session_reset" || event.kind === "quota_updated") && prevBlock?.kind === "tos_disabled") { block = prevBlock; alert = previous?.alert ?? block.message ?? ""; }
   const isBlocked = isBlockActive(block, nowMs);
   return { block, alert, wasBlocked, isBlocked, resumed: wasBlocked && !isBlocked, ...(notice ? { notice } : {}) };
 }
@@ -505,28 +493,21 @@ export function createQuotaSequenceGuard() {
   return { next: () => ++seq, isLatest: (candidate: number) => candidate > 0 && candidate === seq, invalidate: () => { seq += 1; }, current: () => seq };
 }
 
-interface ServerConnectedSource { readonly on: (type: "server.connected", handler: () => void) => (() => void) | void; }
-interface RpcEventStreamSource { readonly on: (type: any, handler: (event: any) => void) => (() => void) | void; }
+interface HostEventSource { readonly on: (type: any, handler: (event?: any) => void) => (() => void) | void; }
 
-export function subscribeServerReconnect(data: ServerConnectedSource | undefined, onReconnect: () => void): () => void {
-  if (!data) return () => {};
+function subscribeHostEvent(data: HostEventSource | undefined, type: string, onEvent: (event?: any) => void, requireOn = false): () => void {
+  if (!data || (requireOn && typeof data.on !== "function")) return () => {};
   let active = true;
-  const dispose = data.on("server.connected", () => { if (active) onReconnect(); });
+  const dispose = data.on(type, (event) => { if (active) onEvent(event); });
   return () => { if (!active) return; active = false; if (typeof dispose === "function") dispose(); };
 }
-
-interface PluginUpdatedSource { readonly on: (type: "plugin.updated", handler: (event: any) => void) => (() => void) | void; }
 
 /** Subscribes to plugin inventory changes; returns a no-op cleanup when the host event bus is unavailable. */
-export function subscribePluginUpdated(data: PluginUpdatedSource | undefined, onPluginUpdated: () => void): () => void {
-  if (!data || typeof data.on !== "function") return () => {};
-  let active = true;
-  const dispose = data.on("plugin.updated", () => { if (active) onPluginUpdated(); });
-  return () => { if (!active) return; active = false; if (typeof dispose === "function") dispose(); };
-}
+export const subscribeServerReconnect = (data: HostEventSource | undefined, onReconnect: () => void): () => void => subscribeHostEvent(data, "server.connected", () => onReconnect());
+export const subscribePluginUpdated = (data: HostEventSource | undefined, onPluginUpdated: () => void): () => void => subscribeHostEvent(data, "plugin.updated", () => onPluginUpdated(), true);
 
 export function subscribeAgyRpcEvents(
-  data: RpcEventStreamSource | undefined,
+  data: HostEventSource | undefined,
   handlers: {
     readonly onQuotaUpdated?: (payload: QuotaUpdatedEventPayload) => void;
     readonly onStateChanged?: (state: AgyBlockState) => void;
@@ -537,10 +518,7 @@ export function subscribeAgyRpcEvents(
   if (!data) return () => {};
   let active = true;
   const cleanups: Array<() => void> = [];
-  const disposeAll = () => {
-    for (const c of cleanups) { try { c(); } catch {} }
-    cleanups.length = 0;
-  };
+  const disposeAll = () => { for (const c of cleanups) { try { c(); } catch {} } cleanups.length = 0; };
   const bindings: ReadonlyArray<readonly [string, ((p: any) => void) | undefined, (r: unknown) => unknown]> = [
     [AGY_RPC_EVENT_TYPES.quotaUpdated, handlers.onQuotaUpdated, (r) => parseQuotaUpdatedEventData(r)],
     [AGY_RPC_EVENT_TYPES.stateChanged, handlers.onStateChanged, (r) => parseBlockState(r)],
@@ -550,12 +528,7 @@ export function subscribeAgyRpcEvents(
   try {
     for (const [type, handler, parse] of bindings) {
       if (!handler) continue;
-      const dispose = data.on(type, (evt: unknown) => {
-        if (!active) return;
-        const payload = parse(evt);
-        if (payload !== undefined) handler(payload);
-      });
-      if (typeof dispose === "function") cleanups.push(dispose);
+      cleanups.push(subscribeHostEvent(data, type, (evt?: unknown) => { if (!active) return; const payload = parse(evt); if (payload !== undefined) handler(payload); }));
     }
   } catch (err) {
     active = false;
@@ -803,32 +776,22 @@ export function formatMcpServerDetail(server: AgyAvailableMcpServer, scope: "cod
   return parts.join(" · ");
 }
 
-function buildMcpServerRowEntries(availableServers: readonly AgyAvailableMcpServer[], allow: readonly string[], deny: readonly string[], scope: "codeMode" | "mcpForward") {
-  const allowSet = new Set(allow), denySet = new Set(deny), seen = new Set<string>();
-  const entries: Array<{ readonly name: string; readonly available: boolean; readonly eligible: boolean; readonly allow: boolean; readonly deny: boolean; readonly server?: AgyAvailableMcpServer }> = [];
-  for (const s of availableServers) {
-    const name = s.name.trim();
-    if (!name || seen.has(name)) continue;
-    seen.add(name);
-    entries.push({ name, available: true, eligible: scope === "codeMode" ? s.codeModeEligible : s.forwardEligible, allow: allowSet.has(name), deny: denySet.has(name), server: s });
-  }
-  for (const name of new Set([...allow, ...deny])) {
-    if (!name.trim() || seen.has(name)) continue;
-    seen.add(name);
-    entries.push({ name, available: false, eligible: false, allow: allowSet.has(name), deny: denySet.has(name) });
-  }
-  return entries;
-}
-
 export function buildMcpServerRowModels(availableServers: readonly AgyAvailableMcpServer[], allow: readonly string[], deny: readonly string[], scope: "codeMode" | "mcpForward") {
-  const hasExplicitAllow = allow.length > 0;
-  return buildMcpServerRowEntries(availableServers, allow, deny, scope).map((e) => {
-    if (!e.available || !e.server) {
-      return { name: e.name, enabled: false, available: false, eligible: false, stale: true, type: "unknown" as const, status: "unknown" as const, detail: "not in OpenCode MCP settings (select to remove)" };
+  const allowSet = new Set(allow), denySet = new Set(deny), seen = new Set<string>(), hasExplicitAllow = allow.length > 0;
+  const rows: Array<{ name: string; enabled: boolean; available: boolean; eligible: boolean; stale: boolean; type: AgyAvailableMcpServer["type"] | "unknown"; status: AgyAvailableMcpServer["status"] | "unknown"; detail: string }> = [];
+  const pushRow = (name: string, server?: AgyAvailableMcpServer) => {
+    if (!name.trim() || seen.has(name)) return;
+    seen.add(name);
+    if (!server) {
+      rows.push({ name, enabled: false, available: false, eligible: false, stale: true, type: "unknown", status: "unknown", detail: "not in OpenCode MCP settings (select to remove)" });
+      return;
     }
-    const enabled = e.eligible && isMcpServerEnabled(allow, deny, e.name, scope);
-    return { name: e.name, enabled, available: true, eligible: e.eligible, stale: false, type: e.server.type, status: e.server.status, detail: formatMcpServerDetail(e.server, scope, hasExplicitAllow, e.allow, e.deny) };
-  });
+    const eligible = scope === "codeMode" ? server.codeModeEligible : server.forwardEligible;
+    rows.push({ name, enabled: eligible && isMcpServerEnabled(allow, deny, name, scope), available: true, eligible, stale: false, type: server.type, status: server.status, detail: formatMcpServerDetail(server, scope, hasExplicitAllow, allowSet.has(name), denySet.has(name)) });
+  };
+  for (const s of availableServers) pushRow(s.name.trim(), s);
+  for (const name of new Set([...allow, ...deny])) pushRow(name);
+  return rows;
 }
 
 export function buildMcpServerPickerItems(availableServers: readonly AgyAvailableMcpServer[], allow: readonly string[], deny: readonly string[], scope: "codeMode" | "mcpForward") {
@@ -1012,29 +975,18 @@ export function getAgyControlByRowId(id: SettingsRowId): AgySettingsControlSpec 
   return (cachedControlByRowId ??= new Map(AGY_SETTINGS_CONTROL_ROWS.map((c) => [c.rowId, c]))).get(id);
 }
 
-function classifyMcpServerNames(availableServers: readonly AgyAvailableMcpServer[], allow: readonly string[], deny: readonly string[], scope: "codeMode" | "mcpForward") {
-  const eligible: string[] = [], enabledNames: string[] = [];
-  for (const row of buildMcpServerRowModels(availableServers, allow, deny, scope)) {
-    if (!row.stale && row.eligible) { eligible.push(row.name); if (row.enabled) enabledNames.push(row.name); }
-  }
-  return { eligible, enabledNames };
-}
-
-function formatCodeModeMcpSummary(snapshot: AgySettingsSnapshot): string {
+function formatMcpSummary(snapshot: AgySettingsSnapshot, scope: "codeMode" | "mcpForward"): string {
   const eff = snapshot.effective;
-  const { eligible, enabledNames } = classifyMcpServerNames(snapshot.availableMcpServers, eff.codeMode.mcpAllow, eff.codeMode.mcpDeny, "codeMode");
-  if (eligible.length === 0) {
-    const fallback = eff.codeMode.mcpAllow.length > 0 ? formatMcpListSummary(eff.codeMode.mcpAllow) : eff.codeMode.mcpDeny.length > 0 ? `${eff.codeMode.mcpDeny.length} blocked` : "All connected";
+  const allow = scope === "codeMode" ? eff.codeMode.mcpAllow : eff.mcpForward.allow;
+  const deny = scope === "codeMode" ? eff.codeMode.mcpDeny : eff.mcpForward.deny;
+  if (scope === "mcpForward" && snapshot.availableMcpServers.length === 0) return formatMcpListSummary(allow, "None") + " ▸";
+  const eligible: string[] = [], enabledNames: string[] = [];
+  for (const row of buildMcpServerRowModels(snapshot.availableMcpServers, allow, deny, scope)) if (!row.stale && row.eligible) { eligible.push(row.name); if (row.enabled) enabledNames.push(row.name); }
+  if (scope === "codeMode" && eligible.length === 0) {
+    const fallback = allow.length > 0 ? formatMcpListSummary(allow) : deny.length > 0 ? `${deny.length} blocked` : "All connected";
     return fallback + " ▸";
   }
-  if (eff.codeMode.mcpAllow.length === 0 && enabledNames.length === eligible.length) return "All connected ▸";
-  return `${formatMcpListSummary(enabledNames, "None")} ▸`;
-}
-
-function formatMcpForwardSummary(snapshot: AgySettingsSnapshot): string {
-  const eff = snapshot.effective;
-  if (snapshot.availableMcpServers.length === 0) return formatMcpListSummary(eff.mcpForward.allow, "None") + " ▸";
-  const { enabledNames } = classifyMcpServerNames(snapshot.availableMcpServers, eff.mcpForward.allow, eff.mcpForward.deny, "mcpForward");
+  if (scope === "codeMode" && allow.length === 0 && enabledNames.length === eligible.length) return "All connected ▸";
   return `${formatMcpListSummary(enabledNames, "None")} ▸`;
 }
 
@@ -1058,9 +1010,9 @@ export function buildSettingsMenuRows(snapshot: AgySettingsSnapshot): SettingsMe
     ...(tokenView.canClear ? [row("quotaBridge.token.clear", "Clear saved token", "Clear", "Remove the saved token and use a temporary session token.")] : []),
     { kind: "section", title: "MCP Servers" },
     ctrl("codeMode.enabled"),
-    row("codeMode.mcpServers", "Code Mode MCP servers", formatCodeModeMcpSummary(snapshot), "Choose which MCP servers Antigravity can use in Code Mode.", { overridden: overrides.codeMode?.mcpAllow !== undefined || overrides.codeMode?.mcpDeny !== undefined }),
+    row("codeMode.mcpServers", "Code Mode MCP servers", formatMcpSummary(snapshot, "codeMode"), "Choose which MCP servers Antigravity can use in Code Mode.", { overridden: overrides.codeMode?.mcpAllow !== undefined || overrides.codeMode?.mcpDeny !== undefined }),
     ctrl("mcpForward.enabled"),
-    row("mcpForward.servers", "MCP forwarding servers", formatMcpForwardSummary(snapshot), "Choose which MCP servers connect directly to Antigravity.", { overridden: overrides.mcpForward?.allow !== undefined || overrides.mcpForward?.deny !== undefined }),
+    row("mcpForward.servers", "MCP forwarding servers", formatMcpSummary(snapshot, "mcpForward"), "Choose which MCP servers connect directly to Antigravity.", { overridden: overrides.mcpForward?.allow !== undefined || overrides.mcpForward?.deny !== undefined }),
   ];
 }
 

@@ -258,7 +258,7 @@ interface QuotaPaceAssessment {
 }
 
 export function describeQuotaPace(pct: number, entry?: QuotaEntryLike, nowMs = Date.now()): QuotaPaceAssessment {
-  const label = (entry?.label || entry?.name || "Quota").trim() || "Quota";
+  const label = entry?.label?.trim() || entry?.name?.trim() || "Quota";
   let level: QuotaBadgeLevel = pct <= 15 ? "low" : pct <= 35 ? "warn" : "ok";
   let mode: QuotaPaceAssessment["mode"] = "static";
   let expectedPct: number | undefined, delta: number | undefined;
@@ -394,12 +394,12 @@ export function truncateText(text: string, maxLength = 160): string {
 
 export function formatSidebarAlert(rawAlert?: string, block?: AgyBlockState, nowMs = Date.now()): QuotaSidebarAlert | undefined {
   if (block?.kind === "tos_disabled") {
-    const line = normalizeSingleLine(block.message ?? rawAlert ?? TOS_DISABLED_MESSAGE);
+    const line = normalizeSingleLine(block.message ?? "") || normalizeSingleLine(rawAlert ?? "") || TOS_DISABLED_MESSAGE;
     return line ? { level: "low", text: truncateText(line) } : undefined;
   }
   if (block?.kind === "cooldown") {
     if (!isBlockActive(block, nowMs)) return undefined;
-    const line = normalizeSingleLine(block.message ?? rawAlert ?? "Antigravity cooldown active.");
+    const line = normalizeSingleLine(block.message ?? "") || normalizeSingleLine(rawAlert ?? "") || "Antigravity cooldown active.";
     return line ? { level: "warn", text: truncateText(line) } : undefined;
   }
   const line = typeof rawAlert === "string" ? normalizeSingleLine(rawAlert) : "";
@@ -460,7 +460,7 @@ export function extractHttpPluginErrorMessage(response: unknown, fallback = "Ant
   const body = isRecord(response.json) ? response.json : undefined;
   const data = body && isRecord(body.data) ? body.data : undefined;
   const msg =
-    (body && typeof body.message === "string" && body.message) ||
+    (body && typeof body.message === "string" && body.message.trim()) ||
     (data && typeof data.message === "string" && data.message) ||
     (typeof response.text === "string" && normalizeSingleLine(response.text)) ||
     (typeof response.error === "string" && response.error) ||

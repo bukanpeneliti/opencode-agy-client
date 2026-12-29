@@ -66,6 +66,7 @@ import {
   subscribeAgyRpcEvents,
   subscribePluginUpdated,
   subscribeServerReconnect,
+  TOS_DISABLED_MESSAGE,
   truncateText,
   validateQuotaBridgePortInput,
   validateQuotaBridgeTokenInput,
@@ -2092,5 +2093,35 @@ describe("shared pure UI state helpers", () => {
     expect(truncateText("abc", 1)).toBe("…");
     expect(truncateText("abc", 0)).toBe("");
     expect(truncateText("abc", -1)).toBe("");
+  });
+
+  const b40Now = 1_000_000;
+  const b40PaceCases: Array<[string, QuotaEntryLike, string]> = [
+    ["whitespace label falls back to trimmed name", { name: "  Gemini 5h  ", label: "   ", percentRemaining: 50 }, "Gemini 5h: 50% left (good)."],
+    ["empty label falls back to trimmed name", { name: "Gemini 5h", label: "", percentRemaining: 50 }, "Gemini 5h: 50% left (good)."],
+    ["whitespace label and name fall back to Quota", { name: "   ", label: "\t ", percentRemaining: 50 }, "Quota: 50% left (good)."],
+  ];
+  test.each(b40PaceCases)("B40 describeQuotaPace: %s", (_name, entry, expectedTooltip) => {
+    expect(describeQuotaPace(50, entry, b40Now).tooltip).toBe(expectedTooltip);
+  });
+
+  const b40SidebarCases: Array<[string, string, AgyBlockState | undefined, ReturnType<typeof formatSidebarAlert>]> = [
+    ["empty rawAlert with tos_disabled block", "", { kind: "tos_disabled" }, { level: "low", text: TOS_DISABLED_MESSAGE }],
+    ["whitespace rawAlert with tos_disabled block", "  \n ", { kind: "tos_disabled" }, { level: "low", text: TOS_DISABLED_MESSAGE }],
+    ["empty rawAlert with active cooldown block", "", { kind: "cooldown", untilMs: b40Now + 60_000 }, { level: "warn", text: "Antigravity cooldown active." }],
+    ["whitespace rawAlert with active cooldown block", " \t ", { kind: "cooldown", untilMs: b40Now + 60_000 }, { level: "warn", text: "Antigravity cooldown active." }],
+    ["empty rawAlert without block", "", undefined, undefined],
+  ];
+  test.each(b40SidebarCases)("B40 formatSidebarAlert: %s", (_name, rawAlert, block, expected) => {
+    expect(formatSidebarAlert(rawAlert, block, b40Now)).toEqual(expected);
+  });
+
+  const b40HttpCases: Array<[string, unknown, string]> = [
+    ["whitespace-only body.message falls back to data.message", { json: { message: "   ", data: { message: "nested" } } }, "nested"],
+    ["empty body.message falls back to data.message", { json: { message: "", data: { message: "nested" } } }, "nested"],
+    ["padded body.message is trimmed", { json: { message: "  json msg  ", data: { message: "nested" } } }, "json msg"],
+  ];
+  test.each(b40HttpCases)("B40 extractHttpPluginErrorMessage: %s", (_name, response, expected) => {
+    expect(extractHttpPluginErrorMessage(response)).toBe(expected);
   });
 });

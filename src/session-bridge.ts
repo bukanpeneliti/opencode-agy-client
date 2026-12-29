@@ -23,10 +23,10 @@ import type { AgyBlockState, AgyCooldownInfo } from "./rpc.js";
 import type { SubagentBroker } from "./subagent-broker.js";
 import {
   ACP_PROVIDER_ID, ACP_STREAM_API_ERROR_NOTICE_PATTERN, ACP_STREAM_UNKNOWN_MODEL_KEY_PATTERN,
-  ACP_UNKNOWN_MODEL_KEY_HINT, API_ERROR_ABORT_PATTERN, buildHistoryCheckpointWindow, buildPlainTextHandoffBlock, buildThinPromptBlocks,
+  ACP_UNKNOWN_MODEL_KEY_HINT, API_ERROR_ABORT_PATTERN, BACKGROUND_RESULT_RE, buildHistoryCheckpointWindow, buildPlainTextHandoffBlock, buildThinPromptBlocks,
   canonicalJson, capHistoryWindowAtToolBoundary, capSubagentBackgroundResults, classifyQuotaError, defaultContextLimitForModel,
   decideHistorySync, extendPromptGroupFingerprints, extractPriorPromptMessages, extractTrailingUserMessages, fingerprintPromptGroups, formatCooldownDuration, FULL_HANDOFF_MAX_CHARS, HISTORY_CHECKPOINT_MAX_PERSISTED,
-  hasNonAcpAssistantHistory, isAcpStreamApiErrorNotice, isAuthFailureText, isGlobalBreakerError, isLocalStatusMessage, isOrchestratorModel, isQuotaFailureError, isTosDisabledError, PLUGIN_VERSION, quotaBucketForModel,
+  hasNonAcpAssistantHistory, isAcpStreamApiErrorNotice, isAuthFailureText, isGlobalBreakerError, isLocalStatusMessage, isOrchestratorModel, isQuotaFailureError, isTosDisabledError, parseBackgroundResultAttrs, PLUGIN_VERSION, quotaBucketForModel,
   sliceDeltaMessages, type HistoryCheckpoint, type PersistedHistoryWindow, type QuotaBucket, type QuotaErrorClassification, type QuotaErrorKind,
 } from "./prompt-guard.js";
 import { createAcpApiCallError, mapAcpStopReason, toUpstreamApiCallError, type UnifiedFinishReason } from "./session-errors.js";
@@ -1321,16 +1321,7 @@ export function buildTokenUsage(raw?: AcpPromptResult["usage"]): { readonly inpu
   return { input: noCache ?? 0, output: text ?? 0, reasoning: reasoning ?? 0, cache: { read: cacheRead ?? 0, write: cacheWrite ?? 0 } };
 }
 
-const SUBAGENT_BG_RESULT_RE = /<background-result\b([^>]*)>[\s\S]*?<\/background-result>/g;
-const BG_ATTR_RE = /\b([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
 const isDefaultSessionTitle = (t: string) => /^(?:\(?untitled\)?|(?:new|child)\s+session(?:\s*-\s*\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)?)$/i.test(t.trim());
-
-function parseBgAttrs(attrText: string): { kind?: string; sessionID?: string; state?: string; description?: string } {
-  const out: Record<string, string> = {};
-  BG_ATTR_RE.lastIndex = 0;
-  for (const m of attrText.matchAll(BG_ATTR_RE)) out[m[1]] = (m[2] ?? m[3] ?? "").trim();
-  return out;
-}
 
 const msgText = (msg: any) => typeof msg?.content === "string" ? msg.content.trim()
   : Array.isArray(msg?.content) ? msg.content.flatMap((p: any) => (p?.type === "text" && typeof p.text === "string" ? [p.text] : [])).join("\n").trim() : "";
@@ -1354,8 +1345,8 @@ function inspectBackgroundOnlyPrompt(prompt: readonly any[], trailing = extractT
   const childIds: string[] = [], rawBlocks: string[] = [];
   let hasNonCompleted = false, hasOther = false;
   const scan = (txt: string) => {
-    const rem = txt.replace(SUBAGENT_BG_RESULT_RE, (full, attrsText: string) => {
-      const a = parseBgAttrs(attrsText ?? "");
+    const rem = txt.replace(BACKGROUND_RESULT_RE, (full, attrsText: string) => {
+      const a = parseBackgroundResultAttrs(attrsText ?? "");
       if (a.kind !== "subagent" || !a.sessionID) { hasOther = true; return full; }
       childIds.push(a.sessionID); rawBlocks.push(full);
       if (a.state !== "completed") hasNonCompleted = true;
@@ -1448,9 +1439,9 @@ function filterSettledBackgroundPrompt(
   let scanIdx = 0;
   for (const m of trailing) {
     const scan = (text: string) => {
-      SUBAGENT_BG_RESULT_RE.lastIndex = 0;
-      for (const match of text.matchAll(SUBAGENT_BG_RESULT_RE)) {
-        const a = parseBgAttrs(match[1] ?? "");
+      BACKGROUND_RESULT_RE.lastIndex = 0;
+      for (const match of text.matchAll(BACKGROUND_RESULT_RE)) {
+        const a = parseBackgroundResultAttrs(match[1] ?? "");
         if (a.kind !== "subagent" || !a.sessionID) continue;
         ids.push(a.sessionID);
         if (a.state === "cancelled") {
@@ -1509,9 +1500,9 @@ function filterSettledBackgroundPrompt(
     return "";
   };
   const replaceBlocks = (text: string, isTrailing: boolean): string => {
-    SUBAGENT_BG_RESULT_RE.lastIndex = 0;
-    return text.replace(SUBAGENT_BG_RESULT_RE, (full: string, attrText: string) => {
-      const a = parseBgAttrs(attrText ?? "");
+    BACKGROUND_RESULT_RE.lastIndex = 0;
+    return text.replace(BACKGROUND_RESULT_RE, (full: string, attrText: string) => {
+      const a = parseBackgroundResultAttrs(attrText ?? "");
       if (a.kind !== "subagent" || !a.sessionID) return full;
       const sid = a.sessionID, currentReplaceIdx = isTrailing ? replaceIdx++ : -1;
       const k = `${sid}:${a.state ?? ""}`;
@@ -5553,8 +5544,8 @@ export class AgySessionBridge {
       const stripText = (text: string) => {
         if (!text.includes("<background-result")) return { text, stripped: false };
         let stripped = false;
-        SUBAGENT_BG_RESULT_RE.lastIndex = 0;
-        return { text: text.replace(SUBAGENT_BG_RESULT_RE, (full) => (set.has(capSubagentBackgroundResults(full)) ? ((stripped = true), "") : full)), stripped };
+        BACKGROUND_RESULT_RE.lastIndex = 0;
+        return { text: text.replace(BACKGROUND_RESULT_RE, (full) => (set.has(capSubagentBackgroundResults(full)) ? ((stripped = true), "") : full)), stripped };
       };
       const out: any[] = [];
       for (const msg of msgs) {
@@ -5582,8 +5573,8 @@ export class AgySessionBridge {
     if (!flushBufferedOnly && flushed.length > 0) {
       const present = new Set<string>();
       for (const b of blocks) if (b?.type === "text" && typeof b.text === "string" && b.text.includes("<background-result")) {
-        SUBAGENT_BG_RESULT_RE.lastIndex = 0;
-        for (const m of b.text.matchAll(SUBAGENT_BG_RESULT_RE)) { present.add(m[0]); present.add(capSubagentBackgroundResults(m[0])); }
+        BACKGROUND_RESULT_RE.lastIndex = 0;
+        for (const m of b.text.matchAll(BACKGROUND_RESULT_RE)) { present.add(m[0]); present.add(capSubagentBackgroundResults(m[0])); }
       }
       const remaining = flushed.filter((b) => !present.has(b));
       if (remaining.length > 0) blocks = [{ type: "text", text: remaining.join("\n\n") }, ...blocks];

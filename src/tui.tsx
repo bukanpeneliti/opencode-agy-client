@@ -19,10 +19,7 @@ import {
 const PROVIDER_ID = AGY_RPC_ID;
 const RECONNECT_DEBOUNCE_MS = 2_000;
 
-const MCP_LIST_META: Record<AgyMcpListKind, { readonly title: string }> = {
-  codeMode: { title: "Code Mode MCP servers" },
-  mcpForward: { title: "MCP forwarding servers" },
-};
+const MCP_LIST_META: Record<AgyMcpListKind, { readonly title: string }> = { codeMode: { title: "Code Mode MCP servers" }, mcpForward: { title: "MCP forwarding servers" } };
 
 interface ScrollBoxLike {
   scrollBy?: (delta: number) => void;
@@ -38,19 +35,9 @@ interface ScrollBoxLike {
 }
 
 function scrollboxViewportHeight(scrollbox: ScrollBoxLike | undefined, fallback: number): number {
-  const candidates: unknown[] = [
-    scrollbox?.viewportHeight,
-    scrollbox?.viewHeight,
-    scrollbox?.clientHeight,
-    scrollbox?.height,
-    isRecord(scrollbox?.viewport) ? scrollbox.viewport.height : undefined,
-    isRecord(scrollbox?.view) ? scrollbox.view.height : undefined,
-    isRecord(scrollbox?.dimensions) ? scrollbox.dimensions.height : undefined,
-  ];
-  for (const candidate of candidates) {
-    if (typeof candidate === "number" && Number.isFinite(candidate) && candidate > 0) return Math.floor(candidate);
-  }
-  return typeof fallback === "number" && Number.isFinite(fallback) && fallback > 0 ? Math.floor(fallback) : 1;
+  const valid = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value > 0;
+  const height = [scrollbox?.viewportHeight, scrollbox?.viewHeight, scrollbox?.clientHeight, scrollbox?.height, isRecord(scrollbox?.viewport) ? scrollbox.viewport.height : undefined, isRecord(scrollbox?.view) ? scrollbox.view.height : undefined, isRecord(scrollbox?.dimensions) ? scrollbox.dimensions.height : undefined].find(valid);
+  return Math.floor(valid(height) ? height : valid(fallback) ? fallback : 1);
 }
 
 const SUBMENU_KINDS: Partial<Record<SettingsRowId, AgyMcpListKind>> = {
@@ -117,18 +104,14 @@ export default Plugin.define({
     try {
     const [markdownSyntaxStyle, setMarkdownSyntaxStyle] = createSignal<unknown>(undefined);
     cleanups.push(() => destroyMarkdownStyle(markdownSyntaxStyle()));
-    let cachedThemeMode: string | undefined;
-    let cachedThemeTokens: readonly unknown[] | undefined;
-    let cachedThemeFingerprint: string | undefined;
+    let cachedTheme: { readonly mode: string; readonly tokens: readonly unknown[]; readonly fingerprint: string } | undefined;
     const markdownThemeFingerprint = () => {
       const mode = String(context.themeMode);
       const tokens = extractMarkdownThemeTokens(context.theme?.markdown);
-      const previousTokens = cachedThemeTokens;
-      if (cachedThemeFingerprint !== undefined && cachedThemeMode === mode && previousTokens !== undefined && previousTokens.length === tokens.length && tokens.every((token, index) => Object.is(token, previousTokens[index]))) return cachedThemeFingerprint;
+      const cached = cachedTheme;
+      if (cached && cached.mode === mode && cached.tokens.length === tokens.length && tokens.every((token, index) => Object.is(token, cached.tokens[index]))) return cached.fingerprint;
       const fingerprint = `${mode}:${stableStringify(tokens)}`;
-      cachedThemeMode = mode;
-      cachedThemeTokens = tokens;
-      cachedThemeFingerprint = fingerprint;
+      cachedTheme = { mode, tokens, fingerprint };
       return fingerprint;
     };
     let lastMarkdownFingerprint = markdownThemeFingerprint();
@@ -436,11 +419,6 @@ export default Plugin.define({
         ? undefined
         : formatQuotaBadge(quotaState.entries, model.modelID, nowTick(), { block: quotaState.block, alert: quotaState.alert });
     }
-
-    let visibleBadge: (input?: { readonly mode?: string; readonly showDetails?: boolean }) => QuotaBadgeView | undefined = () => undefined;
-    let currentSidebar: () => QuotaSidebarView | undefined = () => undefined;
-    let currentHomeAlert: () => QuotaSidebarAlert | undefined = () => undefined;
-    let currentComposerBanner: () => ComposerTopBannerView | null = () => null;
 
     function showTextDialog(title: string, message: string, size: "large" | "xlarge", options?: { readonly markdown?: boolean }): void {
       if (options?.markdown) void ensureMarkdownSyntaxStyle();
@@ -758,26 +736,25 @@ export default Plugin.define({
 
     const shouldAutoUpdate = () => shouldRunAutoUpdateCheck({ autoCheck: autoUpdateCheckEnabled(), lastCheckedAt: updatePrefs.lastCheckedAt }, Date.now());
 
-    cleanups.push(createRoot((dispose: () => void) => {
+    const [visibleBadge, currentSidebar, currentHomeAlert, currentComposerBanner] = createRoot((dispose: () => void) => {
+        cleanups.push(dispose);
         const memoizedCompactedBadge = createMemo<QuotaBadgeView | undefined>(() => {
           const badge = currentBadge();
           return badge ? compactQuotaBadgeForWidth(badge, terminalDims().width) : undefined;
         });
-        visibleBadge = (input?: { readonly mode?: string; readonly showDetails?: boolean }): QuotaBadgeView | undefined => {
+        const visibleBadge = (input?: { readonly mode?: string; readonly showDetails?: boolean }): QuotaBadgeView | undefined => {
           const compacted = memoizedCompactedBadge();
           if (!compacted) return undefined;
           return compacted.isAlert || (input?.mode !== "shell" && input?.showDetails !== false) ? compacted : undefined;
         };
-        currentSidebar = createMemo<QuotaSidebarView | undefined>(() =>
-          !tuiOpts().sidebar || !isAgyModelActive()
-            ? undefined
-            : formatQuotaSidebar(quotaState.entries, { alert: quotaState.alert, block: quotaState.block, nowMs: nowTick() }),
+        const currentSidebar = createMemo<QuotaSidebarView | undefined>(() =>
+          !tuiOpts().sidebar || !isAgyModelActive() ? undefined : formatQuotaSidebar(quotaState.entries, { alert: quotaState.alert, block: quotaState.block, nowMs: nowTick() }),
         );
-        currentHomeAlert = createMemo<QuotaSidebarAlert | undefined>(() => {
+        const currentHomeAlert = createMemo<QuotaSidebarAlert | undefined>(() => {
           const now = nowTick();
           return isBlockActive(quotaState.block, now) ? formatSidebarAlert(quotaState.alert, quotaState.block, now) : undefined;
         });
-        currentComposerBanner = createMemo<ComposerTopBannerView | null>(() => {
+        const currentComposerBanner = createMemo<ComposerTopBannerView | null>(() => {
           const homeAlert = currentHomeAlert();
           return buildComposerTopBanner({
             blocked: isAgyModelActive() && isBlockActive(quotaState.block, nowTick()),
@@ -795,12 +772,12 @@ export default Plugin.define({
           if (!markdownStyleRequested) return;
           void loadMarkdownSyntaxStyleNow();
         });
-        return dispose;
-      }));
+        return [visibleBadge, currentSidebar, currentHomeAlert, currentComposerBanner] as const;
+      });
+    type SlotClaim = Parameters<typeof context.ui.slot>[0];
+    const registerSlot = <Path extends string>(append: Path, render: Extract<SlotClaim, { readonly append: Path }>["render"]) => cleanups.push(context.ui.slot({ append, render } as SlotClaim));
 
-    cleanups.push(context.ui.slot({
-        append: "prompt.footer",
-        render: (input) => (
+    registerSlot("prompt.footer", (input) => (
           <Show when={visibleBadge(input)}>
             {(badge: () => QuotaBadgeView) => (
               <box flexDirection="row" alignItems="center" flexShrink={quotaPluginActive() ? 0 : undefined} paddingLeft={quotaPluginActive() ? 2 : 0} flexGrow={quotaPluginActive() ? 0 : 1} justifyContent={quotaPluginActive() ? undefined : "flex-end"}>
@@ -814,11 +791,8 @@ export default Plugin.define({
               </box>
             )}
           </Show>
-        ),
-      }));
-    cleanups.push(context.ui.slot({
-        append: "sidebar.content",
-        render: (input) => (
+    ));
+    registerSlot("sidebar.content", (input) => (
           <Show when={currentSidebar()}>
             {(view: () => QuotaSidebarView) => (
               <box flexDirection="column" onMouseUp={() => void fetchQuota({ force: true, dialog: true, sessionID: input?.sessionID })}>
@@ -854,19 +828,13 @@ export default Plugin.define({
               </box>
             )}
           </Show>
-        ),
-      }));
-    cleanups.push(context.ui.slot({
-        append: "home.footer.status",
-        render: () => (
+    ));
+    registerSlot("home.footer.status", () => (
           <Show when={currentHomeAlert()}>
             {(alert: () => QuotaSidebarAlert) => <text wrapMode="none" truncate fg={alertColor(alert().level)}>{alert().text}</text>}
           </Show>
-        ),
-      }));
-    cleanups.push(context.ui.slot({
-        append: "session.composer.top",
-        render: () => (
+    ));
+    registerSlot("session.composer.top", () => (
           <Show when={currentComposerBanner()}>
             {(banner: () => ComposerTopBannerView) => {
               const activate = () => {
@@ -882,8 +850,7 @@ export default Plugin.define({
               );
             }}
           </Show>
-        ),
-      }));
+    ));
     cleanups.push(subscribeAgyRpcEvents(context.data, {
         onQuotaUpdated: (p) => {
           quotaSeq.next();

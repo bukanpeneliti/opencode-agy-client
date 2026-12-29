@@ -25,10 +25,10 @@ function referenceScrubSecrets(text: string, secrets?: readonly string[]): strin
   }
   return scrubbed
     .replace(/(?:\b[A-Za-z0-9_]*key["']?\s*[:=]\s*)?["']?\s*-----BEGIN[A-Z ]*-----[\s\S]{0,16384}?-----END [A-Z ]+-----["']?/gi, "[REDACTED]")
-    .replace(/([a-z][a-z0-9+.-]{0,31}:\/\/)([^/\s:@]+)(?::([^/\s@]+))?@/gi, (_m: string, scheme: string, _user: string, password?: string) =>
-      password === undefined ? `${scheme}[REDACTED]@` : `${scheme}[REDACTED]:[REDACTED]@`,
+    .replace(/([a-z][a-z0-9+.-]{0,31}:\/\/)([^/\s?#:]*)(?::([^/\s?#]*))?@/gi, (match: string, scheme: string, user: string, password?: string) =>
+      !user && !password ? match : password === undefined ? `${scheme}[REDACTED]@` : `${scheme}[REDACTED]:[REDACTED]@`,
     )
-    .replace(/([?&])((?:[A-Za-z0-9_.-]|%[0-9A-Fa-f]{2})+)=([^&#\s"']+)/g, (match: string, sep: string, name: string) =>
+    .replace(/([?&])((?:[A-Za-z0-9_.+~-]|%[0-9A-Fa-f]{2})+)=((?:\\.|[^&#\s"'])+)/g, (match: string, sep: string, name: string) =>
       refIsSensitiveQueryName(refDecodeQueryName(name)) ? `${sep}${name}=[REDACTED]` : match,
     )
     .replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]")
@@ -46,7 +46,7 @@ function referenceScrubSecrets(text: string, secrets?: readonly string[]): strin
     .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED]")
     .replace(/\bxox[baprs]-[A-Za-z0-9-]{4,}/g, "[REDACTED]")
     .replace(
-      /\b(password|passwd|pwd|token|secret|api[-_]key|apikey|access[-_]key|private[-_]key|client[-_]secret|[A-Z0-9_-]+[-_](?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]\s*("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|`(?:[^`\\\r\n]|\\.)*`|["'`][^\s]*|[^\s"'`{}()[\],;][^\s"'`]*)/gi,
+      /\b(password|passwd|pwd|token|secret|api[-_]key|apikey|access[-_]key|private[-_]key|client[-_]secret|accessToken|clientSecret|privateKey|refreshToken|authToken|secretKey|accessKey|[A-Z0-9_-]+[-_](?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]\s*("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|`(?:[^`\\\r\n]|\\.)*`|["'`][^\s]*|[^\s"'`{}()[\],;][^\s"'`]*)/gi,
       (_m: string, name: string) => `${name}=[REDACTED]`,
     );
 }
@@ -1589,4 +1589,91 @@ describe("security regression fixes", () => {
     expect(targets.map((target) => target.name)).toEqual([expected]);
   });
 
+});
+
+describe("B24 and B25 security regression fixes", () => {
+  const camelCaseSecretKeyCases: Array<[string]> = [
+    ["accessToken"],
+    ["clientSecret"],
+    ["privateKey"],
+    ["refreshToken"],
+    ["authToken"],
+    ["secretKey"],
+    ["accessKey"],
+  ];
+  test.each(camelCaseSecretKeyCases)("B24: redacts camelCase secret key %s on short and long text", (name) => {
+    const payload = "camelSecretPayload123";
+    for (const text of [`${name}="${payload}" end`, `${LONG_PAD} ${name}: ${payload} tail`]) {
+      expect(mightContainSecret(text)).toBe(true);
+      const out = scrubSecrets(text);
+      expect(out).not.toContain(payload);
+      expect(out).toContain(`${name}=[REDACTED]`);
+      expect(out).toBe(referenceScrubSecrets(text));
+    }
+  });
+
+  const nonCamelKeyCases: Array<[string]> = [
+    ["accessTokens=abc123"],
+    ["privateKeys=abc123"],
+    ["accessKeyId=abc123"],
+    ["monkey=banana"],
+    ["tokenizer=abc123"],
+  ];
+  test.each(nonCamelKeyCases)("B24: leaves non-matching key-value %s unchanged", (text) => {
+    expect(mightContainSecret(text)).toBe(false);
+    expect(scrubSecrets(text)).toBe(text);
+    expect(referenceScrubSecrets(text)).toBe(text);
+  });
+
+  const escapedQueryCases: Array<[string, string]> = [
+    [String.raw`https://api.example.com/?token=\"SECRET\"`, "https://api.example.com/?token=[REDACTED]"],
+    [String.raw`?secret=\'shh\'&page=2`, "?secret=[REDACTED]&page=2"],
+    [String.raw`{"url":"https://api.example.com/?token=\"SECRET\""}`, String.raw`{"url":"https://api.example.com/?token=[REDACTED]"}`],
+    [String.raw`?foo+auth=\"SECRET\"&page=2`, "?foo+auth=[REDACTED]&page=2"],
+  ];
+  test.each(escapedQueryCases)("B25: redacts JSON-escaped query quotes in %s", (input, expected) => {
+    expect(mightContainSecret(input)).toBe(true);
+    expect(scrubSecrets(input)).toBe(expected);
+    expect(scrubSecrets(input)).toBe(referenceScrubSecrets(input));
+  });
+
+  const extendedQueryNameCases: Array<[string, string, boolean]> = [
+    ["https://api.example.com/?foo+sig=abc123", "https://api.example.com/?foo+sig=[REDACTED]", true],
+    ["https://api.example.com/?foo~auth=abc123", "https://api.example.com/?foo~auth=[REDACTED]", true],
+    ["https://api.example.com/?foo~sig=abc123&page=2", "https://api.example.com/?foo~sig=[REDACTED]&page=2", true],
+    ["https://api.example.com/?foo+credential=abc123&page=2", "https://api.example.com/?foo+credential=[REDACTED]&page=2", true],
+    ["https://api.example.com/?foo+bar=abc123&foo~baz=2", "https://api.example.com/?foo+bar=abc123&foo~baz=2", false],
+  ];
+  test.each(extendedQueryNameCases)("B25: handles + and ~ in query parameter names for %s", (input, expected, sensitive) => {
+    expect(mightContainSecret(input)).toBe(true);
+    expect(scrubSecrets(input)).toBe(expected);
+    expect(scrubSecrets(input)).toBe(referenceScrubSecrets(input));
+    expect(isSensitiveResource(input)).toBe(sensitive);
+  });
+
+  const userinfoCases: Array<[string, string]> = [
+    ["redis://:secret@host", "redis://[REDACTED]:[REDACTED]@host"],
+    ["redis://:s3cr3t@127.0.0.1:6379/0", "redis://[REDACTED]:[REDACTED]@127.0.0.1:6379/0"],
+    ["https://user:@host/path", "https://[REDACTED]:[REDACTED]@host/path"],
+    ["https://user:p@ss@host/path", "https://[REDACTED]:[REDACTED]@host/path"],
+    ["https://u@ser:pass@host/path", "https://[REDACTED]:[REDACTED]@host/path"],
+  ];
+  test.each(userinfoCases)("B25: redacts URL userinfo edge case %s", (input, expected) => {
+    expect(mightContainSecret(input)).toBe(true);
+    expect(scrubSecrets(input)).toBe(expected);
+    expect(scrubSecrets(input)).toBe(referenceScrubSecrets(input));
+  });
+
+  const nonUserinfoUrls: Array<[string]> = [
+    ["https://example.com/path@segment"],
+    ["https://example.com/?next=user@example.com"],
+    ["https://example.com?next=user@example.com"],
+    ["mailto:user@example.com"],
+    ["redis://@host"],
+    ["https://:@host"],
+  ];
+  test.each(nonUserinfoUrls)("B25: leaves non-userinfo URL %s unchanged", (text) => {
+    expect(scrubSecrets(text)).toBe(text);
+    expect(scrubSecrets(text)).toBe(referenceScrubSecrets(text));
+  });
 });

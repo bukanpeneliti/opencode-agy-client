@@ -74,7 +74,7 @@ export const PEM_TRIGGER_RE = /-----BEGIN/i;
 export const SECRET_ENV_KEY_RE = /(?:key|token|secret|pass|pwd|auth|credential|cookie|private|bearer|session)/i;
 const BEARER_TRIGGER_RE = /\bBearer\s/i;
 const AUTH_HEADER_TRIGGER_RE = /\b(?:authorization|proxy-authorization|x-api-key|cookie|set-cookie)\s*:/i;
-const KEY_VALUE_TRIGGER_RE = /\b(?:password|passwd|pwd|token|secret|api[-_]key|apikey|access[-_]key|private[-_]key|client[-_]secret|[A-Z0-9_-]+[-_](?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]/i;
+const KEY_VALUE_TRIGGER_RE = /\b(?:password|passwd|pwd|token|secret|api[-_]key|apikey|access[-_]key|private[-_]key|client[-_]secret|accessToken|clientSecret|privateKey|refreshToken|authToken|secretKey|accessKey|[A-Z0-9_-]+[-_](?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]/i;
 const SECRET_PREFIX_RULES = [
   [["eyJ"], /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g],
   [["ya29."], /\bya29\.[A-Za-z0-9._-]{10,}\b/g],
@@ -92,10 +92,10 @@ const SECRET_PREFIX_RULES = [
 const SECRET_PREFIXES_SOURCE = SECRET_PREFIX_RULES.flatMap(([tokens]) => tokens).map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
 const NON_PUNCT_TRIGGER_RE = new RegExp(`-----[Bb][Ee][Gg][Ii][Nn]|\\b[Bb][Ee][Aa][Rr][Ee][Rr]\\s|${SECRET_PREFIXES_SOURCE}`);
 
-const URL_USERINFO_PRECHECK_RE = /\/\/[^\s/@]+@/;
-const QUERY_PARAM_ASSIGN_RE = /[?&](?:[A-Za-z0-9_.-]|%[0-9A-Fa-f]{2}|[\x5B\x5D])+=/;
+const URL_USERINFO_PRECHECK_RE = /\/\/[^\s/?#@]+@/;
+const QUERY_PARAM_ASSIGN_RE = /[?&](?:[A-Za-z0-9_.+~-]|%[0-9A-Fa-f]{2}|[\x5B\x5D])+=/;
 const AUTH_HEADER_HINT_RE = /authorization|cookie|x-api-key/i;
-const KEY_VALUE_HINT_RE = /password|passwd|pwd|token|secret|[-_]key|apikey/i;
+const KEY_VALUE_HINT_RE = /password|passwd|pwd|token|secret|[-_]key|apikey|accessToken|clientSecret|privateKey|refreshToken|authToken|secretKey|accessKey/i;
 
 /** Returns true if `text` matches any built-in secret trigger checked by `scrubSecrets`. */
 export function mightContainSecret(text) {
@@ -178,7 +178,7 @@ export function truncateUtf8(text, maxBytes, marker = "\n...[truncated middle]..
 
 function redactSensitiveQueryParams(text) {
   let out = null, last = 0, i = 0, sep;
-  const length = text.length, sepRe = /[?&]/g, nameRe = /(?:%[0-9A-Fa-f]{2}|[\w.\-\[\]])+/y;
+  const length = text.length, sepRe = /[?&]/g, nameRe = /(?:%[0-9A-Fa-f]{2}|[\w.\-\[\]+~])+/y;
   while ((sepRe.lastIndex = i, sep = sepRe.exec(text))) {
     i = sep.index;
     nameRe.lastIndex = i + 1;
@@ -192,6 +192,10 @@ function redactSensitiveQueryParams(text) {
     let k = valueStart;
     while (k < length) {
       const c = text.charCodeAt(k);
+      if (c === 92 && k + 1 < length) {
+        const next = text.charCodeAt(k + 1);
+        if (next !== 10 && next !== 13 && next !== 0x2028 && next !== 0x2029) { k += 2; continue; }
+      }
       const valueChar = c > 32 && c < 127 ? c !== 34 && c !== 35 && c !== 38 && c !== 39 : c <= 32 ? c !== 32 && (c < 9 || c > 13) : !/\s/.test(text[k]);
       if (!valueChar) break;
       k += 1;
@@ -254,8 +258,8 @@ function scrubSecretsWithSorted(text, sorted) {
     scrubbed = scrubbed.replace(/(?:\b[A-Za-z0-9_]*key["']?\s*[:=]\s*)?["']?\s*-----BEGIN[A-Z ]*-----[\s\S]{0,16384}?-----END [A-Z ]+-----["']?/gi, "[REDACTED]");
   }
   if (hasColon && scrubbed.includes("@") && scrubbed.includes("://") && URL_USERINFO_PRECHECK_RE.test(scrubbed)) {
-    scrubbed = scrubbed.replace(/([a-z][a-z0-9+.-]{0,31}:\/\/)([^/\s:@]+)(?::([^/\s@]+))?@/gi, (_m, scheme, _user, password) =>
-      password === undefined ? `${scheme}[REDACTED]@` : `${scheme}[REDACTED]:[REDACTED]@`,
+    scrubbed = scrubbed.replace(/([a-z][a-z0-9+.-]{0,31}:\/\/)([^/\s?#:]*)(?::([^/\s?#]*))?@/gi, (match, scheme, user, password) =>
+      !user && !password ? match : password === undefined ? `${scheme}[REDACTED]@` : `${scheme}[REDACTED]:[REDACTED]@`,
     );
   }
   if (hasQuerySep) {
@@ -274,7 +278,7 @@ function scrubSecretsWithSorted(text, sorted) {
   }
   if (hasColonOrEq && (scrubbed.length <= 256 || KEY_VALUE_HINT_RE.test(scrubbed))) {
     scrubbed = scrubbed.replace(
-      /\b(password|passwd|pwd|token|secret|api[-_]key|apikey|access[-_]key|private[-_]key|client[-_]secret|[A-Z0-9_-]+[-_](?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]\s*("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|`(?:[^`\\\r\n]|\\.)*`|["'`][^\s]*|[^\s"'`{}()[\],;][^\s"'`]*)/gi,
+      /\b(password|passwd|pwd|token|secret|api[-_]key|apikey|access[-_]key|private[-_]key|client[-_]secret|accessToken|clientSecret|privateKey|refreshToken|authToken|secretKey|accessKey|[A-Z0-9_-]+[-_](?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]\s*("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|`(?:[^`\\\r\n]|\\.)*`|["'`][^\s]*|[^\s"'`{}()[\],;][^\s"'`]*)/gi,
       (_m, name) => `${name}=[REDACTED]`,
     );
   }

@@ -12,7 +12,7 @@ import {
 import { abortError, AgyNotFoundError, getLastSeenAgyQuota, hasEnvGeminiApiKey, isAbortError, isKnownAcpAuthMethod, normalizeAcpAuthMethod, resolveAgyBinaryDiagnostic, resolveAgyBinaryDiagnosticAsync, resolveAuthMethodDetailed, scrubSecrets, type AgyBinaryDiagnostic, type AgyQuotaBucket, type AgyQuotaSnapshot } from "./binary.js";
 import { buildForwardedMcpServers, normalizeCodeModeOptions, prewarmCodeModeRuntime, resolveCodeModeRuntimeDiagnostic, resolveCodeModeRuntimeDiagnosticAsync, type AcpMcpServer, type CodeModeOptions, type CodeModeRuntimeDiagnostic, type McpForwardOptions } from "./code-mode-config.js";
 import { CodeModeHost, type CodeModeLiveToolEvent } from "./code-mode-host.js";
-import { normalizePathKey, setBoundedMapEntry } from "./mcp-http.js";
+import { normalizePathKey, setBoundedMapEntry, singleFlight } from "./mcp-http.js";
 import { isPathInsideRoot, isSensitiveResource, scrubDeepValue, utf8SafePrefixEnd } from "./security.mjs";
 import { WorktreeBridgeHost, buildOpenCodeWorktreeInstructionBlock, isOpenCodeWorktreeToolName } from "./worktree-bridge.js";
 import {
@@ -342,20 +342,14 @@ const canonicalPathForCompareAsync = async (dir: string): Promise<string> => {
 export const handoverLocationKey = (dir: string) => canonicalPathForCompare(dir);
 let cachedTmpDirRaw: string | undefined;
 let cachedTmpDirCanonical: string | undefined;
-const canonicalTmpDir = (): string => {
-  const raw = os.tmpdir();
-  if (cachedTmpDirCanonical === undefined || cachedTmpDirRaw !== raw) {
-    cachedTmpDirRaw = raw;
-    cachedTmpDirCanonical = canonicalPathForCompare(raw);
-  }
-  return cachedTmpDirCanonical;
-};
 const tempDirectoryCache = new Map<string, boolean>();
 export const isTempDirectory = (dir?: string) => {
   if (typeof dir !== "string" || !dir.trim()) return false;
   const key = dir.trim(), cached = tempDirectoryCache.get(key);
   if (cached !== undefined) return cached;
-  const result = isPathInsideRoot(canonicalTmpDir(), canonicalPathForCompare(key));
+  const raw = os.tmpdir();
+  if (cachedTmpDirCanonical === undefined || cachedTmpDirRaw !== raw) { cachedTmpDirRaw = raw; cachedTmpDirCanonical = canonicalPathForCompare(raw); }
+  const result = isPathInsideRoot(cachedTmpDirCanonical, canonicalPathForCompare(key));
   setBoundedMapEntry(tempDirectoryCache, key, result, 128);
   return result;
 };
@@ -535,26 +529,19 @@ async function addExistingRuleFilesAsync(files: readonly string[], out: Set<stri
   for (const p of paths) if (p) out.add(p);
 }
 
-async function collectWorkspaceRuleDirsAsync(cwd: string): Promise<string[]> {
-  const start = path.resolve(cwd), visited: string[] = [];
-  for (let cur = start;;) {
-    visited.push(cur);
-    try {
-      await fs.promises.access(path.join(cur, ".git"));
-      return visited;
-    } catch {}
-    const parent = path.dirname(cur);
-    if (parent === cur) return [start];
-    cur = parent;
-  }
-}
-
 async function scanNativeRulePathsAsync(cwd: string | undefined, homeDir: string): Promise<{ readonly paths: ReadonlySet<string>; readonly prefetched: Map<string, PreReadRuleFile> }> {
   const out = new Set<string>();
   const prefetched = new Map<string, PreReadRuleFile>();
   const jobs: Array<Promise<void>> = [];
   if (cwd) {
-    const dirs = await collectWorkspaceRuleDirsAsync(cwd);
+    const start = path.resolve(cwd), dirs: string[] = [];
+    for (let cur = start;;) {
+      dirs.push(cur);
+      try { await fs.promises.access(path.join(cur, ".git")); break; } catch {}
+      const parent = path.dirname(cur);
+      if (parent === cur) { dirs.splice(0, dirs.length, start); break; }
+      cur = parent;
+    }
     for (const d of dirs) {
       jobs.push(
         addExistingRuleFilesAsync(["AGENTS.md", "GEMINI.md", path.join(".agents", "AGENTS.md"), path.join(".agents", "GEMINI.md")].map((r) => path.join(d, r)), out),
@@ -652,26 +639,16 @@ function updateMarkdownFenceState(line: string, state: MarkdownFenceState): void
 function splitMarkdownSections(body: string): { readonly preamble: string; readonly sections: readonly string[] } {
   const lines = body.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").split("\n");
   const fenceState: MarkdownFenceState = { char: undefined, len: 0 };
-  const preambleLines: string[] = [];
-  const sections: string[] = [];
+  const preambleLines: string[] = [], sections: string[] = [];
   let currentSection: string[] | undefined;
+  const flush = () => { if (!currentSection) return; const joined = currentSection.join("\n").trim(); if (joined) sections.push(joined); };
   for (const line of lines) {
     updateMarkdownFenceState(line, fenceState);
-    if (!fenceState.char && /^#{1,6}[ \t]+\S/.test(line)) {
-      if (currentSection) {
-        const joined = currentSection.join("\n").trim();
-        if (joined) sections.push(joined);
-      }
-      currentSection = [line];
-      continue;
-    }
+    if (!fenceState.char && /^#{1,6}[ \t]+\S/.test(line)) { flush(); currentSection = [line]; continue; }
     if (currentSection) currentSection.push(line);
     else preambleLines.push(line);
   }
-  if (currentSection) {
-    const joined = currentSection.join("\n").trim();
-    if (joined) sections.push(joined);
-  }
+  flush();
   return { preamble: preambleLines.join("\n").trim(), sections };
 }
 
@@ -931,11 +908,6 @@ function parsePromptFileInstructionEvents(msgs: readonly any[]): ParsedFileInstr
   return events;
 }
 
-async function instructionKeyForPathAsync(rawPath: string, cwd: string | undefined, homeDir: string): Promise<string> {
-  if (/^https?:\/\//i.test(rawPath)) return rawPath;
-  return canonicalPathForCompareAsync(resolveInstructionChunkPath(rawPath, cwd, homeDir));
-}
-
 async function extractSilentCompactionFileInstructionReplayAsync(
   priorPrompt: readonly any[],
   trailingPrompt: readonly any[],
@@ -946,7 +918,8 @@ async function extractSilentCompactionFileInstructionReplayAsync(
   if (priorEvents.length === 0) return undefined;
   const trailingEvents = parsePromptFileInstructionEvents(extractTrailingUserMessages(trailingPrompt));
   const eventKey = (ev: ParsedFileInstructionEvent): Promise<string | undefined> =>
-    ev.kind === "clear-all" || ev.kind === "clear-cwd" ? Promise.resolve(undefined) : instructionKeyForPathAsync(ev.rawPath, cwd, homeDir);
+    ev.kind === "clear-all" || ev.kind === "clear-cwd" ? Promise.resolve(undefined)
+      : /^https?:\/\//i.test(ev.rawPath) ? Promise.resolve(ev.rawPath) : canonicalPathForCompareAsync(resolveInstructionChunkPath(ev.rawPath, cwd, homeDir));
   const [priorKeys, trailingKeys] = await Promise.all([Promise.all(priorEvents.map(eventKey)), Promise.all(trailingEvents.map(eventKey))]);
 
   const entries = new Map<string, FoldedInstructionEntry>();
@@ -1172,10 +1145,6 @@ function countTrailingExternalAssistants(prior: readonly any[]): number {
 }
 const finishReasonFor = (unified: UnifiedFinishReason, raw: string, hasToolCall: boolean) => ({ unified: unified === "tool-calls" && !hasToolCall ? ("stop" as const) : unified, raw });
 const catalogJsonCache = new WeakMap<object, string>();
-const catalogJsonOf = (models: readonly AcpDiscoveredModel[]): string => {
-  const hit = catalogJsonCache.get(models); if (hit !== undefined) return hit;
-  const json = JSON.stringify(models); catalogJsonCache.set(models, json); return json;
-};
 
 function parseStoredStringArray(raw: unknown): string[] | undefined {
   if (!Array.isArray(raw)) return undefined;
@@ -1404,10 +1373,11 @@ function inspectBackgroundOnlyPrompt(prompt: readonly any[], trailing = extractT
 
 const OPENCODE_SESSION_ID_RE = /^ses_[A-Za-z0-9]{20,32}$/;
 
-function formatTaskLinkBullets(
+function formatTaskBullets(
+  header: string,
   tasks: ReadonlyArray<{ readonly sessionID?: string; readonly agent?: string; readonly description?: string }>,
-  totalCount: number,
-): string[] {
+  totalCount = tasks.length,
+): string {
   const items = tasks.flatMap((task) => {
     if (typeof task.sessionID === "string" && OPENCODE_SESSION_ID_RE.test(task.sessionID)) return [`> - \`${task.sessionID}\``];
     const rawTitle = typeof task.description === "string" && task.description.trim() ? task.description : task.agent;
@@ -1417,28 +1387,13 @@ function formatTaskLinkBullets(
     const safeTitle = (chars.length > 60 ? `${chars.slice(0, 59).join("")}…` : collapsed).replace(/([\\`*_[\]<>#~|!$])/g, "\\$1");
     return [`> - ${safeTitle}`];
   });
-  if (items.length === 0) return [];
+  if (items.length === 0) return header;
   const visible = items.slice(0, 5);
   if (totalCount > visible.length) visible.push(`> - + ${totalCount - visible.length} more`);
-  return visible;
+  return [header, ">", ...visible].join("\n");
 }
 
-function formatTaskBullets(
-  header: string,
-  tasks: ReadonlyArray<{ readonly sessionID?: string; readonly agent?: string; readonly description?: string }>,
-  totalCount = tasks.length,
-): string {
-  const bullets = formatTaskLinkBullets(tasks, totalCount);
-  return bullets.length > 0 ? [header, ">", ...bullets].join("\n") : header;
-}
-
-function formatSubagentBatchWaitingStatus(
-  finished: number,
-  remainingCount: number,
-  runningTasks: ReadonlyArray<{ readonly sessionID?: string; readonly agent?: string; readonly description?: string }>,
-): string {
-  return formatTaskBullets(`> **Background tasks** · \`${finished} done\` · \`${remainingCount} running\``, runningTasks, remainingCount);
-}
+const formatSubagentBatchWaitingStatus = (finished: number, remainingCount: number, runningTasks: ReadonlyArray<{ readonly sessionID?: string; readonly agent?: string; readonly description?: string }>): string => formatTaskBullets(`> **Background tasks** · \`${finished} done\` · \`${remainingCount} running\``, runningTasks, remainingCount);
 
 const RESTART_RESUME_NOTICE_PREFIX = "The server restarted while you were working";
 const RELOAD_RESUME_NOTICE_TEXT = "[OpenCode plugin reloaded; continue from where you left off.]";
@@ -1458,11 +1413,7 @@ function isRestartOrReloadResumePrompt(prompt: readonly any[], trailing = extrac
   return found;
 }
 
-function formatSubagentRestartWaitingStatus(
-  tasks: ReadonlyArray<{ readonly sessionID?: string; readonly description?: string }>,
-): string {
-  return formatTaskBullets(`> **${tasks.length === 1 ? "Background task" : "Background tasks"}** · \`${tasks.length} running\``, tasks);
-}
+const formatSubagentRestartWaitingStatus = (tasks: ReadonlyArray<{ readonly sessionID?: string; readonly description?: string }>): string => formatTaskBullets(`> **${tasks.length === 1 ? "Background task" : "Background tasks"}** · \`${tasks.length} running\``, tasks);
 
 const SUPPRESSED_BG_META = {
   reload: ["resuming", "Interrupted by a plugin reload or server restart; resuming automatically."],
@@ -1471,14 +1422,10 @@ const SUPPRESSED_BG_META = {
   duplicate: ["already shown", "Update was already shown above."],
 } as const;
 
-function formatSuppressedBackgroundStatus(
-  reason: "reload" | "active" | "cancelled" | "duplicate" | undefined,
-  suppressedTasks: ReadonlyArray<{ readonly sessionID?: string; readonly agent?: string; readonly description?: string }> = [],
-): string {
-  const [badge, detail] = SUPPRESSED_BG_META[reason ?? "duplicate"];
-  const label = suppressedTasks.length > 1 ? "Background tasks" : "Background task";
+const formatSuppressedBackgroundStatus = (reason: "reload" | "active" | "cancelled" | "duplicate" | undefined, suppressedTasks: ReadonlyArray<{ readonly sessionID?: string; readonly agent?: string; readonly description?: string }> = []): string => {
+  const [badge, detail] = SUPPRESSED_BG_META[reason ?? "duplicate"], label = suppressedTasks.length > 1 ? "Background tasks" : "Background task";
   return formatTaskBullets(`> **${label}** · \`${badge}\`\n> ${detail}`, suppressedTasks);
-}
+};
 
 function filterSettledBackgroundPrompt(
   prompt: readonly any[],
@@ -1830,7 +1777,7 @@ export class AgySessionBridge {
   private quotaBridgeInfo: QuotaBridgeStatusInfo = { enabled: true, active: false };
   private startupWarnings: Array<{ readonly category: string; readonly message: string }> = [];
   private duplicateConnectionWarning?: string;
-  private duplicateConnectionWarningInFlight?: Promise<string | undefined>;
+  private readonly duplicateConnectionWarningInFlight = new Map<string, Promise<string | undefined>>();
   private forwardedMcpNames: string[] = [];
   private lastKnownCommandCount?: number;
   private lastAuthSummary?: { readonly method?: string; readonly source: ResolvedBridgeAuth["source"]; readonly connectionLabel?: string; readonly warning?: string; readonly apiKeyFingerprint?: string };
@@ -2048,14 +1995,12 @@ export class AgySessionBridge {
   }
 
   async resolveProviderFallbackActivation(): Promise<boolean> {
-    const existingConn = await this.ctx.integration?.connection?.active?.(ACP_PROVIDER_ID).catch(() => undefined);
+    const existingConn = await this.resolveActiveConnection();
     return !existingConn && this.hasExplicitFallbackAuth();
   }
 
   async migrateLegacyIntegrationConnection(options?: { readonly activeConnection?: any }): Promise<{ readonly fallbackEnabled: boolean }> {
-    const existingConn = options && "activeConnection" in options
-      ? options.activeConnection
-      : await this.ctx.integration?.connection?.active?.(ACP_PROVIDER_ID).catch(() => undefined);
+    const existingConn = await this.resolveActiveConnection(options);
     const isMigrated = async () => this.integrationMigrationMigrated ??= Boolean(await this.storeGet(INTEGRATION_MIGRATED_STORAGE_KEY));
     const persistMigrated = async () => { this.integrationMigrationMigrated = true; await this.storeSet(INTEGRATION_MIGRATED_STORAGE_KEY, true); };
     if (existingConn) { if (!(await isMigrated())) await persistMigrated(); return { fallbackEnabled: false }; }
@@ -2065,11 +2010,7 @@ export class AgySessionBridge {
       return { fallbackEnabled: true };
     }
     if (await isMigrated()) {
-      const explicitKnownNonKey =
-        (explicitAuth.source === "option" || explicitAuth.source === "environment") &&
-        explicitAuth.method !== undefined &&
-        explicitAuth.method !== "gemini-api-key" &&
-        isKnownAcpAuthMethod(explicitAuth.method);
+      const explicitKnownNonKey = (explicitAuth.source === "option" || explicitAuth.source === "environment") && explicitAuth.method !== undefined && explicitAuth.method !== "gemini-api-key" && isKnownAcpAuthMethod(explicitAuth.method);
       return { fallbackEnabled: explicitKnownNonKey };
     }
     const rawCatalog = await this.storeGet(CATALOG_STORAGE_KEY), hasPrior = Boolean(rawCatalog && typeof rawCatalog === "object");
@@ -2096,66 +2037,52 @@ export class AgySessionBridge {
     this.lastAuthIdentity = identity;
   }
 
-  invalidateAuthCache(): void {
-    this.authGeneration += 1;
-    this.cachedAuth = undefined;
+  invalidateAuthCache(): void { this.authGeneration += 1; this.cachedAuth = undefined; }
+
+  private async resolveActiveConnection(options?: { readonly activeConnection?: any }): Promise<any> {
+    if (options && "activeConnection" in options) return options.activeConnection;
+    try { return await this.ctx.integration?.connection?.active?.(ACP_PROVIDER_ID); } catch { return undefined; }
   }
 
   async resolveAuth(options?: { readonly bypassCache?: boolean; readonly activeConnection?: any }): Promise<ResolvedBridgeAuth> {
     if (!options?.bypassCache && this.cachedAuth && Date.now() - this.cachedAuth.at < AUTH_CACHE_TTL_MS) return this.cachedAuth.value;
     const generation = ++this.authGeneration;
-    const cache = (resolved: ResolvedBridgeAuth): ResolvedBridgeAuth => {
-      if (generation === this.authGeneration) this.cachedAuth = { value: resolved, at: Date.now() };
+    const finish = (identity: string, connection: unknown, resolved: ResolvedBridgeAuth, apiKeyFingerprint?: string): ResolvedBridgeAuth => {
+      if (generation === this.authGeneration) {
+        this.recordAuthIdentity(identity);
+        this.activeSourceConnection = connection;
+        this.lastAuthSummary = { ...(resolved.method ? { method: resolved.method } : {}), source: resolved.source, ...(apiKeyFingerprint ? { apiKeyFingerprint } : {}), ...(resolved.connectionLabel ? { connectionLabel: resolved.connectionLabel } : {}), ...(resolved.warning ? { warning: resolved.warning } : {}) };
+        this.cachedAuth = { value: resolved, at: Date.now() };
+      }
       return resolved;
     };
-    const commit = (identity: string, connection: unknown, summary: { readonly method?: string; readonly source: ResolvedBridgeAuth["source"]; readonly connectionLabel?: string; readonly warning?: string; readonly apiKeyFingerprint?: string }): void => {
-      if (generation !== this.authGeneration) return;
-      this.recordAuthIdentity(identity);
-      this.activeSourceConnection = connection;
-      this.lastAuthSummary = summary;
-    };
-    let conn: any;
-    if (options && "activeConnection" in options) conn = options.activeConnection;
-    else { try { conn = await this.ctx.integration?.connection?.active?.(ACP_PROVIDER_ID); } catch {} }
+    const conn = await this.resolveActiveConnection(options);
     if (conn) {
       let cred: any;
       try { const res: any = await this.ctx.integration?.connection?.resolve?.(conn); cred = res?.credential ?? res; } catch {}
       const label = typeof conn?.label === "string" && conn.label.trim() ? conn.label.trim() : undefined;
       if (cred?.type === "key" && typeof cred.key === "string" && cred.key.trim()) {
         const key = cred.key.trim(), fp = createHash("sha256").update(key).digest("hex").slice(0, 16), identity = `conn:${String(conn.id ?? conn.name ?? "key")}#key:${fp}`;
-        commit(identity, conn, { method: "gemini-api-key", source: "connection", apiKeyFingerprint: fp, ...(label ? { connectionLabel: label } : {}) });
-        return cache({ method: "gemini-api-key", source: "connection", apiKey: key, identity, connection: conn, ...(label ? { connectionLabel: label } : {}) });
+        return finish(identity, conn, { method: "gemini-api-key", source: "connection", apiKey: key, identity, connection: conn, ...(label ? { connectionLabel: label } : {}) }, fp);
       }
       const connMethod = cred?.type === "external" && typeof cred.methodID === "string" ? normalizeAcpAuthMethod(cred.methodID) : "";
       if (isKnownAcpAuthMethod(connMethod)) {
         const identity = `conn:${String(conn.id ?? conn.name ?? connMethod)}:${connMethod}`;
-        commit(identity, conn, { method: connMethod, source: "connection", ...(label ? { connectionLabel: label } : {}) });
-        return cache({ method: connMethod, source: "connection", identity, connection: conn, ...(label ? { connectionLabel: label } : {}) });
+        return finish(identity, conn, { method: connMethod, source: "connection", identity, connection: conn, ...(label ? { connectionLabel: label } : {}) });
       }
     }
     const d = resolveAuthMethodDetailed(this.bridgeOptions.authMethod), identity = `${d.source}:${d.method ?? "cached"}`;
-    commit(identity, undefined, { ...(d.method ? { method: d.method } : {}), source: d.source, ...(d.warning ? { warning: d.warning } : {}) });
-    return cache({ ...(d.method ? { method: d.method } : {}), source: d.source, identity, ...(d.warning ? { warning: d.warning } : {}) });
+    return finish(identity, undefined, { ...(d.method ? { method: d.method } : {}), source: d.source, identity, ...(d.warning ? { warning: d.warning } : {}) });
   }
 
   getDuplicateConnectionWarning = (): string | undefined => this.duplicateConnectionWarning;
 
-  async refreshDuplicateConnectionWarning(options?: { readonly activeConnection?: any }): Promise<string | undefined> {
-    if (this.duplicateConnectionWarningInFlight) return this.duplicateConnectionWarningInFlight;
-    const pending = this.refreshDuplicateConnectionWarningUnchecked(options);
-    this.duplicateConnectionWarningInFlight = pending;
-    try {
-      return await pending;
-    } finally {
-      if (this.duplicateConnectionWarningInFlight === pending) this.duplicateConnectionWarningInFlight = undefined;
-    }
+  refreshDuplicateConnectionWarning(options?: { readonly activeConnection?: any }): Promise<string | undefined> {
+    return singleFlight(this.duplicateConnectionWarningInFlight, "default", () => this.refreshDuplicateConnectionWarningUnchecked(options));
   }
 
   private async refreshDuplicateConnectionWarningUnchecked(options?: { readonly activeConnection?: any }): Promise<string | undefined> {
-    if (typeof this.ctx.integration?.get !== "function" || typeof this.ctx.integration?.connection?.resolve !== "function") {
-      this.duplicateConnectionWarning = undefined;
-      return undefined;
-    }
+    if (typeof this.ctx.integration?.get !== "function" || typeof this.ctx.integration?.connection?.resolve !== "function") { this.duplicateConnectionWarning = undefined; return undefined; }
     let res: any;
     try {
       res = await this.ctx.integration.get({ integrationID: ACP_PROVIDER_ID });
@@ -2165,20 +2092,10 @@ export class AgySessionBridge {
     const info = res?.data ?? res;
     const connections: any[] = Array.isArray(info?.connections) ? info.connections : [];
     const externalConns = connections.filter((c) => c && c.type === "credential" && c.method === "external");
-    if (externalConns.length < 2) {
-      this.duplicateConnectionWarning = undefined;
-      return undefined;
-    }
-    const src = this.activeSourceConnection as any;
-    let activeConn: any;
-    if (options && "activeConnection" in options) activeConn = options.activeConnection;
-    else { try { activeConn = await this.ctx.integration?.connection?.active?.(ACP_PROVIDER_ID); } catch {} }
-    const activeId: string | undefined =
-      activeConn?.type === "credential" && typeof activeConn.id === "string"
-        ? activeConn.id
-        : src?.type === "credential" && typeof src.id === "string"
-          ? src.id
-          : undefined;
+    if (externalConns.length < 2) { this.duplicateConnectionWarning = undefined; return undefined; }
+    const src = this.activeSourceConnection as { readonly type?: unknown; readonly id?: unknown } | undefined;
+    const activeConn = await this.resolveActiveConnection(options);
+    const activeId: string | undefined = activeConn?.type === "credential" && typeof activeConn.id === "string" ? activeConn.id : src?.type === "credential" && typeof src.id === "string" ? src.id : undefined;
     const byMethod = new Map<string, Array<{ readonly label: string; readonly active: boolean }>>();
     const resolvedConns = await Promise.all(externalConns.map(async (conn) => {
       try {
@@ -2186,23 +2103,14 @@ export class AgySessionBridge {
         const cred = r?.credential ?? r;
         if (cred?.type === "external" && typeof cred.methodID === "string" && cred.methodID.trim()) {
           const methodID = cred.methodID.trim();
-          const label = typeof conn.label === "string" && conn.label.trim()
-            ? conn.label.trim()
-            : typeof conn.id === "string" && conn.id.trim() ? conn.id.trim() : methodID;
+          const label = typeof conn.label === "string" && conn.label.trim() ? conn.label.trim() : typeof conn.id === "string" && conn.id.trim() ? conn.id.trim() : methodID;
           return { methodID, entry: { label, active: activeId !== undefined && conn.id === activeId } };
         }
       } catch {}
       return undefined;
     }));
-    for (const resolvedConn of resolvedConns) {
-      if (!resolvedConn) continue;
-      const existing = byMethod.get(resolvedConn.methodID);
-      if (existing) existing.push(resolvedConn.entry);
-      else byMethod.set(resolvedConn.methodID, [resolvedConn.entry]);
-    }
-    const warning = formatDuplicateConnectionsWarning(
-      [...byMethod.entries()].map(([methodID, entries]) => ({ methodID, entries })),
-    );
+    for (const r of resolvedConns) if (r) byMethod.set(r.methodID, [...(byMethod.get(r.methodID) ?? []), r.entry]);
+    const warning = formatDuplicateConnectionsWarning([...byMethod.entries()].map(([methodID, entries]) => ({ methodID, entries })));
     this.duplicateConnectionWarning = warning;
     return warning;
   }
@@ -2220,15 +2128,10 @@ export class AgySessionBridge {
 
   private async publishConnectionStatus(problem?: { readonly message: string; readonly url?: string }, secrets?: readonly string[], options?: { readonly activeConnection?: any }): Promise<void> {
     if (!this.ctx.integration?.connection?.status || !this.ctx.integration?.connection?.active) return;
-    let connection: any;
-    if (options && "activeConnection" in options) connection = options.activeConnection;
-    else { try { connection = await this.ctx.integration.connection.active(ACP_PROVIDER_ID); } catch { return; } }
+    const connection = await this.resolveActiveConnection(options);
     if (!connection) return;
     try {
-      await this.ctx.integration.connection.status({
-        integrationID: ACP_PROVIDER_ID, connection,
-        status: problem ? { status: "needs_auth", message: scrubSecrets(problem.message, this.activeAuthSecrets(secrets)), ...(problem.url ? { url: problem.url } : {}) } : undefined,
-      });
+      await this.ctx.integration.connection.status({ integrationID: ACP_PROVIDER_ID, connection, status: problem ? { status: "needs_auth", message: scrubSecrets(problem.message, this.activeAuthSecrets(secrets)), ...(problem.url ? { url: problem.url } : {}) } : undefined });
     } catch {}
   }
 
@@ -2385,7 +2288,7 @@ export class AgySessionBridge {
     if (this.isDefaultCwdTemp) return { status: "skipped", reason: "temp-directory" };
     const diag = await this.resolveBinaryDiagnosticAsync();
     if (diag.error || !diag.path) return { status: "skipped", reason: diag.error ? "binary-invalid" : "binary-missing" };
-    const activeConn = this.activeSourceConnection ?? (await this.ctx.integration?.connection?.active?.(ACP_PROVIDER_ID).catch(() => undefined));
+    const activeConn = this.activeSourceConnection ?? (await this.resolveActiveConnection());
     return (activeConn || this.hasExplicitFallbackAuth()) ? this.probeCatalogAndHealth({ force: this.catalogHydratedFromSource }) : { status: "skipped", reason: "no-active-connection" };
   }
 
@@ -2716,7 +2619,7 @@ export class AgySessionBridge {
     for (const conn of info.connections) addConnection(conn);
     addConnection(this.activeSourceConnection);
     for (const key of this.connectionCatalogCache.keys()) if (key) valid.add(catalogConnStorageKey(key));
-    try { addConnection(await this.ctx.integration?.connection?.active?.(ACP_PROVIDER_ID)); } catch {}
+    addConnection(await this.resolveActiveConnection());
     return signal.aborted ? undefined : valid;
   }
 
@@ -2831,7 +2734,7 @@ export class AgySessionBridge {
       this.catalogHydratedFromSource = true;
       this.catalogUpdatedAt = now;
       this.cancelStaleCatalogProbeTimer();
-      const mergedJson = JSON.stringify(merged), catalogChanged = mergedJson !== catalogJsonOf(this.catalog);
+      const mergedJson = JSON.stringify(merged), catalogChanged = mergedJson !== (catalogJsonCache.get(this.catalog) ?? JSON.stringify(this.catalog));
       catalogJsonCache.set(merged, mergedJson); this.catalog = merged;
       const cachedConn = this.connectionCatalogCache.get(connKey);
       this.rememberConnectionCatalog(connKey, cachedConn?.length ? mergeDiscoveredCatalog(live, cachedConn, this.contextLimitsByModel) : live, now);

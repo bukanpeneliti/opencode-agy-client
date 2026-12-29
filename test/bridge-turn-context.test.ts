@@ -41,6 +41,7 @@ import {
   runToolResultScenario,
   streamTurn,
   withBridgeHarness,
+  fakeAcpProcFactory,
   withEventQueuePlugin,
 } from "./helpers/bridge-harness.js";
 import { makeGate, withTempDir } from "./helpers/mcp-harness.js";
@@ -5363,9 +5364,7 @@ describe("summarized history checkpoint reuse in doStream", () => {
   });
 
   test("fresh-object cross-turn prompts reuse captured prior groups without resetting", async () => {
-    await withTempDir("agy-fresh-object-prior-groups-", async (directory) => {
-      const harness = createBridgeHarness(directory);
-      const { bridge, newSessionCalls } = harness;
+    await withHarness("agy-fresh-object-prior-groups-", (directory) => createBridgeHarness(directory), async (_directory, { bridge, newSessionCalls }) => {
       const sid = "ses_fresh_object_prior_groups";
         const model = bridge.createLanguageModel("gemini-4-neon");
         const sys = { role: "system", content: "System instructions" };
@@ -5398,11 +5397,10 @@ describe("summarized history checkpoint reuse in doStream", () => {
   });
 
   test("getStatusSnapshot without an injected runtime diagnostic uses the async cache and never probes synchronously", async () => {
-    await withTempDir("agy-status-async-diag-", async (directory) => {
-      const bridge = minimalTrackedBridge(directory, createStorage(), {
-        codeMode: { enabled: true },
-        resolveBinaryDiagnostic: () => ({ path: "C:\\tools\\agy.exe", error: null }),
-      });
+    await withHarness("agy-status-async-diag-", (directory) => minimalTrackedBridge(directory, createStorage(), {
+      codeMode: { enabled: true },
+      resolveBinaryDiagnostic: () => ({ path: "C:\\tools\\agy.exe", error: null }),
+    }), async (_directory, bridge) => {
         expect((bridge as any).codeModeHost.nodeBinary).toBeFalsy();
         const first = bridge.getStatusSnapshot();
         expect(first.bridges.codeMode.state).toBe("enabled");
@@ -5430,17 +5428,16 @@ describe("summarized history checkpoint reuse in doStream", () => {
   });
 
   test("getStatusSnapshot honors an explicitly injected synchronous runtime diagnostic", async () => {
-    await withTempDir("agy-status-injected-diag-", async (directory) => {
-      const runtimeError = "Node.js v22.12.0 at C:\\node\\node.exe is below the required version (Node.js 24+ or Bun 1.4+). Install Node.js 24+ or Bun 1.4+, set OPENCODE_AGY_CLIENT_NODE_BIN, or turn off Code Mode in Antigravity Settings.";
-      let calls = 0;
-      const bridge = minimalTrackedBridge(directory, createStorage(), {
-        codeMode: { enabled: true },
-        resolveBinaryDiagnostic: () => ({ path: "C:\\tools\\agy.exe", error: null }),
-        resolveCodeModeRuntimeDiagnostic: () => {
-          calls += 1;
-          return { path: null, runtime: "node", version: "22.12.0", error: runtimeError };
-        },
-      });
+    const runtimeError = "Node.js v22.12.0 at C:\\node\\node.exe is below the required version (Node.js 24+ or Bun 1.4+). Install Node.js 24+ or Bun 1.4+, set OPENCODE_AGY_CLIENT_NODE_BIN, or turn off Code Mode in Antigravity Settings.";
+    let calls = 0;
+    await withHarness("agy-status-injected-diag-", (directory) => minimalTrackedBridge(directory, createStorage(), {
+      codeMode: { enabled: true },
+      resolveBinaryDiagnostic: () => ({ path: "C:\\tools\\agy.exe", error: null }),
+      resolveCodeModeRuntimeDiagnostic: () => {
+        calls += 1;
+        return { path: null, runtime: "node", version: "22.12.0", error: runtimeError };
+      },
+    }), async (_directory, bridge) => {
         expect((bridge as any).codeModeHost.nodeBinary).toBeFalsy();
         const snap = bridge.getStatusSnapshot();
         expect(snap.bridges.codeMode).toEqual({ state: "unavailable", warning: runtimeError });
@@ -5520,9 +5517,8 @@ describe("summarized history checkpoint reuse in doStream", () => {
   });
 
   test("resolveSessionSkillsCached reuses stored openCodeSkillsSignature without JSON.stringify when entries match", async () => {
-    await withTempDir("agy-reuse-sig-", async (directory) => {
+    await withHarness("agy-reuse-sig-", (directory) => createBridgeHarness(directory), async (directory, { bridge }) => {
       writeSkill(directory, "sig-skill");
-      const { bridge } = createBridgeHarness(directory);
         const sid = "ses_reuse_sig";
         const entries = [{ id: "sig-skill", description: "sig skill" }];
         bridge.setSessionSkills(sid, entries);
@@ -5539,16 +5535,15 @@ describe("summarized history checkpoint reuse in doStream", () => {
   });
 
   test("hasManualOpenCodeSkillsCached reuses skillBridgeHost.listCatalogSkillsCached and invalidates on invalidateSkillCache", async () => {
-    await withTempDir("agy-manual-host-cache-", async (directory) => {
-      let listCalls = 0;
-      const bridge = minimalTrackedBridge(directory, createStorage(), { skills: true }, {
-        skill: {
-          list: async () => {
-            listCalls += 1;
-            return { data: [{ id: "manual-skill", description: "Manual", autoinvoke: false, path: path.join(directory, "SKILL.md") }] };
-          },
+    let listCalls = 0;
+    await withHarness("agy-manual-host-cache-", (directory) => minimalTrackedBridge(directory, createStorage(), { skills: true }, {
+      skill: {
+        list: async () => {
+          listCalls += 1;
+          return { data: [{ id: "manual-skill", description: "Manual", autoinvoke: false, path: path.join(directory, "SKILL.md") }] };
         },
-      });
+      },
+    }), async (directory, bridge) => {
         const host = (bridge as any).skillBridgeHost;
         expect(host).toBeDefined();
         const catalogSpy = spyOn(host, "listCatalogSkillsCached");
@@ -5698,20 +5693,10 @@ describe("OpenCode todowrite mapping", () => {
   }
 
   function createStepsTestBridge(directory: string, todoToolEnabled: boolean): AgySessionBridge {
-    const ctx = {
+    return minimalTrackedBridge(directory, createStorage(), { isTodoToolEnabled: () => todoToolEnabled }, {
       location: { directory, project: { id: "proj_steps" } },
-      storage: createReloadTestStorage(),
-      permission: { assert: async () => {} },
-      provider: { reload: async () => {} },
       session: { get: async () => ({}) },
-    } as any;
-    return trackBridge(new AgySessionBridge(ctx, directory, {
-      disableHandover: true,
-      codeMode: { enabled: false },
-      skills: false,
-      worktrees: false,
-      isTodoToolEnabled: () => todoToolEnabled,
-    }));
+    });
   }
 
   function collectStepsParts(
@@ -5719,11 +5704,7 @@ describe("OpenCode todowrite mapping", () => {
     sessionID: string,
     kind: (typeof STEP_UPDATE_KINDS)[number],
   ): any[] {
-    const session = (bridge as any).getOrCreateSession(sessionID);
-    const parts: any[] = [];
-    session.activeTurn = makeTestActiveTurn({ modelID: "gemini-4-neon", controller: { enqueue: (part: any) => parts.push(part) } });
-    (bridge as any).handleAcpUpdate(session, buildStepsUpdate(kind));
-    return parts;
+    return runToolResultScenario(bridge, sessionID, [buildStepsUpdate(kind)], { keepActiveTurn: true }).parts;
   }
 
   test("toOpenCodeTodos maps every ACP step status and tags failed steps once", () => {
@@ -5740,8 +5721,7 @@ describe("OpenCode todowrite mapping", () => {
   });
 
   test("emitStepsUpdate keeps the steps tool with a description subtitle when todowrite is unavailable", async () => {
-    await withTempDir("agy-steps-tool-", async (root) => {
-      const bridge = createStepsTestBridge(root, false);
+    await withHarness("agy-steps-tool-", (root) => createStepsTestBridge(root, false), async (_root, bridge) => {
         for (const [index, kind] of STEP_UPDATE_KINDS.entries()) {
           const parts = collectStepsParts(bridge, `ses_steps_${index}`, kind);
           expect(parts.map((part) => part.type)).toEqual([
@@ -5775,8 +5755,7 @@ describe("OpenCode todowrite mapping", () => {
   });
 
   test("emitStepsUpdate emits todowrite todos when the todowrite tool is available", async () => {
-    await withTempDir("agy-todowrite-tool-", async (root) => {
-      const bridge = createStepsTestBridge(root, true);
+    await withHarness("agy-todowrite-tool-", (root) => createStepsTestBridge(root, true), async (_root, bridge) => {
         for (const [index, kind] of STEP_UPDATE_KINDS.entries()) {
           const parts = collectStepsParts(bridge, `ses_todos_${index}`, kind);
           expect(parts.map((part) => part.type)).toEqual([
@@ -5865,50 +5844,38 @@ describe("history checkpoint interrupted state", () => {
     const storage = options.storage ?? createReloadTestStorage();
     const newSessionIds: string[] = [];
     const promptCalls: Array<{ readonly sessionId: string; readonly blocks: readonly any[] }> = [];
-    let nextProcId = 0;
     let nextSessionNum = 0;
     let promptCallCount = 0;
-
-    const makeProc = (procOptions: any): any => {
-      const id = ++nextProcId;
-      const handlers = { onUpdate: procOptions?.onUpdate, onExit: procOptions?.onExit };
-      let cancelCallback: (() => void) | undefined;
-      const proc: any = makeFakeAcpProc({
-        id,
-        newSession: async () => {
-          const sid = `acp-${++nextSessionNum}`;
-          newSessionIds.push(sid);
-          return { sessionId: sid, models: { currentModelId: "gemini-4-neon" } };
-        },
-        resumeSession: async (sid: string) => ({ sessionId: sid, models: { currentModelId: "gemini-4-neon" } }),
-        forkSession: async () => ({ sessionId: `acp-fork-${++nextSessionNum}`, models: { currentModelId: "gemini-4-neon" } }),
-        prompt: async (sessionId: string, blocks: readonly any[]) => {
-          const callIndex = ++promptCallCount;
-          promptCalls.push({ sessionId, blocks });
-          cancelCallback = undefined;
-          return await options.onPrompt({
-            callIndex,
-            sessionId,
-            blocks,
-            handlers,
-            registerCancel: (fn) => {
-              cancelCallback = fn;
-            },
-          });
-        },
-        notifyCancel: () => {
-          cancelCallback?.();
-        },
-        rebindHandlers: (next: any) => Object.assign(handlers, next),
-        dispose: async () => {
-          if (proc.isClosed) return;
-          proc.isClosed = true;
-          handlers.onExit?.(0, null, "");
-        }
-      });
-      return proc;
-    };
-
+    const factory = fakeAcpProcFactory({
+      overrides: ({ handlers }) => {
+        let cancelCallback: (() => void) | undefined;
+        return {
+          newSession: async () => {
+            const sid = `acp-${++nextSessionNum}`;
+            newSessionIds.push(sid);
+            return { sessionId: sid, models: { currentModelId: "gemini-4-neon" } };
+          },
+          forkSession: async () => ({ sessionId: `acp-fork-${++nextSessionNum}`, models: { currentModelId: "gemini-4-neon" } }),
+          prompt: async (sessionId: string, blocks: readonly any[]) => {
+            const callIndex = ++promptCallCount;
+            promptCalls.push({ sessionId, blocks });
+            cancelCallback = undefined;
+            return await options.onPrompt({
+              callIndex,
+              sessionId,
+              blocks,
+              handlers,
+              registerCancel: (fn) => {
+                cancelCallback = fn;
+              },
+            });
+          },
+          notifyCancel: () => {
+            cancelCallback?.();
+          },
+        };
+      },
+    });
     const bridge = trackBridge(new AgySessionBridge(
       {
         location: { directory, project: { id: "proj_history" } },
@@ -5918,27 +5885,9 @@ describe("history checkpoint interrupted state", () => {
         session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }) },
       } as any,
       directory,
-      {
-        codeMode: { enabled: false },
-        skills: false,
-        worktrees: false,
-        disableHandover: true,
-        createProc: makeProc,
-      },
+      { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true, createProc: factory.createProc },
     ));
-
-    const drainStream = async (stream: ReadableStream<any>) => {
-      const chunks: any[] = [];
-      const reader = stream.getReader();
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        chunks.push(value);
-      }
-      return chunks;
-    };
-
-    return { bridge, storage, newSessionIds, promptCalls, drainStream };
+    return { bridge, storage, newSessionIds, promptCalls };
   };
 
   test("persists interrupted checkpoints on cancel resolution and catch, continues without reset/handoff, and clears interrupted on next completion", async () => {
@@ -5946,10 +5895,7 @@ describe("history checkpoint interrupted state", () => {
       for (const cancelMode of ["resolve", "reject"] as const) {
         const sid = `ses_int_${cancelMode}`;
         const historyKey = `opencode-agy-client:history:${sid}`;
-        let promptStarted: () => void = () => {};
-        const waitPromptStarted = new Promise<void>((resolve) => {
-          promptStarted = resolve;
-        });
+        const promptStarted = makeGate("promptStarted");
 
         const harness = makeHistoryBridgeHarness(directory, {
           onPrompt: async ({ callIndex, sessionId, handlers, registerCancel }) => {
@@ -5958,7 +5904,7 @@ describe("history checkpoint interrupted state", () => {
                 sessionUpdate: "agent_message_chunk",
                 content: { type: "text", text: "Partial streamed text" },
               });
-              promptStarted();
+              promptStarted.markEntered();
               return await new Promise((resolve, reject) => {
                 registerCancel(() => {
                   if (cancelMode === "resolve") resolve({ stopReason: "cancelled" });
@@ -5976,12 +5922,8 @@ describe("history checkpoint interrupted state", () => {
 
           const model = harness.bridge.createLanguageModel("gemini-4-neon");
           const user1 = { role: "user", content: [{ type: "text", text: "Start long task" }] };
-          const turn1 = await model.doStream({
-            prompt: [user1],
-            headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary", "x-opencode-agent": "build" },
-          } as any);
-          const drain1 = harness.drainStream(turn1.stream);
-          await waitPromptStarted;
+          const drain1 = streamTurn(model, sid, { prompt: [user1] });
+          await promptStarted.enteredPromise;
           await harness.bridge.handleInterrupt(sid, "Interrupted by user");
           await drain1;
 
@@ -5995,11 +5937,7 @@ describe("history checkpoint interrupted state", () => {
           // Next turn includes OpenCode's unmarked partial assistant reply; should continue without reset or handoff.
           const partialAssistant = { role: "assistant", content: [{ type: "text", text: "Partial streamed text" }] };
           const user2 = { role: "user", content: [{ type: "text", text: "Continue cleanly" }] };
-          const turn2 = await model.doStream({
-            prompt: [user1, partialAssistant, user2],
-            headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary", "x-opencode-agent": "build" },
-          } as any);
-          await harness.drainStream(turn2.stream);
+          await streamTurn(model, sid, { prompt: [user1, partialAssistant, user2] });
 
           expect(harness.newSessionIds).toHaveLength(1);
           const secondBlocksText = harness.promptCalls[1].blocks.map((b: any) => String(b.text ?? "")).join("\n");
@@ -6018,15 +5956,12 @@ describe("history checkpoint interrupted state", () => {
   test("interrupted turn followed by an external model turn catches up only after the skipped partial reply", async () => {
     await withTempDir("agy-interrupt-ext-", async (directory) => {
       const sid = "ses_int_ext";
-      let promptStarted: () => void = () => {};
-      const waitPromptStarted = new Promise<void>((resolve) => {
-        promptStarted = resolve;
-      });
+      const promptStarted = makeGate("promptStarted");
 
       const harness = makeHistoryBridgeHarness(directory, {
         onPrompt: async ({ callIndex, sessionId, handlers, registerCancel }) => {
           if (callIndex === 1) {
-            promptStarted();
+            promptStarted.markEntered();
             return await new Promise((resolve) => {
               registerCancel(() => resolve({ stopReason: "cancelled" }));
             });
@@ -6041,16 +5976,12 @@ describe("history checkpoint interrupted state", () => {
 
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         const user1 = { role: "user", content: [{ type: "text", text: "Initial request" }] };
-        const turn1 = await model.doStream({
-          prompt: [user1],
-          headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary", "x-opencode-agent": "build" },
-        } as any);
-        const drain1 = harness.drainStream(turn1.stream);
-        await waitPromptStarted;
+        const drain1 = streamTurn(model, sid, { prompt: [user1] });
+        await promptStarted.enteredPromise;
         await harness.bridge.handleInterrupt(sid, "Interrupted by user");
         await drain1;
 
-        const turn2 = await model.doStream({
+        await streamTurn(model, sid, {
           prompt: [
             user1,
             { role: "assistant", content: [{ type: "text", text: "Interrupted partial fragment" }] },
@@ -6058,9 +5989,7 @@ describe("history checkpoint interrupted state", () => {
             { role: "assistant", content: [{ type: "text", text: "External model answer" }] },
             { role: "user", content: [{ type: "text", text: "Resume with Antigravity" }] },
           ],
-          headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary", "x-opencode-agent": "build" },
-        } as any);
-        await harness.drainStream(turn2.stream);
+        });
 
         expect(harness.newSessionIds).toHaveLength(1);
         const secondBlocksText = harness.promptCalls[1].blocks.map((b: any) => String(b.text ?? "")).join("\n");
@@ -6075,10 +6004,7 @@ describe("history checkpoint interrupted state", () => {
     await withTempDir("agy-interrupt-completed-tool-", async (directory) => {
       const sid = "ses_int_completed_tool";
       const historyKey = `opencode-agy-client:history:${sid}`;
-      let promptStarted: () => void = () => {};
-      const waitPromptStarted = new Promise<void>((resolve) => {
-        promptStarted = resolve;
-      });
+      const promptStarted = makeGate("promptStarted");
 
       const harness = makeHistoryBridgeHarness(directory, {
         onPrompt: async ({ callIndex, sessionId, handlers, registerCancel }) => {
@@ -6100,7 +6026,7 @@ describe("history checkpoint interrupted state", () => {
               sessionUpdate: "agent_message_chunk",
               content: { type: "text", text: "Partial streamed text after tool" },
             });
-            promptStarted();
+            promptStarted.markEntered();
             return await new Promise((resolve) => {
               registerCancel(() => resolve({ stopReason: "cancelled" }));
             });
@@ -6115,12 +6041,8 @@ describe("history checkpoint interrupted state", () => {
 
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         const user1 = { role: "user", content: [{ type: "text", text: "Read the readme" }] };
-        const turn1 = await model.doStream({
-          prompt: [user1],
-          headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary", "x-opencode-agent": "build" },
-        } as any);
-        const drain1 = harness.drainStream(turn1.stream);
-        await waitPromptStarted;
+        const drain1 = streamTurn(model, sid, { prompt: [user1] });
+        await promptStarted.enteredPromise;
         await harness.bridge.handleInterrupt(sid, "Interrupted by user");
         await drain1;
 
@@ -6141,11 +6063,7 @@ describe("history checkpoint interrupted state", () => {
           ],
         };
         const user2 = { role: "user", content: [{ type: "text", text: "Continue after interrupt" }] };
-        const turn2 = await model.doStream({
-          prompt: [user1, assistantWithCompletedTool, user2],
-          headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary", "x-opencode-agent": "build" },
-        } as any);
-        await harness.drainStream(turn2.stream);
+        await streamTurn(model, sid, { prompt: [user1, assistantWithCompletedTool, user2] });
 
         expect(harness.newSessionIds).toHaveLength(1);
         const secondBlocksText = harness.promptCalls[1].blocks.map((b: any) => String(b.text ?? "")).join("\n");
@@ -6162,14 +6080,11 @@ describe("history checkpoint interrupted state", () => {
     await withTempDir("agy-interrupt-guards-", async (directory) => {
       // 1) Interrupted turn with tool-call triggers reset instead of skipping.
       const sidTool = "ses_int_tool";
-      let startedTool: () => void = () => {};
-      const waitTool = new Promise<void>((resolve) => {
-        startedTool = resolve;
-      });
+      const startedTool = makeGate("startedTool");
       const harness = makeHistoryBridgeHarness(directory, {
         onPrompt: async ({ callIndex, sessionId, handlers, registerCancel }) => {
           if (callIndex === 1) {
-            startedTool();
+            startedTool.markEntered();
             return await new Promise((resolve) => {
               registerCancel(() => resolve({ stopReason: "cancelled" }));
             });
@@ -6187,16 +6102,12 @@ describe("history checkpoint interrupted state", () => {
 
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         const user1 = { role: "user", content: [{ type: "text", text: "Run tool" }] };
-        const turn1 = await model.doStream({
-          prompt: [user1],
-          headers: { "x-opencode-session-id": sidTool, "x-opencode-request-kind": "primary", "x-opencode-agent": "build" },
-        } as any);
-        const drain1 = harness.drainStream(turn1.stream);
-        await waitTool;
+        const drain1 = streamTurn(model, sidTool, { prompt: [user1] });
+        await startedTool.enteredPromise;
         await harness.bridge.handleInterrupt(sidTool, "Interrupted by user");
         await drain1;
 
-        const turn2 = await model.doStream({
+        await streamTurn(model, sidTool, {
           prompt: [
             user1,
             {
@@ -6205,9 +6116,7 @@ describe("history checkpoint interrupted state", () => {
             },
             { role: "user", content: [{ type: "text", text: "After tool interrupt" }] },
           ],
-          headers: { "x-opencode-session-id": sidTool, "x-opencode-request-kind": "primary", "x-opencode-agent": "build" },
-        } as any);
-        await harness.drainStream(turn2.stream);
+        });
         expect(harness.newSessionIds).toHaveLength(2);
 
         // 2) handleSessionForked preserves checkpoints in object format.
@@ -6224,11 +6133,7 @@ describe("history checkpoint interrupted state", () => {
 
         // 3) API error abort must not persist interrupted checkpoints.
         const sidApi = "ses_int_api";
-        const turnApi = await model.doStream({
-          prompt: [{ role: "user", content: [{ type: "text", text: "Trigger quota" }] }],
-          headers: { "x-opencode-session-id": sidApi, "x-opencode-request-kind": "primary", "x-opencode-agent": "build" },
-        } as any);
-        await harness.drainStream(turnApi.stream);
+        await streamTurn(model, sidApi, { prompt: [{ role: "user", content: [{ type: "text", text: "Trigger quota" }] }] });
         expect(harness.storage.data.has(`opencode-agy-client:history:${sidApi}`)).toBe(false);
 
         // 4) resetSession clears persisted history and interrupted state.
@@ -6252,14 +6157,8 @@ describe("history checkpoint interrupted state", () => {
       });
 
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
-        const headers = {
-          "x-opencode-session-id": sid,
-          "x-opencode-request-kind": "primary",
-          "x-opencode-agent": "build",
-        };
         const user1 = { role: "user", content: [{ type: "text", text: "Start the task" }] };
-        const turn1 = await model.doStream({ prompt: [user1], headers } as any);
-        await harness.drainStream(turn1.stream);
+        await streamTurn(model, sid, { prompt: [user1] });
         expect(harness.storage.data.get(historyKey)).toEqual({
           checkpoints: fingerprintPromptGroups([user1]).map(({ hash, role }) => ({ hash, role })),
           interrupted: false,
@@ -6271,8 +6170,7 @@ describe("history checkpoint interrupted state", () => {
           content: [{ type: "tool-call", toolCallId: "tc_revert", toolName: "read", input: { path: "a.ts" } }],
         };
         const user2 = { role: "user", content: [{ type: "text", text: "After the revert" }] };
-        const turn2 = await model.doStream({ prompt: [user1, danglingCall, user2], headers } as any);
-        await harness.drainStream(turn2.stream);
+        await streamTurn(model, sid, { prompt: [user1, danglingCall, user2] });
 
         expect(harness.newSessionIds).toHaveLength(2);
         expect(harness.storage.data.get(historyKey)).toEqual({
@@ -6310,11 +6208,7 @@ describe("history checkpoint interrupted state", () => {
       });
 
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
-        const turn2 = await model.doStream({
-          prompt: [user1, assistant1, { role: "user", content: [{ type: "text", text: "Turn 2" }] }],
-          headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary", "x-opencode-agent": "build" },
-        } as any);
-        await harness.drainStream(turn2.stream);
+        await streamTurn(model, sid, { prompt: [user1, assistant1, { role: "user", content: [{ type: "text", text: "Turn 2" }] }] });
 
         expect(harness.newSessionIds).toHaveLength(0);
         const blocksText = harness.promptCalls[0].blocks.map((b: any) => String(b.text ?? "")).join("\n");
@@ -6717,12 +6611,11 @@ describe("Code Mode live inner tool streaming", () => {
   });
 
   test("handleCodeModeToolEvent streams inner search as codemode_search and normalizes server to namespace", async () => {
-    await withTempDir("agy-cm-search-turn-", async (root) => {
-      const bridge = trackBridge(createReloadTestBridge({
-        directory: root,
-        storage: createReloadTestStorage(),
-        session: { get: async () => ({}), wait: async () => {} },
-      }));
+    await withHarness("agy-cm-search-turn-", (root) => trackBridge(createReloadTestBridge({
+      directory: root,
+      storage: createReloadTestStorage(),
+      session: { get: async () => ({}), wait: async () => {} },
+    })), async (_root, bridge) => {
         const session = (bridge as any).getOrCreateSession("ses_cm_search_live");
         const parts: any[] = [];
         session.activeTurn = makeTestActiveTurn({ modelID: "gemini-4-neon", controller: { enqueue: (part: any) => parts.push(part) }, codeModeExecutions: new Map() });
@@ -6740,12 +6633,11 @@ describe("Code Mode live inner tool streaming", () => {
   });
 
   test("closePendingToolsOnAbort settles open inner Code Mode calls with error results and clears executions", async () => {
-    await withTempDir("agy-cm-abort-turn-", async (root) => {
-      const bridge = trackBridge(createReloadTestBridge({
-        directory: root,
-        storage: createReloadTestStorage(),
-        session: { get: async () => ({}), wait: async () => {} },
-      }));
+    await withHarness("agy-cm-abort-turn-", (root) => trackBridge(createReloadTestBridge({
+      directory: root,
+      storage: createReloadTestStorage(),
+      session: { get: async () => ({}), wait: async () => {} },
+    })), async (_root, bridge) => {
         const session = (bridge as any).getOrCreateSession("ses_cm_turn_abort");
         const parts: any[] = [];
         session.activeTurn = makeTestActiveTurn({ modelID: "gemini-4-neon", controller: { enqueue: (part: any) => parts.push(part) }, codeModeExecutions: new Map() });
@@ -6769,9 +6661,7 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
   const countOccurrences = (text: string, needle: string) => text.split(needle).length - 1;
 
   test("Item 9: forked child inherits parent ACP title as auto title and user-renamed title as user title", async () => {
-    await withTempDir("agy-item9-fork-title-", async (directory) => {
-      const harness = createBridgeHarness(directory);
-      const { bridge, storage } = harness;
+    await withHarness("agy-item9-fork-title-", (directory) => createBridgeHarness(directory), async (_directory, { bridge, storage }) => {
       const updateCalls: string[] = [];
       (bridge as any).ctx.session.update = async ({ title }: any) => { updateCalls.push(String(title)); };
         const parent = (bridge as any).getOrCreateSession("ses_title_parent");
@@ -6804,9 +6694,7 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
   });
 
   test("Item 9: cross-session markAutoTitle does not discard a genuine rename in another session", async () => {
-    await withTempDir("agy-item9-auto-title-scope-", async (directory) => {
-      const harness = createBridgeHarness(directory);
-      const { bridge } = harness;
+    await withHarness("agy-item9-auto-title-scope-", (directory) => createBridgeHarness(directory), async (_directory, { bridge }) => {
         const other = (bridge as any).getOrCreateSession("ses_b");
         bridge.markAutoTitle("ses_a", "Duplicate prompt");
         expect((bridge as any).recentAutoTitles.has("Duplicate prompt")).toBe(false);
@@ -6818,15 +6706,12 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
   });
 
   test("Item 9: concurrent user rename during in-flight pushAcpTitle re-applies the user title", async () => {
-    await withTempDir("agy-item9-push-rename-race-", async (directory) => {
-      const harness = createBridgeHarness(directory);
-      const { bridge, storage } = harness;
+    await withHarness("agy-item9-push-rename-race-", (directory) => createBridgeHarness(directory), async (_directory, { bridge, storage }) => {
       const updateCalls: string[] = [];
-      let releaseFirst: () => void = () => {};
-      const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+      const firstGate = makeGate("firstPush");
       (bridge as any).ctx.session.update = async ({ title }: any) => {
         updateCalls.push(String(title));
-        if (updateCalls.length === 1) await firstGate;
+        if (updateCalls.length === 1) await firstGate.releasePromise;
       };
       const sid = "ses_push_rename_race";
         const s = (bridge as any).getOrCreateSession(sid);
@@ -6834,7 +6719,7 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
         expect(updateCalls).toEqual(["ACP Title In Flight"]);
         bridge.handleSessionRenamed(sid, "User Chosen Title");
         expect(s.userRenamedTitle).toBe("User Chosen Title");
-        releaseFirst();
+        firstGate.release();
         await tick();
         await settle(10);
         expect(s.userRenamedTitle).toBe("User Chosen Title");
@@ -6845,9 +6730,7 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
   });
 
   test("Item 9: deleteSession followed by late saveTitleState leaves no stored title", async () => {
-    await withTempDir("agy-item9-delete-title-", async (directory) => {
-      const harness = createBridgeHarness(directory);
-      const { bridge, storage } = harness;
+    await withHarness("agy-item9-delete-title-", (directory) => createBridgeHarness(directory), async (_directory, { bridge, storage }) => {
       const sid = "ses_deleted_title";
         const s = (bridge as any).getOrCreateSession(sid);
         s.lastAutoTitle = "Before Delete";
@@ -6863,9 +6746,7 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
   });
 
   test("Item 10: deferred restart waiting plus buffered flush sends both notices in one turn", async () => {
-    await withTempDir("agy-item10-deferred-flush-", async (directory) => {
-      const harness = createBridgeHarness(directory);
-      const { bridge } = harness;
+    await withHarness("agy-item10-deferred-flush-", (directory) => createBridgeHarness(directory), async (_directory, { bridge, promptCalls }) => {
       const sid = "ses_deferred_flush";
       const syntheticCalls: any[] = [];
       (bridge as any).ctx.session.synthetic = async (input: any) => { syntheticCalls.push(input); };
@@ -6878,13 +6759,10 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
         expect(s.pendingBatchFlush).toBe(true);
         expect(syntheticCalls).toHaveLength(1);
         expect(syntheticCalls[0]?.text).toBe("[opencode-agy-client:batch-flush]");
-        const model = bridge.createLanguageModel("gemini-4-neon");
-        const { stream } = await model.doStream({
+        await streamTurn(bridge.createLanguageModel("gemini-4-neon"), sid, {
           prompt: [{ role: "user", content: [{ type: "text", text: "[opencode-agy-client:batch-flush]" }] }],
-          headers: primaryHeaders(sid, "build"),
-        } as any);
-        await drainStream(stream);
-        const text = promptText(harness.promptCalls);
+        });
+        const text = promptText(promptCalls);
         expect(text).toContain("The server restarted while you were working");
         expect(text).toContain("buffered-result-xyz");
         expect(s.deferredRestartWaiting).toBeFalsy();
@@ -6946,13 +6824,11 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
       const newSessionCalls: any[] = [];
       const resumeSessionCalls: any[] = [];
       let seq = 0;
-      const createProc = (procOptions: any): any => {
-        const handlers = { onUpdate: procOptions?.onUpdate, onExit: procOptions?.onExit };
-        const proc: any = makeFakeAcpProc({
-          agentVersion: "1.5.31",
+      const factory = fakeAcpProcFactory({
+        agentVersion: "1.5.31",
+        overrides: ({ handlers }) => ({
           supportsSystemPromptAppend: () => true,
           initialize: async () => ({ agentInfo: { version: "1.5.31" } }),
-          withAuthRetry: async (fn: () => Promise<any>) => await fn(),
           newSession: async (...args: any[]) => { newSessionCalls.push(args); return { sessionId: `acp-${++seq}`, models: { currentModelId: "gemini-4-neon" } }; },
           resumeSession: async (...args: any[]) => { resumeSessionCalls.push(args); return { sessionId: args[0], models: { currentModelId: "gemini-4-neon" } }; },
           forkSession: async () => ({ sessionId: `acp-fork-${++seq}`, models: { currentModelId: "gemini-4-neon" } }),
@@ -6961,12 +6837,9 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
             handlers.onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Completed" } });
             return { stopReason: "end_turn" };
           },
-          rebindHandlers: (next: any) => Object.assign(handlers, next),
-          dispose: async () => { if (proc.isClosed) return; proc.isClosed = true; handlers.onExit?.(0, null, ""); }
-        });
-        return proc;
-      };
-      const makeBridge = () => minimalTrackedBridge(directory, storage, { createProc }, {
+        }),
+      });
+      const makeBridge = () => minimalTrackedBridge(directory, storage, { createProc: factory.createProc }, {
         session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }), context: async () => [] },
         skill: { list: async () => ({ location: { directory }, data: [] }) },
       });
@@ -6974,9 +6847,7 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
       const alphaOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: "SESSION INSTRUCTIONS" } };
       const bridge1 = makeBridge();
       let bridge2: AgySessionBridge | undefined;
-        const model1 = bridge1.createLanguageModel("gemini-4-neon");
-        const first = await model1.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "alpha"), providerOptions: alphaOptions } as any);
-        await drainStream(first.stream);
+        await streamTurn(bridge1.createLanguageModel("gemini-4-neon"), sid, { agent: "alpha", providerOptions: alphaOptions });
         expect(newSessionCalls).toHaveLength(1);
         const firstAppend = String(newSessionCalls[0][1]?.antigravity?.systemPrompt?.append ?? "");
         expect(firstAppend).toContain("[Active OpenCode agent: alpha]");
@@ -6989,8 +6860,7 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
         const model2 = bridge2.createLanguageModel("gemini-4-neon");
         const secondPrompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
         const beforeResume = promptCalls.length;
-        const second = await model2.doStream({ prompt: secondPrompt, headers: primaryHeaders(sid, "alpha"), providerOptions: alphaOptions } as any);
-        await drainStream(second.stream);
+        await streamTurn(model2, sid, { prompt: secondPrompt, agent: "alpha", providerOptions: alphaOptions });
         expect(resumeSessionCalls).toHaveLength(1);
         expect(resumeSessionCalls[0][2]?.antigravity?.systemPrompt).toBeUndefined();
         const resumedText = promptText(promptCalls.slice(beforeResume));
@@ -7006,8 +6876,7 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
         expect((await bridge2.compactSession(sid)).compacted).toBe(true);
         const beforeThird = promptCalls.length;
         const thirdPrompt = [...secondPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "again" }] }];
-        const third = await model2.doStream({ prompt: thirdPrompt, headers: primaryHeaders(sid, "alpha"), providerOptions: alphaOptions } as any);
-        await drainStream(third.stream);
+        await streamTurn(model2, sid, { prompt: thirdPrompt, agent: "alpha", providerOptions: alphaOptions });
         const thirdText = promptText(promptCalls.slice(beforeThird));
         expect(thirdText).not.toContain("[Active OpenCode agent:");
         expect(thirdText).not.toContain("ALPHA CUSTOM SYSTEM");
@@ -7016,24 +6885,21 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
     });
   });
   test("Item 12: append-true steer pivot under custom alpha does not duplicate agent or instruction blocks", async () => {
-    await withTempDir("agy-item12-append-steer-", async (directory) => {
-      let markFirstStarted: () => void = () => {};
-      const firstStarted = new Promise<void>((resolve) => { markFirstStarted = resolve; });
-      let releaseFirstTool: () => void = () => {};
-      const firstGate = new Promise<void>((resolve) => { releaseFirstTool = resolve; });
-      const harness = createBridgeHarness(directory, {
-        onPrompt: async ({ callIndex, sessionId, handlers, registerCancel }) => {
-          handlers.onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: callIndex === 1 ? "working" : "Completed" } });
-          if (callIndex !== 1) return { stopReason: "end_turn" };
-          const toolCallId = "tc_append_steer";
-          handlers.onUpdate?.(sessionId, { sessionUpdate: "tool_call", toolCallId, name: "read", title: "Read README.md", rawInput: { path: "README.md" } });
-          const cancelled = new Promise<any>((resolve) => { registerCancel(() => resolve({ stopReason: "cancelled" })); });
-          markFirstStarted();
-          await firstGate;
-          handlers.onUpdate?.(sessionId, { sessionUpdate: "tool_call_update", toolCallId, status: "completed", rawOutput: "done" });
-          return await cancelled;
-        },
-      });
+    const firstStarted = makeGate("firstStarted");
+    const firstGate = makeGate("firstTool");
+    await withHarness("agy-item12-append-steer-", (directory) => createBridgeHarness(directory, {
+      onPrompt: async ({ callIndex, sessionId, handlers, registerCancel }) => {
+        handlers.onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: callIndex === 1 ? "working" : "Completed" } });
+        if (callIndex !== 1) return { stopReason: "end_turn" };
+        const toolCallId = "tc_append_steer";
+        handlers.onUpdate?.(sessionId, { sessionUpdate: "tool_call", toolCallId, name: "read", title: "Read README.md", rawInput: { path: "README.md" } });
+        const cancelled = new Promise<any>((resolve) => { registerCancel(() => resolve({ stopReason: "cancelled" })); });
+        firstStarted.markEntered();
+        await firstGate.releasePromise;
+        handlers.onUpdate?.(sessionId, { sessionUpdate: "tool_call_update", toolCallId, status: "completed", rawOutput: "done" });
+        return await cancelled;
+      },
+    }), async (_directory, harness) => {
       const { bridge } = harness;
       const sid = "ses_append_steer";
       const bridgeAny = bridge as any;
@@ -7041,9 +6907,8 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
       bridgeAny.createProcFn = (opts: any) => { const p = origCreate(opts); p.supportsSystemPromptAppend = () => true; return p; };
         const model = bridge.createLanguageModel("gemini-4-neon");
         const alphaOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: "SESSION INSTRUCTIONS" } };
-        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "alpha"), providerOptions: alphaOptions } as any);
-        const drainFirst = drainStream(first.stream);
-        await firstStarted;
+        const drainFirst = streamTurn(model, sid, { agent: "alpha", providerOptions: alphaOptions });
+        await firstStarted.enteredPromise;
         const s = bridgeAny.getOrCreateSession(sid);
         expect(s.systemPromptAppendedAgent).toBe("alpha");
         const firstText = promptText(harness.promptCalls.slice(0, 1));
@@ -7054,14 +6919,13 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
         bridge.handleInboxEvent({ type: "session.inbox.enqueued", data: { sessionID: sid, inboxID: "M-append-steer", item: { type: "user", delivery: "steer" } } });
         await settle(5);
         expect(turn1?.steerPivotFired).toBeUndefined();
-        releaseFirstTool();
+        firstGate.release();
         await settle(25);
         expect(turn1?.steerPivotFired).toBe(true);
         await drainFirst;
         const beforeSecond = harness.promptCalls.length;
         const secondPrompt = [userPrompt[0], { role: "assistant", content: [{ type: "text", text: "working" }] }, { role: "user", content: [{ type: "text", text: "Steered prompt" }] }];
-        const second = await model.doStream({ prompt: secondPrompt, headers: primaryHeaders(sid, "alpha"), providerOptions: alphaOptions } as any);
-        await drainStream(second.stream);
+        await streamTurn(model, sid, { prompt: secondPrompt, agent: "alpha", providerOptions: alphaOptions });
         const secondText = promptText(harness.promptCalls.slice(beforeSecond));
         expect(secondText).toContain("Steered prompt");
         expect(secondText).not.toContain("[Active OpenCode agent:");
@@ -7072,13 +6936,11 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
   });
 
   test("Item 12: append-true external-history handoff on resume delivers trailing turns without duplication", async () => {
-    await withTempDir("agy-item12-append-external-", async (directory) => {
-      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+    await withHarness("agy-item12-append-external-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true }), async (_directory, harness) => {
       const sid = "ses_append_external";
       const alphaOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: "SESSION INSTRUCTIONS" } };
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
-        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "alpha"), providerOptions: alphaOptions } as any);
-        await drainStream(first.stream);
+        await streamTurn(model, sid, { agent: "alpha", providerOptions: alphaOptions });
         expect(harness.newSessionCalls).toHaveLength(1);
         await harness.bridge.disposeSessionProcess(sid);
         const beforeResume = harness.promptCalls.length;
@@ -7088,8 +6950,7 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
           { role: "assistant", content: [{ type: "text", text: "external reply" }] },
           { role: "user", content: [{ type: "text", text: "next after external" }] },
         ];
-        const second = await model.doStream({ prompt: externalPrompt, headers: primaryHeaders(sid, "alpha"), providerOptions: alphaOptions } as any);
-        await drainStream(second.stream);
+        await streamTurn(model, sid, { prompt: externalPrompt, agent: "alpha", providerOptions: alphaOptions });
         expect(harness.resumeSessionCalls).toHaveLength(1);
         expect(harness.resumeSessionCalls[0][2]?.antigravity?.systemPrompt).toBeUndefined();
         const text = promptText(harness.promptCalls.slice(beforeResume));
@@ -7103,8 +6964,7 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
   });
 
   test("Item 12: append-true mid-session skill catalog change applies live and on resume append", async () => {
-    await withTempDir("agy-item12-append-skills-", async (directory) => {
-      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true, builtins: true });
+    await withHarness("agy-item12-append-skills-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true, builtins: true }), async (directory, harness) => {
       const sid = "ses_append_skill_catalog";
       const entry = (id: string) => ({ id, description: `${id} description` });
       const optionsFor = (skills: ReturnType<typeof entry>[]) => ({ [ACP_PROVIDER_ID]: { instructions: "SESSION INSTRUCTIONS", skills } });
@@ -7113,8 +6973,7 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
         writeSkill(directory, "skill-one");
         harness.bridge.setSessionSkills(sid, [entry("skill-one")]);
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
-        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build"), providerOptions: optionsFor([entry("skill-one")]) } as any);
-        await drainStream(first.stream);
+        await streamTurn(model, sid, { providerOptions: optionsFor([entry("skill-one")]) });
         expect(harness.newSessionCalls).toHaveLength(1);
         const firstAppend = String(harness.newSessionCalls[0][1]?.antigravity?.systemPrompt?.append ?? "");
         expect(firstAppend).toContain("skill-one");
@@ -7126,8 +6985,7 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
         harness.bridge.setSessionSkills(sid, [entry("skill-one"), entry("skill-two")]);
         const beforeLive = harness.promptCalls.length;
         const livePrompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
-        const live = await model.doStream({ prompt: livePrompt, headers: primaryHeaders(sid, "build"), providerOptions: optionsFor([entry("skill-one"), entry("skill-two")]) } as any);
-        await drainStream(live.stream);
+        await streamTurn(model, sid, { prompt: livePrompt, providerOptions: optionsFor([entry("skill-one"), entry("skill-two")]) });
         const liveText = promptText(harness.promptCalls.slice(beforeLive));
         expect(harness.resumeSessionCalls).toHaveLength(0);
         expect(liveText).toContain("[OpenCode session instructions]");
@@ -7226,8 +7084,7 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
   }
 
   test("catalog probe parks a warm proc and the first turn claims it without a second spawn or initialize", async () => {
-    await withTempDir("agy-warm-handoff-", async (directory) => {
-      const harness = createBridgeHarness(directory);
+    await withHarness("agy-warm-handoff-", (directory) => createBridgeHarness(directory), async (_directory, harness) => {
       const { bridge } = harness;
       const anyBridge: any = bridge;
       const { procs, counts } = instrumentProcs(harness);
@@ -7239,9 +7096,7 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
         expect(procs[0].isClosed).toBe(false);
         expect(anyBridge.warmProc?.proc).toBe(procs[0]);
 
-        const model = bridge.createLanguageModel("gemini-4-neon");
-        const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
-        await drainStream(stream);
+        await streamTurn(bridge.createLanguageModel("gemini-4-neon"), sid);
 
         expect(procs).toHaveLength(1);
         expect(counts.init).toBe(1);
@@ -7252,8 +7107,7 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
   });
 
   test("catalog probe passes onElicitationRequest so the parked warm proc advertises elicitation and the claimed rebound handler routes to the live session", async () => {
-    await withTempDir("agy-warm-elicit-", async (directory) => {
-      const harness = createBridgeHarness(directory);
+    await withHarness("agy-warm-elicit-", (directory) => createBridgeHarness(directory), async (_directory, harness) => {
       const { bridge } = harness;
       const anyBridge: any = bridge;
       const { procs, counts, createOpts, rebinds } = instrumentProcs(harness);
@@ -7268,9 +7122,7 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
         expect(typeof probeOpts?.onElicitationRequest).toBe("function");
         expect(await probeOpts.onElicitationRequest({})).toEqual({ action: "cancel" });
 
-        const model = bridge.createLanguageModel("gemini-4-neon");
-        const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
-        await drainStream(stream);
+        await streamTurn(bridge.createLanguageModel("gemini-4-neon"), sid);
 
         expect(procs).toHaveLength(1);
         expect(counts.init).toBe(1);
@@ -7298,8 +7150,7 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
   });
 
   test("auth mismatch discards the parked warm proc and spawns a fresh proc for the first turn", async () => {
-    await withTempDir("agy-warm-auth-mismatch-", async (directory) => {
-      const harness = createBridgeHarness(directory);
+    await withHarness("agy-warm-auth-mismatch-", (directory) => createBridgeHarness(directory), async (_directory, harness) => {
       const { bridge } = harness;
       const anyBridge: any = bridge;
       const { procs, counts } = instrumentProcs(harness);
@@ -7311,9 +7162,7 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
         anyBridge.bridgeOptions = { ...anyBridge.bridgeOptions, authMethod: "agent-platform" };
         anyBridge.invalidateAuthCache();
 
-        const model = bridge.createLanguageModel("gemini-4-neon");
-        const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
-        await drainStream(stream);
+        await streamTurn(bridge.createLanguageModel("gemini-4-neon"), sid);
 
         expect(procs).toHaveLength(2);
         expect(counts.init).toBe(2);
@@ -7325,8 +7174,7 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
   });
 
   test("disposeAll disposes the parked warm proc", async () => {
-    await withTempDir("agy-warm-dispose-", async (directory) => {
-      const harness = createBridgeHarness(directory);
+    await withHarness("agy-warm-dispose-", (directory) => createBridgeHarness(directory), async (_directory, harness) => {
       const { bridge } = harness;
       const anyBridge: any = bridge;
       const { procs } = instrumentProcs(harness);
@@ -7340,8 +7188,7 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
   });
 
   test("parked warm proc is disposed when its idle timer expires", async () => {
-    await withTempDir("agy-warm-idle-timer-", async (directory) => {
-      const harness = createBridgeHarness(directory);
+    await withHarness("agy-warm-idle-timer-", (directory) => createBridgeHarness(directory), async (_directory, harness) => {
       const { bridge } = harness;
       const anyBridge: any = bridge;
       const { procs } = instrumentProcs(harness);
@@ -7356,9 +7203,7 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
   });
 
   test("retireIdleChildSession fast-path skips session lookup for roots and still retires children and undefined handover children", async () => {
-    await withTempDir("agy-retire-fast-path-", async (directory) => {
-      const harness = createBridgeHarness(directory);
-      const { bridge } = harness;
+    await withHarness("agy-retire-fast-path-", (directory) => createBridgeHarness(directory), async (directory, { bridge }) => {
       const anyBridge: any = bridge;
       let getCalls = 0;
       anyBridge.ctx.session.get = async ({ sessionID }: any) => {
@@ -7397,17 +7242,12 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
   });
 
   test("reapIdleSessions clears capturedPriorGroups after idle disposal while disposeSessionProcess alone retains caches", async () => {
-    await withTempDir("agy-reap-clears-cache-", async (directory) => {
-      const harness = createBridgeHarness(directory);
-      const { bridge } = harness;
+    await withHarness("agy-reap-clears-cache-", (directory) => createBridgeHarness(directory), async (_directory, { bridge }) => {
       const anyBridge: any = bridge;
       const sid1 = "ses_reap_retain";
       const sid2 = "ses_reap_clear";
         const model = bridge.createLanguageModel("gemini-4-neon");
-        for (const sid of [sid1, sid2]) {
-          const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
-          await drainStream(stream);
-        }
+        for (const sid of [sid1, sid2]) await streamTurn(model, sid);
         const s1 = anyBridge.sessions.get(sid1);
         const s2 = anyBridge.sessions.get(sid2);
         await anyBridge.loadHistoryCheckpoints(s1);
@@ -7458,7 +7298,7 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
       });
 
       const bridge1 = makeBridge();
-        await drainStream((await bridge1.createLanguageModel("gemini-4-neon").doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any)).stream); // SAFETY: test passes minimal stream options.
+        await streamTurn(bridge1.createLanguageModel("gemini-4-neon"), sid);
         expect(bridge1.getAcpSessionId(sid)).toBe("acp-new-1");
         const ids1 = bridge1.getAcpSessionIds(sid);
         expect(ids1.length).toBe(16);
@@ -7467,7 +7307,7 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
         expect(ids1.at(-1)).toBe("acp-new-1");
 
       const bridge2 = makeBridge();
-        await drainStream((await bridge2.createLanguageModel("gemini-4-neon").doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any)).stream); // SAFETY: test passes minimal stream options.
+        await streamTurn(bridge2.createLanguageModel("gemini-4-neon"), sid);
         expect(bridge2.getAcpSessionId(sid)).toBe("acp-new-2");
         const ids2 = bridge2.getAcpSessionIds(sid);
         expect(ids2.length).toBe(16);
@@ -7515,9 +7355,7 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
           return { stopReason: "end_turn" };
         },
       });
-        const model = harness.bridge.createLanguageModel("gemini-4-neon");
-        const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders("ses_empty_err", "build") } as any);
-        const parts = await drainStream(stream);
+        const parts = await streamTurn(harness.bridge.createLanguageModel("gemini-4-neon"), "ses_empty_err");
         const errPart = parts.find((p: any) => p.type === "tool-result" && p.toolCallId === "tc-err-empty");
         const okPart = parts.find((p: any) => p.type === "tool-result" && p.toolCallId === "tc-ok-empty");
         expect(errPart).toBeDefined();
@@ -7537,8 +7375,7 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
     await withTempDir("agy-reload-barrier-", async (directory) => {
       const storage = createStorage();
       const order: string[] = [];
-      let releaseDispose!: () => void;
-      const disposeGate = new Promise<void>((r) => { releaseDispose = r; });
+      const disposeGate = makeGate("dispose");
       let procIndex = 0;
 
       const makeBridge = () => minimalTrackedBridge(directory, storage, {
@@ -7560,7 +7397,7 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
               dispose: async () => {
                 if (idx === 1) {
                   order.push("old-dispose-start");
-                  await disposeGate;
+                  await disposeGate.releasePromise;
                   order.push("old-dispose-done");
                 }
               }
@@ -7573,23 +7410,22 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
       const sid = "ses_reload_barrier";
       const bridge1 = makeBridge();
       const model1 = bridge1.createLanguageModel("gemini-4-neon");
-      await drainStream((await model1.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any)).stream);
+      await streamTurn(model1, sid);
       expect(bridge1.getAcpSessionId(sid)).toBe("acp-1");
 
       const disposing = bridge1.disposeAll({ allowHandover: false });
       const bridge2 = makeBridge();
-        const model2 = bridge2.createLanguageModel("gemini-4-neon");
         const followUpPrompt = [
           ...userPrompt,
           { role: "assistant", content: [{ type: "text", text: "ok" }] },
           { role: "user", content: [{ type: "text", text: "Continue after reload" }] },
         ];
-        const turn2Promise = model2.doStream({ prompt: followUpPrompt, headers: primaryHeaders(sid, "build") } as any).then((r) => drainStream(r.stream));
+        const turn2Promise = streamTurn(bridge2.createLanguageModel("gemini-4-neon"), sid, { prompt: followUpPrompt });
         await new Promise((r) => setTimeout(r, 25));
         expect(order).toContain("old-dispose-start");
         expect(order).not.toContain("resume-start-2");
 
-        releaseDispose();
+        disposeGate.release();
         await Promise.all([disposing, turn2Promise]);
         expect(order.indexOf("old-dispose-done")).toBeGreaterThanOrEqual(0);
         expect(order.indexOf("resume-start-2")).toBeGreaterThan(order.indexOf("old-dispose-done"));
@@ -7602,8 +7438,7 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
       const sid = "ses_warm_mcp";
       storage.data.set(`opencode-agy-client:session:${sid}`, "acp-stored");
       const order: string[] = [];
-      let releaseStale!: () => void;
-      const staleGate = new Promise<void>((r) => { releaseStale = r; });
+      const staleGate = makeGate("staleDispose");
 
       const bridge = minimalTrackedBridge(directory, storage, {
           createProc: (opts: any): any => {
@@ -7632,7 +7467,7 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
           isClosed: false,
           dispose: async () => {
             order.push("stale-dispose-start");
-            await staleGate;
+            await staleGate.releasePromise;
             order.push("stale-dispose-done");
           },
         };
@@ -7640,7 +7475,7 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
         await new Promise((r) => setTimeout(r, 25));
         expect(order).toContain("stale-dispose-start");
         expect(order).not.toContain("new-resume-start");
-        releaseStale();
+        staleGate.release();
         const res = await ensurePromise;
         expect(res.sessionState).toBe("resumed");
         expect(order.indexOf("stale-dispose-done")).toBeGreaterThanOrEqual(0);
@@ -7686,7 +7521,7 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
         return { sessionId, models: { currentModelId: "gemini-4-neon" } };
       });
         transient.storage.data.set("opencode-agy-client:session:ses_transient", "acp-stored-1");
-        const parts = await drainStream((await transient.bridge.createLanguageModel("gemini-4-neon").doStream({ prompt: userPrompt, headers: primaryHeaders("ses_transient", "build") } as any)).stream); // SAFETY: test passes minimal stream options.
+        const parts = await streamTurn(transient.bridge.createLanguageModel("gemini-4-neon"), "ses_transient");
         const startPart = parts.find((p: any) => p.type === "stream-start");
         expect(transient.counts()).toEqual({ resumeCalls: 2, newSessionCalls: 0 });
         expect(transient.bridge.getAcpSessionId("ses_transient")).toBe("acp-stored-1");
@@ -7694,7 +7529,7 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
 
       const emptyRes = makeBridge(async () => ({}));
         emptyRes.storage.data.set("opencode-agy-client:session:ses_empty_res", "acp-stored-2");
-        const emptyParts = await drainStream((await emptyRes.bridge.createLanguageModel("gemini-4-neon").doStream({ prompt: userPrompt, headers: primaryHeaders("ses_empty_res", "build") } as any)).stream); // SAFETY: test passes minimal stream options.
+        const emptyParts = await streamTurn(emptyRes.bridge.createLanguageModel("gemini-4-neon"), "ses_empty_res");
         const emptyStartPart = emptyParts.find((p: any) => p.type === "stream-start");
         expect(emptyRes.counts()).toEqual({ resumeCalls: 2, newSessionCalls: 1 });
         expect(emptyRes.bridge.getAcpSessionId("ses_empty_res")).toBe("acp-fresh-1");
@@ -7703,8 +7538,7 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
   });
 
   test("Fix 3C: full-mode fresh handoff uses FULL_HANDOFF_MAX_CHARS (256k) while delta stays at 64k", async () => {
-    await withTempDir("agy-handoff-cap-", async (directory) => {
-      const harness = createBridgeHarness(directory);
+    await withHarness("agy-handoff-cap-", (directory) => createBridgeHarness(directory), async (_directory, harness) => {
         expect(FULL_HANDOFF_MAX_CHARS).toBe(256_000);
         const largeHistoryPrompt = [
           { role: "user", content: [{ type: "text", text: `START-${"a".repeat(35_000)}` }] },
@@ -7713,8 +7547,7 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
           ...userPrompt,
         ];
         const sidFresh = "ses_handoff_fresh";
-        const model = harness.bridge.createLanguageModel("gemini-4-neon");
-        await drainStream((await model.doStream({ prompt: largeHistoryPrompt, headers: primaryHeaders(sidFresh, "build") } as any)).stream);
+        await streamTurn(harness.bridge.createLanguageModel("gemini-4-neon"), sidFresh, { prompt: largeHistoryPrompt });
         const freshHandoffText = String(harness.promptCalls[0].blocks[0]?.text ?? "");
         expect(freshHandoffText.length).toBeGreaterThan(64_000);
         expect(freshHandoffText.length).toBeLessThanOrEqual(FULL_HANDOFF_MAX_CHARS);
@@ -7728,7 +7561,7 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
           ...userPrompt,
         ];
         harness.storage.data.set(`opencode-agy-client:session:${sidDelta}`, "acp-existing-delta");
-        await drainStream((await model.doStream({ prompt: externalHistoryPrompt, headers: primaryHeaders(sidDelta, "build") } as any)).stream);
+        await streamTurn(harness.bridge.createLanguageModel("gemini-4-neon"), sidDelta, { prompt: externalHistoryPrompt });
         const deltaHandoffText = String(harness.promptCalls[1].blocks[0]?.text ?? "");
         expect(deltaHandoffText.length).toBeLessThanOrEqual(64_000);
         expect(deltaHandoffText).toContain("[... earlier external turns omitted to stay within handoff budget ...]");
@@ -7873,10 +7706,9 @@ describe("core perf regressions", () => {
   });
 
   test("computeSessionInstructions reuses cached hashes and object when baseText and bridgeText match", async () => {
-    await withTempDir("agy-perf-ins-cache-", async (directory) => {
-      const bridge = minimalTrackedBridge(directory, createStorage(), {}, {
-        session: { get: async () => undefined, context: async () => [] },
-      });
+    await withHarness("agy-perf-ins-cache-", (directory) => minimalTrackedBridge(directory, createStorage(), {}, {
+      session: { get: async () => undefined, context: async () => [] },
+    }), async (_directory, bridge) => {
         const s = (bridge as any).getOrCreateSession("ses_ins_cache");
         const first = await (bridge as any).computeSessionInstructions(s, { instructions: "Rule A\n\nRule B" });
         const second = await (bridge as any).computeSessionInstructions(s, { instructions: "Rule A\n\nRule B" });
@@ -7893,10 +7725,9 @@ describe("core perf regressions", () => {
   });
 
   test("reaperTimer starts lazily when a session is active and clears when idle or disposed", async () => {
-    await withTempDir("agy-perf-lazy-reaper-", async (directory) => {
-      const bridge = minimalTrackedBridge(directory, createStorage(), {}, {
-        session: { get: async () => undefined, context: async () => [] },
-      });
+    await withHarness("agy-perf-lazy-reaper-", (directory) => minimalTrackedBridge(directory, createStorage(), {}, {
+      session: { get: async () => undefined, context: async () => [] },
+    }), async (_directory, bridge) => {
         expect((bridge as any).reaperTimer).toBeUndefined();
         (bridge as any).getOrCreateSession("ses_lazy_1"); // SAFETY: test inspects private reaper timer state.
         expect((bridge as any).reaperTimer).toBeDefined(); // SAFETY: test inspects private reaper timer state.
@@ -7911,23 +7742,13 @@ describe("core perf regressions", () => {
   });
 
   test("non-terminal diff chunks stay raw when terminal supplies rawOutput and format on fallback", async () => {
-    await withTempDir("agy-perf-lazy-diff-", async (directory) => {
-      const bridge = minimalTrackedBridge(directory, createStorage(), {}, {
-        session: { get: async () => undefined, context: async () => [] },
-      });
-        const s = (bridge as any).getOrCreateSession("ses_diff_1");
-        const events: any[] = [];
-        const makeTurn = () => ({
-          modelID: "gemini-4-hydrogen-low",
-          partSeq: 0,
-          activeNativeTools: new Map(),
-          codeModeExecutions: new Map(),
-          emittedStepCallIds: new Set(),
-          pendingStepCallIds: new Set(),
-          resolvedQuestionsByCallId: new Map(),
-          resolvedQuestionQueue: [],
-          controller: { enqueue: (ev: any) => events.push(ev) },
-        });
+    await withHarness("agy-perf-lazy-diff-", (directory) => minimalTrackedBridge(directory, createStorage(), {}, {
+      session: { get: async () => undefined, context: async () => [] },
+    }), async (_directory, bridge) => {
+      // SAFETY: test inspects private session state and invokes private ACP update handling.
+      const s = (bridge as any).getOrCreateSession("ses_diff_1");
+      const events: any[] = [];
+      const makeTurn = () => makeTestActiveTurn({ modelID: "gemini-4-hydrogen-low", controller: { enqueue: (ev: any) => events.push(ev) } });
         const turn1 = makeTurn();
         s.activeTurn = turn1;
         (bridge as any).handleAcpUpdate(s, { sessionUpdate: "tool_call", toolCallId: "tc_1", name: "edit", kind: "edit", status: "pending", rawInput: { path: "a.ts" } });
@@ -8023,8 +7844,8 @@ describe("Option A round 2 hot-path and protocol regressions", () => {
   test("scoped permission cancellation rejects only owned OpenCode IDs and runs replies in parallel", async () => {
     await withTempDir("agy-r2-scoped-perm-", async (directory) => {
       const replyIds: string[] = [];
-      let activeReplies = 0, maxActiveReplies = 0, releaseReplies!: () => void;
-      const repliesGate = new Promise<void>((resolve) => { releaseReplies = resolve; });
+      let activeReplies = 0, maxActiveReplies = 0;
+      const repliesGate = makeGate("replies");
       let listItems: any[] = [];
       const bridge = minimalTrackedBridge(directory, createStorage(), { resolveBinaryDiagnostic: () => ({ path: null, error: null }) }, {
         permission: {
@@ -8034,7 +7855,7 @@ describe("Option A round 2 hot-path and protocol regressions", () => {
             replyIds.push(input.requestID);
             activeReplies += 1;
             maxActiveReplies = Math.max(maxActiveReplies, activeReplies);
-            await repliesGate;
+            await repliesGate.releasePromise;
             activeReplies -= 1;
           },
         },
@@ -8061,7 +7882,7 @@ describe("Option A round 2 hot-path and protocol regressions", () => {
         while (replyIds.length < 2 && Date.now() < deadline) await sleep(5);
         expect(replyIds.sort()).toEqual(["req_owned_1", "req_owned_2"]);
         expect(maxActiveReplies).toBe(2);
-        releaseReplies();
+        repliesGate.release();
         await interruptP;
         expect(await p1).toEqual({ outcome: "cancelled" });
         expect(await p2).toEqual({ outcome: "cancelled" });
@@ -9070,18 +8891,10 @@ describe("session bridge regression fixes (#5 #20 #21)", () => {
         [sid, [{ sessionID: "ses_child_live", agent: "explore", description: "still running" }]],
       ]);
       const syntheticCalls: string[] = [];
-      const fakeBroker: Record<string, any> = {
-        isEnabled: true,
-        isChildSession: (id: string) => id.startsWith("ses_child"),
-        ownsChildSession: () => false,
-        hasActiveRuns: (id: string) => (pending.get(id)?.length ?? 0) > 0,
-        hasOtherActiveRuns: () => false,
-        findPendingParentSubagentWork: async (id: string) => pending.get(id) ?? [],
-        reconcileActiveRuns: async () => {},
-        listActiveRuns: (id: string) => pending.get(id) ?? [],
-        consumeSettledChildIds: () => new Set<string>(),
-        revokeSession: async () => {},
-      };
+      const fakeBroker = makeFakeSubagentBroker({
+        pending,
+        extra: { isChildSession: (id: string) => id.startsWith("ses_child") },
+      });
       const makeBridge = () => minimalTrackedBridge(directory, storage, {
         subagentBroker: fakeBroker,
         batchFlushGraceMs: 20,
@@ -9199,9 +9012,7 @@ describe("session bridge regression fixes (#5 #20 #21)", () => {
   });
 
   test("#21 flushBufferedOnly preserves buffered subagent results when resetSession runs first", async () => {
-    await withTempDir("agy-flush-reset-", async (directory) => {
-      const harness = createBridgeHarness(directory);
-      const { bridge, promptCalls } = harness;
+    await withHarness("agy-flush-reset-", (directory) => createBridgeHarness(directory), async (_directory, { bridge, promptCalls }) => {
       const sid = "ses_flush_buffered_reset";
         const internal = bridge as unknown as {
           getOrCreateSession: (id: string) => Record<string, any>;
@@ -9228,27 +9039,18 @@ describe("session bridge regression fixes B24 B25 B26", () => {
   const settleMs = (ms = 15) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
   test("B24(a) abort during buildMcpServers revokes late host MCP session capabilities", async () => {
-    await withTempDir("agy-b24a-abort-mcp-", async (directory) => {
-      const harness = createBridgeHarness(directory);
-      const { bridge } = harness;
+    await withHarness("agy-b24a-abort-mcp-", (directory) => createBridgeHarness(directory), async (_directory, { bridge }) => {
       // SAFETY: test inspects private bridge fields and installs a fake worktree host.
       const anyBridge = bridge as any;
       const sid = "ses_b24a_abort_mcp";
-      let markBuildEntered: () => void = () => {};
-      const buildEntered = new Promise<void>((resolve) => {
-        markBuildEntered = resolve;
-      });
-      let releaseBuild: () => void = () => {};
-      const buildGate = new Promise<void>((resolve) => {
-        releaseBuild = resolve;
-      });
+      const buildGate = makeGate("build");
       const activeSessions = new Set<string>();
         anyBridge.worktreesEnabled = true;
         anyBridge.worktreeBridgeHost = {
           isEnabled: true,
           buildMcpServer: async (sessionID: string) => {
-            markBuildEntered();
-            await buildGate;
+            buildGate.markEntered();
+            await buildGate.releasePromise;
             activeSessions.add(sessionID);
             return { type: "http", name: "opencode-worktree", url: "http://127.0.0.1:1/wt", headers: [] };
           },
@@ -9265,48 +9067,32 @@ describe("session bridge regression fixes B24 B25 B26", () => {
           headers: primaryHeaders(sid, "build"),
           abortSignal: controller.signal,
         } as Parameters<ReturnType<AgySessionBridge["createLanguageModel"]>["doStream"]>[0]);
-        await buildEntered;
+        await buildGate.enteredPromise;
         controller.abort();
         const result = await streamPromise;
         await drainStream(result.stream);
         expect(activeSessions.has(sid)).toBe(false);
-        releaseBuild();
+        buildGate.release();
         await settleMs(25);
         expect(activeSessions.has(sid)).toBe(false);
     });
   });
 
   test("B24(b) abort during assembleTurnContextBlocks leaves batch buffer, replay flag, and instruction hashes untouched", async () => {
-    await withTempDir("agy-b24b-assemble-abort-", async (directory) => {
-      const harness = createBridgeHarness(directory);
-      const { bridge, storage } = harness;
+    await withHarness("agy-b24b-assemble-abort-", (directory) => createBridgeHarness(directory), async (_directory, { bridge, storage }) => {
       // SAFETY: test inspects private bridge fields and installs a fake subagent broker.
       const anyBridge = bridge as any;
       const sid = "ses_b24b_assemble_abort";
-      let markReconcileEntered: () => void = () => {};
-      const reconcileEntered = new Promise<void>((resolve) => {
-        markReconcileEntered = resolve;
-      });
-      let releaseReconcile: () => void = () => {};
-      const reconcileGate = new Promise<void>((resolve) => {
-        releaseReconcile = resolve;
-      });
-      const fakeBroker: Record<string, any> = {
-        isEnabled: true,
-        isChildSession: () => false,
-        ownsChildSession: () => false,
-        hasActiveRuns: () => false,
-        hasOtherActiveRuns: () => false,
-        listActiveRuns: () => [],
-        findPendingParentSubagentWork: async () => [],
-        reconcileActiveRuns: async () => {
-          markReconcileEntered();
-          await reconcileGate;
+      const reconcileGate = makeGate("reconcile");
+      const fakeBroker: Record<string, any> = makeFakeSubagentBroker({
+        extra: {
+          reconcileActiveRuns: async () => {
+            reconcileGate.markEntered();
+            await reconcileGate.releasePromise;
+          },
+          buildMcpServer: async () => ({ type: "http", name: "opencode-subagent", url: "http://127.0.0.1:1/sub", headers: [] }),
         },
-        consumeSettledChildIds: () => new Set<string>(),
-        buildMcpServer: async () => ({ type: "http", name: "opencode-subagent", url: "http://127.0.0.1:1/sub", headers: [] }),
-        revokeSession: async () => {},
-      };
+      });
         anyBridge.bridgeOptions.subagentBroker = fakeBroker;
         bridge.setSessionInstructions(sid, "B24B FRESH INSTRUCTIONS");
         const s = anyBridge.getOrCreateSession(sid);
@@ -9322,11 +9108,11 @@ describe("session bridge regression fixes B24 B25 B26", () => {
           headers: primaryHeaders(sid, "build"),
           abortSignal: controller.signal,
         } as Parameters<ReturnType<AgySessionBridge["createLanguageModel"]>["doStream"]>[0]);
-        await reconcileEntered;
+        await reconcileGate.enteredPromise;
         controller.abort();
         const result = await streamPromise;
         await drainStream(result.stream);
-        releaseReconcile();
+        reconcileGate.release();
         await settleMs(30);
         expect(s.bufferedBackgroundResults).toEqual([buffered]);
         expect(s.pendingSilentCompactionInstructionReplay).toBe(true);
@@ -9336,9 +9122,7 @@ describe("session bridge regression fixes B24 B25 B26", () => {
   });
 
   test("B25 idle reaper and retireIdleChildSession skip sessions holding sessionOpLock", async () => {
-    await withTempDir("agy-b25-idle-lock-", async (directory) => {
-      const harness = createBridgeHarness(directory);
-      const { bridge } = harness;
+    await withHarness("agy-b25-idle-lock-", (directory) => createBridgeHarness(directory), async (directory, { bridge }) => {
       // SAFETY: test installs a session holding sessionOpLock and inspects private bridge state.
       const anyBridge = bridge as any;
       const makeLocked = (sid: string, child: boolean) => {
@@ -9346,21 +9130,18 @@ describe("session bridge regression fixes B24 B25 B26", () => {
         s.cwd = directory;
         s.isChildSession = child;
         s.lastActivityAt = Date.now() - 20 * 60_000;
-        let release: () => void = () => {};
-        s.sessionOpLock = new Promise<void>((resolve) => {
-          release = resolve;
-        });
-        const proc: any = {
-          isClosed: false,
+        const lockGate = makeGate("sessionOpLock");
+        s.sessionOpLock = lockGate.releasePromise;
+        const proc: any = makeFakeAcpProc({
           disposed: false,
           supportsCloseSession: () => false,
           dispose: async () => {
             proc.disposed = true;
             proc.isClosed = true;
           },
-        };
+        });
         s.proc = proc;
-        return { s, proc, release };
+        return { s, proc, release: lockGate.release };
       };
       const retireSession = makeLocked("ses_b25_retire_locked", true);
       const reapSession = makeLocked("ses_b25_reap_locked", false);
@@ -9382,27 +9163,16 @@ describe("session bridge regression fixes B24 B25 B26", () => {
   });
 
   test("B26(a) concurrent forks from the same parent strictly serialize via parent sessionOpLock", async () => {
-    await withTempDir("agy-b26a-fork-race-", async (directory) => {
-      const harness = createBridgeHarness(directory);
-      const { bridge, storage } = harness;
+    await withHarness("agy-b26a-fork-race-", (directory) => createBridgeHarness(directory), async (_directory, { bridge, storage }) => {
       // SAFETY: test overrides the fake ACP process forkSession and inspects private bridge state.
       const anyBridge = bridge as any;
       const parentID = "ses_b26a_parent";
-      let releaseFirst: () => void = () => {};
-        const model = bridge.createLanguageModel("gemini-4-neon");
-        const warm = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(parentID, "build") } as Parameters<ReturnType<AgySessionBridge["createLanguageModel"]>["doStream"]>[0]);
-        await drainStream(warm.stream);
+      const firstGate = makeGate("firstForks");
+        await streamTurn(bridge.createLanguageModel("gemini-4-neon"), parentID);
         const parent = anyBridge.sessions.get(parentID);
         let inFlight = 0;
         let maxInFlight = 0;
         let forkCalls = 0;
-        let markFirstEntered: () => void = () => {};
-        const firstEntered = new Promise<void>((resolve) => {
-          markFirstEntered = resolve;
-        });
-        const firstGate = new Promise<void>((resolve) => {
-          releaseFirst = resolve;
-        });
         parent.proc.forkSession = async () => {
           forkCalls += 1;
           const call = forkCalls;
@@ -9410,8 +9180,8 @@ describe("session bridge regression fixes B24 B25 B26", () => {
           maxInFlight = Math.max(maxInFlight, inFlight);
           try {
             if (call === 1) {
-              markFirstEntered();
-              await firstGate;
+              firstGate.markEntered();
+              await firstGate.releasePromise;
             } else {
               await settleMs(10);
             }
@@ -9424,9 +9194,9 @@ describe("session bridge regression fixes B24 B25 B26", () => {
         const forks = children.map((childID) =>
           bridge.handleSessionForked(childID, { parentID, boundary: { type: "through" } }),
         );
-        await firstEntered;
+        await firstGate.enteredPromise;
         await settleMs(5);
-        releaseFirst();
+        firstGate.release();
         await Promise.all(forks);
         expect(maxInFlight).toBe(1);
         for (const childID of children) {
@@ -9436,40 +9206,29 @@ describe("session bridge regression fixes B24 B25 B26", () => {
   });
 
   test("B26(b) handleSessionForked closes the forked ACP session when deleted mid-RPC without persisting it", async () => {
-    await withTempDir("agy-b26b-fork-delete-", async (directory) => {
-      const harness = createBridgeHarness(directory);
-      const { bridge, storage } = harness;
+    await withHarness("agy-b26b-fork-delete-", (directory) => createBridgeHarness(directory), async (_directory, { bridge, storage }) => {
       // SAFETY: test overrides the fake ACP process forkSession/closeSession and inspects private state.
       const anyBridge = bridge as any;
       const parentID = "ses_b26b_parent";
       const childID = "ses_b26b_child";
-      let releaseFork: () => void = () => {};
-        const model = bridge.createLanguageModel("gemini-4-neon");
-        const warm = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(parentID, "build") } as Parameters<ReturnType<AgySessionBridge["createLanguageModel"]>["doStream"]>[0]);
-        await drainStream(warm.stream);
+      const forkGate = makeGate("fork");
+        await streamTurn(bridge.createLanguageModel("gemini-4-neon"), parentID);
         const parent = anyBridge.sessions.get(parentID);
-        let markForkEntered: () => void = () => {};
-        const forkEntered = new Promise<void>((resolve) => {
-          markForkEntered = resolve;
-        });
-        const forkGate = new Promise<void>((resolve) => {
-          releaseFork = resolve;
-        });
         const closeCalls: string[] = [];
         const orphanAcpId = "acp-b26b-orphan";
         parent.proc.forkSession = async () => {
-          markForkEntered();
-          await forkGate;
+          forkGate.markEntered();
+          await forkGate.releasePromise;
           return { sessionId: orphanAcpId, models: { currentModelId: "gemini-4-neon" } };
         };
         parent.proc.closeSession = async (acpId: string) => {
           closeCalls.push(acpId);
         };
         const forkPromise = bridge.handleSessionForked(childID, { parentID, boundary: { type: "through" } });
-        await forkEntered;
+        await forkGate.enteredPromise;
         const deletePromise = bridge.deleteSession(childID);
         await settleMs(5);
-        releaseFork();
+        forkGate.release();
         await Promise.all([forkPromise, deletePromise]);
         expect(closeCalls).toContain(orphanAcpId);
         expect(storage.data.has(`opencode-agy-client:session:${childID}`)).toBe(false);
@@ -9481,14 +9240,12 @@ describe("session bridge regression fixes B27 B28 B29", () => {
   const settleMs = (ms = 15) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
   test("Bugs 27-29 B27: handleProcExit rejects only the exited turn's acpPermissionId and not a newly opened permission", async () => {
-    await withTempDir("agy-b27-proc-exit-perm-", async (directory) => {
-      const harness = createBridgeHarness(directory);
-      const { bridge } = harness;
+    await withHarness("agy-b27-proc-exit-perm-", (directory) => createBridgeHarness(directory), async (directory, { bridge, permissionControl }) => {
       // SAFETY: test invokes private exit and permission paths and inspects the permission list.
       const anyBridge = bridge as any;
       const sid = "ses_b27_exit_perm";
       const proc = makeFakeAcpProc({ dispose: async () => {} });
-        harness.permissionControl.assertImpl = () => new Promise<void>(() => {});
+        permissionControl.assertImpl = () => new Promise<void>(() => {});
         const s = anyBridge.getOrCreateSession(sid);
         s.cwd = directory;
         s.agent = "build";
@@ -9504,22 +9261,21 @@ describe("session bridge regression fixes B27 B28 B29", () => {
         await settleMs(5);
         const owned = [...anyBridge.pendingPermissions.values()][0];
         expect(owned?.sessionID).toBe(sid);
-        harness.permissionControl.listResult = [
+        permissionControl.listResult = [
           { id: "req-old-turn", metadata: { acpPermissionId: owned.acpPermissionId } },
           { id: "perm-new-turn", metadata: { acpPermissionId: "acp-perm-new-turn" } },
         ];
         anyBridge.handleProcExit(s, proc, 0, null, "", false);
         await settleMs(10);
-        expect(harness.permissionControl.replyCalls.map((call: any) => call.requestID)).toEqual(["req-old-turn"]);
-        expect(harness.permissionControl.replyCalls[0]?.decision).toBe("reject");
+        expect(permissionControl.replyCalls.map((call: any) => call.requestID)).toEqual(["req-old-turn"]);
+        expect(permissionControl.replyCalls[0]?.decision).toBe("reject");
     });
   });
 
   test("Bugs 27-29 B28: rejected or false closeSession drops the probe proc instead of parking warmProc", async () => {
     await withTempDir("agy-b28-probe-close-", async (directory) => {
       for (const mode of ["reject", "false"] as const) {
-        const harness = createBridgeHarness(directory);
-        const { bridge } = harness;
+        const { bridge } = createBridgeHarness(directory);
         // SAFETY: test wraps the fake ACP proc factory and inspects the warm proc slot.
         const anyBridge = bridge as any;
         const procs: any[] = [];
@@ -9552,9 +9308,7 @@ describe("session bridge regression fixes B27 B28 B29", () => {
   });
 
   test("Bugs 27-29 B29: suppressed-turn filtering omits stripped historical background-result blocks from the prompt", async () => {
-    await withTempDir("agy-b29-bg-suppressed-", async (directory) => {
-      const harness = createBridgeHarness(directory);
-      const { bridge } = harness;
+    await withHarness("agy-b29-bg-suppressed-", (directory) => createBridgeHarness(directory), async (_directory, { bridge }) => {
       // SAFETY: test calls private loadPriorMessagesFromContext to inspect filterSettledBackgroundPrompt().prompt.
       const anyBridge = bridge as any;
         const prior = await anyBridge.loadPriorMessagesFromContext(
@@ -9586,22 +9340,25 @@ describe("session bridge regression fixes Bugs 31-32", () => {
     "x-opencode-request-kind": "generate",
     "x-opencode-agent": "build",
   });
+  const readyStatus = {
+    state: "ready",
+    serverName: "opencode-subagent",
+    activeRuns: 0,
+    maxOutputBytes: 32_768,
+    modelResolution: "override > agent.model > OpenCode default (non-orchestrator)",
+  };
 
   test("Bugs 31-32 B31(a): shutdown-interrupted Aborted persists history checkpoints as interrupted before clearing activeTurn", async () => {
-    await withTempDir("agy-b31a-shutdown-history-", async (directory) => {
-      let markPromptEntered: () => void = () => {};
-      const promptEntered = new Promise<void>((resolve) => {
-        markPromptEntered = resolve;
-      });
-      const harness = createBridgeHarness(directory, {
-        onPrompt: async ({ registerCancel }) => {
-          markPromptEntered();
-          await new Promise<void>((resolve) => {
-            registerCancel(resolve);
-          });
-          return { stopReason: "cancelled" };
-        },
-      });
+    const promptEntered = makeGate("promptEntered");
+    await withHarness("agy-b31a-shutdown-history-", (directory) => createBridgeHarness(directory, {
+      onPrompt: async ({ registerCancel }) => {
+        promptEntered.markEntered();
+        await new Promise<void>((resolve) => {
+          registerCancel(resolve);
+        });
+        return { stopReason: "cancelled" };
+      },
+    }), async (_directory, harness) => {
       const { bridge, storage } = harness;
       // SAFETY: test inspects private bridge sessions and calls private interrupt paths.
       const anyBridge = bridge as any;
@@ -9612,7 +9369,7 @@ describe("session bridge regression fixes Bugs 31-32", () => {
           headers: primaryHeaders(sid, "build"),
         } as any);
         const draining = drainStream(stream).catch(() => []);
-        await promptEntered;
+        await promptEntered.enteredPromise;
         await bridge.handleShutdownInterrupt(sid);
         await bridge.handleInterrupt(sid, "Aborted");
         expect(anyBridge.sessions.get(sid)?.activeTurn).toBeUndefined();
@@ -9626,9 +9383,7 @@ describe("session bridge regression fixes Bugs 31-32", () => {
   });
 
   test("Bugs 31-32 B31(b): upstream API error flush retries drained buffered background results", async () => {
-    await withTempDir("agy-b31b-upstream-flush-", async (directory) => {
-      const harness = createBridgeHarness(directory);
-      const { bridge } = harness;
+    await withHarness("agy-b31b-upstream-flush-", (directory) => createBridgeHarness(directory), async (_directory, { bridge }) => {
       // SAFETY: test inspects private bridge sessions and calls handleUpstreamApiError directly.
       const anyBridge = bridge as any;
       const syntheticCalls: Array<{ readonly sessionID?: string; readonly text?: string }> = [];
@@ -9664,19 +9419,17 @@ describe("session bridge regression fixes Bugs 31-32", () => {
   });
 
   test("Bugs 31-32 B31(b): prompt rejection exit retries drained buffered background results", async () => {
-    await withTempDir("agy-b31b-prompt-flush-", async (directory) => {
-      const sid = "ses_b31b_prompt_reject";
-      const buffered =
-        '<background-result kind="subagent" sessionID="ses_child_b31b_prompt" state="completed">buffered-prompt</background-result>';
-      const syntheticCalls: Array<{ readonly sessionID?: string; readonly text?: string }> = [];
-      let anyBridge: any;
-      const harness = createBridgeHarness(directory, {
-        onPrompt: async () => {
-          anyBridge.sessions.get(sid).bufferedBackgroundResults = [buffered];
-          throw new Error("prompt transport failed");
-        },
-      });
-      const { bridge } = harness;
+    const sid = "ses_b31b_prompt_reject";
+    const buffered =
+      '<background-result kind="subagent" sessionID="ses_child_b31b_prompt" state="completed">buffered-prompt</background-result>';
+    const syntheticCalls: Array<{ readonly sessionID?: string; readonly text?: string }> = [];
+    let anyBridge: any;
+    await withHarness("agy-b31b-prompt-flush-", (directory) => createBridgeHarness(directory, {
+      onPrompt: async () => {
+        anyBridge.sessions.get(sid).bufferedBackgroundResults = [buffered];
+        throw new Error("prompt transport failed");
+      },
+    }), async (_directory, { bridge }) => {
       // SAFETY: test inspects private bridge sessions and replaces the synthetic session callback.
       anyBridge = bridge as any;
       anyBridge.ctx.session.synthetic = async (input: any) => {
@@ -9704,35 +9457,21 @@ describe("session bridge regression fixes Bugs 31-32", () => {
   });
 
   test("Bugs 31-32 B32(a): subagent MCP failure propagates status warning and leaves subagentAttached false", async () => {
-    await withTempDir("agy-b32a-subagent-warning-", async (directory) => {
-      const harness = createBridgeHarness(directory);
-      const { bridge } = harness;
+    await withHarness("agy-b32a-subagent-warning-", (directory) => createBridgeHarness(directory), async (directory, { bridge }) => {
       // SAFETY: test installs a fake subagent broker and inspects private session attachment state.
       const anyBridge = bridge as any;
       const sid = "ses_b32a_subagent_fail";
-      const readyStatus = {
-        state: "ready",
-        serverName: "opencode-subagent",
-        activeRuns: 0,
-        maxOutputBytes: 32_768,
-        modelResolution: "override > agent.model > OpenCode default (non-orchestrator)",
-      };
-      const fakeBroker: any = {
-        isEnabled: true,
-        hasActiveRuns: () => false,
-        isChildSession: () => false,
-        ownsChildSession: () => false,
-        buildMcpServer: async () => {
-          throw new Error("subagent bridge exploded");
+      const fakeBroker: any = makeFakeSubagentBroker({
+        extra: {
+          buildMcpServer: async () => {
+            throw new Error("subagent bridge exploded");
+          },
+          getStatusInfo: () => readyStatus,
         },
-        revokeSession: async () => {},
-        getStatusInfo: () => readyStatus,
-      };
+      });
       anyBridge.bridgeOptions.subagentBroker = fakeBroker;
         const model = bridge.createLanguageModel("gemini-4-neon");
-        // SAFETY: test passes minimal OpenCode stream options accepted by doStream.
-        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
-        await drainStream(first.stream);
+        await streamTurn(model, sid);
         const s = anyBridge.sessions.get(sid);
         expect(s.subagentAttached).toBe(false);
         expect(anyBridge.subagentWarning).toContain("subagent bridge exploded");
@@ -9753,9 +9492,7 @@ describe("session bridge regression fixes Bugs 31-32", () => {
           { role: "assistant", content: [{ type: "text", text: "Completed" }] },
           { role: "user", content: [{ type: "text", text: "second turn" }] },
         ];
-        // SAFETY: test passes minimal OpenCode stream options accepted by doStream.
-        const second = await model.doStream({ prompt: secondPrompt, headers: primaryHeaders(sid, "build") } as any);
-        await drainStream(second.stream);
+        await streamTurn(model, sid, { prompt: secondPrompt });
         expect(s.subagentAttached).toBe(true);
         expect(anyBridge.subagentWarning).toBeUndefined();
         expect(bridge.getStatusSnapshot(sid).bridges.subagents).toEqual(readyStatus);
@@ -9769,25 +9506,12 @@ describe("session bridge regression fixes Bugs 31-32", () => {
   });
 
   test("Bugs 31-32 B32(b): terminal tool update with null rawOutput preserves streamed chunks and keeps direct outputs", async () => {
-    await withTempDir("agy-b32b-null-rawoutput-", async (directory) => {
-      // SAFETY: test constructs a minimal bridge context without a real host.
-      const bridge = minimalTrackedBridge(directory);
+    await withHarness("agy-b32b-null-rawoutput-", (directory) => minimalTrackedBridge(directory), async (_directory, bridge) => {
       // SAFETY: test invokes private ACP update handling and inspects emitted tool-result events.
       const anyBridge = bridge as any;
         const s = anyBridge.getOrCreateSession("ses_b32b_tool");
         const events: any[] = [];
-        const turn = {
-          modelID: "gemini-4-neon",
-          partSeq: 0,
-          activeNativeTools: new Map(),
-          codeModeExecutions: new Map(),
-          emittedStepCallIds: new Set(),
-          pendingStepCallIds: new Set(),
-          resolvedQuestionsByCallId: new Map(),
-          resolvedQuestionQueue: [],
-          controller: { enqueue: (ev: any) => events.push(ev) },
-        };
-        s.activeTurn = turn;
+        s.activeTurn = makeTestActiveTurn({ modelID: "gemini-4-neon", controller: { enqueue: (ev: any) => events.push(ev) } });
         anyBridge.handleAcpUpdate(s, {
           sessionUpdate: "tool_call",
           toolCallId: "tc_null",
@@ -9903,48 +9627,32 @@ describe("session bridge regression fixes Bugs 31-32", () => {
     return outcome!;
   };
 
-  test("Bugs 31-32 B32(c): /btw max_tokens maps to length and does not park warmProc", async () => {
-    const outcome = await runBtwStopReasonTurn("max_tokens");
-    expect(outcome.unifiedFinish).toBe("length");
-    expect(outcome.rawFinish).toBe("max_tokens");
-    expect(outcome.parked).toBe(false);
-  });
-
-  test("Bugs 31-32 B32(c): /btw refusal maps to content-filter and does not park warmProc", async () => {
-    const outcome = await runBtwStopReasonTurn("refusal");
-    expect(outcome.unifiedFinish).toBe("content-filter");
-    expect(outcome.rawFinish).toBe("refusal");
+  test.each([
+    { name: "Bugs 31-32 B32(c): /btw max_tokens maps to length and does not park warmProc", stopReason: "max_tokens" as const, unifiedFinish: "length" },
+    { name: "Bugs 31-32 B32(c): /btw refusal maps to content-filter and does not park warmProc", stopReason: "refusal" as const, unifiedFinish: "content-filter" },
+  ])("$name", async ({ stopReason, unifiedFinish }) => {
+    const outcome = await runBtwStopReasonTurn(stopReason);
+    expect(outcome.unifiedFinish).toBe(unifiedFinish);
+    expect(outcome.rawFinish).toBe(stopReason);
     expect(outcome.parked).toBe(false);
   });
 
   test("root session recovers opencode-subagent attachment on Turn 2 after Turn-1 buildMcpServer failure", async () => {
-    await withTempDir("agy-turn2-subagent-attach-", async (directory) => {
-      const harness = createBridgeHarness(directory);
-      const { bridge } = harness;
+    await withHarness("agy-turn2-subagent-attach-", (directory) => createBridgeHarness(directory), async (_directory, { bridge }) => {
       // SAFETY: test installs a fake subagent broker and inspects private session attachment state.
       const anyBridge = bridge as any;
       const sid = "ses_turn2_subagent_recover";
-      const readyStatus = {
-        state: "ready",
-        serverName: "opencode-subagent",
-        activeRuns: 0,
-        maxOutputBytes: 32_768,
-        modelResolution: "override > agent.model > OpenCode default (non-orchestrator)",
-      };
       const buildArgs: any[][] = [];
-      const fakeBroker: any = {
-        isEnabled: true,
-        hasActiveRuns: () => false,
-        isChildSession: () => false,
-        ownsChildSession: () => false,
-        buildMcpServer: async (...args: any[]) => {
-          buildArgs.push(args);
-          if (buildArgs.length === 1) throw new Error("turn 1 subagent bridge failure");
-          return { type: "http", name: "opencode-subagent", url: "http://127.0.0.1:1/sub", headers: [] };
+      const fakeBroker: any = makeFakeSubagentBroker({
+        extra: {
+          buildMcpServer: async (...args: any[]) => {
+            buildArgs.push(args);
+            if (buildArgs.length === 1) throw new Error("turn 1 subagent bridge failure");
+            return { type: "http", name: "opencode-subagent", url: "http://127.0.0.1:1/sub", headers: [] };
+          },
+          getStatusInfo: () => readyStatus,
         },
-        revokeSession: async () => {},
-        getStatusInfo: () => readyStatus,
-      };
+      });
       anyBridge.bridgeOptions.subagentBroker = fakeBroker;
       const model = bridge.createLanguageModel("gemini-4-neon");
       await streamTurn(model, sid);
@@ -9998,9 +9706,7 @@ describe("session bridge regression fixes Bugs 31-32", () => {
 describe("session bridge regression fixes B9 B10 B13", () => {
   test("B9(a) refuses pending batch-flush marker turns without sticking pendingBatchFlush", async () => {
     for (const mode of ["cooldown", "abort", "model-select"] as const) {
-      await withTempDir(`agy-b9a-${mode}-`, async (directory) => {
-        const harness = createBridgeHarness(directory);
-        const { bridge } = harness;
+      await withHarness(`agy-b9a-${mode}-`, (directory) => createBridgeHarness(directory), async (directory, { bridge }) => {
         // SAFETY: test inspects private session state and seeds a cooldown or failing proc.
         const anyBridge = bridge as any;
         const sid = `ses_b9a_${mode.replace("-", "_")}`;
@@ -10054,9 +9760,7 @@ describe("session bridge regression fixes B9 B10 B13", () => {
   });
 
   test("B9(b) session_replaced exit retries drained buffered background results", async () => {
-    await withTempDir("agy-b9b-session-replaced-", async (directory) => {
-      const harness = createBridgeHarness(directory);
-      const { bridge } = harness;
+    await withHarness("agy-b9b-session-replaced-", (directory) => createBridgeHarness(directory), async (_directory, { bridge }) => {
       // SAFETY: test inspects private session state and stubs broker reconciliation and proc creation.
       const anyBridge = bridge as any;
       const sid = "ses_b9b_session_replaced";
@@ -10065,21 +9769,15 @@ describe("session bridge regression fixes B9 B10 B13", () => {
       anyBridge.bridgeOptions.batchFlushGraceMs = 0;
       const buffered =
         '<background-result kind="subagent" sessionID="ses_child_b9b" state="completed">b9b-buffered</background-result>';
-      const fakeBroker: Record<string, any> = {
-        isEnabled: true,
-        isChildSession: () => false,
-        ownsChildSession: () => false,
-        hasActiveRuns: () => false,
-        hasOtherActiveRuns: () => false,
-        listActiveRuns: () => [],
-        reconcileActiveRuns: async () => {
-          const s = anyBridge.getOrCreateSession(sid);
-          if (s.proc) s.proc.isClosed = true;
-          s.bufferedBackgroundResults = [buffered];
+      const fakeBroker: Record<string, any> = makeFakeSubagentBroker({
+        extra: {
+          reconcileActiveRuns: async () => {
+            const s = anyBridge.getOrCreateSession(sid);
+            if (s.proc) s.proc.isClosed = true;
+            s.bufferedBackgroundResults = [buffered];
+          },
         },
-        buildMcpServer: async () => undefined,
-        revokeSession: async () => {},
-      };
+      });
       anyBridge.bridgeOptions.subagentBroker = fakeBroker;
       const originalCreate = anyBridge.createProcFn.bind(anyBridge);
       let procCount = 0;
@@ -10109,16 +9807,11 @@ describe("session bridge regression fixes B9 B10 B13", () => {
   });
 
   test("B10(a) overlapTeardown neutralizes retiring proc handlers before async closeSession resolves", async () => {
-    await withTempDir("agy-b10a-overlap-handlers-", async (directory) => {
-      const harness = createBridgeHarness(directory);
-      const { bridge } = harness;
+    await withHarness("agy-b10a-overlap-handlers-", (directory) => createBridgeHarness(directory), async (directory, { bridge }) => {
       // SAFETY: test installs a fake retiring proc and inspects private session/proc state.
       const anyBridge = bridge as any;
       const sid = "ses_b10a_overlap_handlers";
-      let markCloseStarted: () => void = () => {};
-      const closeStarted = new Promise<void>((resolve) => { markCloseStarted = resolve; });
-      let releaseClose: () => void = () => {};
-      const closeGate = new Promise<void>((resolve) => { releaseClose = resolve; });
+      const closeGate = makeGate("close");
       const callbackCalls: string[] = [];
       const handlers: Record<string, (...args: any[]) => any> = {
         onUpdate: () => { callbackCalls.push("update"); },
@@ -10126,23 +9819,20 @@ describe("session bridge regression fixes B9 B10 B13", () => {
         onElicitationRequest: async () => { callbackCalls.push("elicitation"); return { action: "cancel" }; },
         onExit: () => { callbackCalls.push("exit"); },
       };
-      const oldProc: Record<string, any> = {
-        isClosed: false,
-        supportsCloseSession: () => true,
+      const oldProc: Record<string, any> = makeFakeAcpProc({
         closeSession: async () => {
-          markCloseStarted();
-          await closeGate;
+          closeGate.markEntered();
+          await closeGate.releasePromise;
         },
-        dispose: async () => { oldProc.isClosed = true; },
         rebindHandlers: (next: Record<string, any>) => { Object.assign(handlers, next); },
-      };
+      });
       const s = anyBridge.getOrCreateSession(sid);
       s.cwd = directory;
       s.proc = oldProc;
       s.acpSessionId = "acp-b10a-old";
       anyBridge.activeProcs.add(oldProc);
       await bridge.resetSession(sid, { reason: "Session history changed", overlapTeardown: true });
-      await closeStarted;
+      await closeGate.enteredPromise;
       expect(s.proc).toBeUndefined();
       expect(s.acpSessionId).toBeUndefined();
       try {
@@ -10155,7 +9845,7 @@ describe("session bridge regression fixes B9 B10 B13", () => {
         handlers.onExit?.(1, null, "");
         expect(callbackCalls).toEqual([]);
       } finally {
-        releaseClose();
+        closeGate.release();
         await bridge.disposeAll({ allowHandover: false });
       }
     });
@@ -10163,29 +9853,18 @@ describe("session bridge regression fixes B9 B10 B13", () => {
 
   test("B10(b) concurrent resetSession or handleSessionMoved stops stale fork persistence", async () => {
     for (const mode of ["reset", "moved"] as const) {
-      await withTempDir(`agy-b10b-fork-${mode}-`, async (directory) => {
-        const harness = createBridgeHarness(directory);
-        const { bridge, storage } = harness;
+      await withHarness(`agy-b10b-fork-${mode}-`, (directory) => createBridgeHarness(directory), async (directory, { bridge, storage }) => {
         // SAFETY: test overrides the fake ACP proc forkSession and inspects private session state.
         const anyBridge = bridge as any;
         const parentID = `ses_b10b_parent_${mode}`;
         const childID = `ses_b10b_child_${mode}`;
-        const model = bridge.createLanguageModel("gemini-4-neon");
-        // SAFETY: test passes minimal OpenCode stream options accepted by doStream.
-        const warm = await model.doStream({
-          prompt: userPrompt,
-          headers: primaryHeaders(parentID, "build"),
-        } as any);
-        await drainStream(warm.stream);
+        await streamTurn(bridge.createLanguageModel("gemini-4-neon"), parentID);
         const parent = anyBridge.sessions.get(parentID);
         expect(parent?.proc).toBeTruthy();
-        let markForkEntered: () => void = () => {};
-        const forkEntered = new Promise<void>((resolve) => { markForkEntered = resolve; });
-        let releaseFork: () => void = () => {};
-        const forkGate = new Promise<void>((resolve) => { releaseFork = resolve; });
+        const forkGate = makeGate("fork");
         parent.proc.forkSession = async () => {
-          markForkEntered();
-          await forkGate;
+          forkGate.markEntered();
+          await forkGate.releasePromise;
           return { sessionId: `acp-b10b-fork-${mode}`, models: { currentModelId: "gemini-4-neon" } };
         };
         const child = anyBridge.getOrCreateSession(childID);
@@ -10195,10 +9874,10 @@ describe("session bridge regression fixes B9 B10 B13", () => {
           boundary: { type: "through" },
           cwd: directory,
         });
-        await forkEntered;
+        await forkGate.enteredPromise;
         if (mode === "reset") await bridge.resetSession(childID, { reason: "Session history changed" });
         else await bridge.handleSessionMoved(childID, path.join(directory, "moved"));
-        releaseFork();
+        forkGate.release();
         await forkPromise;
         expect(storage.data.has(`opencode-agy-client:session:${childID}`)).toBe(false);
         expect(storage.data.has(`opencode-agy-client:agent:${childID}`)).toBe(false);
@@ -10210,9 +9889,7 @@ describe("session bridge regression fixes B9 B10 B13", () => {
 
   test("B13 late standalone agentSystem for the same agent injects wrapper and records hash", async () => {
     for (const mode of ["undefined", "contained"] as const) {
-      await withTempDir(`agy-b13-${mode}-`, async (directory) => {
-        const harness = createBridgeHarness(directory);
-        const { bridge, promptCalls, storage } = harness;
+      await withHarness(`agy-b13-${mode}-`, (directory) => createBridgeHarness(directory), async (_directory, { bridge, promptCalls, storage }) => {
         const sid = `ses_b13_${mode}`;
         const model = bridge.createLanguageModel("gemini-4-neon");
         const firstOptions = mode === "undefined"
@@ -10389,32 +10066,29 @@ describe("session bridge regression fixes B11 B12", () => {
   });
 
   test("B12(a) resume precheck stops cleanly when disposed during reconcileActiveRuns", async () => {
-    await withTempDir("agy-b12a-precheck-dispose-", async (directory) => {
-      const storage = createStorage();
-      const sid = "ses_b12_precheck_dispose";
-      const reconcileCalls: string[] = [];
-      const syntheticCalls: any[] = [];
-      let disposeBridge: () => Promise<void> = async () => {};
-      const broker: Record<string, any> = {
-        isEnabled: true,
-        isChildSession: () => false,
-        ownsChildSession: () => false,
+    const storage = createStorage();
+    const sid = "ses_b12_precheck_dispose";
+    const reconcileCalls: string[] = [];
+    const syntheticCalls: any[] = [];
+    let disposeBridge: () => Promise<void> = async () => {};
+    const broker: Record<string, any> = makeFakeSubagentBroker({
+      extra: {
         hasActiveRuns: () => true,
         listActiveRuns: () => [{ sessionID: "ses_b12_child_active", agent: "explore", description: "active" }],
         reconcileActiveRuns: async (sessionID: string) => {
           reconcileCalls.push(sessionID);
           await disposeBridge();
         },
-        revokeSession: async () => {},
-      };
-      const bridge = minimalTrackedBridge(directory, storage, { subagentBroker: broker }, {
-        session: {
-          get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: ACP_PROVIDER_ID, id: "gemini-4-neon" }, location: { directory } }),
-          wait: async () => {},
-          context: async () => [],
-          synthetic: async (input: any) => { syntheticCalls.push(input); },
-        },
-      });
+      },
+    });
+    await withHarness("agy-b12a-precheck-dispose-", (directory) => minimalTrackedBridge(directory, storage, { subagentBroker: broker }, {
+      session: {
+        get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: ACP_PROVIDER_ID, id: "gemini-4-neon" }, location: { directory } }),
+        wait: async () => {},
+        context: async () => [],
+        synthetic: async (input: any) => { syntheticCalls.push(input); },
+      },
+    }), async (_directory, bridge) => {
       disposeBridge = () => bridge.disposeAll({ allowHandover: false, reason: "reload" });
       // SAFETY: test inspects private interrupted-turns key and session map state.
       const internal = bridge as any;
@@ -10485,10 +10159,7 @@ describe("session bridge regression fixes B11 B12", () => {
     await withTempDir("agy-b12c-persist-serial-", async (directory) => {
       const data = new Map<string, unknown>();
       let targetKey = "";
-      let markRemoveStarted: () => void = () => {};
-      const removeStarted = new Promise<void>((resolve) => { markRemoveStarted = resolve; });
-      let releaseRemove: () => void = () => {};
-      const removeGate = new Promise<void>((resolve) => { releaseRemove = resolve; });
+      const removeGate = makeGate("remove");
       let gated = false;
       const storage = {
         data,
@@ -10497,8 +10168,8 @@ describe("session bridge regression fixes B11 B12", () => {
         remove: async (key: string) => {
           if (key === targetKey && !gated) {
             gated = true;
-            markRemoveStarted();
-            await removeGate;
+            removeGate.markEntered();
+            await removeGate.releasePromise;
           }
           data.delete(key);
         },
@@ -10512,10 +10183,10 @@ describe("session bridge regression fixes B11 B12", () => {
       const keep = internal.getOrCreateSession("ses_b12_keep");
       keep.deferredRestartWaiting = true;
       const clearP = bridge.clearPersistedInterruptedTurn("ses_b12_clear");
-      await removeStarted;
+      await removeGate.enteredPromise;
       const persistP = bridge.persistInterruptedTurns({ reason: "reload" });
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
-      releaseRemove();
+      removeGate.release();
       await Promise.all([clearP, persistP]);
       expect(storage.data.get(key)).toEqual({ savedAt: expect.any(Number), reason: "reload", sessions: ["ses_b12_keep"] });
     });

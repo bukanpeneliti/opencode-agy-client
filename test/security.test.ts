@@ -1677,3 +1677,70 @@ describe("B24 and B25 security regression fixes", () => {
     expect(scrubSecrets(text)).toBe(referenceScrubSecrets(text));
   });
 });
+
+describe("B27, B28, and B29 shell save pattern regression fixes", () => {
+  const cwd = process.cwd();
+
+  const b27Cases: Array<[string, string | undefined]> = [
+    ["rg --files .env", undefined],
+    ["rg --files /secret.txt", undefined],
+    ["rg --files ../outside", undefined],
+    ["rg --type-list .env", undefined],
+    ["rg --files src", "rg *"],
+    ["rg --type-list", "rg *"],
+    ["rg --files-with-matches pattern src", "rg *"],
+    ["findstr /f:.env foo", undefined],
+    ["findstr /F:patterns.txt foo src", undefined],
+    ["findstr needle src", "findstr *"],
+  ];
+  test.each(b27Cases)("B27: deriveSafeShellSavePattern handles %s", (command, expected) => {
+    expect(deriveSafeShellSavePattern(command, cwd)).toBe(expected);
+  });
+
+  const b28Cases: Array<[string, string | undefined]> = [
+    ["echo %PATH:..=..%", undefined],
+    ["echo %CD:~0,2%", undefined],
+    ['cat ".. \\secret.txt"', undefined],
+    ['cat ".. .\\secret.txt"', undefined],
+    ['cat ".. /secret.txt"', undefined],
+    ["cat /secret.txt", undefined],
+    ["cat ~root/notes.txt", undefined],
+    ["cat ~-/notes.txt", undefined],
+    ["cat ~+/notes.txt", undefined],
+    ["cat ~root", undefined],
+    ["cat .\\env", undefined],
+    ["cat .\\./outside", undefined],
+    ['git log --format="%H:%s"', "git log *"],
+    ['cat "..notes.txt"', "cat *"],
+    ["cat ./~notes.txt", "cat *"],
+    ["cat .\\notes.txt", "cat *"],
+    ["cat ./src/index.ts", "cat *"],
+  ];
+  test.each(b28Cases)("B28: deriveSafeShellSavePattern handles %s", (command, expected) => {
+    expect(deriveSafeShellSavePattern(command, cwd)).toBe(expected);
+  });
+
+  const b29Cases: Array<[string, string | undefined]> = [
+    ["command ls", undefined],
+    ["call build.cmd", undefined],
+    ["if exist src", undefined],
+    ["busybox echo hi", undefined],
+    ["mawk file.txt", undefined],
+    ["nawk file.txt", undefined],
+    ["docker compose run app", undefined],
+    ["docker build .", undefined],
+    ["kubectl run nginx --image=nginx", undefined],
+    ["git grep -O foo src", undefined],
+    ["git grep -Oless foo src", undefined],
+    ["git grep --open-files-in-pager foo src", undefined],
+    ["git grep --open-files-in-pager=vim foo src", undefined],
+    ["echo ok", "echo *"],
+    ["docker compose ps", "docker compose ps *"],
+    ["kubectl get pods", "kubectl get *"],
+    ["git grep -o pattern src", "git grep *"],
+    ["git grep -n pattern src", "git grep *"],
+  ];
+  test.each(b29Cases)("B29: deriveSafeShellSavePattern handles %s", (command, expected) => {
+    expect(deriveSafeShellSavePattern(command, cwd)).toBe(expected);
+  });
+});

@@ -46,19 +46,19 @@ const SHELL_COMMAND_ARITY: Readonly<Record<string, number>> = Object.fromEntries
 ]);
 
 const UNSAFE_SHELL_SAVE_COMMANDS = new Set(
-  "sh bash zsh fish dash ksh csh tcsh ash cmd powershell pwsh wsl cscript wscript mshta env sudo su doas runas exec eval source xargs nohup timeout watch time nice ionice chroot strace ltrace node nodejs python python3 pythonw py ruby perl php lua awk gawk sed npx pnpx bunx uvx pipx agy antigravity rm rmdir rd del erase mv move dd mkfs fdisk parted mount umount chmod chown chgrp icacls takeown attrib kill pkill killall taskkill shutdown reboot halt poweroff reg regedit setx net netsh sc schtasks crontab at systemctl service launchctl diskpart format cipher find tar zip unzip 7z remove-item ri move-item mi invoke-expression iex invoke-command icm invoke-webrequest iwr invoke-restmethod irm start-process saps stop-process spps set-content clear-content clc set-executionpolicy new-service remove-service curl wget ssh scp sftp rsync nc ncat netcat telnet ftp socat openssl gpg ssh-keygen ssh-add".split(" "),
+  "sh bash zsh fish dash ksh csh tcsh ash cmd command call if powershell pwsh wsl cscript wscript mshta env sudo su doas runas exec eval source xargs nohup timeout watch time nice ionice chroot strace ltrace node nodejs python python3 pythonw py ruby perl php lua awk gawk mawk nawk busybox sed npx pnpx bunx uvx pipx agy antigravity rm rmdir rd del erase mv move dd mkfs fdisk parted mount umount chmod chown chgrp icacls takeown attrib kill pkill killall taskkill shutdown reboot halt poweroff reg regedit setx net netsh sc schtasks crontab at systemctl service launchctl diskpart format cipher find tar zip unzip 7z remove-item ri move-item mi invoke-expression iex invoke-command icm invoke-webrequest iwr invoke-restmethod irm start-process saps stop-process spps set-content clear-content clc set-executionpolicy new-service remove-service curl wget ssh scp sftp rsync nc ncat netcat telnet ftp socat openssl gpg ssh-keygen ssh-add".split(" "),
 );
 
 const UNSAFE_SHELL_SAVE_SUBCOMMANDS = new Set(
-  "git push|git reset|git clean|git config|git rm|git filter-branch|git filter-repo|git worktree remove|git worktree prune|git remote add|git remote set-url|git remote remove|npm exec|npm publish|npm unpublish|npm login|npm adduser|npm token|npm config|pnpm dlx|pnpm exec|pnpm publish|pnpm config|yarn dlx|yarn exec|yarn publish|yarn config|bun x|bun exec|bun eval|bun publish|deno eval|deno run|uv run|uv tool run|docker run|docker exec|docker rm|docker rmi|docker system|docker login|docker push|podman run|podman exec|podman rm|podman rmi|podman system|podman login|podman push|kubectl exec|kubectl delete|kubectl apply|kubectl edit|kubectl patch|kubectl cp|kubectl auth|terraform apply|terraform destroy|tofu apply|tofu destroy|gh auth|gh secret|gh api|gh repo delete|cargo publish|cargo login".split("|"),
+  "git push|git reset|git clean|git config|git rm|git filter-branch|git filter-repo|git worktree remove|git worktree prune|git remote add|git remote set-url|git remote remove|npm exec|npm publish|npm unpublish|npm login|npm adduser|npm token|npm config|pnpm dlx|pnpm exec|pnpm publish|pnpm config|yarn dlx|yarn exec|yarn publish|yarn config|bun x|bun exec|bun eval|bun publish|deno eval|deno run|uv run|uv tool run|docker run|docker build|docker compose run|docker exec|docker rm|docker rmi|docker system|docker login|docker push|podman run|podman exec|podman rm|podman rmi|podman system|podman login|podman push|kubectl exec|kubectl run|kubectl delete|kubectl apply|kubectl edit|kubectl patch|kubectl cp|kubectl auth|terraform apply|terraform destroy|tofu apply|tofu destroy|gh auth|gh secret|gh api|gh repo delete|cargo publish|cargo login".split("|"),
 );
 
 const SHELL_COMMAND_NAME_RE = /^[A-Za-z][A-Za-z0-9._-]*$/;
 const SHELL_SUBCOMMAND_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
-const SHELL_DANGEROUS_FLAG_RE = /^(?:--exec(?:=|$)|--upload-pack(?:=|$)|--receive-pack(?:=|$)|--pre(?:=|$)|--checkpoint-action(?:=|$)|--config(?:=|$))/i;
-export const PARENT_TRAVERSAL_RE = /(?:^|[\\/])\.\.(?:$|[\\/])/;
-const WIN_ENV_EXPANSION_RE = /%[A-Za-z_][A-Za-z0-9_]+%/;
-const UNIX_ABS_ROOT_RE = /^\/(?:etc|tmp|var|usr|home|root|proc|sys|opt|dev|users|library|system)(?:\/|$)/i;
+const SHELL_DANGEROUS_FLAG_RE = /^(?:--exec(?:=|$)|--upload-pack(?:=|$)|--receive-pack(?:=|$)|--pre(?:=|$)|--checkpoint-action(?:=|$)|--config(?:=|$)|--open-files-in-pager(?:=|$))/i;
+export const PARENT_TRAVERSAL_RE = /(?:^|[\\/])\.\.(?:[ .]* [ .]*)?(?:$|[\\/])/;
+const WIN_ENV_EXPANSION_RE = /%[A-Za-z_][A-Za-z0-9_]+%|%[A-Za-z_][A-Za-z0-9_]*:[^%]+%/;
+const WIN_SEARCH_FILE_OPTION_RE = /^\/f:/i;
 
 function isOutsideOrSensitiveRoot(resolvedRoot: string, resolvedCandidate: string): boolean {
   if (!isPathInsideRoot(resolvedRoot, resolvedCandidate)) return true;
@@ -77,13 +77,19 @@ const tokenHasSensitiveGlob = (raw: string): boolean => matchesSensitiveGlobToke
 function isExternalOrUnsafeShellPathToken(raw: string, cwd?: string): boolean {
   const cleaned = raw.replace(/^["']+|[",;']+$/g, "");
   if (!cleaned) return false;
-  if (PARENT_TRAVERSAL_RE.test(cleaned) || cleaned === "~" || cleaned.startsWith("~/") || cleaned.startsWith("~\\") || cleaned.startsWith("\\") || /^[A-Za-z]:(?![\\/])/.test(cleaned) || tokenHasSensitiveGlob(cleaned)) return true;
+  if (PARENT_TRAVERSAL_RE.test(cleaned) || cleaned.startsWith("~") || cleaned.startsWith("\\") || /^[A-Za-z]:(?![\\/])/.test(cleaned) || tokenHasSensitiveGlob(cleaned)) return true;
+  if (process.platform === "win32" && cleaned.startsWith("/")) return true;
   const isWinDrive = /^[A-Za-z]:[\\/]/.test(cleaned);
-  const isPosixAbs = cleaned.startsWith("/") && (process.platform !== "win32" || cleaned.indexOf("/", 1) !== -1 || UNIX_ABS_ROOT_RE.test(cleaned));
+  const isPosixAbs = cleaned.startsWith("/");
   if (isWinDrive || isPosixAbs) {
     return !cwd || isOutsideOrSensitiveRoot(path.resolve(cwd), isWinDrive ? path.win32.resolve(cleaned) : path.resolve(cleaned));
   }
-  return isSensitiveResource(cleaned);
+  if (isSensitiveResource(cleaned)) return true;
+  if (cleaned.includes("\\") && !/^(?:[\\/~]|[A-Za-z]:[\\/])/.test(cleaned)) {
+    const unescaped = cleaned.replace(/\\(.)/g, "$1");
+    if (unescaped !== cleaned && isExternalOrUnsafeShellPathToken(unescaped, cwd)) return true;
+  }
+  return false;
 }
 
 function tokenizeCleanShellCommand(trimmed: string): string[] | undefined {
@@ -111,6 +117,7 @@ function tokenizeCleanShellCommand(trimmed: string): string[] | undefined {
 
 const SEARCH_SAVE_EXECUTABLES = new Set(["rg", "grep", "egrep", "fgrep", "findstr", "select-string"]);
 const SEARCH_SAVE_PATTERN_OPTIONS = new Set(["--match", "--regexp", "--pattern", "-pattern"]);
+const SEARCH_SAVE_PATTERN_LESS_FLAGS = new Set(["--files", "--type-list"]);
 const SEARCH_SAVE_SHORT_VALUE_FLAGS = new Set(["-g", "-t", "-T", "-A", "-B", "-C", "-m", "-f", "-d"]);
 const SEARCH_SAVE_LONG_VALUE_FLAGS = new Set(["--glob", "--iglob", "--type", "--type-not", "--max-count", "--include", "--exclude", "--exclude-dir", "--directories", "--file", "-path", "-literalpath", "-include", "-exclude"]);
 
@@ -118,11 +125,12 @@ function searchSavePatternExemptIndices(tokens: readonly string[], cmd0Key: stri
   const exempt = new Set<number>();
   const scanStart = SEARCH_SAVE_EXECUTABLES.has(cmd0Key) ? 1 : cmd0Key === "git" && tokens[1]?.toLowerCase() === "grep" ? 2 : 0;
   if (!scanStart) return exempt;
+  if (tokens.some((token) => WIN_SEARCH_FILE_OPTION_RE.test(token))) return undefined;
   const isPattern = (lower: string) => lower === "-e" || SEARCH_SAVE_PATTERN_OPTIONS.has(lower);
   const isValue = (name: string, lower: string) => SEARCH_SAVE_SHORT_VALUE_FLAGS.has(name) || SEARCH_SAVE_LONG_VALUE_FLAGS.has(lower);
   const isPatternFile = (name: string, lower: string) => name === "-f" || lower === "--file";
   const isSafePath = (raw: string) => !isExternalOrUnsafeShellPathToken(raw, cwd);
-  let explicitPatternOptionSeen = false, firstPositionalConsumed = false, optionsEnded = false, i = scanStart;
+  let explicitPatternOptionSeen = false, firstPositionalConsumed = false, firstPositionalExempt: number | undefined, patternLessMode = false, optionsEnded = false, i = scanStart;
   scan: while (i < tokens.length) {
     const value = tokens[i], lower = value.toLowerCase();
     if (!optionsEnded && value === "--") { optionsEnded = true; i += 1; continue; }
@@ -173,12 +181,26 @@ function searchSavePatternExemptIndices(tokens: readonly string[], cmd0Key: stri
           }
         }
       }
+      if (SEARCH_SAVE_PATTERN_LESS_FLAGS.has(lower)) {
+        patternLessMode = true;
+        if (firstPositionalExempt !== undefined) { exempt.delete(firstPositionalExempt); firstPositionalExempt = undefined; }
+      }
       i += 1; continue;
     }
-    if (!explicitPatternOptionSeen && !firstPositionalConsumed) { exempt.add(i); firstPositionalConsumed = true; }
+    if (!patternLessMode && !explicitPatternOptionSeen && !firstPositionalConsumed) { exempt.add(i); firstPositionalExempt = i; firstPositionalConsumed = true; }
     i += 1;
   }
   return exempt;
+}
+
+function isGitGrepOpenPagerShortOption(token: string): boolean {
+  if (!token.startsWith("-") || token.startsWith("--") || token.length < 2) return false;
+  for (let i = 1; i < token.length; i += 1) {
+    const ch = token[i];
+    if (ch === "O") return true;
+    if ("efmABC".includes(ch)) return false;
+  }
+  return false;
 }
 
 /** Derives an OpenCode `save` command-prefix pattern (e.g. `"git status *"`) for a single, clean ACP `shell` command. */
@@ -192,9 +214,11 @@ export function deriveSafeShellSavePattern(command: string, cwd?: string): strin
   const cmd0Key = cmd0.toLowerCase().replace(/\.(?:exe|cmd|bat)$/i, "");
   const exemptPatterns = searchSavePatternExemptIndices(tokens, cmd0Key, cwd);
   if (!exemptPatterns) return undefined;
+  const isGitGrep = cmd0Key === "git" && tokens[1]?.toLowerCase() === "grep";
   for (let i = 0; i < tokens.length; i += 1) {
     const token = tokens[i];
     if (SHELL_DANGEROUS_FLAG_RE.test(token)) return undefined;
+    if (isGitGrep && isGitGrepOpenPagerShortOption(token)) return undefined;
     if (exemptPatterns.has(i)) continue;
     if (isExternalOrUnsafeShellPathToken(token, cwd)) return undefined;
     const eq = token.indexOf("=");

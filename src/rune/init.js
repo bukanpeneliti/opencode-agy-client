@@ -26,16 +26,13 @@ for (const spec of /** @type {any[]} */ (helpers.RUNE_SETTINGS_CONTROL_ROWS)) {
     if (rows) rows.push(spec); else CONTROL_ROWS_BY_SECTION.set(spec.section, [spec]);
 }
 
-/** @template T @param {() => T} fn @returns {T | null} */
-const tryService = (fn) => { try { return fn(); } catch { return null; } };
+/** @template T @param {() => T} fn @param {any} [fallback] @returns {T} */
+const tryCall = (fn, fallback = null) => { try { return fn(); } catch { return fallback; } };
 
 /** @param {any} h */
 const cancelHandle = (h) => {
     if (!h) return;
-    try {
-        if (typeof h.cancel === "function") h.cancel();
-        else if (typeof h.Disconnect === "function") h.Disconnect();
-    } catch {}
+    tryCall(() => { if (typeof h.cancel === "function") h.cancel(); else if (typeof h.Disconnect === "function") h.Disconnect(); });
 };
 /** @param {any[]} handles */
 const disconnectAll = (handles) => { for (const h of handles) cancelHandle(h); };
@@ -55,20 +52,15 @@ module.exports = plugin.defineWindow((ctx) => {
     const Store = ctx.GetService("Store");
     const System = ctx.GetService("System");
     const Popover = ctx.GetService("Popover");
-    const Servers = tryService(() => ctx.GetService("Servers"));
-    const Models = tryService(() => ctx.GetService("Models"));
-    const App = tryService(() => ctx.GetService("App"));
-    const Composer = tryService(() => ctx.GetService("Composer"));
-    const Layout = tryService(() => ctx.GetService("Layout"));
+    const Servers = tryCall(() => ctx.GetService("Servers"), null);
+    const Models = tryCall(() => ctx.GetService("Models"), null);
+    const App = tryCall(() => ctx.GetService("App"), null);
+    const Composer = tryCall(() => ctx.GetService("Composer"), null);
+    const Layout = tryCall(() => ctx.GetService("Layout"), null);
     const getToast = () => ctx.services.Toast;
     const getDialog = () => ctx.services.Dialog;
-    const getNotifications = () => tryService(() => ctx.services.Notifications);
-    const getI18n = () => tryService(() => ctx.services.I18n);
-    const getTheme = () => tryService(() => ctx.services.Theme);
-    const currentServerKey = () => {
-        if (!Servers || typeof Servers.Current !== "function") return "";
-        try { return String(Servers.Current() || ""); } catch { return ""; }
-    };
+    const getI18n = () => tryCall(() => ctx.services.I18n, null);
+    const currentServerKey = () => (!Servers || typeof Servers.Current !== "function" ? "" : tryCall(() => String(Servers.Current() || ""), ""));
     const hasServersService = Boolean(Servers && typeof Servers.Current === "function");
     const isOriginServerInactive = () => hasServersService && currentServerKey() === "";
     let activeServerKey = currentServerKey();
@@ -129,13 +121,7 @@ module.exports = plugin.defineWindow((ctx) => {
         wake();
     };
 
-    const isServerLive = () => {
-        try {
-            return typeof Server.IsLive === "function" ? Server.IsLive() : true;
-        } catch {
-            return true;
-        }
-    };
+    const isServerLive = () => tryCall(() => (typeof Server.IsLive === "function" ? Server.IsLive() : true), true);
 
     const state = /** @type {any} */ ({
         snapshot: undefined, loading: true, saving: false, settingsError: "", needsRefresh: false,
@@ -154,22 +140,13 @@ module.exports = plugin.defineWindow((ctx) => {
     const fireQuota = () => { if (!disposed) quotaChanged.Fire(); };
     const fireUpdate = () => { if (!disposed) updateChanged.Fire(); };
     const refreshTitlebarItem = () => {
-        if (titlebarContribution && typeof titlebarContribution.Refresh === "function") {
-            try { titlebarContribution.Refresh(); } catch {}
-        }
+        if (titlebarContribution && typeof titlebarContribution.Refresh === "function") tryCall(() => titlebarContribution.Refresh());
     };
     /** @param {any} handle @returns {any} */
     const trackTask = (handle) => { if (handle) tasks.push(handle); return handle; };
     /** @param {string} kind */
-    const cancelRetry = (kind) => {
-        cancelHandle(retryHandles[kind]);
-        retryHandles[kind] = null;
-    };
-    const clearQuotaRefreshed = () => {
-        cancelHandle(quotaRefreshedHandle);
-        quotaRefreshedHandle = null;
-        state.quotaRefreshed = false;
-    };
+    const cancelRetry = (kind) => { cancelHandle(retryHandles[kind]); retryHandles[kind] = null; };
+    const clearQuotaRefreshed = () => { cancelHandle(quotaRefreshedHandle); quotaRefreshedHandle = null; state.quotaRefreshed = false; };
     const markQuotaRefreshed = () => {
         clearQuotaRefreshed();
         if (disposed) return;
@@ -198,10 +175,9 @@ module.exports = plugin.defineWindow((ctx) => {
     };
     /** @param {any} s @returns {any} */
     const sessionDirectory = (s) => (s && typeof s.directory === "string" && s.directory !== "" ? s.directory : undefined);
-    let lastRoutedKey = (() => {
-        const s = routedSession();
-        return s ? [s.id, s.providerId || "", s.modelId || ""].join("|") : "";
-    })();
+    const routedKeyFor = (/** @type {any} */ s) => (s ? [s.id, s.providerId || "", s.modelId || ""].join("|") : "");
+    const providerFromRoutedKey = (/** @type {string} */ key) => key.split("|")[1] || "";
+    let lastRoutedKey = routedKeyFor(routedSession());
     const isCommandsEnabled = () => { settingsChanged.Version(); return !state.snapshot || state.snapshot.effective.gui.commands !== false; };
     const getQuotaPillMode = () => helpers.normalizeGuiQuotaPillSetting(state.snapshot?.effective?.gui?.quotaPill);
     const isQuotaPillEnabled = () => { settingsChanged.Version(); return getQuotaPillMode() !== "off"; };
@@ -249,44 +225,34 @@ module.exports = plugin.defineWindow((ctx) => {
     const notifySessionAndServer = () => {
         const routed = routedSession();
         const sessionId = routed && routed.providerId === PROVIDER_ID && typeof routed.id === "string" && routed.id !== "" ? routed.id : (typeof state.quotaSessionId === "string" && state.quotaSessionId !== "" ? state.quotaSessionId : "");
-        const server = currentServerKey();
-        return { sessionId, server };
+        return { sessionId, server: currentServerKey() };
     };
-    /** @param {any} spec */
-    const notifyViaHost = (spec) => {
+    /** @param {(server: string) => any} buildSpec */
+    const notifyHostNotice = (buildSpec) => {
+        const { sessionId, server } = notifySessionAndServer();
+        const spec = buildSpec(server);
         if (disposed) return;
-        const Notifications = getNotifications();
+        const Notifications = tryCall(() => ctx.services.Notifications, null);
         if (!Notifications || typeof Notifications.Notify !== "function") return;
-        try {
-            Notifications.Notify(spec);
-        } catch {}
+        tryCall(() => Notifications.Notify({
+            ...spec,
+            ...(sessionId !== "" ? { sessionId } : {}),
+            ...(server !== "" ? { server } : {}),
+        }));
     };
     /** @param {any} notice @param {any} blockKind */
     const notifyBlockTransition = (notice, blockKind) => {
         if (!notice) return;
         const kind = typeof blockKind === "string" && blockKind !== "" ? blockKind : "none";
-        const { sessionId, server } = notifySessionAndServer();
-        const serverKeyForId = server !== "" ? server : "local";
-        notifyViaHost({
-            id: `agy-client.block.${serverKeyForId}.${kind}`,
-            title: notice.title,
-            body: notice.message,
-            ...(sessionId !== "" ? { sessionId } : {}),
-            ...(server !== "" ? { server } : {}),
+        notifyHostNotice((server) => ({
+            id: `agy-client.block.${server !== "" ? server : "local"}.${kind}`, title: notice.title, body: notice.message,
             ...(kind === "tos_disabled" ? { variant: "error" } : {}),
-        });
+        }));
     };
     /** @param {any} version */
     const notifyUpdateAvailable = (version) => {
         const versionText = typeof version === "string" && version !== "" ? version : String(version || "");
-        const { sessionId, server } = notifySessionAndServer();
-        notifyViaHost({
-            id: `agy-client.update.${versionText}`,
-            title: "Antigravity Update Available",
-            body: helpers.formatUpdateAvailableMessage(version),
-            ...(sessionId !== "" ? { sessionId } : {}),
-            ...(server !== "" ? { server } : {}),
-        });
+        notifyHostNotice(() => ({ id: `agy-client.update.${versionText}`, title: "Antigravity Update Available", body: helpers.formatUpdateAvailableMessage(version) }));
     };
 
     /** @param {string} method @param {any} input @param {any} directory @returns {Promise<any>} */
@@ -844,32 +810,20 @@ module.exports = plugin.defineWindow((ctx) => {
     /** @param {string} section @param {any} effective @returns {string} */
     const controlRowsVersion = (section, effective) => helpers.stableStringify((CONTROL_ROWS_BY_SECTION.get(section) || []).map((spec) => spec.kind === "select" && spec.readSelect ? spec.readSelect(effective) : spec.read(effective)));
 
-    let settingsBaseKeysCache = /** @type {any} */ (null);
     let settingsKeysCache = /** @type {any} */ (null);
     /** @param {any} snap @returns {Record<string, string>} */
     function getSettingsSectionKeys(snap) {
         const saving = state.saving === true;
         if (settingsKeysCache?.snap === snap && settingsKeysCache.saving === saving) return settingsKeysCache.keys;
-        let base = settingsBaseKeysCache?.snap === snap ? settingsBaseKeysCache.base : null;
-        if (!base) {
-            const { effective: e, overrides, quotaBridgePort: port, quotaBridgeToken: token } = snap;
-            const available = helpers.stableStringify(snap.availableMcpServers);
-            base = {
-                "desktop-tui": controlRowsVersion("desktop-tui", e), updates: controlRowsVersion("updates", e), bridges: controlRowsVersion("bridges", e),
-                "code-mode-ctrl": controlRowsVersion("code-mode", e), "code-mode-lists": helpers.stableStringify([e.codeMode.mcpAllow, e.codeMode.mcpDeny]),
-                "mcp-forward-ctrl": controlRowsVersion("mcp-forward", e), "mcp-forward-lists": helpers.stableStringify([e.mcpForward.allow, e.mcpForward.deny]),
-                "quota-bridge-ctrl": controlRowsVersion("quota-bridge", e), "quota-bridge-meta": helpers.stableStringify([port, token, overrides.quotaBridge]),
-                "available-servers": available, "port-info": helpers.stableStringify(port), "token-info": helpers.stableStringify(token),
-            };
-            settingsBaseKeysCache = { snap, base };
-        }
+        const { effective: e, overrides, quotaBridgePort: port, quotaBridgeToken: token } = snap;
+        const available = helpers.stableStringify(snap.availableMcpServers);
         const st = saving ? "1" : "0";
         const keys = {
-            "desktop-tui": `${base["desktop-tui"]}|${st}`, updates: `${base.updates}|${st}`, bridges: `${base.bridges}|${st}`,
-            "code-mode": `${base["code-mode-ctrl"]}|${st}|${base["code-mode-lists"]}|${base["available-servers"]}`,
-            "mcp-forward": `${base["mcp-forward-ctrl"]}|${st}|${base["mcp-forward-lists"]}|${base["available-servers"]}`,
-            "quota-bridge-base": `${base["quota-bridge-ctrl"]}|${st}|${base["quota-bridge-meta"]}`,
-            "port-info": base["port-info"], "token-info": base["token-info"],
+            "desktop-tui": `${controlRowsVersion("desktop-tui", e)}|${st}`, updates: `${controlRowsVersion("updates", e)}|${st}`, bridges: `${controlRowsVersion("bridges", e)}|${st}`,
+            "code-mode": `${controlRowsVersion("code-mode", e)}|${st}|${helpers.stableStringify([e.codeMode.mcpAllow, e.codeMode.mcpDeny])}|${available}`,
+            "mcp-forward": `${controlRowsVersion("mcp-forward", e)}|${st}|${helpers.stableStringify([e.mcpForward.allow, e.mcpForward.deny])}|${available}`,
+            "quota-bridge-base": `${controlRowsVersion("quota-bridge", e)}|${st}|${helpers.stableStringify([port, token, overrides.quotaBridge])}`,
+            "port-info": helpers.stableStringify(port), "token-info": helpers.stableStringify(token),
         };
         return (settingsKeysCache = { snap, saving, keys }).keys;
     }
@@ -918,27 +872,22 @@ module.exports = plugin.defineWindow((ctx) => {
         const bridgesSection = view.Memo("agy-settings-bridges-section", sectionKeys.bridges, () =>
             renderSection("agy-section-bridges", "Integrations & Sign-in", renderControlRows("bridges", effective), "Changes apply to new sessions. Refresh active sessions to apply them now."),
         );
-        /** @param {any} spec @returns {any} */
-        const mcpSection = (spec) => view.Memo(spec.memoKey, sectionKeys[spec.sectionKey], () => renderMcpSection({
-            key: spec.key, title: spec.title, footer: spec.footer, scope: spec.scope, lists: spec.lists, patch: spec.patch,
-            leadingRows: () => spec.leadingRows(), emptyRow: () => ui.settingsRow(spec.empty),
-        }));
-        const codeModeSection = mcpSection({
-            memoKey: "agy-settings-code-mode-section", sectionKey: "code-mode", key: "agy-section-code-mode", title: "Code Mode", footer: CODE_MODE_FOOTER, scope: "codeMode",
+        const codeModeSection = view.Memo("agy-settings-code-mode-section", sectionKeys["code-mode"], () => renderMcpSection({
+            key: "agy-section-code-mode", title: "Code Mode", footer: CODE_MODE_FOOTER, scope: "codeMode",
             lists: (/** @type {any} */ e) => ({ allow: e.codeMode.mcpAllow, deny: e.codeMode.mcpDeny }), patch: (/** @type {any} */ u) => ({ codeMode: { mcpAllow: u.allow, mcpDeny: u.deny } }),
             leadingRows: () => {
                 const rows = [...renderControlRows("code-mode", effective)];
                 if (effective.codeMode.mcpAllow.length > 0) rows.push(ui.settingsRow({ id: "agy-codemode-allowlist", key: "agy-codemode-allowlist", title: "Custom server list active", description: "Only selected servers are turned on. New servers start off until you turn them on." }, ui.button({ key: "agy-codemode-allow-all", text: "Allow all servers", variant: "neutral", size: "small", disabled: state.saving, onPress: () => { void mutateSettings({ codeMode: { mcpAllow: [] } }, "Code Mode now follows all connected MCP servers."); } })));
                 return rows;
             },
-            empty: { id: "agy-codemode-mcp-empty", key: "agy-codemode-mcp-empty", title: "No MCP servers found", description: "Add MCP servers in opencode.json(c) to manage them here." },
-        });
-        const forwardSection = mcpSection({
-            memoKey: "agy-settings-forward-section", sectionKey: "mcp-forward", key: "agy-section-forward", title: "MCP Forwarding", footer: FORWARD_FOOTER, scope: "mcpForward",
+            emptyRow: () => ui.settingsRow({ id: "agy-codemode-mcp-empty", key: "agy-codemode-mcp-empty", title: "No MCP servers found", description: "Add MCP servers in opencode.json(c) to manage them here." }),
+        }));
+        const forwardSection = view.Memo("agy-settings-forward-section", sectionKeys["mcp-forward"], () => renderMcpSection({
+            key: "agy-section-forward", title: "MCP Forwarding", footer: FORWARD_FOOTER, scope: "mcpForward",
             lists: (/** @type {any} */ e) => ({ allow: e.mcpForward.allow, deny: e.mcpForward.deny }), patch: (/** @type {any} */ u) => ({ mcpForward: { allow: u.allow, deny: u.deny } }),
             leadingRows: () => renderControlRows("mcp-forward", effective),
-            empty: { id: "agy-mcp-forward-empty", key: "agy-mcp-forward-empty", title: "No MCP servers found", description: "Add MCP servers in opencode.json(c) to manage forwarding here." },
-        });
+            emptyRow: () => ui.settingsRow({ id: "agy-mcp-forward-empty", key: "agy-mcp-forward-empty", title: "No MCP servers found", description: "Add MCP servers in opencode.json(c) to manage forwarding here." }),
+        }));
         const quotaBridgeSection = view.Memo("agy-settings-quota-bridge-section", [sectionKeys["quota-bridge-base"], String(portEditor.Version()), String(tokenEditor.Version())].join("|"), () => {
             const canClearPort = canClearQuotaBridgePort(snap);
             const canClearToken = (overrides.quotaBridge && overrides.quotaBridge.hasTokenOverride === true) || tokenInfo.source === "storage";
@@ -987,15 +936,13 @@ module.exports = plugin.defineWindow((ctx) => {
     const utcOffset = (ms) => (typeof System.UtcOffset === "function" ? System.UtcOffset(ms) : helpers.defaultUtcOffsetSeconds(ms));
 
     /** @param {boolean} isDark @returns {string} */
-    const localeThemeKey = (isDark) => {
-        try {
-            const I18n = getI18n();
-            const Theme = getTheme();
-            const localeId = I18n && typeof I18n.Locale === "function" ? I18n.Locale()?.id || "" : "";
-            const themeId = Theme && typeof Theme.Current === "function" ? Theme.Current()?.id || "" : "";
-            return `${localeId}|${themeId}:${isDark === true}`;
-        } catch { return ""; }
-    };
+    const localeThemeKey = (isDark) => tryCall(() => {
+        const I18n = getI18n();
+        const Theme = tryCall(() => ctx.services.Theme, null);
+        const localeId = I18n && typeof I18n.Locale === "function" ? I18n.Locale()?.id || "" : "";
+        const themeId = Theme && typeof Theme.Current === "function" ? Theme.Current()?.id || "" : "";
+        return `${localeId}|${themeId}:${isDark === true}`;
+    }, "");
 
     /** @param {string} sessionId @returns {any} */
     function resolvePillContext(sessionId) {
@@ -1311,8 +1258,6 @@ module.exports = plugin.defineWindow((ctx) => {
         const flightSessionId = typeof quotaRefreshFlight.sessionId === "string" ? quotaRefreshFlight.sessionId : state.quotaSessionId;
         return flightSessionId === (sessionId || "");
     };
-    const routedKeyFor = (/** @type {any} */ s) => (s ? [s.id, s.providerId || "", s.modelId || ""].join("|") : "");
-    const providerFromRoutedKey = (/** @type {string} */ key) => key.split("|")[1] || "";
     /** @param {string} serverKey @param {string} sessionId @returns {boolean} */
     const refreshStaleQuotaFor = (serverKey, sessionId) => {
         if (quotaFlightMatches(serverKey, sessionId)) return false;

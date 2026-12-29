@@ -2262,30 +2262,39 @@ export class AgySessionBridge {
     await this.loadPersistedCooldown();
     const prevId = this.lastAuthIdentity, prevKey = this.activeConnectionKey(), hadBlock = this.getGlobalBlockState(prevId).kind !== "none";
     const auth = await this.resolveAuth({ bypassCache: true });
+    const isCurrentAuth = () => this.lastAuthIdentity === auth.identity;
+    if (!isCurrentAuth()) return false;
     const warmBinaryPath = (await this.resolveBinaryDiagnosticAsync()).path ?? undefined;
+    if (!isCurrentAuth()) return false;
     if (this.warmProc && this.warmProc.authKey !== this.warmProcAuthKey(auth, warmBinaryPath)) void this.disposeWarmProc();
     if (this.btwWarmProc && this.btwWarmProc.authKey !== this.warmProcAuthKey(auth, warmBinaryPath)) void this.disposeBtwWarmProc();
     await this.refreshDuplicateConnectionWarning().catch(() => {});
+    if (!isCurrentAuth()) return false;
     if (!this.tosDisabledState || this.tosDisabledState.identity !== auth.identity) this.tosDisabledState = undefined;
     const effectivePrevId = prevId ?? this.persistedCooldownIdentity;
     if (effectivePrevId !== undefined && auth.identity !== effectivePrevId) this.clearAllBreakers(); else this.clearGlobalBreaker();
     await this.loadPersistedCooldown();
+    if (!isCurrentAuth()) return false;
     this.notifyBlockStateChanged({ force: hadBlock, identity: auth.identity });
     const activeKey = this.activeConnectionKey();
     if (activeKey !== prevKey) {
       const cached = await this.loadConnectionCatalog(activeKey);
+      if (!isCurrentAuth()) return false;
       if (this.activeConnectionKey() === activeKey) {
         if (cached) { this.catalog = cached; this.catalogHydratedFromSource = true; }
         else { this.catalog = []; this.catalogHydratedFromSource = false; this.catalogUpdatedAt = undefined; }
       }
     }
     await this.syncConnectionHealth().catch(() => {});
+    if (!isCurrentAuth()) return false;
     for (const [sid, s] of [...this.sessions.entries()]) {
       if (s.proc && !s.activeTurn && s.authIdentity !== auth.identity) {
-        await this.disposeSessionProcessLocked(sid, () => { const c = this.sessions.get(sid); return Boolean(c?.proc) && !c?.activeTurn && c?.authIdentity !== auth.identity; }).catch(() => {});
+        await this.disposeSessionProcessLocked(sid, () => { const c = this.sessions.get(sid); return Boolean(c?.proc) && !c?.activeTurn && c?.authIdentity !== auth.identity && isCurrentAuth(); }).catch(() => {});
       }
     }
+    if (!isCurrentAuth()) return false;
     const reloaded = await this.reloadIfChanged();
+    if (!isCurrentAuth()) return false;
     if (!this.disposed && (integrationID === ACP_PROVIDER_ID || reloaded || auth.identity !== prevId) && (Boolean(auth.connection) || this.hasExplicitFallbackAuth(auth) || typeof this.ctx.integration?.connection?.active !== "function")) {
       const prevMismatch = this.catalogProbePromise !== undefined && (this.catalogProbeAuthIdentity !== undefined ? this.catalogProbeAuthIdentity !== auth.identity : this.catalogProbeConnectionKey !== undefined && this.catalogProbeConnectionKey !== activeKey);
       if (prevMismatch) this.abortCatalogProbe("Credential changed during catalog probe");
@@ -3441,6 +3450,7 @@ export class AgySessionBridge {
       let sessionState: "resumed" | "fresh" = "fresh";
       let computedInstructions: Awaited<ReturnType<AgySessionBridge["computeSessionInstructions"]>> | undefined;
       let subagentDesired = false;
+      let authSwitchedDuringSetup = false;
       await this.withSessionLock(s, async () => {
         let infoModelId: string | undefined, forkParentId: string | undefined, infoIsChild = false, infoIsReadOnlyChild = false;
         let warmProc = s.proc && !s.proc.isClosed && !s.acpSessionId && (!s.authIdentity || s.authIdentity === auth.identity) ? s.proc : undefined;
@@ -3657,6 +3667,12 @@ export class AgySessionBridge {
           const tier = extractAccountTier(res);
           if (tier) this.lastKnownAccountTier = tier;
           assertActive();
+          if (this.lastAuthIdentity !== undefined && this.lastAuthIdentity !== auth.identity) {
+            authSwitchedDuringSetup = true;
+            await this.revokeSessionCapabilities(s.sessionID, { preserveSubagentRuns: true }).catch(() => {});
+            await this.clearSessionProc(s, proc).catch(() => {});
+            return;
+          }
           s.proc = proc; s.authIdentity = auth.identity; this.authStatusReported = false; void this.publishConnectionStatus(undefined);
           s.acpSessionId = String(res.sessionId); this.deletedSessionIds.delete(s.sessionID);
           await this.recordKnownAcpSessionId(s, s.acpSessionId, [...storedKnownIds, ...(typeof storedId === "string" && storedId ? [storedId] : [])]);
@@ -3736,6 +3752,11 @@ export class AgySessionBridge {
           throw err;
         }
       });
+      if (authSwitchedDuringSetup) continue;
+      if (this.lastAuthIdentity !== undefined && this.lastAuthIdentity !== auth.identity) {
+        if (s.proc && s.authIdentity === auth.identity) await this.clearSessionProc(s, s.proc).catch(() => {});
+        continue;
+      }
       if (s.authIdentity !== auth.identity) continue;
       if (!s.proc || !s.acpSessionId) throw new Error("Failed to establish Antigravity ACP session");
       const effectiveWantSub = s.isChildSession ? false : wantSub;
@@ -4218,12 +4239,18 @@ export class AgySessionBridge {
     const requestedModelId = typeof options?.modelID === "string" && options.modelID.trim() ? options.modelID.trim() : undefined;
     const prevUsed = s.lastContextUsed, modelId = requestedModelId ?? s.lastModelId;
     if (modelId && this.cooldownForModel(modelId)) return { compacted: false, summary: "" };
+    let failureIdentity = s.authIdentity ?? this.lastAuthIdentity;
+    let failureSecrets = this.activeAuthSecrets();
     let releaseSessionOpLock!: () => void;
     const sessionOpLock = new Promise<void>((resolve) => { releaseSessionOpLock = resolve; });
     s.sessionOpLock = sessionOpLock;
     try {
     try {
       const { proc, acpSessionId, sessionState } = await this.ensureAcpSession(s);
+      if (s.authIdentity && s.authIdentity !== failureIdentity) {
+        failureIdentity = s.authIdentity;
+        failureSecrets = this.activeAuthSecrets() ?? failureSecrets;
+      }
       if (sessionState === "fresh") {
         await this.clearSessionProc(s, proc, { closeAcpId: acpSessionId });
         await this.storeDel(`${KEY_PREFIX.session}${sessionID}`);
@@ -4252,7 +4279,7 @@ export class AgySessionBridge {
       } finally { if (s.compactCapture === capture) s.compactCapture = undefined; }
       const summary = capture.join("").trim();
       if (summary && ACP_STREAM_API_ERROR_NOTICE_PATTERN.test(summary)) {
-        this.recordUpstreamFailure(summary, { modelID: s.lastModelId ?? modelId });
+        this.recordUpstreamFailure(summary, { modelID: s.lastModelId ?? modelId, secrets: failureSecrets, identity: failureIdentity });
         if (s.lastContextUsed === undefined) s.lastContextUsed = prevUsed;
         return { compacted: false, summary: "" };
       }
@@ -4264,7 +4291,7 @@ export class AgySessionBridge {
       this.clearAuthConnectionStatus();
       return { compacted: true, summary: summary || "Antigravity natively compacted the ACP session.", ...(tokens ? { tokens } : {}) };
     } catch (err) {
-      if (!isAbortError(err)) this.recordUpstreamFailure(err instanceof Error ? err.message : String(err), { modelID: s.lastModelId ?? modelId });
+      if (!isAbortError(err)) this.recordUpstreamFailure(err instanceof Error ? err.message : String(err), { modelID: s.lastModelId ?? modelId, secrets: failureSecrets, identity: failureIdentity });
       if (s.lastContextUsed === undefined) s.lastContextUsed = prevUsed;
       return { compacted: false, summary: "" };
     }

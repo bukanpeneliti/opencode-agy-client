@@ -12252,4 +12252,189 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
       }
     });
   });
+
+  test("B1 ensureAcpSession re-establishes under the new identity when credentials switch during setup", async () => {
+    let activeConn: any = { id: "acct-a", label: "Account A" };
+    let bridge!: AgySessionBridge;
+    const procs: any[] = [];
+    await withTempRegressionBridge("agy-fix-b1-", { integration: oauthIntegration(() => activeConn) }, {
+      resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
+      probeRunner: async () => undefined,
+      createProc: () => {
+        const index = procs.length + 1;
+        const proc: any = makeFakeAcpProc({
+          newSession: async () => {
+            if (index === 1) {
+              activeConn = { id: "acct-b", label: "Account B" };
+              await bridge.resolveAuth({ bypassCache: true });
+              return { sessionId: "acp-b1-a" };
+            }
+            return { sessionId: `acp-b1-${index}` };
+          },
+        });
+        procs.push(proc);
+        return proc;
+      },
+    }, async (regBridge) => {
+      bridge = regBridge;
+      const b = bridge as unknown as Loose;
+      const s = b.getOrCreateSession("ses_fix_b1");
+      const result = await b.ensureAcpSession(s, "gemini-4-hydrogen-low");
+      expect(b.lastAuthIdentity).toBe("conn:acct-b:oauth-personal");
+      expect(result.sessionState).toBe("fresh");
+      expect(result.acpSessionId).toBe("acp-b1-2");
+      expect(result.proc).toBe(procs[1]);
+      expect(procs).toHaveLength(2);
+      expect(procs[0].isClosed).toBe(true);
+      expect(s.proc).toBe(procs[1]);
+      expect(s.authIdentity).toBe("conn:acct-b:oauth-personal");
+    });
+  });
+
+  test("B2 compactSession ignores stale-identity ToS and quota failures", async () => {
+    const staleCases: readonly { readonly name: string; readonly error?: string; readonly summary?: string }[] = [
+      { name: "thrown-tos", error: "Antigravity is disabled in this account for violation of Terms of Service." },
+      { name: "thrown-429", error: "RESOURCE_EXHAUSTED (code 429): Retry in 15s." },
+      { name: "summary-429", summary: "RESOURCE_EXHAUSTED (code 429): Retry in 15s." },
+    ];
+    for (const tc of staleCases) {
+      let activeConn: any = { id: "acct-a", label: "Account A" };
+      await withTempRegressionBridge(`agy-fix-b2-${tc.name}-`, { integration: oauthIntegration(() => activeConn) }, {
+        resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
+        probeRunner: async () => undefined,
+      }, async (bridge) => {
+        const b = bridge as unknown as Loose;
+        const authA = await bridge.resolveAuth();
+        activeConn = { id: "acct-b", label: "Account B" };
+        const authB = await bridge.resolveAuth({ bypassCache: true });
+        expect(authA.identity).toBe("conn:acct-a:oauth-personal");
+        expect(authB.identity).toBe("conn:acct-b:oauth-personal");
+        const s = b.getOrCreateSession("ses_fix_b2");
+        s.acpSessionId = "acp-b2-stale";
+        s.authIdentity = authA.identity;
+        s.lastModelId = "gemini-4-hydrogen-low";
+        b.ensureAcpSession = async () => ({
+          proc: makeFakeAcpProc({
+            prompt: async (acpSessionId: string) => {
+              if (tc.summary) {
+                b.handleAcpUpdate(s, { sessionUpdate: "agent_message_chunk", sessionId: acpSessionId, content: { type: "text", text: tc.summary } });
+                return { stopReason: "end_turn" };
+              }
+              throw new Error(tc.error);
+            },
+          }),
+          acpSessionId: "acp-b2-stale",
+          sessionState: "resumed",
+        });
+        const res = await bridge.compactSession(s.sessionID);
+        expect(res.compacted).toBe(false);
+        expect(bridge.getTosDisabledState(authB.identity)).toBeUndefined();
+        expect(bridge.getGlobalBlockState(authB.identity)).toEqual({ kind: "none" });
+        expect(bridge.getActiveCooldowns()).toEqual([]);
+        expect(b.cooldownsByBucket.size).toBe(0);
+      });
+    }
+  });
+
+  test("B2 compactSession scrubs active secrets from compaction failure status", async () => {
+    const secret = "plain-b2-api-key-secret-0123456789";
+    const statusMessages: Array<string | undefined> = [];
+    const integration = {
+      connection: {
+        active: async () => ({ id: "acct-b2", label: "Account B" }),
+        resolve: async () => ({ credential: { type: "key", key: secret } }),
+        status: async (input: any) => { if (input?.status) statusMessages.push(input.status.message); },
+      },
+    };
+    await withTempRegressionBridge("agy-fix-b2-secrets-", { integration }, {
+      resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
+      probeRunner: async () => undefined,
+    }, async (bridge) => {
+      const b = bridge as unknown as Loose;
+      const auth = await bridge.resolveAuth();
+      expect(auth.apiKey).toBe(secret);
+      const s = b.getOrCreateSession("ses_fix_b2_secret");
+      s.acpSessionId = "acp-b2-secret";
+      s.authIdentity = auth.identity;
+      s.lastModelId = "gemini-4-hydrogen-low";
+      b.ensureAcpSession = async () => ({
+        proc: makeFakeAcpProc({
+          prompt: async () => { throw new Error(`401 invalid api key ${secret}`); },
+        }),
+        acpSessionId: "acp-b2-secret",
+        sessionState: "resumed",
+      });
+      const res = await bridge.compactSession(s.sessionID);
+      expect(res.compacted).toBe(false);
+      for (let i = 0; i < 50 && !statusMessages.some((message) => typeof message === "string" && message.includes("401")); i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 1));
+      }
+      const statusMessage = statusMessages.find((message) => typeof message === "string" && message.includes("401"));
+      expect(statusMessage).toBeDefined();
+      expect(statusMessage).toContain("[REDACTED]");
+      expect(statusMessage).not.toContain(secret);
+    });
+  });
+
+  test("B6 handleCredentialChanged ignores stale overlapping switch results", async () => {
+    let activeConn: any = { id: "acct-a", label: "Account A" };
+    let resolveGateArmed = false;
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    let notifyFirstResolve!: () => void;
+    const firstStarted = new Promise<void>((resolve) => { notifyFirstResolve = resolve; });
+    const integration = {
+      connection: {
+        active: async () => activeConn,
+        resolve: async (conn: any) => {
+          if (resolveGateArmed && conn?.id === "acct-a") {
+            resolveGateArmed = false;
+            notifyFirstResolve();
+            await firstGate;
+          }
+          return { credential: { type: "external", methodID: "oauth-personal" } };
+        },
+        status: async () => {},
+      },
+    };
+    await withTempRegressionBridge("agy-fix-b6-", { integration }, {
+      resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
+      probeRunner: async () => undefined,
+    }, async (bridge) => {
+      const b = bridge as unknown as Loose;
+      const authA = await bridge.resolveAuth();
+      expect(authA.identity).toBe("conn:acct-a:oauth-personal");
+      b.latchTosDisabled(authA.identity, "Antigravity is disabled in this account for violation of Terms of Service.");
+      b.cooldownsByBucket.set("gemini", { until: Date.now() + 600_000, reason: "A cooldown", startedAt: Date.now(), kind: "allowance" });
+
+      resolveGateArmed = true;
+      const firstSwitch = bridge.handleCredentialChanged();
+      await firstStarted;
+
+      activeConn = { id: "acct-b", label: "Account B" };
+      await bridge.handleCredentialChanged();
+      await bridge.waitForCatalogProbe();
+      const authB = await bridge.resolveAuth();
+      expect(authB.identity).toBe("conn:acct-b:oauth-personal");
+      expect(b.lastAuthIdentity).toBe(authB.identity);
+
+      const bTosReason = "Antigravity is disabled in this account for violation of Terms of Service.";
+      b.latchTosDisabled(authB.identity, bTosReason);
+      b.cooldownsByBucket.set("global", { until: Date.now() + 600_000, reason: "B global breaker", startedAt: Date.now() });
+      const bProc = makeFakeAcpProc();
+      const bSession = b.getOrCreateSession("ses_fix_b6_b");
+      bSession.acpSessionId = "acp-b6-b";
+      bSession.authIdentity = authB.identity;
+      bSession.proc = bProc;
+      b.activeProcs.add(bProc);
+
+      releaseFirst();
+      expect(await firstSwitch).toBe(false);
+
+      expect(bridge.getTosDisabledState(authB.identity)?.reason).toBe(bTosReason);
+      expect(b.cooldownsByBucket.has("global")).toBe(true);
+      expect(bSession.proc).toBe(bProc);
+      expect(bProc.isClosed).toBe(false);
+    });
+  });
 });

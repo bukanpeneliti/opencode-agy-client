@@ -3436,6 +3436,7 @@ export class AgySessionBridge {
       const auth = await this.resolveAuth();
       assertActive();
       if (s.startLock) continue;
+      const authConnKey = connectionKey(auth.connection);
       const knownModelId = targetModelId ?? s.lastModelId;
       const knownChild = s.isChildSession === true || this.isBrokerChildSession(s.sessionID);
       const wantSub = knownChild ? false : knownModelId !== undefined ? this.isSubagentBrokerEnabled() && !isOrchestratorModel(knownModelId) : undefined;
@@ -3735,7 +3736,7 @@ export class AgySessionBridge {
           s.lastModelId = typeof res?.models?.currentModelId === "string" && res.models.currentModelId.trim() ? res.models.currentModelId.trim() : undefined;
           s.lastAppliedThoughtLevel = undefined;
           void this.storeSet(`${KEY_PREFIX.session}${s.sessionID}`, s.acpSessionId).catch(() => {});
-          if (res?.models?.availableModels?.length || res?.configOptions?.length) this.updateCatalogFromSessionData(res);
+          if (res?.models?.availableModels?.length || res?.configOptions?.length) this.updateCatalogFromSessionData(res, undefined, authConnKey);
         } catch (err) {
           disposedByBridge = true;
           const msg = err instanceof Error ? err.message : String(err);
@@ -5757,6 +5758,7 @@ export class AgySessionBridge {
   }
 
   private async applyModelSelection(s: BridgeSession, proc: AcpProcess, acpSessionId: string, target: ReturnType<typeof resolveAcpModelTarget>, raceAbort: <T>(p: Promise<T>) => Promise<T>, abortSignal?: AbortSignal): Promise<string | undefined> {
+    const expectedConnKey = this.activeConnectionKey();
     if (s.lastModelId === target.acpModelId && s.lastAppliedThoughtLevel === target.thoughtLevel) return undefined;
     if (s.hasConfigModelOption && s.lastBaseModelId === target.baseModelId) {
       if (target.thoughtLevel === undefined && s.lastAppliedThoughtLevel === undefined) {
@@ -5782,7 +5784,7 @@ export class AgySessionBridge {
           cfgOpts = Array.isArray(setRes?.configOptions) ? setRes.configOptions : [];
           s.lastBaseModelId = target.baseModelId;
           if (cfgOpts.length > 0) {
-            this.updateCatalogFromSessionData({ configOptions: cfgOpts }, target.baseModelId);
+            this.updateCatalogFromSessionData({ configOptions: cfgOpts }, target.baseModelId, expectedConnKey);
             this.recordSessionConfigOptions(s, { configOptions: cfgOpts });
           } else {
             s.lastServerThoughtLevel = undefined;
@@ -5808,6 +5810,12 @@ export class AgySessionBridge {
         try { await fFn(); s.lastModelId = target.acpModelId; s.lastAppliedThoughtLevel = target.thoughtLevel; return undefined; } catch (fErr) { if (abortSignal?.aborted) throw new Error("Aborted"); return failMsg(fErr ?? pErr); }
       }
     } finally { s.pendingModelId = undefined; }
+  }
+
+  private modelSelectionFailure(responseText: string): { readonly error: Error; readonly rawFinish: string } | undefined {
+    if (!isTosDisabledError(responseText) && !isGlobalBreakerError(responseText) && !isQuotaFailureError(responseText)) return undefined;
+    const rawFinish = isTosDisabledError(responseText) || isGlobalBreakerError(responseText) ? "api_error_halted" : "quota_cooldown";
+    return { error: toUpstreamApiCallError(new Error(responseText)), rawFinish };
   }
 
   private async runEphemeralGenerate(args: {
@@ -5853,6 +5861,7 @@ export class AgySessionBridge {
           safeEnqueue({ type: "stream-start", warnings: [] });
           let proc: AcpProcess | undefined, acpSessionId: string | undefined, btwOk = false, btwAuthed = false;
           let btwAuthKey = "", btwCwd = "", btwAuthIdentity: string | undefined, secrets: readonly string[] | undefined;
+          let btwHasStreamedContent = false, btwHasVisibleText = false, btwStreamError: string | undefined;
           let textStarted = false, textCarry = "", carryWindow = MAX_PATTERN_SECRET_LEN + 64, prompting = false;
           let isLocalGateRefusal = false;
           const textId = "t_1";
@@ -5916,6 +5925,12 @@ export class AgySessionBridge {
               if (closed || !prompting || (sid && acpSessionId && sid !== acpSessionId) || u.sessionUpdate !== "agent_message_chunk") return;
               const content: any = u.content;
               if (!content || Array.isArray(content) || content.type !== "text" || typeof content.text !== "string" || content.text.length === 0) return;
+              if (isAcpStreamApiErrorNotice(content.text, { hasStreamedContent: btwHasStreamedContent, hasVisibleTextInOpenBlock: btwHasVisibleText })) {
+                btwStreamError ??= content.text;
+                return;
+              }
+              if (content.text.trim()) btwHasVisibleText = true;
+              btwHasStreamedContent = true;
               textCarry += content.text;
               if (textCarry.length <= carryWindow) return;
               const cut = textCarry.length - carryWindow, rawHead = textCarry.slice(0, cut), rawTail = textCarry.slice(cut);
@@ -5981,6 +5996,7 @@ export class AgySessionBridge {
             prompting = true;
             try { promptRes = await raceAbort(proc.prompt(acpSessionId, blocks, { signal: combinedAbort.signal, timeoutMs: btwTimeoutMs })); }
             finally { prompting = false; }
+            if (btwStreamError !== undefined) throw new Error(btwStreamError);
             flushTextCarry();
             if (textStarted) safeEnqueue({ type: "text-end", id: textId });
             const mapped = mapAcpStopReason(promptRes?.stopReason);
@@ -6248,7 +6264,15 @@ export class AgySessionBridge {
           }
           if (abortSignal?.aborted) throw new Error("Aborted");
           const modelErr = await bridge.applyModelSelection(s, ensured.proc, ensured.acpSessionId, target, raceAbort, abortSignal);
-          if (modelErr) { clearPreparing(); return { stream: bridge.immediateStream("model_select_failed", modelErr) }; }
+          if (modelErr) {
+            clearPreparing();
+            const secrets = bridge.activeAuthSecrets(), safeModelErr = scrubSecrets(modelErr, secrets);
+            s.lastError = safeModelErr;
+            bridge.recordUpstreamFailure(safeModelErr, { modelID, secrets, identity: s.authIdentity });
+            const failure = bridge.modelSelectionFailure(safeModelErr);
+            if (failure) return { stream: bridge.immediateErrorStream(failure.error, failure.rawFinish) };
+            return { stream: bridge.immediateStream("model_select_failed", safeModelErr) };
+          }
           if (abortSignal?.aborted) throw new Error("Aborted");
           const history = await raceAbort(bridge.inspectExternalHistory(sessionID, effectivePrompt, ensured.sessionState));
           if (abortSignal?.aborted) throw new Error("Aborted");
@@ -6342,7 +6366,16 @@ export class AgySessionBridge {
                   if (turn.cancelled || abortSignal?.aborted) { finishInterruptedTurn(); return; }
                   if (modelErr) {
                     if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) { finishInterruptedTurn(); return; }
-                    s.lastError = modelErr; bridge.emitFinishTurn(s, turn, "model_select_failed", "stop", true, modelErr); return;
+                    const secrets = bridge.activeAuthSecrets(), safeModelErr = scrubSecrets(modelErr, secrets);
+                    s.lastError = safeModelErr;
+                    bridge.recordUpstreamFailure(safeModelErr, { modelID, secrets, identity: s.authIdentity });
+                    const failure = bridge.modelSelectionFailure(safeModelErr);
+                    if (failure) {
+                      bridge.finishControllerWithError(s, turn, failure.error, { rawFinish: failure.rawFinish, local: true, contextUsed: s.lastContextUsed });
+                      if (s.activeTurn === turn) { s.activeTurn = undefined; bridge.retryDrainedBatchFlush(s); }
+                      return;
+                    }
+                    bridge.emitFinishTurn(s, turn, "model_select_failed", "stop", true, safeModelErr); return;
                   }
                 }
                 turn.promptInFlight = true;

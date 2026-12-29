@@ -11660,6 +11660,7 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
       readonly chunks?: readonly string[];
       readonly promptError?: string;
       readonly onPromptStart?: (bridge: AgySessionBridge) => void;
+      readonly onProcCreated?: (proc: any) => void;
     },
   ) => {
     let sessionSeq = 0;
@@ -11683,6 +11684,7 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
             rebindHandlers: (next: any) => Object.assign(handlers, next),
             dispose: async () => { proc.isClosed = true; },
           });
+          options.onProcCreated?.(proc);
           return proc;
         },
       },
@@ -12436,5 +12438,228 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
       expect(bSession.proc).toBe(bProc);
       expect(bProc.isClosed).toBe(false);
     });
+  });
+
+  test("B3 /btw streamed API error notices record upstream failure, dispose the proc, and fail with a plain Error", async () => {
+    const secret = "plain-b3-api-key-secret-0123456789";
+    await withTempDir("agy-fix-b3-", async (root) => {
+      const cases = [
+        { name: "quota", notice: `RESOURCE_EXHAUSTED (code 429): retry in 15s ${secret}`, tos: false },
+        { name: "tos", notice: `Antigravity is disabled in this account for violation of Terms of Service. ${secret}`, tos: true },
+      ] as const;
+      for (const tc of cases) {
+        let proc: any;
+        const bridge = makeBtwBridge(root, {
+          apiKey: secret,
+          identity: "btw-b3-id",
+          chunks: [tc.notice],
+          onProcCreated: (created) => { proc = created; },
+        });
+        try {
+          const startedAt = Date.now();
+          const summary = await runBtw(bridge, `ses_fix_b3_${tc.name}`);
+          expect(summary.unifiedFinish).toBe("error");
+          expect(summary.error).toBeInstanceOf(Error);
+          expect(APICallError.isInstance(summary.error)).toBe(false);
+          expect(summary.text).toBe("");
+          expect(proc?.isClosed).toBe(true);
+          expect((bridge as unknown as Loose).btwWarmProc).toBeUndefined();
+          if (tc.tos) {
+            const tos = bridge.getTosDisabledState("btw-b3-id");
+            expect(tos?.reason).toContain("[REDACTED]");
+            expect(tos?.reason).not.toContain(secret);
+            expect(bridge.getGlobalBlockState("btw-b3-id").kind).toBe("tos_disabled");
+            const globalCd = bridge.getActiveCooldowns(startedAt).find((c) => c.bucket === "global");
+            expect(globalCd).toBeDefined();
+            expect(globalCd!.reason).not.toContain(secret);
+            expect(globalCd!.untilMs - startedAt).toBeGreaterThanOrEqual(COOLDOWN_MIN_MS - 1_000);
+          } else {
+            const geminiCd = bridge.getActiveCooldowns(startedAt).find((c) => c.bucket === "gemini");
+            expect(geminiCd).toBeDefined();
+            expect(geminiCd!.reason).toContain("[REDACTED]");
+            expect(geminiCd!.reason).not.toContain(secret);
+            expect(geminiCd!.untilMs - startedAt).toBeGreaterThanOrEqual(COOLDOWN_MIN_MS - 1_000);
+            expect(bridge.getGlobalBlockState("btw-b3-id")).toEqual({ kind: "none" });
+          }
+        } finally {
+          await bridge.disposeAll({ allowHandover: false });
+        }
+      }
+    });
+  });
+
+  test("B7 session setup catalog sync carries expected connection key and cannot overwrite active account B catalog", async () => {
+    await withTempDir("agy-fix-b7-setup-", async (root) => {
+      const connA = { type: "credential", id: "acct-b7-a", label: "Account A", method: "external" };
+      const connB = { type: "credential", id: "acct-b7-b", label: "Account B", method: "external" };
+      let activeConn: any = connB;
+      let probeModels: any = sessionModels("gemini-b7-beta", "Gemini B7 Beta");
+      let releaseGate!: () => void;
+      let markEntered!: () => void;
+      const gateReleased = new Promise<void>((resolve) => { releaseGate = resolve; });
+      const gateEntered = new Promise<void>((resolve) => { markEntered = resolve; });
+      let armed = false;
+      const baseStorage = createReloadTestStorage();
+      const storage = {
+        ...baseStorage,
+        get: async (key: string) => {
+          if (armed && key === "opencode-agy-client:catalog:v1") { armed = false; markEntered(); await gateReleased; }
+          return baseStorage.get(key);
+        },
+      };
+      let spawnCount = 0;
+      const bridge = makeRegressionBridge(root, {
+        integration: oauthIntegration(() => activeConn),
+        storage,
+        session: { get: async () => ({}) },
+      }, {
+        resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
+        probeRunner: async () => probeModels,
+        createProc: () => {
+          spawnCount += 1;
+          return makeFakeAcpProc({
+            newSession: async () => ({ sessionId: `acp-b7-${spawnCount}`, ...sessionModels("gemini-b7-alpha", "Gemini B7 Alpha") }),
+          });
+        },
+      });
+      try {
+        const probeRes = await bridge.probeCatalogAndHealth({ force: true });
+        expect(probeRes.status).toBe("ok");
+        expect((bridge as unknown as Loose).catalog.some((m: any) => m.id === "gemini-b7-beta")).toBe(true);
+
+        activeConn = connA;
+        await bridge.resolveAuth({ bypassCache: true });
+        probeModels = undefined;
+        armed = true;
+        const s = (bridge as unknown as Loose).getOrCreateSession("ses_fix_b7_setup");
+        await (bridge as unknown as Loose).ensureAcpSession(s, "gemini-4-neon");
+        await gateEntered;
+
+        activeConn = connB;
+        await bridge.handleCredentialChanged();
+        expect((bridge as unknown as Loose).catalog.some((m: any) => m.id === "gemini-b7-beta")).toBe(true);
+
+        releaseGate();
+        await bridge.waitForCatalogProbe();
+        const catalog = (bridge as unknown as Loose).catalog as Array<{ id: string }>;
+        expect(catalog.some((m) => m.id === "gemini-b7-alpha")).toBe(false);
+        expect(catalog.some((m) => m.id === "gemini-b7-beta")).toBe(true);
+      } finally {
+        releaseGate();
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("B7 applyModelSelection catalog sync carries expected connection key and ignores a switched account", async () => {
+    await withTempDir("agy-fix-b7-select-", async (root) => {
+      const connA = { type: "credential", id: "acct-b7-a", label: "Account A", method: "external" };
+      const connB = { type: "credential", id: "acct-b7-b", label: "Account B", method: "external" };
+      let activeConn: any = connB;
+      let probeModels: any = sessionModels("gemini-b7-beta", "Gemini B7 Beta");
+      let setConfigCalls = 0;
+      const bridge = makeRegressionBridge(root, {
+        integration: oauthIntegration(() => activeConn),
+        session: { get: async () => ({}) },
+      }, {
+        resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
+        probeRunner: async () => probeModels,
+      });
+      try {
+        await bridge.probeCatalogAndHealth({ force: true });
+        const b = bridge as unknown as Loose;
+        expect(b.catalog.some((m: any) => m.id === "gemini-b7-beta")).toBe(true);
+
+        activeConn = connA;
+        const authA = await bridge.resolveAuth({ bypassCache: true });
+        probeModels = undefined;
+        b.lastSessionCatalogSource = undefined;
+        const s = b.getOrCreateSession("ses_fix_b7_select");
+        s.hasConfigModelOption = true;
+        s.authIdentity = authA.identity;
+        const proc = makeFakeAcpProc({
+          setConfigOption: async (_sid: string, optionId: string) => {
+            setConfigCalls += 1;
+            if (optionId === "model") {
+              activeConn = connB;
+              await bridge.resolveAuth({ bypassCache: true });
+              return { configOptions: sessionModels("gemini-b7-alpha", "Gemini B7 Alpha").configOptions };
+            }
+            return { configOptions: [] };
+          },
+        });
+        const modelErr = await b.applyModelSelection(s, proc, "acp-b7-select", { baseModelId: "gemini-b7-alpha", acpModelId: "gemini-b7-alpha" }, async (p: Promise<any>) => await p, undefined);
+        expect(modelErr).toBeUndefined();
+        expect(setConfigCalls).toBeGreaterThan(0);
+        await b.catalogWriteChain;
+        expect(b.lastAuthIdentity).toBe("conn:acct-b7-b:oauth-personal");
+        expect(b.catalog.some((m: any) => m.id === "gemini-b7-alpha")).toBe(false);
+        expect(b.catalog.some((m: any) => m.id === "gemini-b7-beta")).toBe(true);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("B8 doStream model-select 429 and ToS errors trip cooldown or ToS latch with typed non-retryable errors", async () => {
+    const secret = "plain-b8-api-key-secret-0123456789";
+    const cases = [
+      { name: "quota", errorText: `RESOURCE_EXHAUSTED (code 429): retry in 15s ${secret}`, statusCode: 429, rawFinish: "quota_cooldown", tos: false },
+      { name: "tos", errorText: `Antigravity is disabled in this account for violation of Terms of Service. ${secret}`, statusCode: 403, rawFinish: "api_error_halted", tos: true },
+    ] as const;
+    for (const tc of cases) {
+      const integration = {
+        connection: {
+          active: async () => ({ id: "acct-b8", label: "Account B8" }),
+          resolve: async () => ({ credential: { type: "key", key: secret } }),
+          status: async () => {},
+        },
+      };
+      let promptCalls = 0;
+      await withTempRegressionBridge(`agy-fix-b8-${tc.name}-`, { integration }, {
+        resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
+        probeRunner: async () => undefined,
+        createProc: () => makeFakeAcpProc({
+          newSession: async () => ({ sessionId: `acp-b8-${tc.name}`, models: { currentModelId: "gemini-4-pro-high" } }),
+          setModel: async () => { throw new Error(tc.errorText); },
+          prompt: async () => { promptCalls += 1; return { stopReason: "end_turn" }; },
+        }),
+      }, async (bridge) => {
+        const startedAt = Date.now();
+        const res = await bridge.createLanguageModel("gemini-4-neon").doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+          headers: { "x-opencode-request-kind": "primary", "x-opencode-session-id": `ses_fix_b8_${tc.name}` },
+        } as unknown as StreamOptions);
+        const summary = await drainStream(res.stream);
+        const error = summary.error;
+        expect(APICallError.isInstance(error)).toBe(true);
+        expect((error as APICallError).statusCode).toBe(tc.statusCode);
+        expect((error as APICallError).isRetryable).toBe(false);
+        expect(summary.unifiedFinish).toBe("error");
+        expect(summary.rawFinish).toBe(tc.rawFinish);
+        expect((error as Error).message).not.toContain(secret);
+        expect(promptCalls).toBe(0);
+        const auth = await bridge.resolveAuth();
+        const sess = (bridge as unknown as Loose).sessions.get(`ses_fix_b8_${tc.name}`);
+        expect(sess?.lastError).not.toContain(secret);
+        if (tc.tos) {
+          const tos = bridge.getTosDisabledState(auth.identity);
+          expect(tos?.reason).toContain("[REDACTED]");
+          expect(tos?.reason).not.toContain(secret);
+          expect(bridge.getGlobalBlockState(auth.identity).kind).toBe("tos_disabled");
+          const globalCd = bridge.getActiveCooldowns(startedAt).find((c) => c.bucket === "global");
+          expect(globalCd).toBeDefined();
+          expect(globalCd!.reason).not.toContain(secret);
+          expect(globalCd!.untilMs - startedAt).toBeGreaterThanOrEqual(COOLDOWN_MIN_MS - 1_000);
+        } else {
+          const geminiCd = bridge.getActiveCooldowns(startedAt).find((c) => c.bucket === "gemini");
+          expect(geminiCd).toBeDefined();
+          expect(geminiCd!.reason).toContain("[REDACTED]");
+          expect(geminiCd!.reason).not.toContain(secret);
+          expect(geminiCd!.untilMs - startedAt).toBeGreaterThanOrEqual(COOLDOWN_MIN_MS - 1_000);
+          expect(bridge.getGlobalBlockState(auth.identity)).toEqual({ kind: "none" });
+        }
+      });
+    }
   });
 });

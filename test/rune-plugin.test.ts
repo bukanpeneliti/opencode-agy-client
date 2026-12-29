@@ -5,11 +5,13 @@ import { fileURLToPath } from "node:url";
 import {
   RUNE_NOW,
   RUNE_PROVIDER_ID,
+  bootQuotaHarness,
   collectNodes,
   createRuneHarness,
   findByKey,
   flushMicrotasks,
   loadRuneHelpers,
+  quotaEntry,
   rpcOutput,
   settingsPayload,
   type RuneHarness,
@@ -643,14 +645,10 @@ const TOS_MESSAGE = "Antigravity access is disabled on this account for a Terms 
 
 type HarnessOptions = NonNullable<Parameters<typeof createRuneHarness>[0]>;
 
-function defaultQuota() {
-  return { entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }], text: "" };
-}
-
 function createHarness(options: HarnessOptions = {}) {
   const harness = createRuneHarness(options);
   harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
-  harness.rpcHandlers.set("quota", async () => rpcOutput(defaultQuota()));
+  harness.rpcHandlers.set("quota", async () => rpcOutput({ entries: [quotaEntry()], text: "" }));
   return harness;
 }
 
@@ -661,9 +659,7 @@ async function boot(harness: RuneHarness) {
 }
 
 async function bootWithSettings(settings: Record<string, any> = {}) {
-  const harness = createHarness();
-  harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload(settings)));
-  return boot(harness);
+  return bootQuotaHarness({ settings, routeSession: false });
 }
 
 function routeSession(harness: RuneHarness, id = "s2", overrides: Record<string, any> = {}) {
@@ -704,7 +700,7 @@ async function bootTransientRetryHarness() {
   harness.rpcHandlers.set("getSettings", failWhenTransient);
   harness.rpcHandlers.set("quota", async () => {
     if (transient) throw transientError;
-    return rpcOutput(defaultQuota());
+    return rpcOutput({ entries: [quotaEntry()], text: "" });
   });
   routeSession(harness, "s2");
   await boot(harness);
@@ -720,6 +716,13 @@ function mcpServer(name: string) {
     forwardEligible: true,
     disabled: false,
     codemode: true,
+  };
+}
+
+function pluginOptions(version = "9.9.9", outdated = true) {
+  return {
+    pluginList: [{ id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client" } }],
+    checkedPluginList: [{ id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client", version, ...(outdated ? { outdated: true } : {}) } }],
   };
 }
 
@@ -1088,12 +1091,7 @@ describe("Rune host runtime", () => {
   });
 
   test("state_changed toasts once per block transition and refreshes quota on clear", async () => {
-    const harness = createHarness();
-    harness.rpcHandlers.set("quota", async () =>
-      rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }], text: "raw quota text" }),
-    );
-    routeSession(harness, "s2");
-    await boot(harness);
+    const harness = await bootQuotaHarness({ quota: { entries: [quotaEntry()], text: "raw quota text" } });
 
     const quotaCalls = () => harness.rpcCalls.filter((call) => call.method === "quota").length;
     const toastCount = harness.toasts.length;
@@ -1122,20 +1120,15 @@ describe("Rune host runtime", () => {
   });
 
   test("running quota opens the quota dialog and clears loading when quota_updated arrives in flight", async () => {
-    const harness = createHarness();
     let quotaCalls = 0;
     let resolveQuota: ((value: any) => void) | undefined;
-    harness.rpcHandlers.set("quota", () => {
-      quotaCalls += 1;
-      if (quotaCalls === 1) {
-        return Promise.resolve(rpcOutput({ entries: [], text: "initial quota text" }));
-      }
-      return new Promise((resolve) => {
-        resolveQuota = resolve;
-      });
+    const harness = await bootQuotaHarness({
+      quota: () => {
+        quotaCalls += 1;
+        if (quotaCalls === 1) return { entries: [], text: "initial quota text" };
+        return new Promise((resolve) => { resolveQuota = resolve; });
+      },
     });
-    routeSession(harness, "s2");
-    await boot(harness);
 
     const pill = harness.composerPills[0];
     expect(pill.show({ sessionId: "s2" }).label).toBe("AGY");
@@ -1149,19 +1142,10 @@ describe("Rune host runtime", () => {
       entries: [],
       updatedAt: NOW + 1000,
     });
-    resolveQuota?.(
-      rpcOutput({
-        entries: [
-          {
-            name: "claude",
-            label: "Claude",
-            percentRemaining: 40,
-            resetTimeIso: new Date(NOW + 2 * 60 * 60 * 1000).toISOString(),
-          },
-        ],
-        text: "raw quota text",
-      }),
-    );
+    resolveQuota?.({
+      entries: [quotaEntry("claude", "Claude", 40, { resetTimeIso: new Date(NOW + 2 * 60 * 60 * 1000).toISOString() })],
+      text: "raw quota text",
+    });
     await flushMicrotasks();
 
     const quotaDialog = harness.dialogOpens.at(-1);
@@ -1172,20 +1156,15 @@ describe("Rune host runtime", () => {
   });
 
   test("refreshQuota fires changed once on success and once on error", async () => {
-    const harness = createHarness();
     let quotaCalls = 0;
-    harness.rpcHandlers.set("quota", async () => {
-      quotaCalls += 1;
-      if (quotaCalls === 1) {
-        return rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }], text: "" });
-      }
-      if (quotaCalls === 2) {
-        return rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 50 }], text: "" });
-      }
-      throw { message: "Quota request failed." };
+    const harness = await bootQuotaHarness({
+      quota: () => {
+        quotaCalls += 1;
+        if (quotaCalls === 1) return { entries: [quotaEntry()], text: "" };
+        if (quotaCalls === 2) return { entries: [quotaEntry(undefined, undefined, 50)], text: "" };
+        throw { message: "Quota request failed." };
+      },
     });
-    routeSession(harness, "s2");
-    await boot(harness);
 
     const pill = harness.composerPills[0];
     const clickRefreshQuota = () => {
@@ -1211,22 +1190,15 @@ describe("Rune host runtime", () => {
   });
 
   test("manual Refresh quota click shows updated feedback, keeps the popover open, fires quotaChanged twice, and clears after the 2.5s delay", async () => {
-    const harness = createHarness();
     let quotaCalls = 0;
     let resolveQuota: ((value: any) => void) | undefined;
-    harness.rpcHandlers.set("quota", () => {
-      quotaCalls += 1;
-      if (quotaCalls === 1) {
-        return Promise.resolve(
-          rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }], text: "" }),
-        );
-      }
-      return new Promise((resolve) => {
-        resolveQuota = resolve;
-      });
+    const harness = await bootQuotaHarness({
+      quota: () => {
+        quotaCalls += 1;
+        if (quotaCalls === 1) return { entries: [quotaEntry()], text: "" };
+        return new Promise((resolve) => { resolveQuota = resolve; });
+      },
     });
-    routeSession(harness, "s2");
-    await boot(harness);
 
     const pill = harness.composerPills[0];
     const firesBefore = harness.signalFires();
@@ -1239,9 +1211,7 @@ describe("Rune host runtime", () => {
     const rowTexts = (menu: any) => collectNodes(findByKey(menu, "agy-pill-action-quota")).filter((n) => n.type === "text").map((n) => n.props.text);
     expect(rowTexts(pill.renderMenu(harness.view, { sessionId: "s2" }))).toContain("refreshing…");
 
-    resolveQuota?.(
-      rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 60 }], text: "" }),
-    );
+    resolveQuota?.({ entries: [quotaEntry(undefined, undefined, 60)], text: "" });
     await flushMicrotasks();
     expect(harness.signalFires() - firesBefore).toBe(2);
     expect(harness.popoverCloses).toEqual([]);
@@ -1260,35 +1230,23 @@ describe("Rune host runtime", () => {
   });
 
   test("manual Refresh quota click shows updated feedback when quota_updated SSE arrives before the RPC resolves", async () => {
-    const harness = createHarness();
     let quotaCalls = 0;
     let resolveQuota: ((value: any) => void) | undefined;
-    harness.rpcHandlers.set("quota", () => {
-      quotaCalls += 1;
-      if (quotaCalls === 1) {
-        return Promise.resolve(
-          rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }], text: "" }),
-        );
-      }
-      return new Promise((resolve) => {
-        resolveQuota = resolve;
-      });
+    const harness = await bootQuotaHarness({
+      quota: () => {
+        quotaCalls += 1;
+        if (quotaCalls === 1) return { entries: [quotaEntry()], text: "" };
+        return new Promise((resolve) => { resolveQuota = resolve; });
+      },
     });
-    routeSession(harness, "s2");
-    await boot(harness);
 
     const pill = harness.composerPills[0];
     findByKey(pill.renderMenu(harness.view, { sessionId: "s2" }), "agy-pill-action-quota").props.onPress();
     await flushMicrotasks();
     expect(resolveQuota).toBeDefined();
 
-    harness.emit("rpc.agy-client.quota_updated", {
-      entries: [{ name: "claude", label: "Claude", percentRemaining: 55 }],
-      updatedAt: NOW + 1000,
-    });
-    resolveQuota?.(
-      rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 60 }], text: "" }),
-    );
+    harness.emit("rpc.agy-client.quota_updated", { entries: [quotaEntry("claude", "Claude", 55)], updatedAt: NOW + 1000 });
+    resolveQuota?.({ entries: [quotaEntry(undefined, undefined, 60)], text: "" });
     await flushMicrotasks();
 
     expect(pill.show({ sessionId: "s2" }).label).toBe("AGY 55%");
@@ -1298,9 +1256,7 @@ describe("Rune host runtime", () => {
   });
 
   test("manual Refresh quota click during an active cooldown shows an info toast without issuing a quota RPC", async () => {
-    const harness = createHarness();
-    routeSession(harness, "s2");
-    await boot(harness);
+    const harness = await bootQuotaHarness();
 
     emitState(harness, "cooldown");
     const quotaCallsBefore = harness.rpcCalls.filter((call) => call.method === "quota").length;
@@ -1319,9 +1275,7 @@ describe("Rune host runtime", () => {
   });
 
   test("disposing while updated feedback is active cancels the 2.5s delay timer cleanly", async () => {
-    const harness = createHarness();
-    routeSession(harness, "s2");
-    await boot(harness);
+    const harness = await bootQuotaHarness();
 
     const pill = harness.composerPills[0];
     const handlesBefore = harness.taskHandles.length;
@@ -1344,9 +1298,7 @@ describe("Rune host runtime", () => {
   });
 
   test("onQuotaUpdated binds pushed quota to the routed agy-client session when quotaSessionId is empty", async () => {
-    const harness = createHarness();
-    harness.rpcHandlers.set("quota", async () => rpcOutput({ entries: [], text: "" }));
-    await boot(harness);
+    const harness = await bootQuotaHarness({ quota: { entries: [], text: "" }, routeSession: false });
 
     emitState(harness, "cooldown");
     expect(harness.storeMemory("agy-quota-state-v1").quotaSessionId).toBe("");
@@ -1357,10 +1309,7 @@ describe("Rune host runtime", () => {
     expect(harness.rpcCalls.filter((call) => call.method === "quota")).toHaveLength(0);
     expect(harness.storeMemory("agy-quota-state-v1").quotaSessionId).toBe("");
 
-    harness.emit("rpc.agy-client.quota_updated", {
-      entries: [{ name: "claude", label: "Claude", percentRemaining: 55 }],
-      updatedAt: NOW + 1000,
-    });
+    harness.emit("rpc.agy-client.quota_updated", { entries: [quotaEntry("claude", "Claude", 55)], updatedAt: NOW + 1000 });
 
     const pillComp = harness.composerPills.at(-1);
     const pill = pillComp.show({ sessionId: "s2" });
@@ -1372,25 +1321,15 @@ describe("Rune host runtime", () => {
   });
 
   test("running quota still shows the quota error toast when state_changed arrives before RPC failure", async () => {
-    const harness = createHarness();
     let quotaCalls = 0;
     let rejectQuota: ((err: any) => void) | undefined;
-    harness.rpcHandlers.set("quota", () => {
-      quotaCalls += 1;
-      if (quotaCalls === 1) {
-        return Promise.resolve(
-          rpcOutput({
-            entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }],
-            text: "initial quota text",
-          }),
-        );
-      }
-      return new Promise((_resolve, reject) => {
-        rejectQuota = reject;
-      });
+    const harness = await bootQuotaHarness({
+      quota: () => {
+        quotaCalls += 1;
+        if (quotaCalls === 1) return { entries: [quotaEntry()], text: "initial quota text" };
+        return new Promise((_resolve, reject) => { rejectQuota = reject; });
+      },
     });
-    routeSession(harness, "s2");
-    await boot(harness);
     const toastCount = harness.toasts.length;
 
     harness.commands.find((command) => command.id === "quota").run();
@@ -1407,15 +1346,9 @@ describe("Rune host runtime", () => {
 
   test("session_reset clears cached quota, toasts, and refreshes the active session", async () => {
     let percentRemaining = 82;
-    const harness = createHarness();
-    harness.rpcHandlers.set("quota", async () =>
-      rpcOutput({
-        entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining }],
-        text: "raw quota text",
-      }),
-    );
-    routeSession(harness, "s2");
-    await boot(harness);
+    const harness = await bootQuotaHarness({
+      quota: () => ({ entries: [quotaEntry(undefined, undefined, percentRemaining)], text: "raw quota text" }),
+    });
 
     const pill = harness.composerPills[0];
     expect(pill.show({ sessionId: "s2" }).label).toBe("AGY 82%");
@@ -1453,11 +1386,7 @@ describe("Rune host runtime", () => {
   });
 
   test("the automatic update check requests the plugin list and update status", async () => {
-    const harness = createHarness({
-      pluginList: [{ id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client" } }],
-      checkedPluginList: [{ id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client", version: "9.9.9", outdated: true } }],
-    });
-    await boot(harness);
+    const harness = await bootQuotaHarness({ ...pluginOptions(), routeSession: false });
 
     const autoCheck = harness.taskHandles.find((handle: any) => typeof handle.run === "function") as any;
     expect(autoCheck.seconds).toBe(1.5);
@@ -1474,13 +1403,8 @@ describe("Rune host runtime", () => {
   });
 
   test("automatic update checks follow the effective setting and keep the stored preference in sync", async () => {
-    const harness = createHarness({
-      pluginList: [{ id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client" } }],
-      checkedPluginList: [{ id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client", version: "1.0.0" } }],
-    });
-    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload({ effective: { updates: { autoCheck: false } } })));
+    const harness = await bootQuotaHarness({ ...pluginOptions("1.0.0", false), settings: { effective: { updates: { autoCheck: false } } }, routeSession: false });
     harness.rpcHandlers.set("updateSettings", async (input: any) => rpcOutput(settingsPayload({ effective: { updates: { autoCheck: input.updates.autoCheck } }, overrides: { updates: { autoCheck: input.updates.autoCheck } } })));
-    await boot(harness);
 
     expect(harness.storeValue("update-prefs")).toEqual({ autoCheck: false, lastCheckedAt: 0 });
     const autoCheckTask = harness.taskHandles.find((handle: any) => typeof handle.run === "function") as any;
@@ -1675,11 +1599,7 @@ describe("Rune host runtime", () => {
   });
 
   test("the background update notice offers a clickable install action with a persistent loading toast", async () => {
-    const harness = createHarness({
-      pluginList: [{ id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client" } }],
-      checkedPluginList: [{ id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client", version: "9.9.9", outdated: true } }],
-    });
-    await boot(harness);
+    const harness = await bootQuotaHarness({ ...pluginOptions(), routeSession: false });
 
     const autoCheck = harness.taskHandles.find((handle: any) => typeof handle.run === "function") as any;
     autoCheck.run();
@@ -1708,12 +1628,7 @@ describe("Rune host runtime", () => {
   });
 
   test("a failed manual install reports an error and dismisses the loading toast", async () => {
-    const harness = createHarness({
-      updateResult: false,
-      pluginList: [{ id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client" } }],
-      checkedPluginList: [{ id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client", version: "9.9.9", outdated: true } }],
-    });
-    await boot(harness);
+    const harness = await bootQuotaHarness({ updateResult: false, ...pluginOptions(), routeSession: false });
 
     harness.commands.find((command) => command.id === "update.check").run();
     await flushMicrotasks();
@@ -1726,12 +1641,7 @@ describe("Rune host runtime", () => {
   });
 
   test("plugin update checks pass the routed session directory", async () => {
-    const harness = createHarness({
-      pluginList: [{ id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client" } }],
-      checkedPluginList: [{ id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client", version: "1.0.0" } }],
-    });
-    routeSession(harness, "s4");
-    await boot(harness);
+    const harness = await bootQuotaHarness({ ...pluginOptions("1.0.0", false), routeSession: "s4" });
 
     harness.commands.find((command) => command.id === "update.check").run();
     await flushMicrotasks();
@@ -1741,12 +1651,7 @@ describe("Rune host runtime", () => {
   });
 
   test("the automatic update check defers during cold boot until the server connects", async () => {
-    const harness = createHarness({
-      isLive: false,
-      pluginList: [{ id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client" } }],
-      checkedPluginList: [{ id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client", version: "9.9.9", outdated: true } }],
-    });
-    await boot(harness);
+    const harness = await bootQuotaHarness({ isLive: false, ...pluginOptions(), routeSession: false });
 
     const autoCheck = harness.taskHandles.find((handle: any) => typeof handle.run === "function" && handle.seconds === 1.5) as any;
     expect(autoCheck.seconds).toBe(1.5);
@@ -1769,11 +1674,7 @@ describe("Rune host runtime", () => {
   test("background auto-check failures stay silent while manual checks show an error toast", async () => {
     const errorMessage =
       "GET /api/plugin: connection failed: No connection could be made because the target machine actively refused it. (os error 10061)";
-    const harness = createHarness({
-      isLive: true,
-      pluginListResult: { ok: false, error: errorMessage },
-    });
-    await boot(harness);
+    const harness = await bootQuotaHarness({ isLive: true, pluginListResult: { ok: false, error: errorMessage }, routeSession: false });
 
     const autoCheck = harness.taskHandles.find((handle: any) => typeof handle.run === "function" && handle.seconds === 1.5) as any;
     autoCheck.run();
@@ -1815,9 +1716,7 @@ describe("Rune host runtime", () => {
     expect(lastInput(harness, "resetSettings")).toEqual({});
     expect(harness.toasts.at(-1)).toEqual({ level: "success", args: ["Antigravity", "Settings reset to defaults."] });
 
-    const declined = createHarness({ confirmResult: false });
-    declined.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload({ overrides: { gui: { quotaPill: "off" } } })));
-    await boot(declined);
+    const declined = await bootQuotaHarness({ confirmResult: false, settings: { overrides: { gui: { quotaPill: "off" } } }, routeSession: false });
     findByKey(declined.settingsPages[0].renderActions(declined.view), "agy-settings-reset-button").props.onPress();
     await flushMicrotasks();
     expect(declined.confirmCalls).toHaveLength(1);
@@ -1851,12 +1750,7 @@ describe("Rune host runtime", () => {
   });
 
   test("ComposerPill renders quota rows, alerts, and pauses fetches during a block", async () => {
-    const harness = createHarness();
-    harness.rpcHandlers.set("quota", async () =>
-      rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }], text: "raw quota text" }),
-    );
-    routeSession(harness, "s2");
-    await boot(harness);
+    const harness = await bootQuotaHarness({ quota: { entries: [quotaEntry()], text: "raw quota text" } });
 
     const pillComp = harness.composerPills[0];
     let pillView = pillComp.show({ sessionId: "s2" });
@@ -1896,12 +1790,7 @@ describe("Rune host runtime", () => {
 
 
   test("ComposerPill renderMenu renders quota and alert rows with clickable action rows", async () => {
-    const harness = createHarness();
-    harness.rpcHandlers.set("quota", async () =>
-      rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }], text: "raw quota text" }),
-    );
-    routeSession(harness, "s2");
-    await boot(harness);
+    const harness = await bootQuotaHarness({ quota: { entries: [quotaEntry()], text: "raw quota text" } });
 
     const pill = harness.composerPills[0];
     expect(typeof pill.renderMenu).toBe("function");
@@ -1958,13 +1847,10 @@ describe("Rune host runtime", () => {
   test("ComposerPill maps pace-aware Weekly bucket levels to the 3-tier non-status palette", async () => {
     const day = 24 * 60 * 60 * 1000;
     const weeklyEntries = [
-      { name: "gemini-weekly-a", label: "Weekly A", percentRemaining: 50, resetTimeIso: new Date(NOW + 5 * day).toISOString() },
-      { name: "gemini-weekly-b", label: "Weekly B", percentRemaining: 40, resetTimeIso: new Date(NOW + 6 * day).toISOString() },
+      quotaEntry("gemini-weekly-a", "Weekly A", 50, { resetTimeIso: new Date(NOW + 5 * day).toISOString() }),
+      quotaEntry("gemini-weekly-b", "Weekly B", 40, { resetTimeIso: new Date(NOW + 6 * day).toISOString() }),
     ];
-    const harness = createHarness();
-    harness.rpcHandlers.set("quota", async () => rpcOutput({ entries: weeklyEntries, text: "" }));
-    routeSession(harness, "s2");
-    await boot(harness);
+    const harness = await bootQuotaHarness({ quota: { entries: weeklyEntries, text: "" } });
 
     const pill = harness.composerPills[0];
     const pillView = pill.show({ sessionId: "s2" });
@@ -2015,10 +1901,7 @@ describe("Rune host runtime", () => {
   });
 
   test("ComposerPill renderMenu keeps 100% bucket rows single-line with no pace subline", async () => {
-    const harness = createHarness();
-    harness.rpcHandlers.set("quota", async () => rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 100, resetTimeIso: new Date(NOW + 2 * 60 * 60 * 1000).toISOString() }], text: "" }));
-    routeSession(harness, "s2");
-    await boot(harness);
+    const harness = await bootQuotaHarness({ quota: { entries: [quotaEntry(undefined, undefined, 100, { resetTimeIso: new Date(NOW + 2 * 60 * 60 * 1000).toISOString() })], text: "" } });
 
     const pill = harness.composerPills[0];
     expect("rows" in pill.show({ sessionId: "s2" })).toBe(false);
@@ -2208,11 +2091,8 @@ describe("Rune host runtime", () => {
   });
 
   test("Store.Memory preserves quota state across a simulated Rune reload", async () => {
-    const entries = [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 64 }];
-    const harness = createHarness();
-    harness.rpcHandlers.set("quota", async () => rpcOutput({ entries, text: "" }));
-    routeSession(harness, "s9");
-    await boot(harness);
+    const entries = [quotaEntry(undefined, undefined, 64)];
+    const harness = await bootQuotaHarness({ quota: { entries, text: "" }, routeSession: "s9" });
 
     emitState(harness, "cooldown");
     expect(harness.storeMemory("agy-quota-state-v1")).toEqual({ quotaSessionId: "s9", quotaServerKey: "", quotaEntries: entries, quotaUpdatedAt: NOW, block: { kind: "cooldown", untilMs: NOW + 45000, message: "Antigravity cooldown active." }, alert: "Antigravity cooldown active." });
@@ -2414,22 +2294,20 @@ describe("Rune host runtime", () => {
   });
 
   test("server switch to an inactive origin clears state without loading settings, and switching back reloads cleanly", async () => {
-    const harness = createHarness({ hostServices: true, serverKey: "srv-a" });
-    let settingsCalls = 0;
+    let settingsCalls = 1;
     let quotaCalls = 0;
+    const harness = await bootQuotaHarness({
+      hostServices: true,
+      serverKey: "srv-a",
+      quota: () => {
+        quotaCalls += 1;
+        return { entries: [quotaEntry()], text: "" };
+      },
+    });
     harness.rpcHandlers.set("getSettings", async () => {
       settingsCalls += 1;
       return rpcOutput(settingsPayload());
     });
-    harness.rpcHandlers.set("quota", async () => {
-      quotaCalls += 1;
-      return rpcOutput({
-        entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }],
-        text: "",
-      });
-    });
-    routeSession(harness, "s2");
-    await boot(harness);
 
     const pill = harness.composerPills[0];
     expect(pill.show({ sessionId: "s2" }).label).toBe("AGY 82%");
@@ -2462,54 +2340,30 @@ describe("Rune host runtime", () => {
   });
 
   test("rpc events from another server are ignored while matching serverId events update state", async () => {
-    const harness = createHarness({ serverKey: "server-a" });
-    harness.rpcHandlers.set("quota", async () =>
-      rpcOutput({
-        entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }],
-        text: "",
-      }),
-    );
-    routeSession(harness, "s2");
-    await boot(harness);
+    const harness = await bootQuotaHarness({ serverKey: "server-a", quota: { entries: [quotaEntry()], text: "" } });
 
     const pill = harness.composerPills[0];
     expect(pill.show({ sessionId: "s2" }).label).toBe("AGY 82%");
 
-    harness.emit(
-      "rpc.agy-client.quota_updated",
-      { entries: [{ name: "claude", label: "Claude", percentRemaining: 10 }], updatedAt: NOW + 5000 },
-      "server-b",
-    );
+    harness.emit("rpc.agy-client.quota_updated", { entries: [quotaEntry("claude", "Claude", 10)], updatedAt: NOW + 5000 }, "server-b");
     expect(pill.show({ sessionId: "s2" }).label).toBe("AGY 82%");
     expect(harness.storeMemory("agy-quota-state-v1")).toMatchObject({
       quotaServerKey: "server-a",
       quotaEntries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }],
     });
 
-    harness.emit(
-      "rpc.agy-client.quota_updated",
-      { entries: [{ name: "claude", label: "Claude", percentRemaining: 10 }], updatedAt: NOW + 5000 },
-      "server-a",
-    );
+    harness.emit("rpc.agy-client.quota_updated", { entries: [quotaEntry("claude", "Claude", 10)], updatedAt: NOW + 5000 }, "server-a");
     expect(pill.show({ sessionId: "s2" }).label).toBe("AGY 10%");
     expect(harness.storeMemory("agy-quota-state-v1")).toMatchObject({
       quotaServerKey: "server-a",
       quotaEntries: [{ name: "claude", label: "Claude", percentRemaining: 10 }],
     });
 
-    harness.emit(
-      "rpc.agy-client.state_changed",
-      { kind: "cooldown", untilMs: NOW + 45000, message: "Antigravity cooldown active." },
-      "server-b",
-    );
+    harness.emit("rpc.agy-client.state_changed", { kind: "cooldown", untilMs: NOW + 45000, message: "Antigravity cooldown active." }, "server-b");
     expect(pill.show({ sessionId: "s2" }).label).toBe("AGY 10%");
     expect(collectNodes(pill.renderMenu(harness.view, { sessionId: "s2" })).some((node) => node.props?.key === "agy-pill-row-alert")).toBe(false);
 
-    harness.emit(
-      "rpc.agy-client.state_changed",
-      { kind: "cooldown", untilMs: NOW + 45000, message: "Antigravity cooldown active." },
-      "server-a",
-    );
+    harness.emit("rpc.agy-client.state_changed", { kind: "cooldown", untilMs: NOW + 45000, message: "Antigravity cooldown active." }, "server-a");
     expect(pill.show({ sessionId: "s2" }).label).toBe("AGY paused · 45s");
     expect(collectNodes(pill.renderMenu(harness.view, { sessionId: "s2" })).some((node) => node.props?.key === "agy-pill-row-alert")).toBe(true);
 
@@ -2590,9 +2444,7 @@ describe("Rune host runtime", () => {
   });
 
   test("Sessions.Changed fires on routed model changes and refreshes quota when switching onto agy-client", async () => {
-    const harness = createHarness();
-    routeSession(harness, "s2");
-    await boot(harness);
+    const harness = await bootQuotaHarness();
 
     const quotaCalls = () => harness.rpcCalls.filter((call) => call.method === "quota").length;
     const baselineQuota = quotaCalls();
@@ -2616,13 +2468,7 @@ describe("Rune host runtime", () => {
     expect(harness.signalFires()).toBe(fires + 1);
     expect(quotaCalls()).toBe(baselineQuota);
 
-    const providerSwitch = createHarness();
-    providerSwitch.rpcHandlers.set("quota", async () =>
-      rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }], text: "" }),
-    );
-    providerSwitch.sessions.routed = { id: "s1", providerId: "opencode", modelId: "gpt-5", directory: "C:\\ws" };
-    providerSwitch.sessions.byId.set("s1", providerSwitch.sessions.routed);
-    await boot(providerSwitch);
+    const providerSwitch = await bootQuotaHarness({ quota: { entries: [quotaEntry()], text: "" }, routeSession: { id: "s1", providerId: "opencode", modelId: "gpt-5" } });
     const switchQuotaCalls = () => providerSwitch.rpcCalls.filter((call) => call.method === "quota").length;
     expect(switchQuotaCalls()).toBe(0);
     const switchFires = providerSwitch.signalFires();
@@ -2637,13 +2483,10 @@ describe("Rune host runtime", () => {
   });
 
   test("background refreshQuota skips non-agy-client routed sessions while explicit quota runs", async () => {
-    const harness = createHarness();
-    harness.rpcHandlers.set("quota", async () =>
-      rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }], text: "raw quota text" }),
-    );
-    harness.sessions.routed = { id: "s1", providerId: "opencode", modelId: "gpt-5", directory: "C:\\ws" };
-    harness.sessions.byId.set("s1", harness.sessions.routed);
-    await boot(harness);
+    const harness = await bootQuotaHarness({
+      quota: { entries: [quotaEntry()], text: "raw quota text" },
+      routeSession: { id: "s1", providerId: "opencode", modelId: "gpt-5" },
+    });
 
     const quotaCalls = () => harness.rpcCalls.filter((call) => call.method === "quota").length;
     expect(quotaCalls()).toBe(0);
@@ -2706,30 +2549,21 @@ describe("Rune host runtime", () => {
 
 
   test("Models.SetBadges publishes once per signature and clears on reset, server switch, and quotaPill disable", async () => {
-    let quotaEntries: any[] = [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }];
-    const harness = createHarness({ hostServices: true, serverKey: "server-a" });
-    harness.rpcHandlers.set("quota", async () => rpcOutput({ entries: quotaEntries, text: "" }));
-    routeSession(harness, "s2");
-    await boot(harness);
+    let quotaEntries: any[] = [quotaEntry()];
+    const harness = await bootQuotaHarness({ hostServices: true, serverKey: "server-a", quota: () => ({ entries: quotaEntries, text: "" }) });
 
     expect(harness.modelBadgesCalls).toEqual([[{ providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", label: "82%", critical: false }]]);
 
     harness.emitModelsChanged();
-    harness.emit("rpc.agy-client.quota_updated", {
-      entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }],
-      updatedAt: NOW + 1000,
-    });
+    harness.emit("rpc.agy-client.quota_updated", { entries: [quotaEntry()], updatedAt: NOW + 1000 });
     expect(harness.modelBadgesCalls).toHaveLength(1);
 
-    harness.emit("rpc.agy-client.quota_updated", {
-      entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 40 }],
-      updatedAt: NOW + 2000,
-    });
+    harness.emit("rpc.agy-client.quota_updated", { entries: [quotaEntry(undefined, undefined, 40)], updatedAt: NOW + 2000 });
     expect(harness.modelBadgesCalls.at(-1)).toEqual([
       { providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", label: "40%", critical: false },
     ]);
     expect(harness.modelBadgesCalls).toHaveLength(2);
-    quotaEntries = [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 40 }];
+    quotaEntries = [quotaEntry(undefined, undefined, 40)];
 
     harness.emit("rpc.agy-client.session_reset", { sessionID: "s2" });
     expect(harness.modelBadgesCalls.at(-1)).toEqual([]);
@@ -2747,10 +2581,7 @@ describe("Rune host runtime", () => {
     await flushMicrotasks();
     expect(harness.modelBadgesCalls).toHaveLength(callsBeforeSwitch + 1);
 
-    harness.emit("rpc.agy-client.quota_updated", {
-      entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 55 }],
-      updatedAt: NOW + 3000,
-    });
+    harness.emit("rpc.agy-client.quota_updated", { entries: [quotaEntry(undefined, undefined, 55)], updatedAt: NOW + 3000 });
     expect(harness.modelBadgesCalls.at(-1)).toEqual([
       { providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", label: "55%", critical: false },
     ]);
@@ -2765,9 +2596,7 @@ describe("Rune host runtime", () => {
   });
 
   test("App.VisibilityChanged pauses poll ticks while hidden and refreshes once on show, gated by Server.IsLive", async () => {
-    const harness = createHarness({ hostServices: true, serverKey: "server-a" });
-    routeSession(harness, "s2");
-    await boot(harness);
+    const harness = await bootQuotaHarness({ hostServices: true, serverKey: "server-a" });
     const quotaCalls = () => harness.rpcCalls.filter((call) => call.method === "quota").length;
     const baseline = quotaCalls();
     expect(baseline).toBe(1);
@@ -2816,14 +2645,7 @@ describe("Rune host runtime", () => {
   });
 
   test("Notifications.Notify fires on block transitions and auto-update availability with dedupe ids", async () => {
-    const harness = createHarness({
-      hostServices: true,
-      serverKey: "server-a",
-      pluginList: [{ id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client" } }],
-      checkedPluginList: [{ id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client", version: "9.9.9", outdated: true } }],
-    });
-    routeSession(harness, "s2");
-    await boot(harness);
+    const harness = await bootQuotaHarness({ hostServices: true, serverKey: "server-a", ...pluginOptions() });
     expect(harness.notifications).toEqual([]);
 
     emitState(harness, "cooldown");
@@ -2853,14 +2675,7 @@ describe("Rune host runtime", () => {
   });
 
   test("Notifications.Notify omits stale state.quotaServerKey when currentServerKey() is empty", async () => {
-    const harness = createHarness({
-      hostServices: true,
-      serverKey: "server-a",
-      pluginList: [{ id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client" } }],
-      checkedPluginList: [{ id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client", version: "9.9.9", outdated: true } }],
-    });
-    routeSession(harness, "s2");
-    await boot(harness);
+    const harness = await bootQuotaHarness({ hostServices: true, serverKey: "server-a", ...pluginOptions() });
 
     expect(harness.storeMemory("agy-quota-state-v1").quotaServerKey).toBe("server-a");
     expect(harness.notifications).toEqual([]);
@@ -2880,17 +2695,14 @@ describe("Rune host runtime", () => {
   test("Rune pill uses I18n Date and Number formatters when present and manual formatting otherwise", async () => {
     const day = 24 * 60 * 60 * 1000;
     const resetMs = NOW + 2 * day;
-    const entries = [{ name: "gemini-weekly", label: "Gemini Weekly", percentRemaining: 82, resetTimeIso: new Date(resetMs).toISOString() }];
-
-    const harness = createHarness({
+    const entries = [quotaEntry("gemini-weekly", "Gemini Weekly", 82, { resetTimeIso: new Date(resetMs).toISOString() })];
+    const harness = await bootQuotaHarness({
       hostServices: true,
       serverKey: "server-a",
       i18nDate: (ms: number, style: string) => `DATE:${style}:${ms}`,
       i18nNumber: (value: number, format?: any) => (format?.style === "percent" ? `PCT:${value}` : String(value)),
+      quota: { entries, text: "" },
     });
-    harness.rpcHandlers.set("quota", async () => rpcOutput({ entries, text: "" }));
-    routeSession(harness, "s2");
-    await boot(harness);
 
     expect("rows" in harness.composerPills[0].show({ sessionId: "s2" })).toBe(false);
     expect(harness.i18nDateCalls).toEqual([]);
@@ -2907,10 +2719,7 @@ describe("Rune host runtime", () => {
     const topTexts = collectNodes(findByKey(menu, "agy-pill-row-top-bucket-0")).filter((node) => node.type === "text");
     expect(topTexts.map((node) => node.props.text)).toEqual(["Gemini Weekly", "PCT:0.82"]);
 
-    const fallbackHarness = createHarness();
-    fallbackHarness.rpcHandlers.set("quota", async () => rpcOutput({ entries, text: "" }));
-    routeSession(fallbackHarness, "s2");
-    await boot(fallbackHarness);
+    const fallbackHarness = await bootQuotaHarness({ quota: { entries, text: "" } });
 
     const fallbackView = fallbackHarness.composerPills[0].show({ sessionId: "s2" });
     expect("rows" in fallbackView).toBe(false);
@@ -2924,18 +2733,11 @@ describe("Rune host runtime", () => {
   });
 
   test("Composer.PickerChanged republishes badges on model picker open and refreshes quota only when stale", async () => {
-    const harness = createHarness({ hostServices: true, serverKey: "server-a" });
-    harness.rpcHandlers.set("quota", async () =>
-      rpcOutput({
-        entries: [
-          { name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 },
-          { name: "claude-sonnet", label: "Claude Sonnet", percentRemaining: 70 },
-        ],
-        text: "",
-      }),
-    );
-    routeSession(harness, "s2");
-    await boot(harness);
+    const harness = await bootQuotaHarness({
+      hostServices: true,
+      serverKey: "server-a",
+      quota: { entries: [quotaEntry(), quotaEntry("claude-sonnet", "Claude Sonnet", 70)], text: "" },
+    });
 
     const quotaCalls = () => harness.rpcCalls.filter((call) => call.method === "quota").length;
     expect(quotaCalls()).toBe(1);
@@ -2983,15 +2785,7 @@ describe("Rune host runtime", () => {
   });
 
   test("ComposerPill menu memo key tracks I18n locale and Theme current and dark changes", async () => {
-    const harness = createHarness({
-      hostServices: true,
-      serverKey: "server-a",
-      localeId: "en",
-      themeId: "default",
-      themeDark: false,
-    });
-    routeSession(harness, "s2");
-    await boot(harness);
+    const harness = await bootQuotaHarness({ hostServices: true, serverKey: "server-a", localeId: "en", themeId: "default", themeDark: false });
 
     const pill = harness.composerPills[0];
     const versions = () =>
@@ -3023,11 +2817,7 @@ describe("Rune host runtime", () => {
   });
 
   test("titlebar update item hides when up to date, shows busy states, and runs the update flow", async () => {
-    const harness = createHarness({
-      pluginList: [{ id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client" } }],
-      checkedPluginList: [{ id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client", version: "9.9.9", outdated: true } }],
-    });
-    await boot(harness);
+    const harness = await bootQuotaHarness({ ...pluginOptions(), routeSession: false });
 
     expect(harness.titlebarItems).toHaveLength(1);
     const item = harness.titlebarItems[0];
@@ -3457,10 +3247,7 @@ describe("Rune host runtime", () => {
   });
 
   test("duplicate settings_changed content is skipped by commitSnapshot while changed content reapplies", async () => {
-    const harness = createHarness({ hostServices: true, serverKey: "server-a" });
-    harness.rpcHandlers.set("quota", async () => rpcOutput({ entries: [], text: "" }));
-    routeSession(harness, "s1");
-    await boot(harness);
+    const harness = await bootQuotaHarness({ hostServices: true, serverKey: "server-a", quota: { entries: [], text: "" }, routeSession: "s1" });
 
     const page = harness.settingsPages[0];
     const needsRefreshNotice = () => collectNodes(page.render(harness.view)).some((node) => node.props?.title === "Active sessions need refresh");
@@ -3482,22 +3269,14 @@ describe("Rune host runtime", () => {
   });
 
   test("gui.quotaPill always shows pill and popover on non-AGY sessions, polls on non-AGY sessions, and preserves cooldown/ToS pause", async () => {
-    const harness = createHarness({ hostServices: true, serverKey: "server-a" });
     let quotaCalls = 0;
-    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload({ effective: { gui: { quotaPill: "always" } } })));
-    harness.rpcHandlers.set("quota", async () => {
-      quotaCalls += 1;
-      return rpcOutput({
-        entries: [
-          { name: "gemini-3-pro", label: "Gemini 3 Pro", percentRemaining: 84 },
-          { name: "claude-sonnet-4-5", label: "Claude Sonnet 4.5", percentRemaining: 29 },
-        ],
-        text: "raw quota",
-      });
+    const harness = await bootQuotaHarness({
+      hostServices: true,
+      serverKey: "server-a",
+      settings: { effective: { gui: { quotaPill: "always" } } },
+      quota: () => { quotaCalls += 1; return { entries: [quotaEntry("gemini-3-pro", "Gemini 3 Pro", 84), quotaEntry("claude-sonnet-4-5", "Claude Sonnet 4.5", 29)], text: "raw quota" }; },
+      routeSession: { id: "s-other", providerId: "google-ai-plan", modelId: "gemini-3-pro" },
     });
-    harness.sessions.routed = { id: "s-other", providerId: "google-ai-plan", modelId: "gemini-3-pro", directory: "C:\\ws" };
-    harness.sessions.byId.set("s-other", harness.sessions.routed);
-    await boot(harness);
 
     expect(quotaCalls).toBe(1);
     const pill = harness.composerPills[0];
@@ -3532,11 +3311,7 @@ describe("Rune host runtime", () => {
     expect(quotaCalls).toBe(3);
 
     // Cooldown block still suppresses polling and updates the non-AGY pill badge.
-    harness.emit(
-      "rpc.agy-client.state_changed",
-      { kind: "cooldown", untilMs: NOW + 190_000, message: "Antigravity cooldown active." },
-      "server-a",
-    );
+    harness.emit("rpc.agy-client.state_changed", { kind: "cooldown", untilMs: NOW + 190_000, message: "Antigravity cooldown active." }, "server-a");
     expect(pill.show({ sessionId: "s-other" })?.label).toBe("AGY paused · 1m");
     harness.setNow(NOW + 180_000);
     await harness.advancePoll();
@@ -3549,26 +3324,18 @@ describe("Rune host runtime", () => {
   });
 
   test("quota poll timer aligns to cooldown expiry under 300s and stays at 300s when unblocked or blocked over 300s", async () => {
-    const harness = createHarness({ hostServices: true, serverKey: "server-a" });
     let quotaCalls = 0;
-    harness.rpcHandlers.set("quota", async () => {
-      quotaCalls += 1;
-      return rpcOutput({
-        entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }],
-        text: "",
-      });
+    const harness = await bootQuotaHarness({
+      hostServices: true,
+      serverKey: "server-a",
+      routeSession: "s1",
+      quota: () => { quotaCalls += 1; return { entries: [quotaEntry()], text: "" }; },
     });
-    routeSession(harness, "s1");
-    await boot(harness);
     expect(quotaCalls).toBe(1);
     expect(harness.taskWaits).toEqual([300]);
 
     // Active cooldown expiring in 65s: next wait is ~66s, no refresh while blocked.
-    harness.emit(
-      "rpc.agy-client.state_changed",
-      { kind: "cooldown", untilMs: NOW + 65_000, message: "Antigravity cooldown active." },
-      "server-a",
-    );
+    harness.emit("rpc.agy-client.state_changed", { kind: "cooldown", untilMs: NOW + 65_000, message: "Antigravity cooldown active." }, "server-a");
     await harness.advancePoll();
     await flushMicrotasks();
     expect(quotaCalls).toBe(1);
@@ -3582,11 +3349,7 @@ describe("Rune host runtime", () => {
     expect(harness.taskWaits).toEqual([300, 66, 300]);
 
     // Long block (6h) keeps the 300s interval and suppresses refresh.
-    harness.emit(
-      "rpc.agy-client.state_changed",
-      { kind: "cooldown", untilMs: NOW + 66_000 + 6 * 60 * 60 * 1000, message: "Antigravity cooldown active." },
-      "server-a",
-    );
+    harness.emit("rpc.agy-client.state_changed", { kind: "cooldown", untilMs: NOW + 66_000 + 6 * 60 * 60 * 1000, message: "Antigravity cooldown active." }, "server-a");
     await harness.advancePoll();
     await flushMicrotasks();
     expect(quotaCalls).toBe(2);
@@ -3629,17 +3392,13 @@ describe("Rune host runtime", () => {
   });
 
   test("settings_changed commits content changes sharing updatedAt and dedupes identical snapshots", async () => {
-    const harness = createHarness({ hostServices: true, serverKey: "server-a" });
     let quotaCalls = 0;
-    harness.rpcHandlers.set("quota", async () => {
-      quotaCalls += 1;
-      return rpcOutput({
-        entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }],
-        text: "",
-      });
+    const harness = await bootQuotaHarness({
+      hostServices: true,
+      serverKey: "server-a",
+      routeSession: "s1",
+      quota: () => { quotaCalls += 1; return { entries: [quotaEntry()], text: "" }; },
     });
-    routeSession(harness, "s1");
-    await boot(harness);
     const page = harness.settingsPages[0];
     const pillSelect = () => findByKey(page.render(harness.view), "agy-gui-quota-pill-select").props.value;
     const hasKey = (key: string) => collectNodes(page.render(harness.view)).some((node) => node.props?.key === key);
@@ -3705,14 +3464,8 @@ describe("Rune host runtime", () => {
     expect(stableStringify({ Z: 4, a: 1, _c: 3, B: 2 })).toBe(stableStringify({ a: 1, B: 2, _c: 3, Z: 4 }));
     expect(stableStringify({ nested: [{ b: 1, A: 2 }, null, undefined] })).toBe('{"nested":[{"A":2,"b":1},null,null]}');
 
-    const harness = createHarness({ hostServices: true, serverKey: "server-a" });
     let quotaCalls = 0;
-    harness.rpcHandlers.set("quota", async () => {
-      quotaCalls += 1;
-      return rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }], text: "" });
-    });
-    routeSession(harness, "s1");
-    await boot(harness);
+    const harness = await bootQuotaHarness({ hostServices: true, serverKey: "server-a", routeSession: "s1", quota: () => { quotaCalls += 1; return { entries: [quotaEntry()], text: "" }; } });
     const base = settingsPayload({ effective: { gui: { quotaPill: "auto", commands: true } } });
     const reordered = settingsPayload({ effective: { gui: { commands: true, quotaPill: "auto" } }, updatedAt: NOW + 9_000 });
     harness.emit("rpc.agy-client.settings_changed", base);
@@ -3727,12 +3480,7 @@ describe("Rune host runtime", () => {
 
   test("session_reset clears an active cooldown and refreshes with background guards, while ToS latch skips refresh", async () => {
     let percent = 80;
-    const harness = createHarness();
-    harness.rpcHandlers.set("quota", async () =>
-      rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: percent }], text: "" }),
-    );
-    routeSession(harness, "s2");
-    await boot(harness);
+    const harness = await bootQuotaHarness({ quota: () => ({ entries: [quotaEntry(undefined, undefined, percent)], text: "" }) });
     const pill = harness.composerPills[0];
     const quotaCalls = () => harness.rpcCalls.filter((call) => call.method === "quota").length;
     expect(quotaCalls()).toBe(1);
@@ -3754,20 +3502,14 @@ describe("Rune host runtime", () => {
   });
 
   test("automatic unblock and reset refreshes use refreshQuota(false) guards (pill off, server not live) with zero error toasts", async () => {
-    const offHarness = createHarness();
-    offHarness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload({ effective: { gui: { quotaPill: "off" } } })));
-    offHarness.rpcHandlers.set("quota", async () => {
-      throw { type: "rpc.quota", message: "Network down" };
+    const offHarness = await bootQuotaHarness({
+      settings: { effective: { gui: { quotaPill: "off" } } },
+      quota: () => { throw { type: "rpc.quota", message: "Network down" }; },
     });
-    routeSession(offHarness, "s2");
-    await boot(offHarness);
-
-    const notLiveHarness = createHarness({ isLive: false });
-    notLiveHarness.rpcHandlers.set("quota", async () => {
-      throw { type: "rpc.quota", message: "Network down" };
+    const notLiveHarness = await bootQuotaHarness({
+      isLive: false,
+      quota: () => { throw { type: "rpc.quota", message: "Network down" }; },
     });
-    routeSession(notLiveHarness, "s2");
-    await boot(notLiveHarness);
 
     for (const harness of [offHarness, notLiveHarness]) {
       const quotaCalls = () => harness.rpcCalls.filter((call) => call.method === "quota").length;
@@ -3783,13 +3525,7 @@ describe("Rune host runtime", () => {
   });
 
   test("off -> auto and off -> always toggle refreshes stale quota and skips fresh quota", async () => {
-    const harness = createHarness();
-    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload({ effective: { gui: { quotaPill: "off" } } })));
-    harness.rpcHandlers.set("quota", async () =>
-      rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 70 }], text: "" }),
-    );
-    routeSession(harness, "s1");
-    await boot(harness);
+    const harness = await bootQuotaHarness({ settings: { effective: { gui: { quotaPill: "off" } } }, quota: { entries: [quotaEntry(undefined, undefined, 70)], text: "" }, routeSession: "s1" });
     const quotaCalls = () => harness.rpcCalls.filter((call) => call.method === "quota").length;
     expect(quotaCalls()).toBe(0);
     const pill = harness.composerPills[0];
@@ -3839,23 +3575,18 @@ describe("Rune host runtime", () => {
 
     // Route moved to s3 without RoutedChanged yet: pushed quota binds to the active Agy session, not stale state.quotaSessionId (s2).
     harness.sessions.routed = s3;
-    harness.emit("rpc.agy-client.quota_updated", {
-      entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 64 }],
-      updatedAt: NOW + 20_000,
-    });
+    harness.emit("rpc.agy-client.quota_updated", { entries: [quotaEntry(undefined, undefined, 64)], updatedAt: NOW + 20_000 });
     expect(pill.show({ sessionId: "s3" })?.label).toBe("AGY 64%");
     expect(harness.storeMemory("agy-quota-state-v1").quotaSessionId).toBe("s3");
   });
 
   test("serverMatches gates block, alert, and hasError in pill capsule and popover menu", async () => {
     let quotaShouldFail = false;
-    const harness = createHarness({ serverKey: "server-a" });
-    harness.rpcHandlers.set("quota", async () => {
-      if (quotaShouldFail) throw { type: "rpc.quota", message: "Quota request failed." };
-      return rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 80 }], text: "" });
+    const harness = await bootQuotaHarness({
+      serverKey: "server-a",
+      routeSession: "s1",
+      quota: () => { if (quotaShouldFail) throw { type: "rpc.quota", message: "Quota request failed." }; return { entries: [quotaEntry(undefined, undefined, 80)], text: "" }; },
     });
-    routeSession(harness, "s1");
-    await boot(harness);
     const pill = harness.composerPills[0];
     const hasAlertRow = () => collectNodes(pill.renderMenu(harness.view, { sessionId: "s1" })).some((n) => n.props?.key === "agy-pill-row-alert");
 
@@ -3878,12 +3609,9 @@ describe("Rune host runtime", () => {
   });
 
   test("Sessions.Changed provider switch refreshes quota only when quota is missing or stale (60s guard)", async () => {
-    const harness = createHarness();
     const nonAgy = { id: "s1", providerId: "opencode", modelId: "gpt-5", directory: "C:\\ws" };
     const agy = { id: "s1", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
-    harness.sessions.routed = nonAgy;
-    harness.sessions.byId.set("s1", nonAgy);
-    await boot(harness);
+    const harness = await bootQuotaHarness({ routeSession: { id: "s1", providerId: "opencode", modelId: "gpt-5" } });
     const quotaCalls = () => harness.rpcCalls.filter((call) => call.method === "quota").length;
     expect(quotaCalls()).toBe(0);
 
@@ -3949,20 +3677,12 @@ describe("Rune host runtime", () => {
   });
 
   test("identical quota_updated pushes skip redundant quota signals, memory writes, and badge publishes", async () => {
-    const harness = createHarness({ hostServices: true, serverKey: "server-a" });
-    harness.rpcHandlers.set("quota", async () =>
-      rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 50 }], text: "" }),
-    );
-    routeSession(harness, "s1");
-    await boot(harness);
+    const harness = await bootQuotaHarness({ hostServices: true, serverKey: "server-a", quota: { entries: [quotaEntry(undefined, undefined, 50)], text: "" }, routeSession: "s1" });
 
     const firesBefore = harness.signalFires();
     const memSetsBefore = harness.storeMemorySets("agy-quota-state-v1");
     const badgeCallsBefore = harness.modelBadgesCalls.length;
-    harness.emit("rpc.agy-client.quota_updated", {
-      entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 50 }],
-      updatedAt: NOW + 2_000,
-    });
+    harness.emit("rpc.agy-client.quota_updated", { entries: [quotaEntry(undefined, undefined, 50)], updatedAt: NOW + 2_000 });
     expect(harness.signalFires()).toBe(firesBefore);
     expect(harness.storeMemorySets("agy-quota-state-v1")).toBe(memSetsBefore);
     expect(harness.modelBadgesCalls.length).toBe(badgeCallsBefore);
@@ -3971,16 +3691,14 @@ describe("Rune host runtime", () => {
   test("runQuota skips opening its dialog when state_changed superseded quotaSeq while the RPC was in flight", async () => {
     const pending: Array<(value: any) => void> = [];
     let quotaCalls = 0;
-    const harness = createHarness();
-    harness.rpcHandlers.set("quota", () => {
-      quotaCalls += 1;
-      if (quotaCalls === 1) {
-        return Promise.resolve(rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 80 }], text: "" }));
-      }
-      return new Promise((resolve) => pending.push(resolve));
+    const harness = await bootQuotaHarness({
+      routeSession: "s1",
+      quota: () => {
+        quotaCalls += 1;
+        if (quotaCalls === 1) return { entries: [quotaEntry(undefined, undefined, 80)], text: "" };
+        return new Promise((resolve) => pending.push(resolve));
+      },
     });
-    routeSession(harness, "s1");
-    await boot(harness);
     expect(harness.composerPills[0].show({ sessionId: "s1" }).label).toBe("AGY 80%");
 
     harness.commands.find((command) => command.id === "quota").run();
@@ -3988,7 +3706,7 @@ describe("Rune host runtime", () => {
     expect(pending).toHaveLength(1);
 
     harness.emit("rpc.agy-client.state_changed", { kind: "none" });
-    pending[0]!(rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 33 }], text: "stale dialog text" }));
+    pending[0]!({ entries: [quotaEntry(undefined, undefined, 33)], text: "stale dialog text" });
     await flushMicrotasks();
     expect(harness.dialogOpens.filter((d) => d.id === "quota")).toHaveLength(0);
     expect(harness.composerPills[0].show({ sessionId: "s1" }).label).toBe("AGY 80%");
@@ -4049,24 +3767,15 @@ describe("Rune host runtime", () => {
   });
 
   test("AddComposerPill.show caches capsule on unchanged ticks and invalidates on quota, model, and cooldown changes", async () => {
-    const entries = [
-      { name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 80 },
-      { name: "claude-sonnet-4", label: "Claude Sonnet 4", percentRemaining: 35 },
-    ];
-    const harness = createHarness();
-    routeSession(harness, "s1");
-    harness.rpcHandlers.set("quota", async () => rpcOutput({ entries, text: "80%" }));
-    await boot(harness);
+    const entries = [quotaEntry(undefined, undefined, 80), quotaEntry("claude-sonnet-4", "Claude Sonnet 4", 35)];
+    const harness = await bootQuotaHarness({ quota: { entries, text: "80%" }, routeSession: "s1" });
     const pillComp = harness.composerPills[0];
     const first = pillComp.show({ sessionId: "s1" });
     const second = pillComp.show({ sessionId: "s1" });
     expect(first).toEqual({ label: "AGY 80%", icon: "antigravity", title: "Antigravity" });
     expect(second).toBe(first);
 
-    const updatedEntries = [
-      { name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 60 },
-      { name: "claude-sonnet-4", label: "Claude Sonnet 4", percentRemaining: 35 },
-    ];
+    const updatedEntries = [quotaEntry(undefined, undefined, 60), quotaEntry("claude-sonnet-4", "Claude Sonnet 4", 35)];
     harness.emit("rpc.agy-client.quota_updated", { entries: updatedEntries, text: "60%", updatedAt: NOW + 1_000 });
     const afterQuota = pillComp.show({ sessionId: "s1" });
     expect(afterQuota).not.toBe(first);
@@ -4094,12 +3803,7 @@ describe("Rune host runtime", () => {
   });
 
   test("model picker cooldown badges update across second and minute buckets", async () => {
-    const harness = createHarness({ hostServices: true, serverKey: "server-a" });
-    harness.rpcHandlers.set("quota", async () =>
-      rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 80 }], text: "" }),
-    );
-    routeSession(harness, "s1");
-    await boot(harness);
+    const harness = await bootQuotaHarness({ hostServices: true, serverKey: "server-a", quota: { entries: [quotaEntry(undefined, undefined, 80)], text: "" }, routeSession: "s1" });
 
     harness.emit("rpc.agy-client.state_changed", { kind: "cooldown", untilMs: NOW + 125_000, message: "Cooldown active." });
     expect(harness.modelBadgesCalls.at(-1)?.[0]?.label).toBe("paused · 3m");
@@ -4119,15 +3823,11 @@ describe("Rune host runtime", () => {
 
   test("pillCache keeps per-session entries warm across sessions and invalidates on minute rollover", async () => {
     const resetIso = new Date(NOW + 10 * 60_000).toISOString();
-    const entries = [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 80, resetTimeIso: resetIso }];
-    const harness = createHarness({ hostServices: true, serverKey: "server-a" });
-    harness.rpcHandlers.set("quota", async () => rpcOutput({ entries, text: "" }));
+    const entries = [quotaEntry(undefined, undefined, 80, { resetTimeIso: resetIso })];
     const s1 = { id: "s1", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
     const s2 = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
-    harness.sessions.routed = s1;
-    harness.sessions.byId.set("s1", s1);
+    const harness = await bootQuotaHarness({ hostServices: true, serverKey: "server-a", quota: { entries, text: "" }, routeSession: s1 });
     harness.sessions.byId.set("s2", s2);
-    await boot(harness);
 
     const pill = harness.composerPills[0];
     const s1First = pill.show({ sessionId: "s1" });
@@ -4260,38 +3960,29 @@ describe("Rune runtime regressions", () => {
 
   test("session_reset starts a new quota flight after an invalidated in-flight request", async () => {
     const pending: Array<(value: any) => void> = [];
-    const harness = createHarness();
-    harness.rpcHandlers.set("quota", () => new Promise((resolve) => pending.push(resolve)));
-    routeSession(harness, "s2");
-    await boot(harness);
+    const harness = await bootQuotaHarness({ quota: () => new Promise((resolve) => pending.push(resolve)) });
     expect(pending).toHaveLength(1);
 
-    harness.emit("rpc.agy-client.quota_updated", {
-      entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 64 }],
-      updatedAt: NOW + 1_000,
-    });
+    harness.emit("rpc.agy-client.quota_updated", { entries: [quotaEntry(undefined, undefined, 64)], updatedAt: NOW + 1_000 });
     harness.emit("rpc.agy-client.session_reset", { sessionID: "s2" });
     await flushMicrotasks();
     expect(pending).toHaveLength(2);
 
-    pending[0]!(rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 11 }], text: "" }));
+    pending[0]!({ entries: [quotaEntry(undefined, undefined, 11)], text: "" });
     await flushMicrotasks();
     const pill = harness.composerPills[0];
     expect(pill.show({ sessionId: "s2" }).label).not.toBe("AGY 11%");
-    pending[1]!(rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 41 }], text: "" }));
+    pending[1]!({ entries: [quotaEntry(undefined, undefined, 41)], text: "" });
     await flushMicrotasks();
     expect(pill.show({ sessionId: "s2" }).label).toBe("AGY 41%");
   });
 
   test("Sessions.Changed provider switch onto agy-client rebinds fresh quota and updates the pill", async () => {
-    const harness = createHarness({ serverKey: "server-a" });
     const agySession = { id: "s1", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
     const nonAgy = { id: "s2", providerId: "opencode", modelId: "gpt-5", directory: "C:\\ws" };
     const switched = { ...nonAgy, providerId: PROVIDER_ID, modelId: "gemini-2.5-pro" };
-    harness.sessions.routed = agySession;
-    harness.sessions.byId.set("s1", agySession);
+    const harness = await bootQuotaHarness({ serverKey: "server-a", quota: { entries: [quotaEntry()], text: "" }, routeSession: agySession });
     harness.sessions.byId.set("s2", nonAgy);
-    await boot(harness);
     const pill = harness.composerPills[0];
     expect(pill.show({ sessionId: "s1" }).label).toBe("AGY 82%");
     const quotaCalls = () => harness.rpcCalls.filter((call) => call.method === "quota").length;
@@ -4379,15 +4070,7 @@ describe("Rune runtime regressions", () => {
 
   test("model quota badges refresh reset countdowns across minute buckets", async () => {
     const resetIso = new Date(NOW + 10 * 60_000 + 30_000).toISOString();
-    const harness = createHarness({ hostServices: true, serverKey: "server-a" });
-    harness.rpcHandlers.set("quota", async () =>
-      rpcOutput({
-        entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 80, resetTimeIso: resetIso }],
-        text: "",
-      }),
-    );
-    routeSession(harness, "s1");
-    await boot(harness);
+    const harness = await bootQuotaHarness({ hostServices: true, serverKey: "server-a", routeSession: "s1", quota: { entries: [quotaEntry(undefined, undefined, 80, { resetTimeIso: resetIso })], text: "" } });
     expect(harness.modelBadgesCalls.at(-1)?.[0]?.label).toBe("80% · 10m");
 
     harness.setNow(NOW + 2 * 60_000);
@@ -4512,7 +4195,7 @@ describe("Rune runtime regressions", () => {
     const pendingStatus: Array<(value: any) => void> = [];
     harness.rpcHandlers.set("quota", () => {
       quotaCalls += 1;
-      if (quotaCalls === 1) return Promise.resolve(rpcOutput(defaultQuota()));
+      if (quotaCalls === 1) return Promise.resolve(rpcOutput({ entries: [quotaEntry()], text: "" }));
       return new Promise((resolve) => pendingQuota.push(resolve));
     });
     harness.rpcHandlers.set("status", () => new Promise((resolve) => pendingStatus.push(resolve)));
@@ -4536,9 +4219,7 @@ describe("Rune runtime regressions", () => {
   });
 
   test("B38 cooldown arriving mid-wait re-arms the polling task.wait to the cooldown expiry", async () => {
-    const harness = createHarness({ hostServices: true, serverKey: "server-a" });
-    routeSession(harness, "s1");
-    await boot(harness);
+    const harness = await bootQuotaHarness({ hostServices: true, serverKey: "server-a", routeSession: "s1" });
     expect(harness.taskWaits).toEqual([300]);
     harness.emit("rpc.agy-client.state_changed", { kind: "cooldown", untilMs: NOW + 65_000, message: COOLDOWN_MESSAGE }, "server-a");
     await flushMicrotasks();

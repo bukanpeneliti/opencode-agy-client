@@ -9,17 +9,29 @@ import { LoopbackMcpHttpServer, assertCapabilityActive, mcpErrorResult, mcpJsonR
 import plugin from "../src/index.js";
 import { createReloadTestStorage, withPluginServices } from "./helpers/bridge-harness.js";
 import {
+  callSubagentRaw,
   callSubagentTool,
   flushWaiters,
+  gateMethodOnce,
   makeGate,
   makeSubagentChildState,
   makeSubagentRunRecord,
+  makeTrackedSubagentChildState,
+  postJsonRpc,
   sleep as delay,
   withTempDir,
   yieldTick,
 } from "./helpers/mcp-harness.js";
 
 type BrokerContext = ConstructorParameters<typeof SubagentBroker>[0];
+
+function callSubagentMcp(
+  server: { readonly url: string; readonly headers: readonly { readonly name: string; readonly value: string }[] },
+  method: string,
+  params?: unknown,
+) {
+  return postJsonRpc(server.url, { auth: server.headers[0]!.value, method, params });
+}
 
 interface ChildState {
   readonly id: string;
@@ -2349,23 +2361,6 @@ describe("SubagentBroker node tests", () => {
 
 
 describe('SubagentBroker mode: "all" and session.agent.selected drift', () => {
-  async function callSubagentMcp(
-    server: { readonly url: string; readonly headers: readonly { readonly name: string; readonly value: string }[] },
-    method: string,
-    params?: unknown,
-  ) {
-    const res = await fetch(server.url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: server.headers[0]!.value,
-      },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-    });
-    const text = await res.text();
-    return { status: res.status, body: text ? JSON.parse(text) : undefined };
-  }
-
   test('supports mode: "all" agents for child discovery and parent subagent permission policies', async () => {
     await withTempDir("agy-subagent-mode-all-", async (root) => {
       const sessions = new Map<string, any>([
@@ -2743,23 +2738,6 @@ describe('SubagentBroker mode: "all" and session.agent.selected drift', () => {
 });
 
 describe("SubagentBroker regression: dispose race, settled cancel, and reload restore", () => {
-  async function callBrokerMcp(
-    server: { readonly url: string; readonly headers: readonly { readonly name: string; readonly value: string }[] },
-    method: string,
-    params?: unknown,
-  ) {
-    const res = await fetch(server.url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: server.headers[0]!.value,
-      },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-    });
-    const text = await res.text();
-    return { status: res.status, body: text ? JSON.parse(text) : undefined };
-  }
-
   async function waitUntil(predicate: () => boolean, timeoutMs = 2_000): Promise<void> { const deadline = Date.now() + timeoutMs; while (!predicate() && Date.now() < deadline) await delay(5); }
 
   function createBrokerContext(options: {
@@ -2876,7 +2854,7 @@ describe("SubagentBroker regression: dispose race, settled cancel, and reload re
       try {
         const server = await broker.buildMcpServer("p1", root, "build");
         expect(server).toBeDefined();
-        const runRes = await callBrokerMcp(server!, "tools/call", { name: "run", arguments: { description: "Background task", prompt: "Inspect module", agent: "reviewer" } });
+        const runRes = await callSubagentMcp(server!, "tools/call", { name: "run", arguments: { description: "Background task", prompt: "Inspect module", agent: "reviewer" } });
         expect(runRes.status).toBe(200);
         expect(runRes.body.result.isError).toBe(false);
         expect(broker.hasActiveRuns("p1")).toBe(true);
@@ -2940,9 +2918,9 @@ describe("SubagentBroker regression: dispose race, settled cancel, and reload re
       try {
         const server = await broker.buildMcpServer("p1", root, "build");
         expect(server).toBeDefined();
-        const runRes = await callBrokerMcp(server!, "tools/call", { name: "run", arguments: { description: "Background task", prompt: "Inspect module", agent: "reviewer" } });
+        const runRes = await callSubagentMcp(server!, "tools/call", { name: "run", arguments: { description: "Background task", prompt: "Inspect module", agent: "reviewer" } });
         expect(runRes.body.result.isError).toBe(false);
-        const cancelRes = await callBrokerMcp(server!, "tools/call", { name: "cancel", arguments: { sessionID: childID } });
+        const cancelRes = await callSubagentMcp(server!, "tools/call", { name: "cancel", arguments: { sessionID: childID } });
         expect(cancelRes.status).toBe(200);
         expect(cancelRes.body.result.isError).toBe(false);
       } finally {
@@ -2975,9 +2953,9 @@ describe("SubagentBroker regression: dispose race, settled cancel, and reload re
       try {
         const server = await broker.buildMcpServer("p1", root, "build");
         expect(server).toBeDefined();
-        const runRes = await callBrokerMcp(server!, "tools/call", { name: "run", arguments: { description: "Background task", prompt: "Inspect module", agent: "reviewer" } });
+        const runRes = await callSubagentMcp(server!, "tools/call", { name: "run", arguments: { description: "Background task", prompt: "Inspect module", agent: "reviewer" } });
         expect(runRes.body.result.isError).toBe(false);
-        const cancelRes = await callBrokerMcp(server!, "tools/call", { name: "cancel", arguments: { sessionID: childID } });
+        const cancelRes = await callSubagentMcp(server!, "tools/call", { name: "cancel", arguments: { sessionID: childID } });
         expect(cancelRes.status).toBe(200);
         expect(cancelRes.body.result.isError).toBe(false);
       } finally {
@@ -3145,7 +3123,7 @@ describe("SubagentBroker regression: dispose race, settled cancel, and reload re
         phase = "followup";
         const server = await broker.buildMcpServer(parentID, root, "build");
         expect(server).toBeDefined();
-        const runRes = await callBrokerMcp(server!, "tools/call", {
+        const runRes = await callSubagentMcp(server!, "tools/call", {
           name: "run",
           arguments: { description: "Follow-up task", prompt: "Continue round two", agent: "reviewer", sessionID: childID },
         });
@@ -3185,7 +3163,7 @@ describe("SubagentBroker regression: dispose race, settled cancel, and reload re
       try {
         const server = await broker.buildMcpServer(parentID, root, "build");
         expect(server).toBeDefined();
-        const runRes = await callBrokerMcp(server!, "tools/call", { name: "run", arguments: { description: "Background task", prompt: "Inspect module", agent: "reviewer" } });
+        const runRes = await callSubagentMcp(server!, "tools/call", { name: "run", arguments: { description: "Background task", prompt: "Inspect module", agent: "reviewer" } });
         expect(runRes.body.result.isError).toBe(false);
         expect(broker.cancelledNoticeSuppressionReason(childID)).toBe("active");
         expect(broker.shouldSuppressCancelledNotice(childID)).toBe(true);
@@ -3218,7 +3196,7 @@ describe("SubagentBroker regression: dispose race, settled cancel, and reload re
       const broker = new SubagentBroker(ctx, root);
       try {
         const server = await broker.buildMcpServer(parentID, root, "build");
-        const runRes = await callBrokerMcp(server!, "tools/call", {
+        const runRes = await callSubagentMcp(server!, "tools/call", {
           name: "run",
           arguments: { description: "Active pending task", prompt: "Inspect module", agent: "reviewer" },
         });
@@ -3274,15 +3252,9 @@ describe("SubagentBroker regression: dispose race, settled cancel, and reload re
       const deliveredID = "child-pending-delivered";
       const staleID = "child-pending-stale";
       const earlyID = "child-pending-early";
-      const makeChild = (id: string, idle: number) => ({
-        id,
-        parentID,
-        agent: "reviewer",
-        title: `Title ${id}`,
-        model: { providerID: "openai", id: "gpt-5.4" },
-        location: { directory: root },
-        metadata: { opencodeAgyClientSubagent: { parentSessionID: parentID, agent: "reviewer", description: `Task ${id}`, model: "openai/gpt-5.4" } },
-        time: { idle, updated: idle },
+      const makeChild = (id: string, idle: number) => makeTrackedSubagentChildState({
+        id, parentID, agent: "reviewer", title: `Title ${id}`, location: { directory: root },
+        description: `Task ${id}`, time: { idle, updated: idle }, inFlightPrompts: 0,
       });
       const children = [makeChild(deliveredID, now - 1_000), makeChild(staleID, now - 120_000), makeChild(earlyID, now - 8_000)];
       const sessions = new Map<string, any>([
@@ -3342,26 +3314,8 @@ describe("SubagentBroker regression: dispose race, settled cancel, and reload re
 
     const harness = createHarness();
     const ids = ["reconcile-multi-1", "reconcile-multi-2"];
-    const makeChild = (id: string) => ({
-      id,
-      parentID: "p1",
-      agent: "explore",
-      title: `Title ${id}`,
-      model: { providerID: "openai", id: "gpt-5.4" },
-      location: { directory: process.cwd() },
-      metadata: {
-        opencodeAgyClientSubagent: {
-          parentSessionID: "p1",
-          agent: "explore",
-          model: "openai/gpt-5.4",
-          description: `Task ${id}`,
-        },
-      },
-      permissions: [],
-      time: { busy: Date.now() - 1_000 },
-      inFlightPrompts: 1,
-      messages: [],
-      waiters: [],
+    const makeChild = (id: string) => makeTrackedSubagentChildState({
+      id, title: `Title ${id}`, description: `Task ${id}`, time: { busy: Date.now() - 1_000 },
     }) as ChildState;
     const children = ids.map(makeChild);
     for (const child of children) harness.sessions.set(child.id, child);
@@ -3401,16 +3355,9 @@ describe("SubagentBroker regression: dispose race, settled cancel, and reload re
       const reusedID = "ses_d5ac4c363ffeRawyg873Al17Vs";
       const settledID = "child-no-active-settled";
       const now = Date.now();
-      const makeChild = (id: string, description: string, time: Record<string, number>) => ({
-        id,
-        parentID,
-        agent: "reviewer",
-        title: description,
-        model: { providerID: "openai", id: "gpt-5.4" },
-        location: { directory: root },
-        metadata: { opencodeAgyClientSubagent: { parentSessionID: parentID, agent: "reviewer", description, model: "openai/gpt-5.4" } },
-        time: { created: now - 300_000, updated: now, ...time },
-        permissions: [],
+      const makeChild = (id: string, description: string, time: Record<string, number>) => makeTrackedSubagentChildState({
+        id, parentID, agent: "reviewer", title: description, location: { directory: root },
+        description, time: { created: now - 300_000, updated: now, ...time }, inFlightPrompts: 0,
       });
       const fresh = makeChild(freshID, "Fresh busy task", { busy: now - 5_000 });
       const reused = makeChild(reusedID, "Reused busy task", { busy: now - 5_000, idle: now - 260_000 });
@@ -3459,27 +3406,8 @@ describe("SubagentBroker regression: dispose race, settled cancel, and reload re
     const busyAfterIdleID = "reconcile-strict-busy-after-idle";
     const idleID = "reconcile-strict-idle";
     const settledID = "reconcile-strict-settled";
-    const makeChild = (id: string, description: string, time?: Record<string, number>) => ({
-      id,
-      parentID: "p1",
-      agent: "explore",
-      title: description,
-      model: { providerID: "openai", id: "gpt-5.4" },
-      location: { directory: process.cwd() },
-      metadata: {
-        opencodeAgyClientSubagent: {
-          runID: `${id}-run`,
-          parentSessionID: "p1",
-          agent: "explore",
-          description,
-          model: "openai/gpt-5.4",
-        },
-      },
-      permissions: [],
-      time,
-      inFlightPrompts: 1,
-      messages: [],
-      waiters: [],
+    const makeChild = (id: string, description: string, time?: Record<string, number>) => makeTrackedSubagentChildState({
+      id, title: description, description, time,
     }) as ChildState;
     const busyChild = makeChild(busyID, "Busy only task", { busy: now - 1_000 });
     const busyAfterIdleChild = makeChild(busyAfterIdleID, "Busy after idle task", { busy: now - 1_000, idle: now - 260_000 });
@@ -4668,13 +4596,10 @@ describe("SubagentBroker Round 1 reliability and helper regressions", () => {
   test("reconcileActiveRuns skips malformed and Orchestrator subMeta.model without aborting subsequent children", async () => {
     await withHarness(async (harness, ctx) => {
       const now = Date.now();
-      const makeChild = (id: string, metaModel: string, childModel?: { providerID: string; id: string }) => ({
-        id, parentID: "p1", agent: "explore", title: `Task ${id}`, model: childModel,
-        location: { directory: process.cwd() },
-        metadata: {
-          opencodeAgyClientSubagent: { runID: `${id}-run`, parentSessionID: "p1", agent: "explore", description: `Task ${id}`, model: metaModel },
-        },
-        permissions: [], time: { busy: now - 1_000 }, inFlightPrompts: 1, messages: [], waiters: [],
+      const makeChild = (id: string, metaModel: string, childModel?: { providerID: string; id: string }) => makeSubagentChildState({
+        id, title: `Task ${id}`, model: childModel, location: { directory: process.cwd() },
+        metadata: { opencodeAgyClientSubagent: { runID: `${id}-run`, parentSessionID: "p1", agent: "explore", description: `Task ${id}`, model: metaModel } },
+        time: { busy: now - 1_000 }, inFlightPrompts: 1,
       }) as ChildState;
       const malformed = makeChild("reconcile-malformed", "not-a-valid-model");
       const orchestrator = makeChild("reconcile-orch", "agy-client/orchestrator-neon");
@@ -4948,24 +4873,9 @@ describe("SubagentBroker Round 1 reliability and helper regressions", () => {
         const childID = `restored-parent-${eventType === "session.deleted" ? "del" : "int"}`;
         const runID = `restored-parent-run-${eventType === "session.deleted" ? "del" : "int"}`;
         const busyTs = Date.now();
-        const child = makeSubagentChildState({
-          id: childID,
-          parentID: "p1",
-          agent: "explore",
-          model: { providerID: "openai", id: "gpt-5.4" },
-          location: { directory: process.cwd() },
-          title: "restored lifecycle task",
-          metadata: {
-            opencodeAgyClientSubagent: {
-              parentSessionID: "p1",
-              agent: "explore",
-              runID,
-              model: "openai/gpt-5.4",
-              description: "restored lifecycle task",
-            },
-          },
-          time: { busy: busyTs, idle: busyTs - 10 },
-          inFlightPrompts: 1,
+        const child = makeTrackedSubagentChildState({
+          id: childID, agent: "explore", title: "restored lifecycle task", runID,
+          description: "restored lifecycle task", time: { busy: busyTs, idle: busyTs - 10 },
         });
         const interruptSpy = spyOn(ctx.session, "interrupt").mockImplementation(async ({ sessionID }: { readonly sessionID: string }) => {
           const current = harness.sessions.get(sessionID) as ChildState | undefined;
@@ -5208,24 +5118,12 @@ describe("SubagentBroker Round 1 reliability and helper regressions", () => {
       seedInterruptedRuns(harness, harness.broker, [
         { runID: "resume-guard-run", childSessionID: childID, agent: "general", readOnly: true, description: "guarded restore" },
       ], { savedAt: now });
-      harness.sessions.set(childID, makeSubagentChildState({
-        id: childID,
-        agent: "general",
-        metadata: { opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "general", runID: "resume-guard-run", model: "openai/gpt-5.4" } },
-        time: { busy: now, idle: now - 10 },
-        inFlightPrompts: 1,
+      harness.sessions.set(childID, makeTrackedSubagentChildState({
+        id: childID, agent: "general", runID: "resume-guard-run", time: { busy: now, idle: now - 10 },
       }));
       let holdRestore = false;
       const restoreGate = makeGate("restore");
-      const originalGet = ctx.session.get.bind(ctx.session);
-      ctx.session.get = async (input: any) => {
-        if (holdRestore && input.sessionID === childID) {
-          holdRestore = false;
-          restoreGate.markEntered();
-          await restoreGate.releasePromise;
-        }
-        return originalGet(input);
-      };
+      gateMethodOnce(ctx.session, "get", restoreGate, (input) => holdRestore && input.sessionID === childID);
       let restoreP: Promise<void> | undefined;
       try {
         await harness.broker.start();
@@ -5342,13 +5240,8 @@ describe("SubagentBroker Round 1 reliability and helper regressions", () => {
     await withHarness(async (harness, ctx) => {
       const childID = "pending-tag-child";
       const now = Date.now();
-      const child = makeSubagentChildState({
-        id: childID,
-        parentID: "p1",
-        agent: "reviewer",
-        model: { providerID: "openai", id: "gpt-5.4" },
-        metadata: { opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "reviewer", description: "Tag task", model: "openai/gpt-5.4" } },
-        time: { idle: now - 1_000, updated: now - 1_000 },
+      const child = makeTrackedSubagentChildState({
+        id: childID, agent: "reviewer", description: "Tag task", time: { idle: now - 1_000, updated: now - 1_000 }, inFlightPrompts: 0,
       });
       harness.sessions.set(childID, child);
       ctx.session.list = async () => ({ data: [child] });
@@ -5428,19 +5321,6 @@ describe("SubagentBroker B33-B35 regressions", () => {
     };
   }
 
-  async function callSubagentRaw(
-    harness: BrokerHarness,
-    cap: SubagentCapability,
-    name: "run" | "cancel",
-    args: Record<string, unknown>,
-  ) {
-    return internalBroker(harness).handleMcpRpc(
-      cap,
-      { jsonrpc: "2.0", id: ++harness.nextRpcId, method: "tools/call", params: { name, arguments: args } },
-      new AbortController().signal,
-    );
-  }
-
   test("B33 dispose reload removes an unprompted child instead of detaching it orphaned", async () => {
     await withGatedChildRun(
       { description: "unprompted dispose task", prompt: "work", agent: "explore" },
@@ -5507,8 +5387,6 @@ describe("SubagentBroker B33-B35 regressions", () => {
         syntheticCalls += 1;
       };
       const gate = makeGate(`b34b-${mode}`);
-      const originalGet = ctx.session.get.bind(ctx.session);
-      const originalSet = ctx.storage.set.bind(ctx.storage);
       const reloadKey = broker.reloadCancelledStorageKey() as string;
       let childGetCount = 0;
       let persistGated = false;
@@ -5516,12 +5394,8 @@ describe("SubagentBroker B33-B35 regressions", () => {
       try {
         await harness.broker.start();
         const awaitingBackground = mode === "bg-get";
-        harness.sessions.set(childID, makeSubagentChildState({
-          id: childID,
-          metadata: {
-            opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "explore", runID: `b34b-run-${mode}`, model: "openai/gpt-5.4" },
-          },
-          time: { created: now - 60_000, updated: now - 2_000, idle: now - 5_000 },
+        harness.sessions.set(childID, makeTrackedSubagentChildState({
+          id: childID, runID: `b34b-run-${mode}`, time: { created: now - 60_000, updated: now - 2_000, idle: now - 5_000 }, inFlightPrompts: 0,
         }));
         seedInterruptedRuns(harness, harness.broker, [{
           ...makeSubagentRunRecord({ runID: `b34b-run-${mode}`, childSessionID: childID, description: `b34b ${mode}` }),
@@ -5530,25 +5404,9 @@ describe("SubagentBroker B33-B35 regressions", () => {
             : {}),
         }], { savedAt: now - 1_000 });
         if (mode !== "persist") {
-          ctx.session.get = async (input: any) => {
-            if (input.sessionID === childID) {
-              childGetCount += 1;
-              if (childGetCount === 2) {
-                gate.markEntered();
-                await gate.releasePromise;
-              }
-            }
-            return originalGet(input);
-          };
+          gateMethodOnce(ctx.session, "get", gate, (input) => input.sessionID === childID && ++childGetCount === 2);
         } else {
-          ctx.storage.set = async (key: string, value: unknown) => {
-            if (key === reloadKey && !persistGated) {
-              persistGated = true;
-              gate.markEntered();
-              await gate.releasePromise;
-            }
-            return originalSet(key, value);
-          };
+          gateMethodOnce(ctx.storage, "set", gate, (key) => key === reloadKey && (persistGated = true));
         }
 
         restoreP = harness.broker.restoreInterruptedRuns();
@@ -5621,7 +5479,7 @@ describe("SubagentBroker B33-B35 regressions", () => {
       expect(harness.store.has(reloadKey)).toBe(true);
 
       const capP2 = await harness.broker.issueCapability("p2", process.cwd(), "build");
-      const mismatch = await callSubagentRaw(harness, capP2, "cancel", { sessionID: childID });
+      const mismatch = await callSubagentRaw(internalBroker(harness), capP2, "cancel", { sessionID: childID }, { id: ++harness.nextRpcId });
       expect(mismatch.isError).toBe(true);
       expect(JSON.parse(mismatch.content?.[0]?.text ?? "{}").error?.code).toBe("INVALID_INPUT");
       expect(broker.pendingReloadRuns.has(childID)).toBe(true);
@@ -5630,7 +5488,7 @@ describe("SubagentBroker B33-B35 regressions", () => {
       expect(harness.store.has(reloadKey)).toBe(true);
 
       harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
-      const result = await callSubagentRaw(harness, harness.cap, "cancel", { sessionID: childID });
+      const result = await callSubagentRaw(internalBroker(harness), harness.cap, "cancel", { sessionID: childID }, { id: ++harness.nextRpcId });
       expect(result.isError).not.toBe(true);
       expect((result.content ?? []).map((part) => part.text ?? "").join("\n")).toBe(
         `Cancelled OpenCode subagent child session "${childID}" (explore).`,
@@ -5659,24 +5517,13 @@ describe("SubagentBroker B33-B35 regressions", () => {
         promptCalls += 1;
       };
       const gate = makeGate("b35b-context");
-      const originalContext = ctx.session.context.bind(ctx.session);
-      let contextGated = false;
-      ctx.session.context = async (input: any) => {
-        if (input.sessionID === childID && !contextGated) {
-          contextGated = true;
-          gate.markEntered();
-          await gate.releasePromise;
-        }
-        return originalContext(input);
-      };
+      gateMethodOnce(ctx.session, "context", gate, (input) => input.sessionID === childID);
       let restoreP: Promise<void> | undefined;
       try {
         await harness.broker.start();
         harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
-        harness.sessions.set(childID, makeSubagentChildState({
-          id: childID,
-          metadata: { opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "explore", runID: "b35b-concurrent-run", model: "openai/gpt-5.4" } },
-          time: { idle: now - 5_000, updated: now - 2_000 },
+        harness.sessions.set(childID, makeTrackedSubagentChildState({
+          id: childID, runID: "b35b-concurrent-run", time: { idle: now - 5_000, updated: now - 2_000 }, inFlightPrompts: 0,
         }));
         const workspaceKey = interruptedKey(harness.broker);
         const reloadKey = broker.reloadCancelledStorageKey() as string;
@@ -5688,7 +5535,7 @@ describe("SubagentBroker B33-B35 regressions", () => {
 
         restoreP = harness.broker.restoreInterruptedRuns();
         await gate.enteredPromise;
-        const result = await callSubagentRaw(harness, harness.cap, "cancel", { sessionID: childID });
+        const result = await callSubagentRaw(internalBroker(harness), harness.cap, "cancel", { sessionID: childID }, { id: ++harness.nextRpcId });
         expect(result.isError).not.toBe(true);
         expect((result.content ?? []).map((part) => part.text ?? "").join("\n")).toBe(
           `Cancelled OpenCode subagent child session "${childID}" (explore).`,
@@ -5719,11 +5566,7 @@ describe("SubagentBroker B33-B35 regressions", () => {
       let cancelledP: Promise<void> | undefined;
       try {
         await harness.broker.start();
-        harness.sessions.set(childID, makeSubagentChildState({
-          id: childID,
-          parentID: "p1",
-          metadata: { opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "explore", runID: "b36-run", model: "openai/gpt-5.4" } },
-        }));
+        harness.sessions.set(childID, makeTrackedSubagentChildState({ id: childID, runID: "b36-run", inFlightPrompts: 0 }));
         ctx.session.wait = async () => {
           throw new Error("unsettled child");
         };
@@ -5765,15 +5608,9 @@ describe("SubagentBroker B33-B35 regressions", () => {
     await withHarness(async (harness, ctx) => {
       const now = Date.now();
       const orchChildID = "b37a-orch-child";
-      const orchChild = makeSubagentChildState({
-        id: orchChildID,
-        parentID: "p-orch",
-        agent: "explore",
-        title: "Orchestrator task",
-        model: { providerID: "openai", id: "gpt-5.4" },
-        metadata: { opencodeAgyClientSubagent: { runID: "b37a-orch-run", parentSessionID: "p-orch", agent: "explore", description: "Orchestrator task", model: "openai/gpt-5.4" } },
-        time: { busy: now - 1_000 },
-        inFlightPrompts: 1,
+      const orchChild = makeTrackedSubagentChildState({
+        id: orchChildID, parentID: "p-orch", agent: "explore", title: "Orchestrator task",
+        runID: "b37a-orch-run", description: "Orchestrator task", time: { busy: now - 1_000 },
       });
       harness.sessions.set("p-orch", {
         id: "p-orch",
@@ -5794,15 +5631,10 @@ describe("SubagentBroker B33-B35 regressions", () => {
   test("B37a reconcileActiveRuns rejects model-drifted children", async () => {
     await withHarness(async (harness, ctx) => {
       const now = Date.now();
-      const makeChild = (id: string, model: { providerID: string; id: string }) => makeSubagentChildState({
-        id,
-        parentID: "p1",
-        agent: "explore",
-        title: `Task ${id}`,
-        model,
+      const makeChild = (id: string, model: { providerID: string; id: string }) => makeTrackedSubagentChildState({
+        id, model, title: `Task ${id}`, description: `Task ${id}`,
         metadata: { opencodeAgyClientSubagent: { runID: `${id}-run`, parentSessionID: "p1", agent: "explore", description: `Task ${id}`, model: "openai/gpt-5.4" } },
         time: { busy: now - 1_000 },
-        inFlightPrompts: 1,
       });
       const driftedChildID = "b37a-drifted-child";
       const validChildID = "b37a-valid-child";
@@ -6042,16 +5874,7 @@ describe("SubagentBroker B19-B21 regressions", () => {
   test("B20 issueCapability rejects a parent revoked during async validation", async () => {
     await withHarness(async (harness, ctx) => {
       const gate = makeGate("b20-issue");
-      const originalGet = ctx.session.get.bind(ctx.session);
-      let gated = false;
-      ctx.session.get = async (input: any) => {
-        if (input.sessionID === "p1" && !gated) {
-          gated = true;
-          gate.markEntered();
-          await gate.releasePromise;
-        }
-        return originalGet(input);
-      };
+      gateMethodOnce(ctx.session, "get", gate, (input) => input.sessionID === "p1");
       const pending = harness.broker.issueCapability("p1", process.cwd(), "build");
       const outcomeP = pending.then(() => ({ ok: true as const, code: "" }), (err: any) => ({ ok: false as const, code: err?.code }));
       try {
@@ -6072,16 +5895,7 @@ describe("SubagentBroker B19-B21 regressions", () => {
   test("B20 buildMcpServer returns undefined when a parent is revoked during agent discovery", async () => {
     await withHarness(async (harness, ctx) => {
       const gate = makeGate("b20-build");
-      const originalList = ctx.agent.list.bind(ctx.agent);
-      let gated = false;
-      ctx.agent.list = async (input: any) => {
-        if (!gated) {
-          gated = true;
-          gate.markEntered();
-          await gate.releasePromise;
-        }
-        return originalList(input);
-      };
+      gateMethodOnce(ctx.agent, "list", gate);
       const pending = harness.broker.buildMcpServer("p1", process.cwd(), "build");
       try {
         await gate.enteredPromise;
@@ -6101,36 +5915,13 @@ describe("SubagentBroker B19-B21 regressions", () => {
       const gate = makeGate("b20-reconcile");
       const childID = "b20-busy-child";
       const busyTs = Date.now();
-      const child = makeSubagentChildState({
-        id: childID,
-        parentID: "p1",
-        agent: "explore",
-        model: { providerID: "openai", id: "gpt-5.4" },
-        location: { directory: process.cwd() },
-        metadata: {
-          opencodeAgyClientSubagent: {
-            parentSessionID: "p1",
-            agent: "explore",
-            runID: "b20-run",
-            model: "openai/gpt-5.4",
-            description: "busy reconciled child",
-          },
-        },
+      const child = makeTrackedSubagentChildState({
+        id: childID, agent: "explore", runID: "b20-run", description: "busy reconciled child",
         time: { busy: busyTs, idle: busyTs - 10 },
-        inFlightPrompts: 1,
       });
       harness.sessions.set(childID, child);
       ctx.session.list = async () => ({ data: [child] });
-      const originalGet = ctx.session.get.bind(ctx.session);
-      let gated = false;
-      ctx.session.get = async (input: any) => {
-        if (input.sessionID === "p1" && !gated) {
-          gated = true;
-          gate.markEntered();
-          await gate.releasePromise;
-        }
-        return originalGet(input);
-      };
+      gateMethodOnce(ctx.session, "get", gate, (input) => input.sessionID === "p1");
       const pending = harness.broker.reconcileActiveRuns("p1");
       try {
         await gate.enteredPromise;
@@ -6161,23 +5952,12 @@ describe("SubagentBroker B19-B21 regressions", () => {
         ctx.session.prompt = async () => {
           syntheticCalls += 1;
         };
-        const originalContext = ctx.session.context.bind(ctx.session);
-        let gated = false;
-        ctx.session.context = async (input: any) => {
-          if (input.sessionID === childID && !gated) {
-            gated = true;
-            gate.markEntered();
-            await gate.releasePromise;
-          }
-          return originalContext(input);
-        };
+        gateMethodOnce(ctx.session, "context", gate, (input) => input.sessionID === childID);
         let restoreP: Promise<void> | undefined;
         try {
           await harness.broker.start();
-          harness.sessions.set(childID, makeSubagentChildState({
-            id: childID,
-            metadata: { opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "explore", runID: `b21-run-${action}`, model: "openai/gpt-5.4" } },
-            time: { idle: now - 5_000, updated: now - 2_000 },
+          harness.sessions.set(childID, makeTrackedSubagentChildState({
+            id: childID, runID: `b21-run-${action}`, time: { idle: now - 5_000, updated: now - 2_000 }, inFlightPrompts: 0,
           }));
           seedInterruptedRuns(harness, harness.broker, [
             { runID: `b21-run-${action}`, childSessionID: childID, description: `b21 ${action}` },
@@ -6216,22 +5996,9 @@ describe("SubagentBroker B22-B23 regressions", () => {
         const childID = `b22-${mode}-child`;
         const workspaceKey = interruptedKey(harness.broker);
         const gate = makeGate(`b22-${mode}`);
-        const originalGet = ctx.storage.get.bind(ctx.storage);
-        let gated = false;
-        ctx.storage.get = async (key: string) => {
-          if (key === workspaceKey && !gated) {
-            gated = true;
-            gate.markEntered();
-            await gate.releasePromise;
-          }
-          return originalGet(key);
-        };
-        harness.sessions.set(childID, makeSubagentChildState({
-          id: childID,
-          parentID: "p1",
-          agent: "explore",
-          model: { providerID: "openai", id: "gpt-5.4" },
-          metadata: { opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "explore", runID: `b22-${mode}-run`, model: "openai/gpt-5.4" } },
+        gateMethodOnce(ctx.storage, "get", gate, (key) => key === workspaceKey);
+        harness.sessions.set(childID, makeTrackedSubagentChildState({
+          id: childID, runID: `b22-${mode}-run`, inFlightPrompts: 0,
           ...(mode === "failed" ? { outcome: "failed" as const } : {}),
         }));
         const run = broker.beginRun(
@@ -6369,12 +6136,8 @@ describe("SubagentBroker B22-B23 regressions", () => {
         const broker = brokerInternals(harness.broker);
         const childID = `b23-preserve-${reason}`;
         const gate = makeGate(`b23-${reason}`);
-        harness.sessions.set(childID, makeSubagentChildState({
-          id: childID,
-          parentID: "p1",
-          agent: "explore",
-          model: { providerID: "agy-client", id: "gemini-4-neon" },
-          metadata: { opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "explore", runID: `b23-${reason}-run`, model: "agy-client/gemini-4-neon" } },
+        harness.sessions.set(childID, makeTrackedSubagentChildState({
+          id: childID, runID: `b23-${reason}-run`, model: { providerID: "agy-client", id: "gemini-4-neon" }, inFlightPrompts: 0,
         }));
         ctx.session.wait = async () => {
           gate.markEntered();

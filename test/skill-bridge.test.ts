@@ -95,7 +95,7 @@ function seedSkillTree(root: string, dir: string, files: Record<string, string>)
 function makeSkillBridge(root: string, skillApi: unknown, projectId = "proj_sk") {
   const ctx: any = {
     location: { directory: root, project: { id: projectId } },
-    storage: { get: async () => undefined, set: async () => {}, delete: async () => {}, list: async () => ({ entries: [] }) },
+    storage: { get: async () => undefined, set: async () => {}, delete: async () => {}, remove: async () => {}, list: async () => ({ entries: [] }) },
     permission: { assert: async () => {} },
     provider: { reload: async () => {} },
     skill: skillApi,

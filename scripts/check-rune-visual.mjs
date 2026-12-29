@@ -48,12 +48,32 @@ const VISUAL_QUESTION_RULES = {
   score: { field: "score", threshold: VISUAL_SCORE_PASS_THRESHOLD },
 };
 
+function isFlagToken(value) {
+  return value.length > 1 && value.startsWith("-") && !/^-\d/.test(value);
+}
+
 function takeFlagValue(argv, idx, inlineVal) {
-  if (inlineVal !== undefined) return { value: inlineVal, nextIdx: idx };
+  if (inlineVal !== undefined) {
+    if (isFlagToken(inlineVal)) {
+      throw new Error(`Missing value for flag: ${argv[idx]}`);
+    }
+    return { value: inlineVal, nextIdx: idx };
+  }
   if (idx + 1 >= argv.length) {
     throw new Error(`Missing value for flag: ${argv[idx]}`);
   }
-  return { value: argv[idx + 1], nextIdx: idx + 1 };
+  const next = argv[idx + 1];
+  if (isFlagToken(next)) {
+    throw new Error(`Missing value for flag: ${argv[idx]}`);
+  }
+  return { value: next, nextIdx: idx + 1 };
+}
+
+let visualRunCounter = 0;
+
+function makeVisualScreenshotPath(tempRoot) {
+  visualRunCounter += 1;
+  return path.join(tempRoot, "opencode", `agy-rune-visual-${process.pid}-${Date.now()}-${visualRunCounter}.png`);
 }
 
 /**
@@ -65,7 +85,7 @@ export function parseVisualArgs(argv, env = process.env, repoRoot = process.cwd(
   const opts = {
     verifyScriptPath: path.join(userProfile, ".config", "opencode", "skills", "opencode-desktop", "scripts", "verify-rune-gui.ps1"),
     pluginDir: path.join(repoRoot, "src", "rune"),
-    screenshotPath: path.join(tempRoot, "opencode", "agy-rune-visual.png"),
+    screenshotPath: makeVisualScreenshotPath(tempRoot),
     specPath: path.join(repoRoot, "scripts", "rune-visual-checks.json"),
     surface: "default",
     serverUrl: "",

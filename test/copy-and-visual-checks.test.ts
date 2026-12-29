@@ -236,7 +236,7 @@ describe("check-rune-visual spec, argument forwarding, and gates", () => {
       "D:\\repo",
     );
     const args = buildVerifyRuneArgs(opts);
-    expect(args).toEqual([
+    expect(args.slice(0, 9)).toEqual([
       "-NoProfile",
       "-File",
       path.join("C:\\Users\\tester", ".config", "opencode", "skills", "opencode-desktop", "scripts", "verify-rune-gui.ps1"),
@@ -246,7 +246,10 @@ describe("check-rune-visual spec, argument forwarding, and gates", () => {
       "-ExpectPlugin",
       "opencode-agy-client",
       "-ScreenshotPath",
-      path.join("C:\\Temp", "opencode", "agy-rune-visual.png"),
+    ]);
+    expect(path.dirname(args[9])).toBe(path.join("C:\\Temp", "opencode"));
+    expect(path.basename(args[9])).toMatch(/^agy-rune-visual-\d+-\d+-\d+\.png$/);
+    expect(args.slice(10)).toEqual([
       "-ServerUrl",
       "http://127.0.0.1:18499",
       "-Scene",
@@ -379,5 +382,90 @@ describe("B62 harness regression checks", () => {
     expect(defaultExecBody).toContain("windowsHide: true");
     const spawnBody = visualSource.match(/function defaultSpawnPowerShell[\s\S]*?\n}/)?.[0] ?? "";
     expect(spawnBody.match(/windowsHide: true/g) ?? []).toHaveLength(2);
+  });
+});
+
+describe("B41 and B44 regression checks", () => {
+  const visualEnv = { USERPROFILE: "C:\\Users\\tester", TEMP: "C:\\Temp" };
+
+  test.each([
+    {
+      name: "Title Case strings with SELECT/CREATE words",
+      source: ['const a = "Select a quota mode";', 'const b = "Create a new session";'].join("\n"),
+      expected: ["Select a quota mode", "Create a new session"],
+    },
+    {
+      name: "Title Case strings with Git/Node words",
+      source: ['const a = "Git worktree removed.";', 'const b = "Node runtime is missing.";'].join("\n"),
+      expected: ["Git worktree removed.", "Node runtime is missing."],
+    },
+    {
+      name: "Title Case UI prop with Git word",
+      source: 'const row = { title: "Git worktrees" };',
+      expected: ["Git worktrees"],
+    },
+    {
+      name: "Title Case strings without lowercase words",
+      source: ['const a = "Quota Bridge Ready";', 'const b = "MCP Server Status";'].join("\n"),
+      expected: ["Quota Bridge Ready", "MCP Server Status"],
+    },
+    {
+      name: "text property UI strings",
+      source: 'const item = { text: "Quota Ready" };',
+      expected: ["Quota Ready"],
+    },
+    {
+      name: "nested ternary property UI strings",
+      source: 'const item = { title: busy ? "Working Now" : retry ? "Retrying Now" : "Ready Now" };',
+      expected: ["Working Now", "Retrying Now", "Ready Now"],
+    },
+    {
+      name: "nested ternary JSX prop UI strings",
+      source: 'const view = <Comp label={busy ? (retry ? "Retrying Soon" : "Ready Soon") : "Idle Now"} />;',
+      expected: ["Retrying Soon", "Ready Soon", "Idle Now"],
+    },
+  ])("B41 extracts $name", ({ source, expected }) => {
+    expect(extractCodeStrings(source, "src/tui.tsx").map((item) => item.text)).toEqual(expected);
+  });
+
+  const multilineSource = ["const msg = `First line", "second line", "third line`;"].join("\n");
+
+  test.each([
+    { changedLine: 1, kept: true },
+    { changedLine: 2, kept: true },
+    { changedLine: 3, kept: true },
+    { changedLine: 4, kept: false },
+  ])("B41 --changed matches multiline string span at line $changedLine", async ({ changedLine, kept }) => {
+    const copyModule = await import("../scripts/check-copy.mjs");
+    type CopyItem = { file: string; line: number; endLine?: number; text: string };
+    const filter = (copyModule as unknown as {
+      filterChangedCopyItems?: (items: CopyItem[], changedLines: Set<number>) => CopyItem[];
+    }).filterChangedCopyItems;
+    const items = extractCodeStrings(multilineSource, "src/tui.tsx") as CopyItem[];
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ line: 1, endLine: 3 });
+    const filtered = filter?.(items, new Set([changedLine])) ?? [];
+    expect(filtered).toHaveLength(kept ? 1 : 0);
+  });
+
+  test.each([
+    { name: "long flag token", argv: ["-Scene", "--other"], flag: "-Scene" },
+    { name: "short flag token", argv: ["--server-url", "-x"], flag: "--server-url" },
+    { name: "inline flag token", argv: ["--theme=--other"], flag: "--theme=--other" },
+    { name: "known boolean flag", argv: ["-Surface", "-Realtime"], flag: "-Surface" },
+  ])("B44 rejects $name as flag value", ({ argv, flag }) => {
+    expect(() => parseVisualArgs(argv, visualEnv, "D:\\repo")).toThrow(`Missing value for flag: ${flag}`);
+  });
+
+  test.each([
+    { name: "TEMP", env: visualEnv, expectedDir: path.join("C:\\Temp", "opencode") },
+    { name: "TMP fallback", env: { USERPROFILE: "C:\\Users\\tester", TMP: "D:\\Tmp" }, expectedDir: path.join("D:\\Tmp", "opencode") },
+  ])("B44 default screenshot path is unique per run ($name)", ({ env, expectedDir }) => {
+    const first = parseVisualArgs([], env, "D:\\repo").screenshotPath;
+    const second = parseVisualArgs([], env, "D:\\repo").screenshotPath;
+    expect(path.dirname(first)).toBe(expectedDir);
+    expect(path.basename(first)).toMatch(/^agy-rune-visual-\d+-\d+-\d+\.png$/);
+    expect(path.basename(second)).toMatch(/^agy-rune-visual-\d+-\d+-\d+\.png$/);
+    expect(second).not.toBe(first);
   });
 });

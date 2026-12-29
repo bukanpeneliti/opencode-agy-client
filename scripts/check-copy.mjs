@@ -30,7 +30,7 @@ const MIN_GEMINI_API_VERSION = [0, 8, 0];
 
 const keySet = (tokens) => new Set(tokens.trim().split(/\s+/));
 
-const UI_PROP_KEYS = keySet("title label tuiLabel description searchDesc message placeholder help footer notice legacyOptionsNotice duplicateConnectionsNotice tooltip summary warning detail");
+const UI_PROP_KEYS = keySet("title label tuiLabel text description searchDesc message placeholder help footer notice legacyOptionsNotice duplicateConnectionsNotice tooltip summary warning detail");
 const SKIP_PROP_KEYS = keySet("keywords id key keyPrefix rowId section group icon idleIcon tone color track progress hover cursor path type method header url model providerID modelID storageKey envVar command cmd kind scope page mode code status role format style theme alignment align justify direction flexDirection position width height size source event pattern mimeType mime_type");
 const SKIP_JSX_ATTRS = keySet("key id className color fg bg borderColor align justify direction flexDirection position width height padding margin gap wrap style");
 
@@ -371,20 +371,36 @@ function getPropertyKeyName(prop) {
   return null;
 }
 
+function isUiExpressionWrapper(parent, child) {
+  if (ts.isParenthesizedExpression(parent)) return true;
+  if (ts.isAsExpression(parent) || ts.isSatisfiesExpression(parent) || ts.isNonNullExpression(parent)) return true;
+  if (ts.isConditionalExpression(parent)) return parent.whenTrue === child || parent.whenFalse === child;
+  if (ts.isJsxExpression(parent)) return parent.expression === child;
+  return false;
+}
+
 function getUiContext(node, sf) {
   const parent = node.parent;
   if (!parent) return { skip: false, isUi: false };
 
-  if (ts.isPropertyAssignment(parent) && parent.initializer === node) {
-    const key = getPropertyKeyName(parent);
-    if (key && SKIP_PROP_KEYS.has(key)) return { skip: true, isUi: false };
-    if (key && UI_PROP_KEYS.has(key)) return { skip: false, isUi: true };
-  }
-
-  if (ts.isJsxAttribute(parent) && ts.isIdentifier(parent.name)) {
-    const attrName = parent.name.text;
-    if (SKIP_JSX_ATTRS.has(attrName)) return { skip: true, isUi: false };
-    if (UI_PROP_KEYS.has(attrName)) return { skip: false, isUi: true };
+  let exprNode = node;
+  let owner = parent;
+  while (owner) {
+    if (ts.isPropertyAssignment(owner) && owner.initializer === exprNode) {
+      const key = getPropertyKeyName(owner);
+      if (key && SKIP_PROP_KEYS.has(key)) return { skip: true, isUi: false };
+      if (key && UI_PROP_KEYS.has(key)) return { skip: false, isUi: true };
+      break;
+    }
+    if (ts.isJsxAttribute(owner) && ts.isIdentifier(owner.name) && owner.initializer === exprNode) {
+      const attrName = owner.name.text;
+      if (SKIP_JSX_ATTRS.has(attrName)) return { skip: true, isUi: false };
+      if (UI_PROP_KEYS.has(attrName)) return { skip: false, isUi: true };
+      break;
+    }
+    if (!isUiExpressionWrapper(owner, exprNode)) break;
+    exprNode = owner;
+    owner = exprNode.parent;
   }
 
   let cur = node;
@@ -409,8 +425,9 @@ function getUiContext(node, sf) {
   return { skip: false, isUi: false };
 }
 
+const URL_SCHEME_OR_HEX_RE = /^(?:https?:\/\/|file:\/\/|skill:\/\/|#[0-9a-f]{3,8}$)/i;
 const CODE_OR_PATH_RE =
-  /^(https?:\/\/|file:\/\/|skill:\/\/|\/api\/|rpc\.|agy-|opencode-|#[0-9a-fA-F]{3,8}$|application\/|text\/|image\/|Bearer\b|SELECT\s|CREATE\s|git\s|npm\s|bun\s|node\s|\[OpenCode|\[ACP|\[SYSTEM|<[a-z_]+>)/i;
+  /^(?:\/api\/|rpc\.|agy-|opencode-|application\/|text\/|image\/|Bearer\b|SELECT\s|CREATE\s|git\s|npm\s|bun\s|node\s|\[OpenCode|\[ACP|\[SYSTEM|<[a-z_]+>)/;
 const UNIX_PATH_RE = /^(\/[A-Za-z0-9._-]+){2,}$/;
 const WIN_PATH_RE = /^[A-Za-z]:\\/;
 const REL_PATH_RE = /^(~\/|\.\.?\/)/;
@@ -452,8 +469,11 @@ export function extractCodeStrings(text, filePath) {
         const withoutPlaceholders = cleaned.replace(/\{…\}/g, " ");
         const hasWhitespace = /\s/.test(withoutPlaceholders.trim());
         const alphaWords = withoutPlaceholders.match(/[A-Za-z][A-Za-z0-9'-]*/g) || [];
-        const hasLowerWord = /\b[a-z]{2,}\b/.test(withoutPlaceholders);
+        const hasLowerWord =
+          /\b[a-z]{2,}\b/.test(withoutPlaceholders) ||
+          /\b[A-Z][a-z]+\b/.test(withoutPlaceholders);
         const isCode =
+          URL_SCHEME_OR_HEX_RE.test(cleaned) ||
           CODE_OR_PATH_RE.test(cleaned) ||
           UNIX_PATH_RE.test(cleaned) ||
           WIN_PATH_RE.test(cleaned) ||
@@ -474,10 +494,13 @@ export function extractCodeStrings(text, filePath) {
 
         if (keep) {
           const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+          const endLine = sf.getLineAndCharacterOfPosition(node.getEnd()).line + 1;
           const dedupKey = `${rel}:${line}:${cleaned}`;
           if (!seen.has(dedupKey)) {
             seen.add(dedupKey);
-            items.push({ file: rel, line, text: cleaned });
+            const item = { file: rel, line, text: cleaned };
+            if (endLine > line) item.endLine = endLine;
+            items.push(item);
           }
         }
       }
@@ -781,6 +804,14 @@ function changedLinesIntersectRange(changedLines, startLine, endLine) {
 }
 
 /**
+ * Filters extracted copy items whose line span intersects changed lines.
+ */
+export function filterChangedCopyItems(items, changedLines) {
+  if (!changedLines || changedLines.size === 0) return [];
+  return items.filter((entry) => changedLinesIntersectRange(changedLines, entry.line, entry.endLine));
+}
+
+/**
  * Returns whether changed TUI/TOML lines require a settings-drift check.
  */
 export function shouldCheckSettingsDrift({ tuiChanged, tomlChanged, controlRows, driftPairs }) {
@@ -811,8 +842,7 @@ function collectCopyCheckWork(repoRoot, opts) {
     const text = readFileSync(absPath, "utf8");
     let extracted = extractCodeStrings(text, rel);
     if (changedByFile) {
-      const changedLines = changedByFile.get(rel);
-      extracted = changedLines ? extracted.filter((entry) => changedLines.has(entry.line)) : [];
+      extracted = filterChangedCopyItems(extracted, changedByFile.get(rel));
     }
     fileCounts[rel] = extracted.length;
     items.push(...extracted);

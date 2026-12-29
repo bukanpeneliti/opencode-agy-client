@@ -21,6 +21,22 @@ function countOccurrences(text, needle) {
   return text.split(needle).length - 1;
 }
 
+function readOrFail(path, label) {
+  try {
+    return readFileSync(path, "utf8");
+  } catch (err) {
+    fail(`cannot read ${label}: ${err.message}`);
+  }
+}
+
+function writeOrFail(path, label, text) {
+  try {
+    writeFileSync(path, text, "utf8");
+  } catch (err) {
+    fail(`cannot write ${label}: ${err.message}`);
+  }
+}
+
 const args = process.argv.slice(2);
 const dryRun = args.includes("--dry-run");
 const positional = args.filter((a) => a !== "--dry-run");
@@ -61,69 +77,35 @@ console.log(`New version:     ${newVersion}${dryRun ? "  (dry run, nothing will 
 
 // Collect target files: src/**/*.{ts,mjs} (literal version), README.md (package specifiers only), and .github/ISSUE_TEMPLATE/bug_report.yml (opencode-agy-client version literal).
 const srcDir = join(repoRoot, "src");
-const targets = [];
-if (existsSync(srcDir)) {
-  targets.push(...walkSrc(srcDir, (name) => name.endsWith(".ts") || name.endsWith(".mjs")));
-}
-
 const planned = []; // { path, rel, count, nextText }
-for (const file of targets) {
-  let text;
-  try {
-    text = readFileSync(file, "utf8");
-  } catch (err) {
-    fail(`cannot read ${relative(repoRoot, file)}: ${err.message}`);
-  }
+for (const file of existsSync(srcDir) ? walkSrc(srcDir, (name) => name.endsWith(".ts") || name.endsWith(".mjs")) : []) {
+  const text = readOrFail(file, relative(repoRoot, file));
   const count = countOccurrences(text, oldVersion);
   planned.push({ path: file, rel: relative(repoRoot, file).split("\\").join("/"), count, nextText: text.split(oldVersion).join(newVersion) });
 }
 
-const readmePath = join(repoRoot, "README.md");
-if (existsSync(readmePath)) {
-  let text;
-  try {
-    text = readFileSync(readmePath, "utf8");
-  } catch (err) {
-    fail(`cannot read README.md: ${err.message}`);
-  }
-  const readmeSpecRe = new RegExp(`(opencode-agy-client[@#])${escapeRegExp(oldVersion)}(?![0-9A-Za-z.+-])`, "g");
-  const count = [...text.matchAll(readmeSpecRe)].length;
-  const nextText = text.replace(readmeSpecRe, `$1${newVersion}`);
-  planned.push({ path: readmePath, rel: "README.md", count, nextText });
-}
-
-const bugReportPath = join(repoRoot, ".github", "ISSUE_TEMPLATE", "bug_report.yml");
-if (existsSync(bugReportPath)) {
-  let text;
-  try {
-    text = readFileSync(bugReportPath, "utf8");
-  } catch (err) {
-    fail(`cannot read .github/ISSUE_TEMPLATE/bug_report.yml: ${err.message}`);
-  }
-  const bugReportRe = new RegExp(`(opencode-agy-client:[ \\t]+)${escapeRegExp(oldVersion)}(?![0-9A-Za-z.+-])`, "g");
-  const count = [...text.matchAll(bugReportRe)].length;
-  const nextText = text.replace(bugReportRe, `$1${newVersion}`);
-  planned.push({ path: bugReportPath, rel: ".github/ISSUE_TEMPLATE/bug_report.yml", count, nextText });
+const REGEX_TARGETS = [
+  { rel: "README.md", re: (v) => new RegExp(`(opencode-agy-client[@#])${escapeRegExp(v)}(?![0-9A-Za-z.+-])`, "g") },
+  { rel: ".github/ISSUE_TEMPLATE/bug_report.yml", re: (v) => new RegExp(`(opencode-agy-client:[ \\t]+)${escapeRegExp(v)}(?![0-9A-Za-z.+-])`, "g") },
+];
+for (const { rel, re } of REGEX_TARGETS) {
+  const file = join(repoRoot, rel);
+  if (!existsSync(file)) continue;
+  const text = readOrFail(file, rel);
+  const pattern = re(oldVersion);
+  const count = [...text.matchAll(pattern)].length;
+  planned.push({ path: file, rel, count, nextText: text.replace(pattern, `$1${newVersion}`) });
 }
 
 // Rune manifest: only the top-level version assignment is a version literal.
 const runeManifestPath = join(repoRoot, "src", "rune", "plugin.toml");
 let runeManifest = null; // { path, rel, version, count, text }
 if (existsSync(runeManifestPath)) {
-  let text;
-  try {
-    text = readFileSync(runeManifestPath, "utf8");
-  } catch (err) {
-    fail(`cannot read src/rune/plugin.toml: ${err.message}`);
-  }
+  const text = readOrFail(runeManifestPath, "src/rune/plugin.toml");
   const match = /^version[ \t]*=[ \t]*"([^"]*)"/m.exec(text);
-  if (!match) {
-    fail('src/rune/plugin.toml is missing a top-level version = "x.y.z" assignment');
-  }
+  if (!match) fail('src/rune/plugin.toml is missing a top-level version = "x.y.z" assignment');
   const manifestVersion = match[1];
-  if (!VERSION_RE.test(manifestVersion)) {
-    fail(`src/rune/plugin.toml version "${manifestVersion}" is not a plain semver version`);
-  }
+  if (!VERSION_RE.test(manifestVersion)) fail(`src/rune/plugin.toml version "${manifestVersion}" is not a plain semver version`);
   runeManifest = {
     path: runeManifestPath,
     rel: "src/rune/plugin.toml",
@@ -170,28 +152,12 @@ if (dryRun) {
 }
 
 // Apply writes.
-try {
-  const nextPkg = { ...pkg, version: newVersion };
-  writeFileSync(packageJsonPath, JSON.stringify(nextPkg, null, 2) + "\n", "utf8");
-} catch (err) {
-  fail(`cannot write package.json: ${err.message}`);
-}
-
+writeOrFail(packageJsonPath, "package.json", JSON.stringify({ ...pkg, version: newVersion }, null, 2) + "\n");
 for (const p of planned) {
-  if (p.count === 0) continue;
-  try {
-    writeFileSync(p.path, p.nextText, "utf8");
-  } catch (err) {
-    fail(`cannot write ${p.rel}: ${err.message}`);
-  }
+  if (p.count > 0) writeOrFail(p.path, p.rel, p.nextText);
 }
-
 if (runeManifest !== null && runeManifest.count > 0) {
-  try {
-    writeFileSync(runeManifest.path, runeManifest.text, "utf8");
-  } catch (err) {
-    fail(`cannot write ${runeManifest.rel}: ${err.message}`);
-  }
+  writeOrFail(runeManifest.path, runeManifest.rel, runeManifest.text);
 }
 
 let inserted = false;
@@ -204,12 +170,8 @@ if (changelogText !== null && changelogNeedsInsert) {
   } else {
     next = `## Unreleased\n\n${next}`;
   }
-  try {
-    writeFileSync(changelogPath, next, "utf8");
-    inserted = true;
-  } catch (err) {
-    fail(`cannot write CHANGELOG.md: ${err.message}`);
-  }
+  writeOrFail(changelogPath, "CHANGELOG.md", next);
+  inserted = true;
 }
 
 console.log("");

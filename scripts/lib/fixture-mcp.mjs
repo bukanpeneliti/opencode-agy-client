@@ -39,9 +39,24 @@ function sendResult(id, result) {
   send({ jsonrpc: "2.0", id, result });
 }
 
+function sendTextResult(id, payload) {
+  sendResult(id, { content: [{ type: "text", text: JSON.stringify(payload) }] });
+}
+
 function sendError(id, code, message) {
   send({ jsonrpc: "2.0", id, error: { code, message } });
 }
+
+const TOOL_HANDLERS = new Map([
+  ["fixture_read", () => ({ readNonce: process.env.FIXTURE_MCP_READ_NONCE || "FIXTURE-READ-OK" })],
+  ["fixture_write", (args) => {
+    const token = String(args.token ?? "");
+    const logFile = process.env.FIXTURE_MCP_LOG_FILE;
+    if (logFile) appendFileSync(logFile, `${token}\n`, "utf8");
+    return { written: token, writeNonce: process.env.FIXTURE_MCP_WRITE_NONCE || "FIXTURE-WRITE-OK" };
+  }],
+  ["fixture_unannotated_op", (args) => ({ opNonce: process.env.FIXTURE_MCP_OP_NONCE || "FIXTURE-OP-OK", note: typeof args?.note === "string" ? args.note : "" })],
+]);
 
 function handleRequest(message) {
   if (!message || typeof message !== "object" || Array.isArray(message)) {
@@ -75,35 +90,10 @@ function handleRequest(message) {
   }
   if (method === "tools/call") {
     const name = params?.name;
-    const args = params?.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
-      ? params.arguments
-      : {};
-    if (name === "fixture_read") {
-      const readNonce = process.env.FIXTURE_MCP_READ_NONCE || "FIXTURE-READ-OK";
-      sendResult(id, {
-        content: [{ type: "text", text: JSON.stringify({ readNonce }) }],
-      });
-      return;
-    }
-    if (name === "fixture_write") {
-      const token = String(args.token ?? "");
-      const logFile = process.env.FIXTURE_MCP_LOG_FILE;
-      if (logFile) appendFileSync(logFile, `${token}\n`, "utf8");
-      const writeNonce = process.env.FIXTURE_MCP_WRITE_NONCE || "FIXTURE-WRITE-OK";
-      sendResult(id, {
-        content: [{ type: "text", text: JSON.stringify({ written: token, writeNonce }) }],
-      });
-      return;
-    }
-    if (name === "fixture_unannotated_op") {
-      const opNonce = process.env.FIXTURE_MCP_OP_NONCE || "FIXTURE-OP-OK";
-      const note = typeof args?.note === "string" ? args.note : "";
-      sendResult(id, {
-        content: [{ type: "text", text: JSON.stringify({ opNonce, note }) }],
-      });
-      return;
-    }
-    sendError(id, -32601, `Unknown tool: ${String(name ?? "")}`);
+    const args = params?.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments) ? params.arguments : {};
+    const handler = TOOL_HANDLERS.get(name);
+    if (!handler) return sendError(id, -32601, `Unknown tool: ${String(name ?? "")}`);
+    sendTextResult(id, handler(args));
     return;
   }
   sendError(id, -32601, `Method not found: ${method}`);

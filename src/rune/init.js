@@ -29,10 +29,16 @@ for (const spec of /** @type {any[]} */ (helpers.RUNE_SETTINGS_CONTROL_ROWS)) {
 /** @template T @param {() => T} fn @returns {T | null} */
 const tryService = (fn) => { try { return fn(); } catch { return null; } };
 
-/** @param {any[]} handles */
-const disconnectAll = (handles) => { for (const h of handles) if (h && typeof h.Disconnect === "function") h.Disconnect(); };
 /** @param {any} h */
-const cancelHandle = (h) => { if (h && typeof h.cancel === "function") { try { h.cancel(); } catch {} } };
+const cancelHandle = (h) => {
+    if (!h) return;
+    try {
+        if (typeof h.cancel === "function") h.cancel();
+        else if (typeof h.Disconnect === "function") h.Disconnect();
+    } catch {}
+};
+/** @param {any[]} handles */
+const disconnectAll = (handles) => { for (const h of handles) cancelHandle(h); };
 
 /** @param {any} block @param {number} nowMs @returns {number} */
 const cooldownBucket = (block, nowMs) => {
@@ -103,6 +109,7 @@ module.exports = plugin.defineWindow((ctx) => {
     let lastSnapshotSignature = "";
     let settingsSeq = 0;
     let settingsLoadingSeq = 0;
+    let settingsSaveSeq = 0;
     let manualRefreshSeq = 0;
     let quotaRefreshFlight = /** @type {any} */ (null);
     let modelsChangedGeneration = 0;
@@ -114,6 +121,13 @@ module.exports = plugin.defineWindow((ctx) => {
     let titlebarContribution = /** @type {any} */ (null);
     const retryHandles = /** @type {Record<string, any>} */ ({ settings: null, quota: null });
     const tasks = /** @type {any[]} */ ([]);
+    let quotaPollWake = /** @type {(() => void) | null} */ (null);
+    const rearmQuotaPoll = () => {
+        const wake = quotaPollWake;
+        if (!wake) return;
+        quotaPollWake = null;
+        wake();
+    };
 
     const isServerLive = () => {
         try {
@@ -148,8 +162,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const trackTask = (handle) => { if (handle) tasks.push(handle); return handle; };
     /** @param {string} kind */
     const cancelRetry = (kind) => {
-        const h = retryHandles[kind];
-        if (h && typeof h.cancel === "function") h.cancel();
+        cancelHandle(retryHandles[kind]);
         retryHandles[kind] = null;
     };
     const clearQuotaRefreshed = () => {
@@ -322,6 +335,7 @@ module.exports = plugin.defineWindow((ctx) => {
             return next;
         }
         applyBlockEvent({ kind: "state_changed", block });
+        rearmQuotaPoll();
         state.quotaLoading = false;
         fireQuota();
         publishModelBadges();
@@ -411,13 +425,27 @@ module.exports = plugin.defineWindow((ctx) => {
         const retryAttempt = typeof attempt === "number" ? attempt : 0;
         const requestServerKey = currentServerKey();
         cancelRetry("settings");
+        if (isOriginServerInactive()) {
+            state.loading = false;
+            fireSettings();
+            return;
+        }
         const requestSeq = ++settingsSeq;
         settingsLoadingSeq = requestSeq;
         state.loading = true;
         if (!state.snapshot) fireSettings();
-        const finishLoading = () => { if (settingsLoadingSeq === requestSeq) settingsLoadingSeq = 0; state.loading = false; fireSettings(); };
+        const finishLoading = () => {
+            if (settingsLoadingSeq !== requestSeq) return;
+            settingsLoadingSeq = 0;
+            state.loading = false;
+            fireSettings();
+        };
         const isStaleLoad = () => {
-            if (disposed || isStaleServerKey(requestServerKey)) return true;
+            if (disposed) return true;
+            if (isStaleServerKey(requestServerKey)) {
+                if (isOriginServerInactive()) finishLoading();
+                return true;
+            }
             if (requestSeq === settingsSeq) return false;
             finishLoading();
             return true;
@@ -442,22 +470,26 @@ module.exports = plugin.defineWindow((ctx) => {
     /** @param {string} method @param {any} input @param {any} [successMessage] @returns {Promise<boolean>} */
     async function saveSettings(method, input, successMessage) {
         const requestServerKey = currentServerKey();
+        const requestSeq = ++settingsSaveSeq;
         state.saving = true;
         fireSettings();
         let saved = false;
+        const isStaleSave = () => disposed || isStaleServerKey(requestServerKey) || requestSeq !== settingsSaveSeq;
         try {
             const result = helpers.parseSettingsChangedEvent(await callAgyRpc(method, input, undefined));
-            if (disposed || isStaleServerKey(requestServerKey)) return false;
+            if (isStaleSave()) return false;
             if (result) commitSnapshot(result);
             if (successMessage) getToast().Success("Antigravity", successMessage);
             saved = true;
         } catch (err) {
-            if (disposed || isStaleServerKey(requestServerKey)) return false;
+            if (isStaleSave()) return false;
             state.settingsError = helpers.formatSettingsError(err);
             getToast().Error("Antigravity", state.settingsError);
         } finally {
-            state.saving = false;
-            fireSettings();
+            if (requestSeq === settingsSaveSeq) {
+                state.saving = false;
+                fireSettings();
+            }
         }
         return saved;
     }
@@ -493,7 +525,10 @@ module.exports = plugin.defineWindow((ctx) => {
             confirmLabel: "Reset all settings",
             destructive: true,
         });
-        if (confirmed && !disposed && !isStaleServerKey(requestServerKey)) await saveSettings("resetSettings", {}, "Settings reset to defaults.");
+        if (confirmed && !disposed && !isStaleServerKey(requestServerKey)) {
+            state.settingsError = "";
+            await saveSettings("resetSettings", {}, "Settings reset to defaults.");
+        }
     }
 
     /** @param {boolean} verbose @returns {Promise<void>} */
@@ -505,7 +540,10 @@ module.exports = plugin.defineWindow((ctx) => {
         try {
             const result = helpers.parseStatusResponse(await callAgyRpc("status", input, sessionDirectory(session)));
             if (disposed || isStaleServerKey(requestServerKey)) return;
-            if (result.block) applyBlock(result.block);
+            if (result.block) {
+                quotaSeq.invalidate();
+                applyBlock(result.block);
+            }
             getDialog().Open(verbose ? "status.verbose" : "status", { title, markdown: result.markdown !== undefined ? result.markdown : result.summary });
         } catch (err) {
             if (!disposed && !isStaleServerKey(requestServerKey)) getToast().Error(title, helpers.formatRpcError(err));
@@ -1343,6 +1381,7 @@ module.exports = plugin.defineWindow((ctx) => {
         activeServerKey = nextKey;
         settingsSeq += 1;
         settingsLoadingSeq = 0;
+        settingsSaveSeq += 1;
         state.loading = false;
         quotaSeq.invalidate();
         quotaRefreshFlight = null;
@@ -1409,7 +1448,13 @@ module.exports = plugin.defineWindow((ctx) => {
                 const remainingSeconds = Math.ceil(Math.max(1000, state.block.untilMs - now + 250) / 1000);
                 waitSeconds = Math.min(QUOTA_REFRESH_SECONDS, remainingSeconds);
             }
-            await task.wait(waitSeconds);
+            /** @type {() => void} */
+            let wake = () => {};
+            const rearmed = /** @type {Promise<"rearm">} */ (new Promise((resolve) => { wake = () => { resolve("rearm"); }; }));
+            quotaPollWake = wake;
+            const outcome = await Promise.race([task.wait(waitSeconds).then(() => "wait"), rearmed]);
+            if (quotaPollWake === wake) quotaPollWake = null;
+            if (outcome === "rearm") continue;
             if (!disposed && windowVisible === true && state.connected === true && !helpers.isBlockActive(state.block, System.Now())) await refreshQuota(false);
         }
     }));
@@ -1430,7 +1475,7 @@ module.exports = plugin.defineWindow((ctx) => {
         {
             delayMs: helpers.AUTO_UPDATE_DELAY_MS,
             /** @param {any} run @param {number} ms @returns {any} */
-            schedule: (run, ms) => { const h = task.delay(ms / 1000, run); return () => { if (h && typeof h.cancel === "function") h.cancel(); }; },
+            schedule: (run, ms) => { const h = task.delay(ms / 1000, run); return () => cancelHandle(h); },
         },
     );
 

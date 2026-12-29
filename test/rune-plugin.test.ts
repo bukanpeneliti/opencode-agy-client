@@ -4398,4 +4398,175 @@ describe("Rune runtime regressions", () => {
     harness.emitPickerChanged("model");
     expect(harness.modelBadgesCalls.at(-1)?.[0]?.label).toBe("80% · 7m");
   });
+
+  test("B37 stale settings load keeps newer loading state and inactive origin clears loading", async () => {
+    const harness = createHarness();
+    const pending: Array<(value: any) => void> = [];
+    harness.rpcHandlers.set("getSettings", () => new Promise((resolve) => pending.push(resolve)));
+    await boot(harness);
+    expect(pending).toHaveLength(1);
+    const page = harness.settingsPages[0];
+    findByKey(page.renderActions(harness.view), "agy-settings-refresh").props.onPress();
+    await flushMicrotasks();
+    expect(pending).toHaveLength(2);
+    pending[0]!(rpcOutput(settingsPayload({ effective: { gui: { quotaPill: "off" } } })));
+    await flushMicrotasks();
+    expect(collectNodes(page.render(harness.view)).some((node) => node.props?.key === "agy-settings-loading")).toBe(true);
+    pending[1]!(rpcOutput(settingsPayload()));
+    await flushMicrotasks();
+    expect(findByKey(page.render(harness.view), "agy-gui-quota-pill-select").props.value).toBe("auto");
+
+    const inactive = createHarness({ hostServices: true, serverKey: "" });
+    let inactiveCalls = 0;
+    inactive.rpcHandlers.set("getSettings", () => { inactiveCalls += 1; return new Promise(() => {}); });
+    await boot(inactive);
+    expect(inactiveCalls).toBe(0);
+    expect(collectNodes(inactive.settingsPages[0].render(inactive.view)).some((node) => node.props?.key === "agy-settings-loading")).toBe(false);
+
+    const midFlight = createHarness({ hostServices: true, serverKey: "server-a" });
+    const midPending: Array<(value: any) => void> = [];
+    midFlight.rpcHandlers.set("getSettings", () => new Promise((resolve) => midPending.push(resolve)));
+    midFlight.boot();
+    await flushMicrotasks();
+    expect(midPending).toHaveLength(1);
+    midFlight.setServerKeyWithoutChanged("");
+    midPending[0]!(rpcOutput(settingsPayload()));
+    await flushMicrotasks();
+    expect(collectNodes(midFlight.settingsPages[0].render(midFlight.view)).some((node) => node.props?.key === "agy-settings-loading")).toBe(false);
+  });
+
+  test("B37 stale save success neither overwrites newer snapshot nor clears newer saving state", async () => {
+    const harness = createHarness({ serverKey: "server-a" });
+    const pending: Array<(value: any) => void> = [];
+    harness.rpcHandlers.set("updateSettings", () => new Promise((resolve) => pending.push(resolve)));
+    await boot(harness);
+    const page = harness.settingsPages[0];
+    const select = () => findByKey(page.render(harness.view), "agy-gui-quota-pill-select");
+    const refresh = () => findByKey(page.renderActions(harness.view), "agy-settings-refresh");
+    select().props.onChange({ value: "off" });
+    await flushMicrotasks();
+    harness.switchServer("server-b");
+    await flushMicrotasks();
+    harness.switchServer("server-a");
+    await flushMicrotasks();
+    select().props.onChange({ value: "always" });
+    await flushMicrotasks();
+    expect(pending).toHaveLength(2);
+    expect(refresh().props.disabled).toBe(true);
+    pending[0]!(rpcOutput(settingsPayload({ effective: { gui: { quotaPill: "off" } } })));
+    await flushMicrotasks();
+    expect(refresh().props.disabled).toBe(true);
+    expect(select().props.value).toBe("auto");
+    pending[1]!(rpcOutput(settingsPayload({ effective: { gui: { quotaPill: "always" } } })));
+    await flushMicrotasks();
+    expect(refresh().props.disabled).toBe(false);
+    expect(select().props.value).toBe("always");
+  });
+
+  test("B37 stale save failure neither overwrites newer state nor clears newer saving or error state", async () => {
+    const harness = createHarness({ serverKey: "server-a" });
+    const pending: Array<{ resolve: (value: any) => void; reject: (err: any) => void }> = [];
+    harness.rpcHandlers.set("updateSettings", () => new Promise((resolve, reject) => pending.push({ resolve, reject })));
+    await boot(harness);
+    const page = harness.settingsPages[0];
+    const select = () => findByKey(page.render(harness.view), "agy-gui-quota-pill-select");
+    const refresh = () => findByKey(page.renderActions(harness.view), "agy-settings-refresh");
+    const errorRow = () => collectNodes(page.render(harness.view)).find((node) => node.props?.key === "agy-notice-error");
+    select().props.onChange({ value: "off" });
+    await flushMicrotasks();
+    harness.switchServer("server-b");
+    await flushMicrotasks();
+    harness.switchServer("server-a");
+    await flushMicrotasks();
+    select().props.onChange({ value: "always" });
+    await flushMicrotasks();
+    expect(pending).toHaveLength(2);
+    pending[0]!.reject({ message: "stale save error" });
+    await flushMicrotasks();
+    expect(refresh().props.disabled).toBe(true);
+    expect(errorRow()).toBeUndefined();
+    pending[1]!.reject({ message: "newer save error" });
+    await flushMicrotasks();
+    expect(refresh().props.disabled).toBe(false);
+    expect(errorRow()?.props.description).toBe("newer save error");
+  });
+
+  test("B37 reset all clears a prior settings error", async () => {
+    const harness = await bootWithSettings({ overrides: { gui: { quotaPill: "off" } } });
+    harness.rpcHandlers.set("updateSettings", async () => { throw { message: "Settings storage is unavailable." }; });
+    harness.rpcHandlers.set("resetSettings", async () => rpcOutput(settingsPayload()));
+    const page = harness.settingsPages[0];
+    findByKey(page.render(harness.view), "agy-gui-quota-pill-select").props.onChange({ value: "always" });
+    await flushMicrotasks();
+    expect(findByKey(page.render(harness.view), "agy-notice-error").props.description).toBe("Settings storage is unavailable.");
+    findByKey(page.renderActions(harness.view), "agy-settings-reset-button").props.onPress();
+    await flushMicrotasks();
+    expect(collectNodes(page.render(harness.view)).some((node) => node.props?.key === "agy-notice-error")).toBe(false);
+    expect(harness.toasts.at(-1)).toEqual({ level: "success", args: ["Antigravity", "Settings reset to defaults."] });
+  });
+
+  test("B38 runStatus block update invalidates in-flight quota fetch", async () => {
+    const harness = createHarness();
+    let quotaCalls = 0;
+    const pendingQuota: Array<(value: any) => void> = [];
+    const pendingStatus: Array<(value: any) => void> = [];
+    harness.rpcHandlers.set("quota", () => {
+      quotaCalls += 1;
+      if (quotaCalls === 1) return Promise.resolve(rpcOutput(defaultQuota()));
+      return new Promise((resolve) => pendingQuota.push(resolve));
+    });
+    harness.rpcHandlers.set("status", () => new Promise((resolve) => pendingStatus.push(resolve)));
+    routeSession(harness, "s2");
+    await boot(harness);
+    const pill = harness.composerPills[0];
+    expect(pill.show({ sessionId: "s2" }).label).toBe("AGY 82%");
+    harness.commands.find((command) => command.id === "quota").run();
+    await flushMicrotasks();
+    expect(pendingQuota).toHaveLength(1);
+    harness.commands.find((command) => command.id === "status").run();
+    await flushMicrotasks();
+    expect(pendingStatus).toHaveLength(1);
+    pendingStatus[0]!(rpcOutput({ summary: "Blocked", markdown: "# Blocked", block: { kind: "cooldown", untilMs: NOW + 45_000, message: COOLDOWN_MESSAGE } }));
+    await flushMicrotasks();
+    pendingQuota[0]!(rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 33 }], text: "stale" }));
+    await flushMicrotasks();
+    expect(pill.show({ sessionId: "s2" }).label).toBe("AGY paused · 45s");
+    expect(harness.storeMemory("agy-quota-state-v1").block).toMatchObject({ kind: "cooldown", untilMs: NOW + 45_000 });
+    expect(harness.dialogOpens.filter((dialog) => dialog.id === "quota")).toHaveLength(0);
+  });
+
+  test("B38 cooldown arriving mid-wait re-arms the polling task.wait to the cooldown expiry", async () => {
+    const harness = createHarness({ hostServices: true, serverKey: "server-a" });
+    routeSession(harness, "s1");
+    await boot(harness);
+    expect(harness.taskWaits).toEqual([300]);
+    harness.emit("rpc.agy-client.state_changed", { kind: "cooldown", untilMs: NOW + 65_000, message: COOLDOWN_MESSAGE }, "server-a");
+    await flushMicrotasks();
+    expect(harness.taskWaits).toEqual([300, 66]);
+    harness.dispose();
+  });
+
+  test("B38 cleanup swallows throwing retry and auto-update cancel handles", async () => {
+    const { harness, setTransient } = await bootTransientRetryHarness();
+    const retryStart = harness.taskHandles.length;
+    setTransient(true);
+    harness.setConnected(false);
+    harness.setConnected(true);
+    await flushMicrotasks();
+    const retries = (harness.taskHandles as any[]).slice(retryStart);
+    expect(retries).toHaveLength(2);
+    const autoUpdate = (harness.taskHandles as any[]).find((handle) => handle.kind === "delay" && handle.seconds === 1.5 && !retries.includes(handle));
+    expect(autoUpdate).toBeDefined();
+    const throwingCancel = (handle: any) => {
+      const cancel = handle.cancel.bind(handle);
+      handle.cancel = () => { cancel(); throw new Error("cancel failed"); };
+    };
+    retries.forEach(throwingCancel);
+    throwingCancel(autoUpdate);
+    expect(() => harness.dispose()).not.toThrow();
+    expect(retries.every((handle) => handle.cancelled)).toBe(true);
+    expect(autoUpdate.cancelled).toBe(true);
+    expect(harness.taskHandles.find((handle) => handle.kind === "spawn")?.cancelled).toBe(true);
+    expect(harness.listenerCounts().total).toBe(0);
+  });
 });

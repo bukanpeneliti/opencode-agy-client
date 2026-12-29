@@ -11718,6 +11718,27 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
     const bridge = makeBtwBridge(root, options);
     try { await fn(bridge); } finally { await bridge.disposeAll({ allowHandover: false }); }
   };
+  const b5OauthIntegration = (statuses: any[]) => ({
+    connection: {
+      active: async () => ({ id: "acct-b5", label: "Account B5" }),
+      resolve: async () => ({ credential: { type: "external", methodID: "oauth-personal" } }),
+      status: async (input: any) => { statuses.push(input); },
+    },
+  });
+  const b5KeyIntegration = (secret: string) => ({
+    connection: {
+      active: async () => ({ id: "acct-b5", label: "Account B5" }),
+      resolve: async () => ({ credential: { type: "key", key: secret } }),
+      status: async () => {},
+    },
+  });
+  const withEnvSecret = async (secret: string, fn: () => Promise<void>) => {
+    const prev = process.env.GEMINI_API_KEY;
+    process.env.GEMINI_API_KEY = secret;
+    try { await fn(); } finally {
+      if (prev === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = prev;
+    }
+  };
 
   test("#3 disabling settings updates codeModeHost options and revokes stale host capabilities", async () => {
     await withTempRegressionBridge("agy-fix3-runtime-", {}, {
@@ -12661,5 +12682,170 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
         }
       });
     }
+  });
+
+  test("B5 probe catch scrubs active auth secrets from error outcome and status", async () => {
+    const secret = "plain-b5-api-key-secret-0123456789";
+    const statuses: any[] = [];
+    await withEnvSecret(secret, async () => {
+      await withTempRegressionBridge("agy-fix-b5-probe-", { integration: b5OauthIntegration(statuses) }, {
+        resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
+        probeRunner: async () => { throw new Error(`probe failed with ${secret}`); },
+      }, async (bridge) => {
+        const outcome = await bridge.probeCatalogAndHealth({ force: true });
+        expect(outcome.status).toBe("error");
+        expect(outcome.reason).toContain("[REDACTED]");
+        expect(outcome.reason).not.toContain(secret);
+        const latest = statuses[statuses.length - 1];
+        expect(latest?.status?.message).toContain("[REDACTED]");
+        expect(latest?.status?.message).not.toContain(secret);
+      });
+    });
+  });
+
+  test("B5 session setup catch scrubs active auth secrets from thrown error and status", async () => {
+    const secret = "plain-b5-api-key-secret-0123456789";
+    const statuses: any[] = [];
+    await withEnvSecret(secret, async () => {
+      await withTempRegressionBridge("agy-fix-b5-setup-", { integration: b5OauthIntegration(statuses) }, {
+        resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
+        probeRunner: async () => undefined,
+        createProc: () => makeFakeAcpProc({
+          newSession: async () => { throw new Error(`unauthenticated setup failed with ${secret}`); },
+        }),
+      }, async (bridge) => {
+        const b = bridge as unknown as Loose;
+        const s = b.getOrCreateSession("ses_fix_b5_setup");
+        let caught: unknown;
+        try { await b.ensureAcpSession(s, "gemini-4-neon"); } catch (err) { caught = err; }
+        expect(caught).toBeInstanceOf(Error);
+        expect((caught as Error).message).toContain("[REDACTED]");
+        expect((caught as Error).message).not.toContain(secret);
+        for (let i = 0; i < 50 && !statuses.some((entry) => typeof entry?.status?.message === "string" && entry.status.message.includes("setup failed")); i += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 1));
+        }
+        const latest = statuses.find((entry) => typeof entry?.status?.message === "string" && entry.status.message.includes("setup failed"));
+        expect(latest).toBeDefined();
+        expect(latest.status.message).toContain("[REDACTED]");
+        expect(latest.status.message).not.toContain(secret);
+      });
+    });
+  });
+
+  test("B5 main turn catch paths scrub active auth secrets from thrown errors and lastError", async () => {
+    const secret = "plain-b5-api-key-secret-0123456789";
+    const cases = [
+      { name: "prep", promptThrows: false },
+      { name: "prompt", promptThrows: true },
+    ] as const;
+    for (const tc of cases) {
+      await withTempRegressionBridge(`agy-fix-b5-turn-${tc.name}-`, { integration: b5KeyIntegration(secret) }, {
+        resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
+        probeRunner: async () => undefined,
+        ...(tc.promptThrows ? {
+          createProc: () => makeFakeAcpProc({
+            newSession: async () => ({ sessionId: "acp-b5-prompt", models: { currentModelId: "gemini-4-neon" } }),
+            prompt: async () => { throw new Error(`prompt failed with ${secret}`); },
+          }),
+        } : {}),
+      }, async (bridge) => {
+        const b = bridge as unknown as Loose;
+        await bridge.resolveAuth();
+        if (!tc.promptThrows) b.ensureAcpSession = async () => { throw new Error(`prep failed with ${secret}`); };
+        const sid = `ses_fix_b5_${tc.name}`;
+        let caught: unknown, summary: any;
+        try {
+          const res = await bridge.createLanguageModel("gemini-4-neon").doStream({
+            prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+            headers: { "x-opencode-request-kind": "primary", "x-opencode-session-id": sid },
+          } as unknown as StreamOptions);
+          summary = await drainStream(res.stream);
+        } catch (err) { caught = err; }
+        const error = (caught ?? summary?.error) as Error;
+        expect(error).toBeInstanceOf(Error);
+        expect(error.message).toContain("[REDACTED]");
+        expect(error.message).not.toContain(secret);
+        if (tc.promptThrows) {
+          const s = b.sessions.get(sid);
+          expect(s?.lastError).toContain("[REDACTED]");
+          expect(s?.lastError).not.toContain(secret);
+        }
+      });
+    }
+  });
+
+  test("B5 /btw catch scrubs active auth secrets from stream errors", async () => {
+    const secret = "plain-b5-api-key-secret-0123456789";
+    await withEnvSecret(secret, async () => {
+      await withTempDir("agy-fix-b5-btw-", async (root) => {
+        await withBtwBridge(root, { promptError: `btw failed with ${secret}` }, async (bridge) => {
+          const summary = await runBtw(bridge, "ses_fix_b5_btw");
+          expect(summary.unifiedFinish).toBe("error");
+          expect(summary.error).toBeInstanceOf(Error);
+          expect((summary.error as Error).message).toContain("[REDACTED]");
+          expect((summary.error as Error).message).not.toContain(secret);
+        });
+      });
+    });
+  });
+
+  test("B5 s.lastError assignments scrub active auth secrets", async () => {
+    const secret = "plain-b5-api-key-secret-0123456789";
+    await withTempRegressionBridge("agy-fix-b5-last-error-", { integration: b5KeyIntegration(secret) }, {
+      resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
+      probeRunner: async () => undefined,
+    }, async (bridge) => {
+      const b = bridge as unknown as Loose;
+      await bridge.resolveAuth();
+      const s = b.getOrCreateSession("ses_fix_b5_last_error");
+      const proc = makeFakeAcpProc({ setModel: async () => { throw new Error(`model select failed ${secret}`); } });
+      const modelErr = await b.applyModelSelection(s, proc, "acp-b5-model", { baseModelId: "gemini-4-neon", acpModelId: "gemini-4-neon" }, async (p: Promise<any>) => await p, undefined);
+      expect(modelErr).toContain("[REDACTED]");
+      expect(modelErr).not.toContain(secret);
+      expect(s.lastError).toContain("[REDACTED]");
+      expect(s.lastError).not.toContain(secret);
+
+      const exitProc = makeFakeAcpProc();
+      const exitSession = b.getOrCreateSession("ses_fix_b5_exit");
+      exitSession.proc = exitProc;
+      b.activeProcs.add(exitProc);
+      b.handleProcExit(exitSession, exitProc, 1, null, `stderr line\nlast line ${secret}`, false);
+      expect(exitSession.lastError).toContain("[REDACTED]");
+      expect(exitSession.lastError).not.toContain(secret);
+    });
+  });
+
+  test("B5 handlePermissionRequest scrubs active auth secrets from resources, title, input, and rawInput", async () => {
+    const secret = "plain-b5-api-key-secret-0123456789";
+    const asserted: any[] = [];
+    await withTempRegressionBridge("agy-fix-b5-perm-", { integration: b5KeyIntegration(secret), permission: { assert: async (req: any) => { asserted.push(req); } } }, {
+      resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
+      probeRunner: async () => undefined,
+    }, async (bridge, root) => {
+      const b = bridge as unknown as Loose;
+      await bridge.resolveAuth();
+      const s = b.getOrCreateSession("ses_fix_b5_perm");
+      s.cwd = root;
+      s.agent = "build";
+      const outcome = await b.handlePermissionRequest(s, {
+        sessionId: "acp-b5-perm",
+        options: [{ optionId: "allow_once", kind: "allow_once", name: "Allow once" }],
+        toolCall: {
+          toolCallId: "b5-perm-1", kind: "execute", name: "run_command", title: `Run command ${secret}`,
+          locations: [{ path: path.join(root, `${secret}.txt`) }],
+          rawInput: { CommandLine: `echo ${secret}`, Cwd: root },
+        },
+      });
+      expect(outcome).toEqual({ outcome: "selected", optionId: "allow_once" });
+      expect(asserted).toHaveLength(1);
+      const req = asserted[0];
+      const serialized = JSON.stringify(req);
+      expect(serialized).toContain("[REDACTED]");
+      expect(serialized).not.toContain(secret);
+      expect(req.resources.join("\n")).not.toContain(secret);
+      expect(req.metadata.title).not.toContain(secret);
+      expect(JSON.stringify(req.metadata.rawInput ?? null)).not.toContain(secret);
+      expect(JSON.stringify(req.metadata.input ?? null)).not.toContain(secret);
+    });
   });
 });

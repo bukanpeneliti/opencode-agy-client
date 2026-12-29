@@ -2227,7 +2227,7 @@ export class AgySessionBridge {
     try {
       await this.ctx.integration.connection.status({
         integrationID: ACP_PROVIDER_ID, connection,
-        status: problem ? { status: "needs_auth", message: scrubSecrets(problem.message, secrets), ...(problem.url ? { url: problem.url } : {}) } : undefined,
+        status: problem ? { status: "needs_auth", message: scrubSecrets(problem.message, this.activeAuthSecrets(secrets)), ...(problem.url ? { url: problem.url } : {}) } : undefined,
       });
     } catch {}
   }
@@ -2465,7 +2465,7 @@ export class AgySessionBridge {
       if (this.disposed || signal.aborted) return skipped();
       const stale = this.catalogProbeStaleReason(auth, probeConnKey);
       if (stale) { this.scheduleCatalogReprobe(); return { status: "skipped", reason: stale }; }
-      const secrets = auth.apiKey ? [auth.apiKey] : undefined, errorMessage = scrubSecrets(err instanceof Error ? err.message : String(err), secrets);
+      const secrets = this.activeAuthSecrets(auth.apiKey), errorMessage = scrubSecrets(err instanceof Error ? err.message : String(err), secrets);
       if (isTosDisabledError(errorMessage)) { this.latchTosDisabled(auth.identity, errorMessage); this.tripCircuitBreaker(errorMessage, "global"); }
       else if (isGlobalBreakerError(errorMessage)) this.tripCircuitBreaker(errorMessage, "global");
       await this.publishConnectionStatus({ message: errorMessage, url: statusUrlForMessage(errorMessage) }, secrets);
@@ -2477,12 +2477,35 @@ export class AgySessionBridge {
     const fp = auth.apiKey ? createHash("sha256").update(auth.apiKey).digest("hex").slice(0, 16) : "";
     return [auth.identity, auth.method ?? "", fp, binaryPath ?? ""].join("\0");
   }
-  private activeAuthSecrets(): readonly string[] | undefined {
+  private activeAuthSecrets(extra?: string | readonly string[]): readonly string[] | undefined {
     const secrets: string[] = [], cachedKey = this.cachedAuth?.value.apiKey;
     if (cachedKey) secrets.push(cachedKey);
     const envKey = (process.env.GEMINI_API_KEY ?? process.env.GOOGLE_API_KEY)?.trim();
     if (envKey) secrets.push(envKey);
+    for (const value of typeof extra === "string" ? [extra] : extra ?? []) {
+      if (typeof value === "string" && value && !secrets.includes(value)) secrets.push(value);
+    }
     return secrets.length > 0 ? secrets : undefined;
+  }
+
+  private scrubError(err: unknown, secrets: readonly string[] | undefined = this.activeAuthSecrets()): Error {
+    const rawMessage = err instanceof Error ? err.message : String(err ?? "");
+    const message = scrubSecrets(rawMessage, secrets);
+    if (!(err instanceof Error)) return new Error(message);
+    const rawResponseBodyValue = (err as unknown as { readonly responseBody?: unknown }).responseBody;
+    const rawResponseBody = typeof rawResponseBodyValue === "string" ? rawResponseBodyValue : undefined;
+    const responseBody = rawResponseBody === undefined ? undefined : scrubSecrets(rawResponseBody, secrets);
+    if (message === err.message && responseBody === rawResponseBody) return err;
+    const copy = Object.create(Object.getPrototypeOf(err)) as Error;
+    for (const key of Object.getOwnPropertyNames(err)) {
+      const desc = Object.getOwnPropertyDescriptor(err, key);
+      if (!desc) continue;
+      if ((key === "message" || key === "stack") && typeof desc.value === "string") desc.value = scrubSecrets(desc.value, secrets);
+      if (key === "responseBody" && typeof desc.value === "string") desc.value = scrubSecrets(desc.value, secrets);
+      Object.defineProperty(copy, key, desc);
+    }
+    if (!Object.prototype.hasOwnProperty.call(copy, "message")) copy.message = message;
+    return copy;
   }
 
   private getSlot<K extends keyof WarmProcSlotMap>(slot: K): WarmProcSlotMap[K] | undefined {
@@ -3101,7 +3124,7 @@ export class AgySessionBridge {
       session = {
         sessionID: target.sessionID, agent: target.agent, ...(target.lastModelId ? { modelId: target.lastModelId } : {}),
         busy, liveProcess: Boolean(target.proc && !target.proc.isClosed), ...(target.acpSessionId ? { acpSessionId: target.acpSessionId } : {}), ...(idleMs !== undefined ? { idleMs } : {}),
-        cwd: target.cwd, revertStaged: Boolean(target.revertStaged), ...(target.lastError ? { lastError: scrubSecrets(target.lastError) } : {}),
+        cwd: target.cwd, revertStaged: Boolean(target.revertStaged), ...(target.lastError ? { lastError: scrubSecrets(target.lastError, this.activeAuthSecrets()) } : {}),
         ...(sessionSkills ? { skills: sessionSkills } : {}), ...(subagentsOmittedReason ? { subagentsOmittedReason } : {}),
         ...(typeof target.lastContextUsed === "number" ? { contextUsed: target.lastContextUsed } : {}),
         ...(typeof target.lastContextSize === "number" && target.lastContextSize > 0 ? { contextSize: target.lastContextSize } : {}),
@@ -3225,7 +3248,7 @@ export class AgySessionBridge {
     this.recordUpstreamFailure(err instanceof Error ? err.message : String(err ?? ""), { quotaBucket: "global", secrets: auth?.apiKey ? [auth.apiKey] : undefined, identity: auth?.identity });
 
   private recordUpstreamFailure(errorText: string, options?: { readonly modelID?: string; readonly quotaBucket?: CooldownBucket; readonly secrets?: readonly string[]; readonly identity?: string }): AgyBlockState {
-    const text = scrubSecrets(errorText ?? "", options?.secrets).trim();
+    const text = scrubSecrets(errorText ?? "", this.activeAuthSecrets(options?.secrets)).trim();
     if (this.disposed || !text) return this.getGlobalBlockState();
     if (options?.identity !== undefined && this.lastAuthIdentity !== undefined && options.identity !== this.lastAuthIdentity) return this.getGlobalBlockState();
     if (isTosDisabledError(text)) { this.latchTosDisabled(options?.identity ?? this.lastAuthIdentity, text); this.tripCircuitBreaker(text, "global"); }
@@ -3754,18 +3777,18 @@ export class AgySessionBridge {
           if (res?.models?.availableModels?.length || res?.configOptions?.length) this.updateCatalogFromSessionData(res, undefined, authConnKey);
         } catch (err) {
           disposedByBridge = true;
-          const msg = err instanceof Error ? err.message : String(err);
+          const secrets = this.activeAuthSecrets(auth.apiKey);
+          const msg = scrubSecrets(err instanceof Error ? err.message : String(err), secrets);
           const acpCode = (err as { acpCode?: unknown } | null)?.acpCode;
           const aborted = Boolean(options?.signal?.aborted) || isAbortError(err);
           if (!aborted && (err instanceof AgyNotFoundError || acpCode === -32000 || isTosDisabledError(msg) || isGlobalBreakerError(msg) || isQuotaFailureError(msg) || /not found|unauthenticated|sign in|log in|login|gemini_api_key|api key|permission_denied|terms of service/i.test(msg))) {
-            const secrets = auth.apiKey ? [auth.apiKey] : undefined;
             this.recordUpstreamFailure(msg, { modelID: knownModelId ?? infoModelId ?? s.lastModelId, secrets, identity: auth.identity });
             if (!this.lastAuthIdentity || this.lastAuthIdentity === auth.identity) void this.publishConnectionStatus({ message: msg, url: statusUrlForMessage(msg) }, secrets);
           }
           if (!aborted && acpCode === -32000) this.invalidateAuthCache();
           await this.revokeSessionCapabilities(s.sessionID, { preserveSubagentRuns: true });
           if (proc) await this.clearSessionProc(s, proc);
-          throw err;
+          throw this.scrubError(err, secrets);
         }
       });
       if (authSwitchedDuringSetup) continue;
@@ -3809,19 +3832,19 @@ export class AgySessionBridge {
           : displayName === "grep" ? "grep" : displayName === "glob" ? "glob"
             : PERMISSION_KIND_ACTIONS.get(rawKind) ?? `antigravity.${params.toolCall?.kind ?? effectiveName}`;
 
-    const warnings: string[] = [];
+    const secrets = this.activeAuthSecrets(), warnings: string[] = [];
     let hasWarning = false;
     for (const o of opts) {
       const w = o._meta?.["agy.security.warning"];
       if (w !== undefined && w !== null && w !== false && w !== "") hasWarning = true;
       if (typeof w === "string" && w.trim()) {
-        const scrubbed = scrubSecrets(w.trim(), this.activeAuthSecrets());
+        const scrubbed = scrubSecrets(w.trim(), secrets);
         if (!warnings.includes(scrubbed)) warnings.push(scrubbed);
       }
     }
     const warningText = warnings.join(" "), rawPermTitle = typeof params.toolCall?.title === "string" ? params.toolCall.title.trim() : "";
-    const baseTitle = rawPermTitle && !(unwrapped && GENERIC_CALL_MCP_TITLE_RE.test(rawPermTitle)) ? rawPermTitle : effectiveName;
-    const title = warningText ? `${baseTitle} [Security warning: ${warningText}]` : baseTitle;
+    const baseTitle = scrubSecrets(rawPermTitle && !(unwrapped && GENERIC_CALL_MCP_TITLE_RE.test(rawPermTitle)) ? rawPermTitle : effectiveName, secrets);
+    const title = scrubSecrets(warningText ? `${baseTitle} [Security warning: ${warningText}]` : baseTitle, secrets);
     if (isInteractionPermissionRequest(params)) {
       const res = await this.handleElicitationRequest(s, {
         sessionId: params.sessionId, toolCallId: params.toolCall?.toolCallId, mode: "form", message: title,
@@ -3839,7 +3862,7 @@ export class AgySessionBridge {
     let permInclude: string | string[] | undefined;
     if (codeMode) {
       resources.push(s.cwd);
-      const safe = !hasWarning ? scrubSecrets(s.cwd) : "";
+      const safe = !hasWarning ? scrubSecrets(s.cwd, secrets) : "";
       if (safe) save = [safe];
     } else if (skillTool) {
       const reqId = typeof inputObj?.id === "string" ? inputObj.id.trim() : "";
@@ -3849,7 +3872,7 @@ export class AgySessionBridge {
         const resolvedId = matched ? matched.id : reqId;
         resources.push(resolvedId);
         const reqFile = typeof inputObj?.file === "string" ? inputObj.file.trim() : "";
-        if (!hasWarning && resolvedId && !/[*?[\]\x00-\x1f\x7f]/.test(resolvedId) && !PARENT_TRAVERSAL_RE.test(resolvedId) && !isSensitiveResource(resolvedId) && scrubSecrets(resolvedId) === resolvedId && (!reqFile || (!PARENT_TRAVERSAL_RE.test(reqFile) && !isSensitiveResource(reqFile)))) save = [resolvedId];
+        if (!hasWarning && resolvedId && !/[*?[\]\x00-\x1f\x7f]/.test(resolvedId) && !PARENT_TRAVERSAL_RE.test(resolvedId) && !isSensitiveResource(resolvedId) && scrubSecrets(resolvedId, secrets) === resolvedId && (!reqFile || (!PARENT_TRAVERSAL_RE.test(reqFile) && !isSensitiveResource(reqFile)))) save = [resolvedId];
       } else if (/list$/i.test(effectiveName.trim())) { resources.push("list"); if (!hasWarning) save = ["list"]; }
     } else if (wtTool) {
       resources.push(
@@ -3902,20 +3925,24 @@ export class AgySessionBridge {
     const token = Symbol("acp-permission"), assertedAt = Date.now();
     const acpPermissionId = crypto.randomUUID();
     const editMeta = mappedAction === "edit" && !wtTool ? extractEditPermissionMetadata(params.toolCall) : undefined;
-    const scrubbedInput = codeMode ? undefined : scrubUnknownValueBounded(normalizedInput);
+    const safeEditMeta = editMeta ? {
+      ...(editMeta.filepath ? { filepath: scrubSecrets(editMeta.filepath, secrets) } : {}),
+      ...(editMeta.diff ? { diff: scrubSecrets(editMeta.diff, secrets) } : {}),
+    } : undefined;
+    const scrubbedInput = codeMode ? undefined : scrubUnknownValueBounded(scrubDeepValue(normalizedInput, secrets));
     const inputMap = scrubbedInput && typeof scrubbedInput === "object" && !Array.isArray(scrubbedInput) ? scrubbedInput : undefined;
     const assertP = this.ctx.permission.assert({
-      sessionID: s.sessionID, agent: s.agent, action: mappedAction, resources: resources.map((r) => scrubSecrets(r)), ...(save?.length ? { save } : {}),
+      sessionID: s.sessionID, agent: s.agent, action: mappedAction, resources: resources.map((r) => scrubSecrets(r, secrets)), ...(save?.length ? { save } : {}),
       metadata: {
         tool: effectiveName,
-        title: scrubSecrets(title),
+        title: scrubSecrets(title, secrets),
         acpPermissionId,
-        ...(warningText ? { securityWarning: warningText } : {}),
-        ...(permPath ? { path: scrubSecrets(permPath) } : {}),
-        ...(permInclude !== undefined ? { include: typeof permInclude === "string" ? scrubSecrets(permInclude) : permInclude.map((v) => scrubSecrets(v)) } : {}),
+        ...(warningText ? { securityWarning: scrubSecrets(warningText, secrets) } : {}),
+        ...(permPath ? { path: scrubSecrets(permPath, secrets) } : {}),
+        ...(permInclude !== undefined ? { include: typeof permInclude === "string" ? scrubSecrets(permInclude, secrets) : permInclude.map((v) => scrubSecrets(v, secrets)) } : {}),
         ...(resourceIsTitle ? { resourceIsTitle: true } : {}),
         ...(codeMode ? { readOnly: true, network: true } : { rawInput: scrubbedInput, ...(inputMap ? { input: inputMap } : {}) }),
-        ...(editMeta ?? {}),
+        ...(safeEditMeta ?? {}),
       },
     });
     return new Promise<AcpPermissionOutcome>((resolve) => {
@@ -3923,7 +3950,7 @@ export class AgySessionBridge {
       const finish = (outcome: AcpPermissionOutcome) => {
         if (settled) return;
         settled = true; this.pendingPermissions.delete(token); clearTimeout(timer);
-        this.recordPermissionWait(s, scrubSecrets(displayName).slice(0, 120), Date.now() - assertedAt, outcome.outcome === "cancelled" ? "cancelled" : denyOpt && outcome.optionId === denyOpt.optionId ? "denied" : "allowed");
+        this.recordPermissionWait(s, scrubSecrets(displayName, secrets).slice(0, 120), Date.now() - assertedAt, outcome.outcome === "cancelled" ? "cancelled" : denyOpt && outcome.optionId === denyOpt.optionId ? "denied" : "allowed");
         resolve(outcome);
         if ((s.activeTurn?.activeNativeTools.size ?? 0) === 0) this.maybeTriggerSteerPivot(s.sessionID);
       };
@@ -3949,8 +3976,8 @@ export class AgySessionBridge {
             );
             if (!keepExisting) {
               s.activeTurn.lastPermissionDenial = {
-                kind: classified.kind, action: mappedAction, tool: scrubSecrets(displayName).slice(0, 120),
-                ...(resources[0] ? { resource: scrubSecrets(resources[0]).slice(0, 240) } : {}), ...(s.agent ? { agent: s.agent } : {}), ...(classified.message ? { message: classified.message } : {}),
+                kind: classified.kind, action: mappedAction, tool: scrubSecrets(displayName, secrets).slice(0, 120),
+                ...(resources[0] ? { resource: scrubSecrets(resources[0], secrets).slice(0, 240) } : {}), ...(s.agent ? { agent: s.agent } : {}), ...(classified.message ? { message: scrubSecrets(classified.message, secrets) } : {}),
               };
               s.activeTurn.hasTextAfterLastPermissionDenial = false;
             }
@@ -4020,7 +4047,7 @@ export class AgySessionBridge {
   private handleProcExit(s: BridgeSession, proc: AcpProcess, code: number | null, signal: NodeJS.Signals | null, tail: string, disposedByBridge: boolean): void {
     this.deleteActiveProc(proc);
     if (disposedByBridge || this.disposed || this.intentionallyDisposed.has(proc) || (s.proc && s.proc !== proc)) return;
-    s.lastError = `agy acp exited (code=${code}, signal=${signal})${tail ? `: ${tail.split("\n").at(-1)}` : ""}`;
+    s.lastError = scrubSecrets(`agy acp exited (code=${code}, signal=${signal})${tail ? `: ${tail.split("\n").at(-1)}` : ""}`, this.activeAuthSecrets());
     this.resetSessionProcFields(s, proc); void this.revokeSessionCapabilities(s.sessionID, { preserveSubagentRuns: true });
     const ownedPermissionIds = [...this.pendingPermissions.values()].filter((e) => e.sessionID === s.sessionID).map((e) => e.acpPermissionId);
     this.cancelPendingPermissions(s.sessionID); void this.cancelPendingForms(s.sessionID);
@@ -5872,7 +5899,7 @@ export class AgySessionBridge {
       };
       const applyLeg = () => raceAbort(proc.setModel(acpSessionId, target.acpModelId, abortSignal));
       const [pFn, fFn] = s.hasConfigModelOption ? [applyCfg, applyLeg] : [applyLeg, applyCfg];
-      const failMsg = (err: unknown) => { const msg = err instanceof Error ? err.message : String(err); s.lastError = msg; return `Failed to select Antigravity model "${target.acpModelId}": ${msg}`; };
+      const failMsg = (err: unknown) => { const msg = scrubSecrets(err instanceof Error ? err.message : String(err), this.activeAuthSecrets()); s.lastError = msg; return `Failed to select Antigravity model "${target.acpModelId}": ${msg}`; };
       try { await pFn(); s.lastModelId = target.acpModelId; s.lastAppliedThoughtLevel = target.thoughtLevel; return undefined; }
       catch (pErr) {
         if (abortSignal?.aborted) throw new Error("Aborted");
@@ -5968,7 +5995,7 @@ export class AgySessionBridge {
             if (combinedAbort.signal.aborted) throw new Error("Aborted");
             if (cooldownAfterQueue) { isLocalGateRefusal = true; throw new Error(formatCircuitOpenMessage(cooldownAfterQueue)); }
             const auth = await raceAbort(this.resolveAuth());
-            secrets = auth.apiKey ? [auth.apiKey] : undefined;
+            secrets = this.activeAuthSecrets(auth.apiKey);
             carryWindow = Math.max(secrets?.reduce((m, s) => Math.max(m, s.length), 0) ?? 0, MAX_PATTERN_SECRET_LEN) + 64;
             btwAuthIdentity = auth.identity;
             const tosAfterAuth = this.getTosDisabledState(auth.identity ?? this.lastAuthIdentity);
@@ -6074,9 +6101,10 @@ export class AgySessionBridge {
             safeEnqueue({ type: "finish", finishReason: { unified: mapped.unified, raw: mapped.raw }, usage: buildUsage(promptRes?.usage) });
           } catch (err) {
             const rawMsg = err instanceof Error ? err.message : String(err ?? "");
-            const safeMessage = scrubSecrets(timedOut ? `Side question timed out after ${btwTimeoutMs}ms` : rawMsg, secrets) || "Antigravity side question failed";
+            const catchSecrets = this.activeAuthSecrets(secrets);
+            const safeMessage = scrubSecrets(timedOut ? `Side question timed out after ${btwTimeoutMs}ms` : rawMsg, catchSecrets) || "Antigravity side question failed";
             if (!isLocalGateRefusal && (isTosDisabledError(safeMessage) || isQuotaFailureError(safeMessage) || isGlobalBreakerError(safeMessage))) {
-              try { this.recordUpstreamFailure(safeMessage, { modelID, secrets, identity: btwAuthIdentity }); } catch {}
+              try { this.recordUpstreamFailure(safeMessage, { modelID, secrets: catchSecrets, identity: btwAuthIdentity }); } catch {}
             }
             flushTextCarry();
             if (textStarted) safeEnqueue({ type: "text-end", id: textId });
@@ -6341,10 +6369,10 @@ export class AgySessionBridge {
           try { ensured = await bridge.ensureAcpSession(s, target.acpModelId, turnContext, storedCtx, { signal: abortSignal }); }
           catch (err) {
             if (abortSignal?.aborted) throw err;
-            const msg = err instanceof Error ? err.message : String(err);
+            const secrets = bridge.activeAuthSecrets(), msg = scrubSecrets(err instanceof Error ? err.message : String(err), secrets);
             if (err instanceof AgyNotFoundError || (err as NodeJS.ErrnoException)?.code === "ENOENT") { clearPreparing(); s.lastError = msg; clearRefusedMarkerFlush(s); return { stream: bridge.immediateStream("agy_unavailable", msg) }; }
-            if (/Session was deleted|plugin was disposed/i.test(msg)) throw err;
-            throw toUpstreamApiCallError(err);
+            if (/Session was deleted|plugin was disposed/i.test(msg)) throw bridge.scrubError(err, secrets);
+            throw toUpstreamApiCallError(bridge.scrubError(err, secrets));
           }
           if (abortSignal?.aborted) throw new Error("Aborted");
           const modelErr = await bridge.applyModelSelection(s, ensured.proc, ensured.acpSessionId, target, raceAbort, abortSignal);
@@ -6368,7 +6396,7 @@ export class AgySessionBridge {
           clearPreparing();
           clearRefusedMarkerFlush(s);
           if (abortSignal?.aborted) return { stream: errorStream(new Error("Aborted")) };
-          throw toUpstreamApiCallError(err);
+          throw toUpstreamApiCallError(bridge.scrubError(err, bridge.activeAuthSecrets()));
         }
 
         let liveProc = ensured.proc, liveAcpSid = ensured.acpSessionId;
@@ -6489,7 +6517,7 @@ export class AgySessionBridge {
               })().catch(async (err) => {
                 if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) { finishInterruptedTurn(); return; }
                 const isAcpCancelled = (err as { acpCode?: unknown } | null)?.acpCode === -32800;
-                const error = err instanceof Error ? err : new Error(String(err));
+                const error = bridge.scrubError(err, bridge.activeAuthSecrets());
                 if (!isAcpCancelled && (API_ERROR_ABORT_PATTERN.test(error.message) || isQuotaFailureError(error.message) || isGlobalBreakerError(error.message))) return bridge.handleUpstreamApiError(s, turn, error.message, liveProc, liveAcpSid, modelID, false);
                 if ((turn.cancelled || isAcpCancelled) && turn.promptInFlight) await bridge.persistTurnHistoryCheckpoints(s, turn, true);
                 if (isAcpCancelled || (turn.cancelled && turn.cancelReason !== "Session execution failed")) { finishCancelledTurn("cancelled"); return; }

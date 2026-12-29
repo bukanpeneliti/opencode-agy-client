@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
 const ELIGIBLE_FILE_RE = /^(src|test|scripts)\/.*\.(ts|tsx|mts|cts|js|mjs|cjs)$/;
@@ -40,6 +40,12 @@ function unwrapParens(expr) {
   return current;
 }
 
+function unwrapTypeParens(typeNode) {
+  let current = typeNode;
+  while (ts.isParenthesizedTypeNode(current)) current = current.type;
+  return current;
+}
+
 function getStaticMemberAccess(expr) {
   const target = unwrapParens(expr);
   if (ts.isPropertyAccessExpression(target)) {
@@ -52,7 +58,8 @@ function getStaticMemberAccess(expr) {
 }
 
 function isJsonParseCall(expr) {
-  const unwrapped = unwrapParens(expr);
+  let unwrapped = unwrapParens(expr);
+  while (ts.isNonNullExpression(unwrapped)) unwrapped = unwrapParens(unwrapped.expression);
   if (!ts.isCallExpression(unwrapped)) return false;
   const member = getStaticMemberAccess(unwrapped.expression);
   if (!member || member.property !== "parse") return false;
@@ -124,15 +131,31 @@ export function lintSourceText(filePath, sourceText, options = undefined) {
   const changedLines = options?.changedLines;
   const diagnostics = [];
 
-  const report = (node, rule, message) => {
+  const report = (node, rule, message, spanNode = node) => {
     const start = node.getStart(sourceFile);
     const lc = sourceFile.getLineAndCharacterOfPosition(start);
-    const line = lc.line + 1;
-    if (changedLines && !changedLines.has(line)) return;
+    let line = lc.line + 1;
+    let column = lc.character + 1;
+    if (changedLines && !changedLines.has(line)) {
+      const spanStart = spanNode.getStart(sourceFile);
+      const spanEnd = Math.max(spanStart, spanNode.getEnd() - 1);
+      const spanStartLine = sourceFile.getLineAndCharacterOfPosition(spanStart).line + 1;
+      const spanEndLine = sourceFile.getLineAndCharacterOfPosition(spanEnd).line + 1;
+      let matchedLine;
+      for (let candidate = spanStartLine; candidate <= spanEndLine; candidate++) {
+        if (changedLines.has(candidate)) {
+          matchedLine = candidate;
+          break;
+        }
+      }
+      if (matchedLine === undefined) return;
+      line = matchedLine;
+      column = 1;
+    }
     diagnostics.push({
       file: normalizedPath,
       line,
-      column: lc.character + 1,
+      column,
       rule,
       message,
     });
@@ -140,11 +163,12 @@ export function lintSourceText(filePath, sourceText, options = undefined) {
 
   const visit = (node) => {
     if (ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) {
-      if (node.type.kind === ts.SyntaxKind.AnyKeyword) {
+      const castType = unwrapTypeParens(node.type);
+      if (castType.kind === ts.SyntaxKind.AnyKeyword) {
         const nodeLine = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
-        const typeLine = sourceFile.getLineAndCharacterOfPosition(node.type.getStart(sourceFile)).line + 1;
+        const typeLine = sourceFile.getLineAndCharacterOfPosition(castType.getStart(sourceFile)).line + 1;
         if (!hasSafetyJustification(typeLine, lines, safetyLines) && !hasSafetyJustification(nodeLine, lines, safetyLines)) {
-          report(node.type, "no-unjustified-any", "Avoid casting to `any` without a `SAFETY:` comment on the same or preceding non-blank line.");
+          report(castType, "no-unjustified-any", "Avoid casting to `any` without a `SAFETY:` comment on the same or preceding non-blank line.", node);
         }
       }
       if (isJsonParseCall(node.expression)) {
@@ -313,7 +337,10 @@ function collectTargets(opts, repoRoot) {
   }
   const diffTarget = opts.committed ? `${baseRef}...HEAD` : baseRef;
 
-  const diffOut = runGit(["diff", "-U0", "--diff-filter=ACMR", diffTarget], repoRoot);
+  const diffOut = runGit(
+    ["diff", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "-U0", "--diff-filter=ACMR", diffTarget],
+    repoRoot,
+  );
   const fileMap = parseUnifiedDiffLines(diffOut);
 
   if (!opts.committed) {
@@ -377,7 +404,22 @@ function runCli(argv) {
   return 1;
 }
 
-const isMain = process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
-if (isMain) {
+function canonicalEntryPath(filePath) {
+  const resolved = path.resolve(filePath);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function isMainEntry() {
+  if (!process.argv[1]) return false;
+  const entryPath = canonicalEntryPath(process.argv[1]);
+  const modulePath = canonicalEntryPath(fileURLToPath(import.meta.url));
+  return process.platform === "win32" ? entryPath.toLowerCase() === modulePath.toLowerCase() : entryPath === modulePath;
+}
+
+if (isMainEntry()) {
   process.exitCode = runCli(process.argv.slice(2));
 }

@@ -398,6 +398,22 @@ if (restartResult.status !== 0) {
 console.log("OpenCode service restart complete.");
 }
 
-if (process.argv[1] && samePath(process.argv[1], fileURLToPath(import.meta.url))) {
+function canonicalEntryPath(filePath) {
+  const resolved = path.resolve(filePath);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function isMainEntry() {
+  if (!process.argv[1]) return false;
+  const entryPath = canonicalEntryPath(process.argv[1]);
+  const modulePath = canonicalEntryPath(fileURLToPath(import.meta.url));
+  return process.platform === "win32" ? entryPath.toLowerCase() === modulePath.toLowerCase() : entryPath === modulePath;
+}
+
+if (isMainEntry()) {
   main();
 }

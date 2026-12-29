@@ -10647,3 +10647,265 @@ describe("session bridge regression fixes Bugs 31-32", () => {
     }
   });
 });
+
+describe("session bridge regression fixes B9 B10 B13", () => {
+  test("B9(a) refuses pending batch-flush marker turns without sticking pendingBatchFlush", async () => {
+    for (const mode of ["cooldown", "abort", "model-select"] as const) {
+      await withTempDir(`agy-b9a-${mode}-`, async (directory) => {
+        const harness = createBridgeHarness(directory);
+        const { bridge } = harness;
+        // SAFETY: test inspects private session state and seeds a cooldown or failing proc.
+        const anyBridge = bridge as any;
+        const sid = `ses_b9a_${mode.replace("-", "_")}`;
+        const syntheticCalls: Array<Record<string, unknown>> = [];
+        anyBridge.ctx.session.synthetic = async (input: any) => { syntheticCalls.push(input); };
+        anyBridge.bridgeOptions.batchFlushGraceMs = 0;
+        const buffered =
+          '<background-result kind="subagent" sessionID="ses_child_b9a" state="completed">b9-buffered</background-result>';
+        const s = anyBridge.getOrCreateSession(sid);
+        s.cwd = directory;
+        s.agent = "build";
+        s.bufferedBackgroundResults = [buffered];
+        s.pendingBatchFlush = true;
+        if (mode === "cooldown") {
+          anyBridge.cooldownsByBucket.set("global", {
+            until: Date.now() + 60_000,
+            reason: "B9 cooldown refusal",
+            startedAt: Date.now(),
+          });
+        }
+        if (mode === "model-select") {
+          const originalCreate = anyBridge.createProcFn.bind(anyBridge);
+          anyBridge.createProcFn = (procOptions: any) => {
+            const proc = originalCreate(procOptions);
+            proc.setModel = async () => { throw new Error("model unavailable"); };
+            return proc;
+          };
+        }
+        const controller = new AbortController();
+        if (mode === "abort") controller.abort();
+        const modelID = mode === "model-select" ? "gemini-4-carbon" : "gemini-4-neon";
+        // SAFETY: test passes minimal OpenCode stream options accepted by doStream.
+        const { stream } = await bridge.createLanguageModel(modelID).doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "[opencode-agy-client:batch-flush]" }] }],
+          headers: primaryHeaders(sid, "build"),
+          ...(mode === "abort" ? { abortSignal: controller.signal } : {}),
+        } as any);
+        await drainStreamSummary(stream);
+        expect(s.pendingBatchFlush).toBe(false);
+        expect(s.bufferedBackgroundResults).toEqual([buffered]);
+        bridge.notifySubagentRunsDrained(sid);
+        expect(s.pendingBatchFlush).toBe(true);
+        expect(syntheticCalls).toHaveLength(1);
+        expect(syntheticCalls[0]).toMatchObject({
+          sessionID: sid,
+          text: "[opencode-agy-client:batch-flush]",
+          resume: true,
+        });
+      });
+    }
+  });
+
+  test("B9(b) session_replaced exit retries drained buffered background results", async () => {
+    await withTempDir("agy-b9b-session-replaced-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge } = harness;
+      // SAFETY: test inspects private session state and stubs broker reconciliation and proc creation.
+      const anyBridge = bridge as any;
+      const sid = "ses_b9b_session_replaced";
+      const syntheticCalls: Array<Record<string, unknown>> = [];
+      anyBridge.ctx.session.synthetic = async (input: any) => { syntheticCalls.push(input); };
+      anyBridge.bridgeOptions.batchFlushGraceMs = 0;
+      const buffered =
+        '<background-result kind="subagent" sessionID="ses_child_b9b" state="completed">b9b-buffered</background-result>';
+      const fakeBroker: Record<string, any> = {
+        isEnabled: true,
+        isChildSession: () => false,
+        ownsChildSession: () => false,
+        hasActiveRuns: () => false,
+        hasOtherActiveRuns: () => false,
+        listActiveRuns: () => [],
+        reconcileActiveRuns: async () => {
+          const s = anyBridge.getOrCreateSession(sid);
+          if (s.proc) s.proc.isClosed = true;
+          s.bufferedBackgroundResults = [buffered];
+        },
+        buildMcpServer: async () => undefined,
+        revokeSession: async () => {},
+      };
+      anyBridge.bridgeOptions.subagentBroker = fakeBroker;
+      const originalCreate = anyBridge.createProcFn.bind(anyBridge);
+      let procCount = 0;
+      anyBridge.createProcFn = (procOptions: any) => {
+        procCount += 1;
+        if (procCount > 1) throw new Error("revive proc unavailable");
+        return originalCreate(procOptions);
+      };
+      // SAFETY: test passes minimal OpenCode stream options accepted by doStream.
+      const { stream } = await bridge.createLanguageModel("gemini-4-neon").doStream({
+        prompt: userPrompt,
+        headers: primaryHeaders(sid, "build"),
+      } as any);
+      const summary = await drainStreamSummary(stream);
+      expect(summary.rawFinish).toBe("session_replaced");
+      const s = anyBridge.sessions.get(sid);
+      expect(s.activeTurn).toBeUndefined();
+      expect(s.bufferedBackgroundResults).toEqual([buffered]);
+      expect(s.pendingBatchFlush).toBe(true);
+      expect(syntheticCalls).toHaveLength(1);
+      expect(syntheticCalls[0]).toMatchObject({
+        sessionID: sid,
+        text: "[opencode-agy-client:batch-flush]",
+        resume: true,
+      });
+    });
+  });
+
+  test("B10(a) overlapTeardown neutralizes retiring proc handlers before async closeSession resolves", async () => {
+    await withTempDir("agy-b10a-overlap-handlers-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge } = harness;
+      // SAFETY: test installs a fake retiring proc and inspects private session/proc state.
+      const anyBridge = bridge as any;
+      const sid = "ses_b10a_overlap_handlers";
+      let markCloseStarted: () => void = () => {};
+      const closeStarted = new Promise<void>((resolve) => { markCloseStarted = resolve; });
+      let releaseClose: () => void = () => {};
+      const closeGate = new Promise<void>((resolve) => { releaseClose = resolve; });
+      const callbackCalls: string[] = [];
+      const handlers: Record<string, (...args: any[]) => any> = {
+        onUpdate: () => { callbackCalls.push("update"); },
+        onPermissionRequest: async () => { callbackCalls.push("permission"); return { outcome: "cancelled" }; },
+        onElicitationRequest: async () => { callbackCalls.push("elicitation"); return { action: "cancel" }; },
+        onExit: () => { callbackCalls.push("exit"); },
+      };
+      const oldProc: Record<string, any> = {
+        isClosed: false,
+        supportsCloseSession: () => true,
+        closeSession: async () => {
+          markCloseStarted();
+          await closeGate;
+        },
+        dispose: async () => { oldProc.isClosed = true; },
+        rebindHandlers: (next: Record<string, any>) => { Object.assign(handlers, next); },
+      };
+      const s = anyBridge.getOrCreateSession(sid);
+      s.cwd = directory;
+      s.proc = oldProc;
+      s.acpSessionId = "acp-b10a-old";
+      anyBridge.activeProcs.add(oldProc);
+      await bridge.resetSession(sid, { reason: "Session history changed", overlapTeardown: true });
+      await closeStarted;
+      expect(s.proc).toBeUndefined();
+      expect(s.acpSessionId).toBeUndefined();
+      try {
+        handlers.onUpdate?.("acp-b10a-old", {
+          sessionUpdate: "session_info_update",
+          title: "Stale Old Title",
+        });
+        await handlers.onPermissionRequest?.({});
+        await handlers.onElicitationRequest?.({});
+        handlers.onExit?.(1, null, "");
+        expect(callbackCalls).toEqual([]);
+      } finally {
+        releaseClose();
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("B10(b) concurrent resetSession or handleSessionMoved stops stale fork persistence", async () => {
+    for (const mode of ["reset", "moved"] as const) {
+      await withTempDir(`agy-b10b-fork-${mode}-`, async (directory) => {
+        const harness = createBridgeHarness(directory);
+        const { bridge, storage } = harness;
+        // SAFETY: test overrides the fake ACP proc forkSession and inspects private session state.
+        const anyBridge = bridge as any;
+        const parentID = `ses_b10b_parent_${mode}`;
+        const childID = `ses_b10b_child_${mode}`;
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        // SAFETY: test passes minimal OpenCode stream options accepted by doStream.
+        const warm = await model.doStream({
+          prompt: userPrompt,
+          headers: primaryHeaders(parentID, "build"),
+        } as any);
+        await drainStream(warm.stream);
+        const parent = anyBridge.sessions.get(parentID);
+        expect(parent?.proc).toBeTruthy();
+        let markForkEntered: () => void = () => {};
+        const forkEntered = new Promise<void>((resolve) => { markForkEntered = resolve; });
+        let releaseFork: () => void = () => {};
+        const forkGate = new Promise<void>((resolve) => { releaseFork = resolve; });
+        parent.proc.forkSession = async () => {
+          markForkEntered();
+          await forkGate;
+          return { sessionId: `acp-b10b-fork-${mode}`, models: { currentModelId: "gemini-4-neon" } };
+        };
+        const child = anyBridge.getOrCreateSession(childID);
+        child.cwd = directory;
+        const forkPromise = bridge.handleSessionForked(childID, {
+          parentID,
+          boundary: { type: "through" },
+          cwd: directory,
+        });
+        await forkEntered;
+        if (mode === "reset") await bridge.resetSession(childID, { reason: "Session history changed" });
+        else await bridge.handleSessionMoved(childID, path.join(directory, "moved"));
+        releaseFork();
+        await forkPromise;
+        expect(storage.data.has(`opencode-agy-client:session:${childID}`)).toBe(false);
+        expect(storage.data.has(`opencode-agy-client:agent:${childID}`)).toBe(false);
+        expect(child.acpSessionId).toBeUndefined();
+        expect(child.injectedAgentInstructions).toBeUndefined();
+      });
+    }
+  });
+
+  test("B13 late standalone agentSystem for the same agent injects wrapper and records hash", async () => {
+    for (const mode of ["undefined", "contained"] as const) {
+      await withTempDir(`agy-b13-${mode}-`, async (directory) => {
+        const harness = createBridgeHarness(directory);
+        const { bridge, promptCalls, storage } = harness;
+        const sid = `ses_b13_${mode}`;
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const firstOptions = mode === "undefined"
+          ? { agent: "alpha", instructions: "SESSION INSTRUCTIONS" }
+          : {
+              agent: "alpha",
+              agentSystem: "ALPHA SHARED SYSTEM",
+              instructions: "SESSION INSTRUCTIONS\n\nALPHA SHARED SYSTEM",
+            };
+        await streamTurn(model, sid, {
+          agent: "alpha",
+          providerOptions: { [ACP_PROVIDER_ID]: firstOptions },
+        });
+        expect(promptText(promptCalls.slice(0, 1))).not.toContain("[Active OpenCode agent: alpha]");
+        const beforeSecond = promptCalls.length;
+        const secondPrompt = [
+          ...userPrompt,
+          { role: "assistant", content: [{ type: "text", text: "Completed" }] },
+          { role: "user", content: [{ type: "text", text: "second turn" }] },
+        ];
+        await streamTurn(model, sid, {
+          prompt: secondPrompt,
+          agent: "alpha",
+          providerOptions: {
+            [ACP_PROVIDER_ID]: {
+              agent: "alpha",
+              agentSystem: "ALPHA LATE SYSTEM",
+              instructions: firstOptions.instructions,
+            },
+          },
+        });
+        const secondText = promptText(promptCalls.slice(beforeSecond));
+        expect(secondText).toContain("[Active OpenCode agent: alpha]");
+        expect(secondText).toContain("ALPHA LATE SYSTEM");
+        // SAFETY: test inspects private session agent hash state.
+        const s = (bridge as any).sessions.get(sid);
+        const expectedHash = createHash("sha256").update("ALPHA LATE SYSTEM").digest("hex");
+        expect(s.injectedAgentInstructionsHash).toBe(expectedHash);
+        expect(storage.data.get(`opencode-agy-client:agent-hash:${sid}`)).toBe(expectedHash);
+      });
+    }
+  });
+});

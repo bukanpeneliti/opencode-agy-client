@@ -22,7 +22,7 @@ interface RuneTaskHandle {
   cancel(): void;
 }
 
-interface RuneHarnessOptions {
+export interface RuneHarnessOptions {
   confirmResult?: boolean;
   pluginList?: any[];
   pluginListResult?: { ok: boolean; status?: number; json?: any; text?: string; error?: string };
@@ -747,6 +747,68 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
       return storeMemorySetCounts.get(name) ?? 0;
     },
   };
+}
+
+export interface RuneQuotaEntry {
+  readonly name: string;
+  readonly label: string;
+  readonly percentRemaining: number;
+  readonly resetTimeIso?: string;
+  readonly [key: string]: any;
+}
+
+export function quotaEntry(
+  name = "gemini-2.5-pro",
+  label = name === "gemini-2.5-pro" ? "Gemini 2.5 Pro" : name,
+  percentRemaining = 82,
+  extra: Record<string, any> = {},
+): RuneQuotaEntry {
+  return { name, label, percentRemaining, ...extra };
+}
+
+export interface BootQuotaHarnessOptions extends RuneHarnessOptions {
+  readonly settings?: Record<string, any>;
+  readonly quota?: { readonly entries?: readonly RuneQuotaEntry[]; readonly text?: string; readonly updatedAt?: number } | ((harness: RuneHarness) => unknown | Promise<unknown>);
+  readonly entries?: readonly RuneQuotaEntry[];
+  readonly text?: string;
+  readonly routeSession?:
+    | boolean
+    | string
+    | {
+        readonly id?: string;
+        readonly providerId?: string;
+        readonly modelId?: string;
+        readonly directory?: string;
+      };
+  readonly boot?: boolean;
+}
+
+export async function bootQuotaHarness(options: BootQuotaHarnessOptions = {}): Promise<RuneHarness> {
+  const { settings, quota, entries, text, routeSession = true, boot = true, ...harnessOptions } = options;
+  const harness = createRuneHarness(harnessOptions);
+  harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload(settings ?? {})));
+  harness.rpcHandlers.set("quota", async () => {
+    if (typeof quota === "function") return rpcOutput(await quota(harness));
+    const payload = quota ?? { entries: entries ?? [quotaEntry()], text: text ?? "" };
+    return rpcOutput(payload);
+  });
+  if (routeSession !== false) {
+    const route = routeSession === true ? {} : typeof routeSession === "string" ? { id: routeSession } : routeSession;
+    const id = route.id ?? "s2";
+    const session = {
+      id,
+      providerId: route.providerId ?? RUNE_PROVIDER_ID,
+      modelId: route.modelId ?? "gemini-2.5-pro",
+      directory: route.directory ?? "C:\\ws",
+    };
+    harness.sessions.routed = session;
+    harness.sessions.byId.set(id, session);
+  }
+  if (boot) {
+    harness.boot();
+    await flushMicrotasks();
+  }
+  return harness;
 }
 
 export type RuneHarness = ReturnType<typeof createRuneHarness>;

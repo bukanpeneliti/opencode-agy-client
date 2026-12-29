@@ -1,5 +1,6 @@
 import { expect } from "bun:test";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { CodeModeHost } from "../../src/code-mode-host.js";
@@ -372,5 +373,250 @@ export async function runMcpDisposeAction(
     boundPort,
     disposedFlag,
     enabled: status.enabled,
+  };
+}
+
+export interface StdioMcpServerScriptOptions {
+  readonly name?: string;
+  readonly version?: string;
+  readonly protocolVersion?: string;
+  readonly tools?: ReadonlyArray<Record<string, unknown> | string>;
+  readonly prelude?: string;
+  readonly handlerBody?: string;
+  readonly initializeResult?: Record<string, unknown>;
+  readonly toolCallResult?: unknown;
+}
+
+export function stdioMcpServerScript(options: StdioMcpServerScriptOptions = {}): string {
+  const tools = (options.tools ?? []).map((tool) =>
+    typeof tool === "string"
+      ? { name: tool, description: tool, inputSchema: { type: "object", properties: {} } }
+      : tool,
+  );
+  const initializeResult = {
+    protocolVersion: options.protocolVersion ?? "2025-06-18",
+    capabilities: { tools: {} },
+    serverInfo: { name: options.name ?? "fake-mcp", version: options.version ?? "1.0.0" },
+    ...(options.initializeResult ?? {}),
+  };
+  const callResult =
+    options.toolCallResult === undefined
+      ? '{ content: [{ type: "text", text: JSON.stringify({ ok: true, tool: msg.params && msg.params.name }) }] }'
+      : typeof options.toolCallResult === "string"
+        ? options.toolCallResult
+        : JSON.stringify(options.toolCallResult);
+  const handlerLines = options.handlerBody
+    ? options.handlerBody.split(/\r?\n/).map((line) => `  ${line}`)
+    : [];
+  return [
+    'const readline = require("node:readline");',
+    ...(options.prelude ? [options.prelude] : []),
+    'const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });',
+    `const initializeResult = ${JSON.stringify(initializeResult)};`,
+    `const tools = ${JSON.stringify(tools)};`,
+    'rl.on("line", (line) => {',
+    "  let msg;",
+    "  try { msg = JSON.parse(line); } catch { return; }",
+    '  if (!msg || typeof msg !== "object" || msg.id === undefined) return;',
+    ...handlerLines,
+    "  let result;",
+    '  if (msg.method === "initialize") {',
+    "    result = initializeResult;",
+    '  } else if (msg.method === "tools/list") {',
+    "    result = { tools };",
+    '  } else if (msg.method === "tools/call") {',
+    `    result = ${callResult};`,
+    "  }",
+    '  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\\n");',
+    "});",
+  ].join("\n");
+}
+
+export async function withLoopbackServer<T>(
+  handler: http.RequestListener,
+  run: (port: number, server: http.Server) => Promise<T> | T,
+): Promise<T> {
+  const server = http.createServer(handler);
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("expected TCP server address");
+  try {
+    return await run(address.port, server);
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}
+
+export interface PostJsonRpcOptions {
+  readonly method?: string;
+  readonly params?: unknown;
+  readonly id?: number | string | null;
+  readonly token?: string;
+  readonly auth?: string;
+  readonly headers?: Record<string, string>;
+  readonly timeoutMs?: number;
+  readonly body?: Record<string, unknown>;
+}
+
+export async function postJsonRpc<T = any>(
+  url: string,
+  options: PostJsonRpcOptions = {},
+): Promise<{ readonly status: number; readonly headers: Headers; readonly text: string; readonly body: T }> {
+  const auth = options.auth ?? (options.token !== undefined ? `Bearer ${options.token}` : undefined);
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(auth ? { Authorization: auth } : {}),
+      ...(options.headers ?? {}),
+    },
+    body: JSON.stringify(
+      options.body ?? {
+        jsonrpc: "2.0",
+        id: options.id === undefined ? 1 : options.id,
+        method: options.method ?? "tools/list",
+        ...(options.params !== undefined ? { params: options.params } : {}),
+      },
+    ),
+    ...(options.timeoutMs !== undefined ? { signal: AbortSignal.timeout(options.timeoutMs) } : {}),
+  });
+  const text = await response.text();
+  const body: T = text ? JSON.parse(text) : (undefined as T);
+  return { status: response.status, headers: response.headers, text, body };
+}
+
+export function makeOpenCodeTool(name: string, overrides?: Record<string, any>): Record<string, any>;
+export function makeOpenCodeTool(
+  namespace: string,
+  name: string,
+  description: string,
+  execute?: (input: any, context: any) => any,
+  extra?: Record<string, any>,
+  extraOptions?: Record<string, any>,
+): Record<string, any>;
+export function makeOpenCodeTool(
+  first: string,
+  second: string | Record<string, any> = {},
+  description?: string,
+  execute?: (input: any, context: any) => any,
+  extra: Record<string, any> = {},
+  extraOptions: Record<string, any> = {},
+): Record<string, any> {
+  if (typeof second === "string") {
+    const namespace = first;
+    const name = second;
+    return {
+      id: `${namespace}_${name}`,
+      name,
+      description: description ?? name,
+      input: { type: "object", properties: {} },
+      options: { namespace, ...extraOptions },
+      execute: execute ?? (async () => ({ output: { ok: true } })),
+      ...extra,
+    };
+  }
+  const {
+    namespace = "reg",
+    id = `${namespace}_${first}`,
+    description: desc = first,
+    input = { type: "object", properties: {} },
+    options = {},
+    execute: fn = async () => ({ output: { ok: true } }),
+    ...rest
+  } = second;
+  return {
+    id,
+    name: first,
+    description: desc,
+    input,
+    options: { namespace, ...options },
+    execute: fn,
+    ...rest,
+  };
+}
+
+export function makeTrackedSubagentChildState(overrides: Record<string, any> = {}) {
+  const {
+    id = "child-1",
+    parentID = "p1",
+    parentSessionID,
+    agent = "explore",
+    model = { providerID: "openai", id: "gpt-5.4" },
+    runID = `${id}-run`,
+    description,
+    metadata,
+    time,
+    inFlightPrompts = 1,
+    ...rest
+  } = overrides;
+  const resolvedParentID = parentSessionID ?? parentID;
+  const child: Record<string, any> = makeSubagentChildState({
+    id,
+    parentID: resolvedParentID,
+    agent,
+    model,
+    metadata: metadata ?? {
+      opencodeAgyClientSubagent: {
+        parentSessionID: resolvedParentID,
+        agent,
+        runID,
+        model: `${model.providerID}/${model.id}`,
+        ...(description !== undefined ? { description } : {}),
+      },
+    },
+    time: time ?? { busy: Date.now() - 1_000, idle: Date.now() - 2_000 },
+    inFlightPrompts,
+    ...rest,
+  });
+  child.complete = (text = "done", options: { readonly finish?: string } = {}) => {
+    child.messages.push({ type: "assistant", finish: options.finish ?? "stop", content: [{ type: "text", text }] });
+    child.inFlightPrompts = 0;
+    flushWaiters(child);
+  };
+  return child;
+}
+
+export async function callSubagentRaw(
+  target: {
+    readonly broker?: { handleMcpRpc(cap: any, message: unknown, signal: AbortSignal): Promise<any> };
+    handleMcpRpc?(cap: any, message: unknown, signal: AbortSignal): Promise<any>;
+    nextRpcId?: number;
+  },
+  cap: any,
+  name: "run" | "cancel",
+  args: Record<string, unknown>,
+  options: { readonly id?: number; readonly signal?: AbortSignal } = {},
+) {
+  const broker = target.broker ?? target;
+  if (typeof broker.handleMcpRpc !== "function") throw new TypeError("callSubagentRaw requires a broker with handleMcpRpc");
+  const id = options.id ?? (target.nextRpcId = (target.nextRpcId ?? 0) + 1);
+  return await broker.handleMcpRpc(
+    cap,
+    { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } },
+    options.signal ?? new AbortController().signal,
+  );
+}
+
+export function gateMethodOnce(
+  target: Record<string, unknown>,
+  method: string,
+  gate: Gate,
+  when: (...args: any[]) => boolean = () => true,
+): void {
+  const original = target[method];
+  if (typeof original !== "function") throw new TypeError(`Expected ${method} to be a function`);
+  const originalFn = original as (...args: any[]) => unknown;
+  let gated = false;
+  target[method] = async function (this: unknown, ...args: any[]) {
+    if (!gated && when(...args)) {
+      gated = true;
+      gate.markEntered();
+      await gate.releasePromise;
+    }
+    return await originalFn.apply(this, args);
   };
 }

@@ -32,23 +32,11 @@ const findEnvValue = (env: NodeJS.ProcessEnv, key: string, win = false): string 
 
 /** Checks whether a file path points to an executable regular file. */
 export function isExecutableFile(filePath: string, isWin = process.platform === "win32"): boolean {
-  try {
-    if (!fs.statSync(filePath).isFile()) return false;
-    if (!isWin) fs.accessSync(filePath, fs.constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
+  try { if (!fs.statSync(filePath).isFile()) return false; if (!isWin) fs.accessSync(filePath, fs.constants.X_OK); return true; } catch { return false; }
 }
 
 export async function isExecutableFileAsync(filePath: string, isWin = process.platform === "win32"): Promise<boolean> {
-  try {
-    if (!(await fs.promises.stat(filePath)).isFile()) return false;
-    if (!isWin) await fs.promises.access(filePath, fs.constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
+  try { if (!(await fs.promises.stat(filePath)).isFile()) return false; if (!isWin) await fs.promises.access(filePath, fs.constants.X_OK); return true; } catch { return false; }
 }
 
 const MAX_BINARY_CACHE_ENTRIES = 16;
@@ -195,6 +183,22 @@ function buildAgyBinaryLookupPlan(env: NodeJS.ProcessEnv, isWin: boolean): AgyBi
   return { kind: "tiers", tiers: [...plan.nativeTiers.map((candidates) => ({ candidates })), { candidates: fallbackAgyCandidates(env, isWin) }, { candidates: plan.shimTier, shim: true }] };
 }
 
+function resolveAgyBinaryWithChecks(lookup: AgyBinaryLookupPlan, cacheKey: string, canCache: () => boolean, executable: (filePath: string) => boolean, firstExecutable: (candidates: readonly string[]) => string | undefined): AgyBinaryDiagnostic;
+function resolveAgyBinaryWithChecks(lookup: AgyBinaryLookupPlan, cacheKey: string, canCache: () => boolean, executable: (filePath: string) => Promise<boolean>, firstExecutable: (candidates: readonly string[]) => Promise<string | undefined>): Promise<AgyBinaryDiagnostic>;
+function resolveAgyBinaryWithChecks(lookup: AgyBinaryLookupPlan, cacheKey: string, canCache: () => boolean, executable: (filePath: string) => boolean | Promise<boolean>, firstExecutable: (candidates: readonly string[]) => string | undefined | Promise<string | undefined>): AgyBinaryDiagnostic | Promise<AgyBinaryDiagnostic> {
+  const found = (hit: string, shim?: boolean): AgyBinaryDiagnostic => shim ? shimDiagnostic(hit) : resolvedBinaryDiagnostic(hit, cacheKey, canCache);
+  if (lookup.kind === "override") {
+    const value = lookup.value, ok = value ? executable(value) : false;
+    return ok instanceof Promise ? ok.then((valid) => valid ? resolvedBinaryDiagnostic(value, cacheKey, canCache) : invalidOverrideDiagnostic(value)) : ok ? resolvedBinaryDiagnostic(value, cacheKey, canCache) : invalidOverrideDiagnostic(value);
+  }
+  const scan = (index: number): AgyBinaryDiagnostic | Promise<AgyBinaryDiagnostic> => {
+    if (index >= lookup.tiers.length) { if (canCache()) cacheMissingAgyBinary(cacheKey); return { path: null, error: null }; }
+    const tier = lookup.tiers[index], hit = firstExecutable(tier.candidates);
+    return hit instanceof Promise ? hit.then((path) => path ? found(path, tier.shim) : scan(index + 1)) : hit ? found(hit, tier.shim) : scan(index + 1);
+  };
+  return scan(0);
+}
+
 /** Resolves the `agy` binary without throwing for AGY_BIN or Windows shim problems, for status display. */
 export function resolveAgyBinaryDiagnostic(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): AgyBinaryDiagnostic {
   try {
@@ -207,17 +211,7 @@ export function resolveAgyBinaryDiagnostic(env: NodeJS.ProcessEnv = process.env,
       agyBinaryCache.delete(cacheKey);
     }
     agyBinaryNegativeCache.delete(cacheKey);
-
-    const lookup = buildAgyBinaryLookupPlan(env, isWin);
-    if (lookup.kind === "override") {
-      return lookup.value && isExecutableFile(lookup.value, isWin) ? resolvedBinaryDiagnostic(lookup.value, cacheKey) : invalidOverrideDiagnostic(lookup.value);
-    }
-    for (const tier of lookup.tiers) {
-      const hit = findFirstExecutableSync(tier.candidates, isWin);
-      if (hit) return tier.shim ? shimDiagnostic(hit) : resolvedBinaryDiagnostic(hit, cacheKey);
-    }
-    cacheMissingAgyBinary(cacheKey);
-    return { path: null, error: null };
+    return resolveAgyBinaryWithChecks(buildAgyBinaryLookupPlan(env, isWin), cacheKey, () => true, (value) => isExecutableFile(value, isWin), (candidates) => findFirstExecutableSync(candidates, isWin));
   } catch (err) {
     return binaryErrorDiagnostic(err);
   }
@@ -249,17 +243,7 @@ export function resolveAgyBinaryDiagnosticAsync(env: NodeJS.ProcessEnv = process
         if (isCurrent()) agyBinaryCache.delete(cacheKey);
       }
       if (isCurrent()) agyBinaryNegativeCache.delete(cacheKey);
-
-      const lookup = buildAgyBinaryLookupPlan(env, isWin);
-      if (lookup.kind === "override") {
-        return lookup.value && (await isExecutableFileAsync(lookup.value, isWin)) ? resolvedBinaryDiagnostic(lookup.value, cacheKey, isCurrent) : invalidOverrideDiagnostic(lookup.value);
-      }
-      for (const tier of lookup.tiers) {
-        const hit = await findFirstExecutableAsync(tier.candidates, isWin);
-        if (hit) return tier.shim ? shimDiagnostic(hit) : resolvedBinaryDiagnostic(hit, cacheKey, isCurrent);
-      }
-      if (isCurrent()) cacheMissingAgyBinary(cacheKey);
-      return { path: null, error: null };
+      return await resolveAgyBinaryWithChecks(buildAgyBinaryLookupPlan(env, isWin), cacheKey, isCurrent, (value) => isExecutableFileAsync(value, isWin), (candidates) => findFirstExecutableAsync(candidates, isWin));
     } catch (err) {
       return binaryErrorDiagnostic(err);
     }
@@ -281,27 +265,20 @@ export async function resolveAgyBinaryAsync(env: NodeJS.ProcessEnv = process.env
 export const scrubSecrets = (text: string, secrets?: Iterable<string>): string => scrubSecretsImpl(text, secrets);
 
 const KNOWN_AUTH_METHODS = new Set<string>(AUTH_METHODS.filter((method) => method !== ""));
-export const normalizeAcpAuthMethod = (value: string): string => {
-  const trimmed = value.trim();
-  return trimmed === "oauth-business" ? "oauth-personal" : trimmed;
-};
+export const normalizeAcpAuthMethod = (value: string): string => { const trimmed = value.trim(); return trimmed === "oauth-business" ? "oauth-personal" : trimmed; };
 export const isKnownAcpAuthMethod = (value: string): boolean => KNOWN_AUTH_METHODS.has(value);
 
 /** Resolves the ACP auth method with its source, warning when a configured value is unknown. */
 export function resolveAuthMethodDetailed(
-  configuredMethod?: string,
-  env: NodeJS.ProcessEnv = process.env,
-  platform: NodeJS.Platform = process.platform,
+  configuredMethod?: string, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform,
 ): { readonly method?: string; readonly source: "connection" | "option" | "environment" | "cached-login"; readonly warning?: string } {
   let warning: string | undefined;
-  const configuredRaw = typeof configuredMethod === "string" ? configuredMethod.trim() : "";
-  const configured = normalizeAcpAuthMethod(configuredRaw);
+  const configuredRaw = typeof configuredMethod === "string" ? configuredMethod.trim() : "", configured = normalizeAcpAuthMethod(configuredRaw);
   if (configured) {
     if (KNOWN_AUTH_METHODS.has(configured)) return { method: configured, source: "option" };
     warning = `Unknown sign-in method "${configuredRaw}". Using saved Antigravity login.`;
   }
-  const envRaw = (findEnvValue(env, "ANTIGRAVITY_ACP_AUTH_METHOD", platform === "win32") ?? "").trim();
-  const envVal = normalizeAcpAuthMethod(envRaw);
+  const envRaw = (findEnvValue(env, "ANTIGRAVITY_ACP_AUTH_METHOD", platform === "win32") ?? "").trim(), envVal = normalizeAcpAuthMethod(envRaw);
   if (envVal) {
     if (KNOWN_AUTH_METHODS.has(envVal)) return { method: envVal, source: "environment", ...(warning ? { warning } : {}) };
     warning ??= `Unknown sign-in method "${envRaw}". Using saved Antigravity login.`;
@@ -316,19 +293,11 @@ export const hasEnvGeminiApiKey = (env: NodeJS.ProcessEnv = process.env, platfor
   Boolean(findEnvValue(env, "GEMINI_API_KEY", platform === "win32")?.trim());
 
 /** Builds child env for spawning `agy`, scrubbing colliding API-key vars unless `gemini-api-key` auth is selected. */
-export function buildAgySpawnEnv(
-  source: NodeJS.ProcessEnv = process.env,
-  platform: NodeJS.Platform = process.platform,
-  configuredMethod?: string,
-  apiKey?: string,
-  overrides?: NodeJS.ProcessEnv,
-): Record<string, string | undefined> {
+export function buildAgySpawnEnv(source: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform, configuredMethod?: string, apiKey?: string, overrides?: NodeJS.ProcessEnv): Record<string, string | undefined> {
   const isWin = platform === "win32", env: Record<string, string | undefined> = overrides ? { ...source, ...overrides } : { ...source };
-  const method = resolveExplicitAcpAuthMethod(env, configuredMethod, platform);
-  const doomed = new Set(["OPENCODE_AGY_QUOTA_BRIDGE_TOKEN"]);
+  const method = resolveExplicitAcpAuthMethod(env, configuredMethod, platform), doomed = new Set(["OPENCODE_AGY_QUOTA_BRIDGE_TOKEN"]);
   if (method !== "gemini-api-key") {
-    doomed.add("GEMINI_API_KEY");
-    doomed.add("GOOGLE_API_KEY");
+    doomed.add("GEMINI_API_KEY"); doomed.add("GOOGLE_API_KEY");
     if (method !== "agent-platform") doomed.add("GOOGLE_APPLICATION_CREDENTIALS");
   }
   const norm = (k: string) => (isWin ? k.toUpperCase() : k);
@@ -503,15 +472,12 @@ export const abortError = (signal: AbortSignal): Error =>
 export const isAbortError = (err: unknown): boolean => Boolean(err && typeof err === "object" && (err as { readonly name?: unknown }).name === "AbortError");
 
 function collectQuotaSecrets(apiKey: string | undefined, env: Record<string, string | undefined>): readonly string[] {
-  const secrets = new Set<string>();
+  const secrets = new Set<string>(), isWin = process.platform === "win32";
   if (typeof apiKey === "string" && apiKey.trim()) secrets.add(apiKey.trim());
-  const isWin = process.platform === "win32";
   for (const [key, value] of Object.entries(env)) {
     const normalized = isWin ? key.toUpperCase() : key;
     if (normalized !== "GEMINI_API_KEY" && normalized !== "GOOGLE_API_KEY") continue;
-    if (typeof value !== "string") continue;
-    const trimmed = value.trim();
-    if (trimmed) secrets.add(trimmed);
+    if (typeof value === "string" && value.trim()) secrets.add(value.trim());
   }
   return [...secrets];
 }
@@ -527,9 +493,7 @@ function runAgyUsage(binary: string, args: readonly string[], cwd: string | unde
     const onAbort = () => abortWith(abortError(signal!));
     const done = (err?: Error, text?: string) => {
       if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
+      settled = true; clearTimeout(timer); signal?.removeEventListener("abort", onAbort);
       if (err) reject(err); else resolve(text ?? "");
     };
     const abortWith = (err: Error) => { if (!settled && !aborting) { aborting = true; clearTimeout(timer); void terminateProcessTree(child, 0).finally(() => done(err)); } };
@@ -568,11 +532,7 @@ function runAgyUsage(binary: string, args: readonly string[], cwd: string | unde
 const DEFAULT_QUOTA_CACHE_TTL_MS = 60_000, DEFAULT_FAILURE_TTL_MS = 5_000, DEFAULT_LAST_SEEN_MAX_AGE_MS = 10 * 60_000;
 const agyQuotaCache = new Map<string, { expiresAtMs: number; snapshot: AgyQuotaSnapshot }>();
 const agyQuotaLastSeen = new Map<string, { fetchedAtMs: number; snapshot: AgyQuotaSnapshot }>();
-interface AgyQuotaInFlightEntry {
-  readonly promise: Promise<AgyQuotaSnapshot>;
-  readonly controller: AbortController;
-  waiters: number;
-}
+interface AgyQuotaInFlightEntry { readonly promise: Promise<AgyQuotaSnapshot>; readonly controller: AbortController; waiters: number; }
 const agyQuotaInFlight = new Map<string, AgyQuotaInFlightEntry>();
 const agyQuotaFailureCache = new Map<string, { readonly expiresAtMs: number; readonly message: string }>();
 let agyQuotaCacheGeneration = 0;
@@ -588,10 +548,7 @@ export function shouldFallbackToPlainAgyUsage(error: unknown): boolean {
 const quotaKeyFp = (apiKey?: string, fp?: string) =>
   typeof fp === "string" && fp.trim() ? fp.trim() : typeof apiKey === "string" && apiKey.trim() ? createHash("sha256").update(apiKey.trim()).digest("hex").slice(0, 16) : "";
 
-interface LastSeenAgyQuotaOptions {
-  readonly authMethod?: string; readonly apiKey?: string; readonly apiKeyFingerprint?: string;
-  readonly maxAgeMs?: number; readonly nowMs?: number; readonly binary?: string; readonly env?: NodeJS.ProcessEnv;
-}
+interface LastSeenAgyQuotaOptions { readonly authMethod?: string; readonly apiKey?: string; readonly apiKeyFingerprint?: string; readonly maxAgeMs?: number; readonly nowMs?: number; readonly binary?: string; readonly env?: NodeJS.ProcessEnv; }
 
 function lookupLastSeenAgyQuota(binary: string, options?: LastSeenAgyQuotaOptions) {
   const key = `${binary}\0${options?.authMethod ?? ""}\0${quotaKeyFp(options?.apiKey, options?.apiKeyFingerprint)}`;
@@ -616,11 +573,8 @@ export async function getLastSeenAgyQuotaAsync(options?: LastSeenAgyQuotaOptions
 
 /** Fetches `agy usage` as a structured snapshot, with a short-lived in-process cache and request coalescing. */
 export async function fetchAgyQuotaStructured(options?: {
-  readonly authMethod?: string; readonly apiKey?: string; readonly cwd?: string; readonly timeoutMs?: number;
-  readonly agyVersion?: string; readonly cacheTtlMs?: number; readonly failureCacheTtlMs?: number;
-  readonly forceRefresh?: boolean; readonly staleWhileRevalidateMs?: number; readonly canBackgroundRefresh?: () => boolean;
-  readonly usageRunner?: (args: readonly string[]) => Promise<string>; readonly nowMs?: () => number;
-  readonly signal?: AbortSignal;
+  readonly authMethod?: string; readonly apiKey?: string; readonly cwd?: string; readonly timeoutMs?: number; readonly agyVersion?: string; readonly cacheTtlMs?: number; readonly failureCacheTtlMs?: number;
+  readonly forceRefresh?: boolean; readonly staleWhileRevalidateMs?: number; readonly canBackgroundRefresh?: () => boolean; readonly usageRunner?: (args: readonly string[]) => Promise<string>; readonly nowMs?: () => number; readonly signal?: AbortSignal;
 }): Promise<AgyQuotaSnapshot> {
   const callerSignal = options?.signal;
   if (callerSignal?.aborted) throw abortError(callerSignal);
@@ -633,22 +587,14 @@ export async function fetchAgyQuotaStructured(options?: {
   const fp = quotaKeyFp(options?.apiKey), lastSeenKey = `${binary}\0${authMethod ?? ""}\0${fp}`, cacheKey = `${binary}\0${authMethod ?? ""}\0${tryJson ? "json" : "tsv"}\0${fp}`;
 
   const awaitInFlight = (entry: AgyQuotaInFlightEntry, signal?: AbortSignal): Promise<AgyQuotaSnapshot> => {
-    entry.waiters += 1;
-    let released = false;
+    entry.waiters += 1; let released = false;
     const release = () => { if (!released) { released = true; entry.waiters -= 1; } };
     if (!signal) return entry.promise.finally(release);
     return new Promise<AgyQuotaSnapshot>((resolve, reject) => {
-      const onAbort = () => {
-        release();
-        if (entry.waiters === 0) entry.controller.abort(signal.reason);
-        reject(abortError(signal));
-      };
+      const onAbort = () => { release(); if (entry.waiters === 0) entry.controller.abort(signal.reason); reject(abortError(signal)); };
       if (signal.aborted) { onAbort(); return; }
       signal.addEventListener("abort", onAbort, { once: true });
-      entry.promise.then(
-        (value) => { signal.removeEventListener("abort", onAbort); release(); resolve(value); },
-        (err) => { signal.removeEventListener("abort", onAbort); release(); reject(err); },
-      );
+      entry.promise.then((value) => { signal.removeEventListener("abort", onAbort); release(); resolve(value); }, (err) => { signal.removeEventListener("abort", onAbort); release(); reject(err); });
     });
   };
 
@@ -659,12 +605,7 @@ export async function fetchAgyQuotaStructured(options?: {
     const controller = new AbortController();
     const runUsage = options?.usageRunner ?? ((args: readonly string[]) => runAgyUsage(binary, args, options?.cwd, env, timeoutMs, quotaSecrets, controller.signal));
     const runScrubbedUsage = async (args: readonly string[]) => {
-      try {
-        return scrubSecrets(await runUsage(args), quotaSecrets);
-      } catch (err) {
-        if (err instanceof Error) err.message = scrubSecrets(err.message, quotaSecrets);
-        throw err;
-      }
+      try { return scrubSecrets(await runUsage(args), quotaSecrets); } catch (err) { if (err instanceof Error) err.message = scrubSecrets(err.message, quotaSecrets); throw err; }
     };
     const entry: AgyQuotaInFlightEntry = {
       controller,
@@ -704,21 +645,17 @@ export async function fetchAgyQuotaStructured(options?: {
 
   const cached = !forceRefresh && cacheTtlMs > 0 ? agyQuotaCache.get(cacheKey) : undefined;
   if (cached) { if (cached.expiresAtMs > nowMs()) return cached.snapshot; agyQuotaCache.delete(cacheKey); }
-  const failed = !forceRefresh ? agyQuotaFailureCache.get(cacheKey) : undefined;
-  const activeFailure = failed && failed.expiresAtMs > nowMs() ? failed : undefined;
+  const failed = !forceRefresh ? agyQuotaFailureCache.get(cacheKey) : undefined, activeFailure = failed && failed.expiresAtMs > nowMs() ? failed : undefined;
   if (failed && !activeFailure) agyQuotaFailureCache.delete(cacheKey);
   if (!forceRefresh && cacheTtlMs > 0 && staleWhileRevalidateMs > 0) {
     const lastSeen = agyQuotaLastSeen.get(lastSeenKey);
     if (lastSeen && Math.max(0, nowMs() - lastSeen.fetchedAtMs) <= cacheTtlMs + staleWhileRevalidateMs) {
-      if (!activeFailure && !agyQuotaInFlight.has(cacheKey) && options?.canBackgroundRefresh?.() !== false) {
-        void startInFlightFetch().promise.catch(() => {});
-      }
+      if (!activeFailure && !agyQuotaInFlight.has(cacheKey) && options?.canBackgroundRefresh?.() !== false) void startInFlightFetch().promise.catch(() => {});
       return lastSeen.snapshot;
     }
   }
   if (activeFailure) throw new Error(activeFailure.message);
   const inFlight = agyQuotaInFlight.get(cacheKey);
   if (inFlight) return awaitInFlight(inFlight, callerSignal);
-
   return awaitInFlight(startInFlightFetch(), callerSignal);
 }

@@ -133,13 +133,10 @@ export default Plugin.define({
     let subagentBroker: SubagentBroker | undefined, subagentWarning: string | undefined;
     try {
       subagentBroker = new SubagentBroker(ctx, ctx.location.directory, {
-        resolveSessionProviderID,
-        checkAgyModelBlocked: (modelID) => bridgeRef?.getModelBlockReason(modelID),
-        getChildAcpSessionID: (sessionID) => bridgeRef?.getAcpSessionId(sessionID),
-        getChildAcpSessionIDs: (sessionID) => bridgeRef?.getAcpSessionIds(sessionID),
+        resolveSessionProviderID, checkAgyModelBlocked: (modelID) => bridgeRef?.getModelBlockReason(modelID),
+        getChildAcpSessionID: (sessionID) => bridgeRef?.getAcpSessionId(sessionID), getChildAcpSessionIDs: (sessionID) => bridgeRef?.getAcpSessionIds(sessionID),
       });
-    }
-    catch (err) { subagentWarning = err instanceof Error ? err.message : String(err); }
+    } catch (err) { subagentWarning = err instanceof Error ? err.message : String(err); }
 
     let rpcRegistration: RpcRegistration<typeof AgyRpc> | undefined;
     const quotaEntry = (e: { readonly name: string; readonly percentRemaining: number; readonly label: string; readonly resetTimeIso?: string }) => ({ name: e.name, percentRemaining: e.percentRemaining, label: e.label, ...(e.resetTimeIso !== undefined ? { resetTimeIso: e.resetTimeIso } : {}) });
@@ -147,13 +144,7 @@ export default Plugin.define({
     const emitQuotaUpdated = (entries: readonly Parameters<typeof quotaEntry>[0][], text: string, updatedAt = Date.now()) =>
       rpcRegistration?.events.emit("quota_updated", { count: entries.length, text, updatedAt, entries: entries.map(quotaEntry) }).catch(() => {}) ?? Promise.resolve();
 
-    const bridgeConfig = () => ({
-      authMethod: effectiveSettings.authMethod || undefined,
-      codeMode: toBridgeCodeModeOptions(effectiveSettings),
-      mcpForward: toBridgeMcpForwardOptions(effectiveSettings),
-      skills: effectiveSettings.skills,
-      worktrees: effectiveSettings.worktrees,
-    });
+    const bridgeConfig = () => ({ authMethod: effectiveSettings.authMethod || undefined, codeMode: toBridgeCodeModeOptions(effectiveSettings), mcpForward: toBridgeMcpForwardOptions(effectiveSettings), skills: effectiveSettings.skills, worktrees: effectiveSettings.worktrees });
     const bridge = new AgySessionBridge(ctx, ctx.location.directory, {
       ...bridgeConfig(),
       getOpenCodeMcpServers: () => openCodeMcpServers,
@@ -219,9 +210,7 @@ export default Plugin.define({
         bridge.setQuotaBridgeInfo({ enabled: true, active: false });
       }
     };
-    let quotaBridgeStartupPromise: Promise<void> | undefined = reconcileQuotaBridge({ recordStartupWarning: true }).catch((err) => { bridge.addStartupWarning("quota bridge", errStr(err)); }).finally(() => {
-      quotaBridgeStartupPromise = undefined;
-    });
+    let quotaBridgeStartupPromise: Promise<void> | undefined = reconcileQuotaBridge({ recordStartupWarning: true }).catch((err) => { bridge.addStartupWarning("quota bridge", errStr(err)); }).finally(() => { quotaBridgeStartupPromise = undefined; });
 
     let providerFallbackEnabled = false;
     const settingsMutationQueue = createSettingsMutationQueue();
@@ -371,15 +360,13 @@ export default Plugin.define({
       setBoundedMapEntry(forkSessionIdCache, sid, forkID, FORK_SESSION_ID_CACHE_MAX);
 
     const eventChains = new Map<string, Promise<void>>(), coalescedEventDirty = new Set<string>(), mcpServersDirty = new Set<string>();
-    const enqueueEvent = (key: string, task: () => Promise<void> | void): Promise<void> => {
-      let next: Promise<void>; next = (eventChains.get(key) ?? Promise.resolve()).then(task).catch(() => {}).finally(() => { if (eventChains.get(key) === next) eventChains.delete(key); });
-      eventChains.set(key, next); return next;
-    };
-    const enqueueEventPair = (keyA: string, keyB: string, task: () => Promise<void> | void): Promise<void> => {
-      if (keyA === keyB) return enqueueEvent(keyA, task);
-      const [first, second] = keyA < keyB ? [keyA, keyB] : [keyB, keyA];
-      let next: Promise<void>; next = Promise.all([eventChains.get(first) ?? Promise.resolve(), eventChains.get(second) ?? Promise.resolve()]).then(task).catch(() => {}).finally(() => { if (eventChains.get(first) === next) eventChains.delete(first); if (eventChains.get(second) === next) eventChains.delete(second); });
-      eventChains.set(first, next); eventChains.set(second, next); return next;
+    const enqueueEvent = (keys: string | readonly string[], task: () => Promise<void> | void): Promise<void> => {
+      const list = typeof keys === "string" ? [keys] : [...new Set(keys)].sort();
+      let next: Promise<void>;
+      next = (list.length === 1 ? (eventChains.get(list[0]) ?? Promise.resolve()) : Promise.all(list.map((key) => eventChains.get(key) ?? Promise.resolve())))
+        .then(task).catch(() => {}).finally(() => { for (const key of list) if (eventChains.get(key) === next) eventChains.delete(key); });
+      for (const key of list) eventChains.set(key, next);
+      return next;
     };
     const runCoalescedEvent = (key: string, task: () => Promise<void> | void): void => {
       if (coalescedEventDirty.has(key)) return;
@@ -401,18 +388,9 @@ export default Plugin.define({
       shellHookReg, integrationReg, initialActiveConnection,
       hookRegs, commandReg,
     ] = await Promise.all([
-      ctx.mcp.transform((ed) => {
-        openCodeMcpServers = ed.list().map(([n, cfg]) => { try { return [n, structuredClone(cfg)] as const; } catch { return [n, cfg] as const; } });
-        if (bridgeReady && !stopped) void bridge.reconcileCodeModeMcpClients().catch(() => {});
-      }),
-      ctx.websearch.transform((ed) => {
-        websearchDisabled = ed.default.get() === false;
-        if (bridgeReady && !stopped) void bridge.refreshCodeModeWebsearchState().catch(() => {});
-      }),
-      ctx.tool.transform((ed) => {
-        todoToolEnabled = ed.list().some((t) => t.id === "todowrite" || t.name === "todowrite");
-        if (bridgeReady && !stopped) scheduleMcpRefresh();
-      }),
+      ctx.mcp.transform((ed) => { openCodeMcpServers = ed.list().map(([n, cfg]) => { try { return [n, structuredClone(cfg)] as const; } catch { return [n, cfg] as const; } }); if (bridgeReady && !stopped) void bridge.reconcileCodeModeMcpClients().catch(() => {}); }),
+      ctx.websearch.transform((ed) => { websearchDisabled = ed.default.get() === false; if (bridgeReady && !stopped) void bridge.refreshCodeModeWebsearchState().catch(() => {}); }),
+      ctx.tool.transform((ed) => { todoToolEnabled = ed.list().some((t) => t.id === "todowrite" || t.name === "todowrite"); if (bridgeReady && !stopped) scheduleMcpRefresh(); }),
       Promise.all([
         bridge.hydrateCatalog().catch((err) => bridge.addStartupWarning("model catalog", errStr(err))),
         subagentBroker ? subagentBroker.hydrateReloadCancelledChildren().catch(() => {}) : Promise.resolve(),
@@ -452,8 +430,7 @@ export default Plugin.define({
           bridge.setSessionSkills(sid, skills);
           bridge.setSessionDate(sid, date);
           writeAcpTurnContext(input.options, { ...(rawAgentID ? { agent: rawAgentID } : {}), agentSystem, instructions, skills, date });
-          input.system = [];
-          input.tools = {};
+          input.system = []; input.tools = {};
         }),
         ctx.session.hook("model.request", async (input) => {
           Object.assign(input.headers, { "x-opencode-session-id": input.sessionID, "x-opencode-request-kind": input.kind, "x-opencode-agent": input.agent, "x-opencode-variant": input.model?.variant ?? "" });
@@ -474,8 +451,7 @@ export default Plugin.define({
           if (input.model?.providerID !== ACP_PROVIDER_ID) { sanitizeForNonAcpModel(input.messages); return; }
           flagAcpToolErrors(input.messages);
           sanitizeForNonAcpModel(input.messages);
-          input.system = [];
-          input.tools = {};
+          input.system = []; input.tools = {};
         }),
         (async () => {
           const first = await ctx.session.hook("title", (input) => {
@@ -510,8 +486,7 @@ export default Plugin.define({
         })(),
         ctx.session.hook("retry", (input) => { input.decision = { retry: false }; }, { providerID: ACP_PROVIDER_ID }),
         ctx.session.hook("experimental.idle", async (input) => {
-          const sid = typeof input?.sessionID === "string" ? input.sessionID : "";
-          const ownBackground = Array.isArray(input?.background) ? input.background.filter((item) => item?.sessionID === sid).length : 0;
+          const sid = typeof input?.sessionID === "string" ? input.sessionID : "", ownBackground = Array.isArray(input?.background) ? input.background.filter((item) => item?.sessionID === sid).length : 0;
           await bridge.retireIdleChildSession(sid, ownBackground).catch(() => {});
         }).catch(() => {}),
         optionalAsync(() => ctx.session.hook("fork", async (input) => {
@@ -562,18 +537,12 @@ export default Plugin.define({
               if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
               if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
               const sid = typeof input?.sessionID === "string" && input.sessionID ? input.sessionID : undefined, verbose = input?.verbose === true;
-              const [auth] = await Promise.all([
-                bridge.resolveAuth({ bypassCache: true }).catch(() => undefined),
-                bridge.refreshDuplicateConnectionWarning().catch(() => {}),
-              ]);
+              const [auth] = await Promise.all([bridge.resolveAuth({ bypassCache: true }).catch(() => undefined), bridge.refreshDuplicateConnectionWarning().catch(() => {})]);
               const block = await bridge.checkGlobalBlockState(auth?.identity).catch(() => ({ kind: "none" as const }));
-              const agyVersion = bridge.getAgyVersion();
-              const { summary, markdown } = bridge.getStatusFormatted(sid, { verbose });
+              const agyVersion = bridge.getAgyVersion(); const { summary, markdown } = bridge.getStatusFormatted(sid, { verbose });
               const result = {
-                summary, markdown, ...(agyVersion ? { agyVersion } : {}), modelCount: bridge.getModels().length,
-                activeSessionCount: bridge.getActiveSessionCount(), apiKeyAuth: bridge.isApiKeyAuth(),
-                tui: { enabled: true, commands: effectiveSettings.tui.commands, quotaIndicator: effectiveSettings.tui.quotaIndicator, sidebar: effectiveSettings.tui.sidebar },
-                block, cooldowns: bridge.getActiveCooldowns(),
+                summary, markdown, ...(agyVersion ? { agyVersion } : {}), modelCount: bridge.getModels().length, activeSessionCount: bridge.getActiveSessionCount(), apiKeyAuth: bridge.isApiKeyAuth(),
+                tui: { enabled: true, commands: effectiveSettings.tui.commands, quotaIndicator: effectiveSettings.tui.quotaIndicator, sidebar: effectiveSettings.tui.sidebar }, block, cooldowns: bridge.getActiveCooldowns(),
               };
               if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
               return result;
@@ -696,18 +665,12 @@ export default Plugin.define({
               }
             } else if (evt.type === "websearch.updated") {
               runCoalescedEvent("websearch", async () => { await bridge.refreshCodeModeWebsearchState().catch(() => {}); });
-            } else if (evt.type === "experimental.job.updated") {
-              void enqueueEvent("subagent", async () => { await subagentBroker?.handleEvent(evt).catch(() => {}); });
-            } else if (SUBAGENT_REFRESH_EVENT_TYPES.has(evt.type)) {
+            } else if (evt.type === "experimental.job.updated" || SUBAGENT_REFRESH_EVENT_TYPES.has(evt.type)) {
               void enqueueEvent("subagent", async () => {
                 await subagentBroker?.handleEvent(evt).catch(() => {});
-                if (evt.type === "agent.updated" || evt.type === "config.updated") {
-                  bridge.invalidateAgentSystemCache();
-                }
+                if (evt.type === "agent.updated" || evt.type === "config.updated") bridge.invalidateAgentSystemCache();
                 if (evt.type === "config.updated") {
-                  bridge.clearInstructionRuleCache();
-                  bridge.invalidateManualSkillsCache();
-                  bridge.invalidateAuthCache();
+                  bridge.clearInstructionRuleCache(); bridge.invalidateManualSkillsCache(); bridge.invalidateAuthCache();
                   await enqueueEvent("websearch", async () => { await bridge.refreshCodeModeWebsearchState().catch(() => {}); });
                 }
               });
@@ -756,7 +719,7 @@ export default Plugin.define({
                 } catch {}
               };
               const parentID = evt.type === "session.forked" && typeof data?.parentID === "string" && data.parentID && data.parentID !== sid ? data.parentID : undefined;
-              if (parentID) void enqueueEventPair(`session:${sid}`, `session:${parentID}`, handleSessionEvent);
+              if (parentID) void enqueueEvent([`session:${sid}`, `session:${parentID}`], handleSessionEvent);
               else void enqueueEvent(`session:${sid}`, handleSessionEvent);
             }
           }

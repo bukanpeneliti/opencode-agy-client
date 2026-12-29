@@ -51,7 +51,7 @@ const QUOTA_FAILURE_PATTERNS = [
   /No Antigravity quota data available/i,
 ];
 
-const QUOTA_SUCCESS_PATTERNS = [
+export const QUOTA_SUCCESS_PATTERNS = [
   /Antigravity quota (?:check )?is paused/i,
   /paused during cooldown/i,
   /Antigravity (?:global )?cooldown is active/i,
@@ -207,12 +207,33 @@ function findExistingTuiTestDir(tuiRunnerDir) {
   return candidates.find((dir) => existsSync(path.join(dir, "node_modules", "@microsoft", "tui-test", "package.json")));
 }
 
-async function waitForCommandScreen(terminal, beforeLength, predicate, timeoutMs) {
+export function computeDeltaText(beforeText, currentText) {
+  if (typeof currentText !== "string" || currentText.length === 0) return "";
+  if (typeof beforeText !== "string" || beforeText.length === 0) return currentText;
+  if (currentText.length > beforeText.length && currentText.startsWith(beforeText)) return currentText.slice(beforeText.length);
+  const seen = new Map();
+  for (const line of beforeText.split(/\r?\n/)) {
+    const key = line.trim();
+    if (!key) continue;
+    seen.set(key, (seen.get(key) ?? 0) + 1);
+  }
+  const added = [];
+  for (const line of currentText.split(/\r?\n/)) {
+    const key = line.trim();
+    if (!key) continue;
+    const remaining = seen.get(key) ?? 0;
+    if (remaining > 0) seen.set(key, remaining - 1);
+    else added.push(key);
+  }
+  return added.join("\n");
+}
+
+async function waitForCommandScreen(terminal, beforeText, predicate, timeoutMs) {
   const deadline = Date.now() + Math.max(0, timeoutMs);
   for (;;) {
     const fullText = await readText(terminal, true);
     const visibleText = await readText(terminal, false);
-    const deltaText = fullText.length > beforeLength ? fullText.slice(beforeLength) : "";
+    const deltaText = computeDeltaText(beforeText, fullText);
     const candidate = `${deltaText}\n${visibleText}`;
     if (predicate(candidate, fullText, deltaText) || Date.now() >= deadline) return { fullText, visibleText, deltaText, candidate };
     await sleep(POLL_INTERVAL_MS);
@@ -316,7 +337,7 @@ async function runTuiVerification(options) {
         if (!(await check.gate())) continue;
         const before = await readText(terminal, true);
         await submitCommand(terminal, check.command);
-        const screen = await waitForCommandScreen(terminal, before.length, check.ready, commandTimeoutMs);
+        const screen = await waitForCommandScreen(terminal, before, check.ready, commandTimeoutMs);
         lastText = screen.fullText;
         checks[check.key] = await check.ok(screen);
         if (check.dismiss && checks[check.key]) await dismissDialogIfOpen(terminal, screen.candidate);

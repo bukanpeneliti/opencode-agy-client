@@ -33,7 +33,7 @@ export function createAcpApiCallError(options: AcpApiCallErrorOptions): APICallE
 
 const CONTEXT_OVERFLOW_RE =
   /(?:prompt|input)\s+is\s+too\s+long|context[_\s-]?length[_\s-]?exceeded|context\s+window\s+exceeded|exceeds\s+(?:the\s+)?(?:model'?s?\s+)?(?:maximum\s+)?context\s+(?:length|window)|input\s+token\s+count.*exceeds|maximum\s+(?:prompt|context)\s+length|token\s+limit\s+exceeded|model_context_window_exceeded|too\s+many\s+tokens(?!\s*(?:per\s+day)?,\s*please\s+wait)|\[400001\]\s*Input tokens\s*\(\d+\)\s*(?:exceed|plus\s+max_tokens)|Input too long.*context limit\s+\d+\s+tokens\s+exceeded/i;
-const RATE_EXCLUSION_RE = /rate[_\s-]?limit|too\s+many\s+requests|throttling\s+error|too\s+many\s+tokens\s+per\s+(?:milliseconds?|seconds?|minutes?|hours?|days?|ms|secs?|mins?|hrs?)|tokens?\s+per\s+(?:milliseconds?|seconds?|minutes?|hours?|days?|ms|secs?|mins?|hrs?)|RESOURCE_EXHAUSTED|\(code\s+429\)|\b429\b/i;
+const RATE_EXCLUSION_RE = /rate[_\s-]?limit|too\s+many\s+requests|throttling\s+error|too\s+many\s+tokens\s*,\s*please\s+wait|too\s+many\s+tokens\s+per\s+(?:milliseconds?|seconds?|minutes?|hours?|days?|ms|secs?|mins?|hrs?)|tokens?\s+per\s+(?:milliseconds?|seconds?|minutes?|hours?|days?|ms|secs?|mins?|hrs?)|RESOURCE_EXHAUSTED|\(code\s+429\)|\b429\b/i;
 
 type ErrorMatch = { readonly statusCode: number; readonly errorCode: string; readonly retryAfter?: number };
 
@@ -52,7 +52,12 @@ const validHttpStatusCode = (value: unknown): number | undefined =>
 
 function readStructuredAcpError(error: unknown): StructuredAcpError {
   const rawData = error && (typeof error === "object" || typeof error === "function") ? (error as { acpData?: unknown }).acpData : undefined;
-  const data = isRecord(rawData) ? rawData : undefined, nested = data && isRecord(data.error) ? data.error : undefined;
+  let data: Record<string, unknown> | undefined;
+  if (isRecord(rawData)) data = rawData;
+  else if (typeof rawData === "string") {
+    try { const parsed: unknown = JSON.parse(rawData); if (isRecord(parsed)) data = parsed; } catch { data = undefined; }
+  }
+  const nested = data && isRecord(data.error) ? data.error : undefined;
   const statusCode = validHttpStatusCode(data?.statusCode) ?? validHttpStatusCode(data?.status) ?? validHttpStatusCode(nested?.statusCode) ?? validHttpStatusCode(nested?.status);
   const retryAfter = positiveFiniteNumber(data?.retryAfterSeconds) ?? positiveFiniteNumber(data?.retryAfter) ?? positiveFiniteNumber(nested?.retryAfterSeconds) ?? positiveFiniteNumber(nested?.retryAfter);
   let serializedData = "";

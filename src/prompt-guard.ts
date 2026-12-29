@@ -937,7 +937,8 @@ export function sanitizeForAcpModel(messages: any[]): void {
       if (p?.type === "compaction") {
         next ??= msg.content.slice(0, i);
         const local = p.provider === ACP_PROVIDER_ID || isLocalStatusMeta(msg);
-        next.push({ type: "text", text: p.text ? `[Prior conversation summary]\n${String(p.text)}` : "[Prior conversation checkpoint]", ...(local ? { providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } } } : {}) });
+        const summary = p.text ? `[Prior conversation summary]\n${String(p.text)}` : "[Prior conversation checkpoint]";
+        next.push({ type: "text", text: local ? summary : scrubSecrets(summary), ...(local ? { providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } } } : {}) });
       } else if (p?.type === "effort") {
         next ??= msg.content.slice(0, i);
       } else if (p?.type === "media" && p.media?.source?.type === "ref") {
@@ -1036,6 +1037,8 @@ export function summarizeTitleFromMessages(messages: readonly any[]): string | u
       if (withoutSkill) text = withoutSkill;
     }
     text = text.replace(/\s+/g, " ").trim();
+    if (!text) continue;
+    text = scrubSecrets(text);
     if (!text) continue;
     if (text.length <= 60) return text;
     const slice = text.slice(0, 57), lastSpace = slice.lastIndexOf(" ");

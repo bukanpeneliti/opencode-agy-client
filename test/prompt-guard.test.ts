@@ -5106,3 +5106,68 @@ process.stdin.on("data", (chunk) => {
     }
   });
 });
+
+describe("B30/B31 prompt scrubbing and structured upstream error regressions", () => {
+  const compactionCases: ReadonlyArray<readonly [string, string | undefined, string, string]> = [
+    ["GitHub token", "other", "Token ghp_1234567890abcdef123456 found", "ghp_1234567890abcdef123456"],
+    ["sk key", undefined, "Rotate sk-proj-abcdefghijklmnop1234 soon", "sk-proj-abcdefghijklmnop1234"],
+  ];
+  test.each(compactionCases)("B30 sanitizeForAcpModel scrubs %s in non-ACP compaction summaries", (_name, provider, text, secret) => {
+    const messages: any[] = [{ role: "assistant", content: [{ type: "compaction", provider, text }] }];
+    sanitizeForAcpModel(messages);
+    const out: string = messages[0].content[0].text;
+    expect(out).toContain("[Prior conversation summary]\n");
+    expect(out).not.toContain(secret);
+    expect(out).toContain("[REDACTED]");
+  });
+
+  const titleSecretCases: ReadonlyArray<readonly [string, string, string]> = [
+    ["plain GitHub token", "Rotate ghp_1234567890abcdef123456 now", "ghp_1234567890abcdef123456"],
+    ["Bearer token in message wrapper", "Here is the first message of the conversation:\n<message>\nDebug Bearer secretToken1234567890 now\n</message>", "secretToken1234567890"],
+    ["sk key in conversation wrapper", "Here is the conversation so far:\n<conversation>\nOriginal request: Use sk-proj-abcdefghijklmnop1234 for sync\n\nRecent conversation:\nUser: Thanks\n</conversation>", "sk-proj-abcdefghijklmnop1234"],
+  ];
+  test.each(titleSecretCases)("B30 summarizeTitleFromMessages scrubs %s from auto-titles", (_name, prompt, secret) => {
+    const title = summarizeTitleFromMessages([{ role: "user", content: [{ type: "text", text: prompt }] }]);
+    expect(title).toBeDefined();
+    expect(title).not.toContain(secret);
+    expect(title).toContain("[REDACTED]");
+    expect(title!.length).toBeLessThanOrEqual(60);
+  });
+
+  const responseErrorCode = (error: APICallError): unknown => {
+    const parsed: unknown = JSON.parse(error.responseBody ?? "{}");
+    if (!parsed || typeof parsed !== "object" || !("error" in parsed)) return undefined;
+    const bodyError = parsed.error;
+    return bodyError && typeof bodyError === "object" && "code" in bodyError ? bodyError.code : undefined;
+  };
+  const jsonAcpDataCases: ReadonlyArray<readonly [string, string, string, number, string, string | undefined]> = [
+    ["top-level allowance JSON", JSON.stringify({ statusCode: 429, retryAfterSeconds: 7200 }), "Too many requests", 429, "insufficient_quota", "7200"],
+    ["nested allowance JSON", JSON.stringify({ error: { status: 429, retryAfterSeconds: 300 } }), "upstream temporary failure", 429, "insufficient_quota", "300"],
+    ["short retry JSON", JSON.stringify({ statusCode: 429, retryAfterSeconds: 299 }), "Too many requests", 429, "rate_limit_exceeded", "299"],
+    ["malformed JSON", "{not-json", "Too many requests", 429, "rate_limit_exceeded", undefined],
+    ["non-object JSON", "42", "Too many requests", 429, "rate_limit_exceeded", undefined],
+  ];
+  test.each(jsonAcpDataCases)("B31 toUpstreamApiCallError parses %s acpData safely", (_name, acpData, message, statusCode, errorCode, retryAfter) => {
+    const out = toUpstreamApiCallError(Object.assign(new Error(message), { acpData }));
+    expect({
+      statusCode: out.statusCode,
+      isRetryable: out.isRetryable,
+      errorCode: responseErrorCode(out),
+      retryAfter: out.responseHeaders?.["retry-after"],
+    }).toEqual({ statusCode, isRetryable: false, errorCode, retryAfter });
+  });
+
+  const tokenLimitCases: ReadonlyArray<readonly [string]> = [
+    ["too many tokens, please wait"],
+    ["Too many tokens, please wait"],
+    ["TOO MANY TOKENS, PLEASE WAIT"],
+  ];
+  test.each(tokenLimitCases)("B31 toUpstreamApiCallError classifies %s as 429 rate_limit_exceeded", (message) => {
+    const out = toUpstreamApiCallError(new Error(message));
+    expect({
+      statusCode: out.statusCode,
+      isRetryable: out.isRetryable,
+      errorCode: responseErrorCode(out),
+    }).toEqual({ statusCode: 429, isRetryable: false, errorCode: "rate_limit_exceeded" });
+  });
+});

@@ -4902,3 +4902,207 @@ process.stdin.on("data", (chunk) => {
     }
   });
 });
+
+describe("B5 and B15 acp/binary regressions", () => {
+  const snapshotEnv = (keys: readonly string[]) => {
+    const saved = keys.map((key) => [key, process.env[key]] as const);
+    return () => {
+      for (const [key, value] of saved) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    };
+  };
+
+  const acpSecretCases = [
+    { name: "process env fallback", source: "process" as const, apiKey: undefined },
+    { name: "options env overlay fallback", source: "overlay" as const, apiKey: undefined },
+    { name: "explicit apiKey with GOOGLE_API_KEY fallback", source: "process" as const, apiKey: "explicit-acp-secret-12345" },
+  ];
+  test.each(acpSecretCases)("AcpProcess scrubs env-fallback API keys ($name)", async (c) => {
+    const restore = snapshotEnv(["GEMINI_API_KEY", "GOOGLE_API_KEY"]);
+    const geminiKey = `gemini-fallback-secret-${c.source}-12345`;
+    const googleKey = `google-fallback-secret-${c.source}-67890`;
+    const expectedSecrets = [c.apiKey ?? geminiKey, googleKey];
+    const script = `
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  let nl;
+  while ((nl = buf.indexOf("\\n")) !== -1) {
+    const line = buf.slice(0, nl);
+    buf = buf.slice(nl + 1);
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "echo") {
+      const keys = [process.env.GEMINI_API_KEY, process.env.GOOGLE_API_KEY].join(" ");
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "echo " + keys, data: { leaked: keys } } }) + "\\n");
+    } else if (msg.method === "crash") {
+      process.stderr.write("stderr " + process.env.GEMINI_API_KEY + " " + process.env.GOOGLE_API_KEY + "\\n");
+      process.exit(1);
+    }
+  }
+});
+`;
+    let exitTail: string | undefined;
+    let proc: AcpProcess | undefined;
+    try {
+      if (c.source === "process") {
+        process.env.GEMINI_API_KEY = geminiKey;
+        process.env.GOOGLE_API_KEY = googleKey;
+      } else {
+        delete process.env.GEMINI_API_KEY;
+        delete process.env.GOOGLE_API_KEY;
+      }
+      proc = new AcpProcess({
+        command: process.execPath,
+        args: ["-e", script],
+        authMethod: "gemini-api-key",
+        ...(c.apiKey === undefined ? {} : { apiKey: c.apiKey }),
+        env: c.source === "process" ? {} : { GEMINI_API_KEY: geminiKey, GOOGLE_API_KEY: googleKey },
+        onExit: (_code, _signal, tail) => {
+          exitTail = tail;
+        },
+      });
+      const rpcErr = await proc.request("echo", {}, 3000).then(() => undefined, (err: unknown) => err);
+      expect(rpcErr).toBeInstanceOf(Error);
+      for (const secret of expectedSecrets) {
+        expect((rpcErr as Error).message).not.toContain(secret);
+        expect(JSON.stringify((rpcErr as { readonly acpData?: unknown }).acpData)).not.toContain(secret);
+      }
+      const crashErr = await proc.request("crash", {}, 3000).then(() => undefined, (err: unknown) => err);
+      expect(crashErr).toBeInstanceOf(Error);
+      for (const secret of expectedSecrets) expect((crashErr as Error).message).not.toContain(secret);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(exitTail).toBeDefined();
+      for (const secret of expectedSecrets) expect(exitTail).not.toContain(secret);
+      expect(exitTail).toContain("[REDACTED]");
+    } finally {
+      await proc?.dispose(0);
+      restore();
+    }
+  });
+
+  const quotaSecretCases = [
+    { name: "process env GEMINI_API_KEY fallback", apiKey: undefined, envKeys: ["GEMINI_API_KEY"] as const },
+    { name: "process env GOOGLE_API_KEY fallback", apiKey: undefined, envKeys: ["GOOGLE_API_KEY"] as const },
+    { name: "explicit apiKey with GOOGLE_API_KEY fallback", apiKey: "explicit-quota-secret-12345", envKeys: ["GOOGLE_API_KEY"] as const },
+  ];
+  test.each(quotaSecretCases)("fetchAgyQuotaStructured scrubs env-fallback API keys in quota errors and stdout ($name)", async (c) => {
+    const restore = snapshotEnv(["GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_BIN"]);
+    const geminiKey = "gemini-quota-fallback-secret-12345";
+    const googleKey = "google-quota-fallback-secret-67890";
+    const secrets = [...(c.apiKey === undefined ? [] : [c.apiKey]), ...c.envKeys.map((key) => (key === "GEMINI_API_KEY" ? geminiKey : googleKey))];
+    try {
+      delete process.env.GEMINI_API_KEY;
+      delete process.env.GOOGLE_API_KEY;
+      process.env.AGY_BIN = process.execPath;
+      for (const key of c.envKeys) process.env[key] = key === "GEMINI_API_KEY" ? geminiKey : googleKey;
+      clearAgyBinaryCache();
+      clearAgyQuotaCache();
+      await withTempDir("agy-quota-secret-", async (dir) => {
+        const usagePath = path.join(dir, "usage");
+        const options = {
+          authMethod: "gemini-api-key",
+          ...(c.apiKey === undefined ? {} : { apiKey: c.apiKey }),
+          cwd: dir,
+          agyVersion: "1.6.0",
+          cacheTtlMs: 0,
+          failureCacheTtlMs: 0,
+          nowMs: () => 1_000_000,
+        };
+        fs.writeFileSync(usagePath, `process.stderr.write("quota failure " + (process.env.GEMINI_API_KEY || "") + " " + (process.env.GOOGLE_API_KEY || "") + "\\n");\nprocess.exit(1);\n`);
+        const error = await fetchAgyQuotaStructured(options).then(() => undefined, (err: unknown) => err);
+        expect(error).toBeInstanceOf(Error);
+        expect((error as Error).message).toContain("exited with code 1");
+        for (const secret of secrets) expect((error as Error).message).not.toContain(secret);
+
+        fs.writeFileSync(usagePath, `process.stdout.write(JSON.stringify({ command: { data: { groups: [{ name: "Workspace", description: "quota leak " + (process.env.GEMINI_API_KEY || "") + " " + (process.env.GOOGLE_API_KEY || ""), buckets: [] }] } } }));\n`);
+        const snapshot = await fetchAgyQuotaStructured({ ...options, nowMs: () => 2_000_000 });
+        expect(snapshot.text).toBeDefined();
+        for (const secret of secrets) expect(snapshot.text).not.toContain(secret);
+        expect(snapshot.text).toContain("[REDACTED]");
+      });
+    } finally {
+      clearAgyQuotaCache();
+      clearAgyBinaryCache();
+      restore();
+    }
+  });
+
+  test("fetchAgyQuotaStructured rejects when caller aborts during async binary resolution", async () => {
+    const restore = snapshotEnv(["AGY_BIN"]);
+    try {
+      process.env.AGY_BIN = process.execPath;
+      clearAgyBinaryCache();
+      clearAgyQuotaCache();
+      const controller = new AbortController();
+      let calls = 0;
+      const promise = fetchAgyQuotaStructured({
+        authMethod: "oauth-personal",
+        cacheTtlMs: 0,
+        failureCacheTtlMs: 5_000,
+        nowMs: () => 1_000,
+        usageRunner: async () => {
+          calls += 1;
+          return jsonUsage("Gemini");
+        },
+        signal: controller.signal,
+      });
+      controller.abort();
+      const rejection = await abortRejection(promise);
+      expect(rejection).toBeInstanceOf(Error);
+      expect((rejection as Error).name).toBe("AbortError");
+      expect(calls).toBe(0);
+    } finally {
+      clearAgyQuotaCache();
+      clearAgyBinaryCache();
+      restore();
+    }
+  });
+
+  test("fetchAgyQuotaStructured serves SWR lastSeen before returning a cached failure", async () => {
+    const restore = snapshotEnv(["AGY_BIN"]);
+    try {
+      process.env.AGY_BIN = process.execPath;
+      clearAgyBinaryCache();
+      clearAgyQuotaCache();
+      let now = 10_000_000;
+      let calls = 0;
+      const bgStarted = deferred();
+      const bgGate = deferred();
+      const request = quotaRequest({
+        authMethod: "oauth-personal",
+        apiKey: "swr-failure-key",
+        cacheTtlMs: 60_000,
+        failureCacheTtlMs: 5_000,
+        staleWhileRevalidateMs: 120_000,
+        nowMs: () => now,
+        usageRunner: async () => {
+          calls += 1;
+          if (calls === 1) return jsonUsage("Gemini");
+          bgStarted.resolve();
+          await bgGate.promise;
+          throw new Error("cached quota failure");
+        },
+      });
+      const first = await fetchAgyQuotaStructured(request);
+      expect(first.buckets[0]?.group).toBe("Gemini");
+      now += 90_000;
+      const stale = await fetchAgyQuotaStructured(request);
+      expect(stale).toBe(first);
+      expect(calls).toBe(2);
+      await bgStarted.promise;
+      bgGate.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const fallback = await fetchAgyQuotaStructured(request);
+      expect(fallback).toBe(first);
+      expect(calls).toBe(2);
+    } finally {
+      clearAgyQuotaCache();
+      clearAgyBinaryCache();
+      restore();
+    }
+  });
+});

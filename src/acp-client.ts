@@ -211,9 +211,18 @@ function collectMcpEnvSecrets(servers?: readonly AcpMcpServer[]): readonly strin
   return [...values];
 }
 
-const collectProcessSecrets = (opts: Pick<AcpProcessOptions, "mcpServers" | "apiKey">) => {
-  const api = typeof opts.apiKey === "string" && opts.apiKey.trim() ? [opts.apiKey.trim()] : [];
-  return [...collectMcpEnvSecrets(opts.mcpServers), ...api];
+const collectProcessSecrets = (opts: Pick<AcpProcessOptions, "mcpServers" | "apiKey" | "authMethod" | "env">) => {
+  const secrets = new Set<string>(collectMcpEnvSecrets(opts.mcpServers));
+  if (typeof opts.apiKey === "string" && opts.apiKey.trim()) secrets.add(opts.apiKey.trim());
+  const spawnEnv = buildAgySpawnEnv(process.env, process.platform, opts.authMethod, opts.apiKey, opts.env);
+  const isWin = process.platform === "win32";
+  for (const [key, value] of Object.entries(spawnEnv)) {
+    const normalized = isWin ? key.toUpperCase() : key;
+    if (normalized !== "GEMINI_API_KEY" && normalized !== "GOOGLE_API_KEY") continue;
+    const trimmed = typeof value === "string" ? value.trim() : "";
+    if (trimmed) secrets.add(trimmed);
+  }
+  return [...secrets];
 };
 
 /** Manages a single unmodified `agy acp --stdio` child process over NDJSON JSON-RPC. */

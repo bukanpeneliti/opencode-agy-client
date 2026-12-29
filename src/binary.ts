@@ -502,10 +502,24 @@ export const abortError = (signal: AbortSignal): Error =>
     : Object.assign(new Error(typeof signal.reason === "string" && signal.reason ? signal.reason : "Aborted"), { name: "AbortError" });
 export const isAbortError = (err: unknown): boolean => Boolean(err && typeof err === "object" && (err as { readonly name?: unknown }).name === "AbortError");
 
-function runAgyUsage(binary: string, args: readonly string[], cwd: string | undefined, env: Record<string, string | undefined>, timeoutMs: number, apiKey?: string, signal?: AbortSignal): Promise<string> {
+function collectQuotaSecrets(apiKey: string | undefined, env: Record<string, string | undefined>): readonly string[] {
+  const secrets = new Set<string>();
+  if (typeof apiKey === "string" && apiKey.trim()) secrets.add(apiKey.trim());
+  const isWin = process.platform === "win32";
+  for (const [key, value] of Object.entries(env)) {
+    const normalized = isWin ? key.toUpperCase() : key;
+    if (normalized !== "GEMINI_API_KEY" && normalized !== "GOOGLE_API_KEY") continue;
+    if (typeof value !== "string") continue;
+    const trimmed = value.trim();
+    if (trimmed) secrets.add(trimmed);
+  }
+  return [...secrets];
+}
+
+function runAgyUsage(binary: string, args: readonly string[], cwd: string | undefined, env: Record<string, string | undefined>, timeoutMs: number, secrets?: readonly string[], signal?: AbortSignal): Promise<string> {
   return new Promise<string>((resolve, reject) => {
     if (signal?.aborted) { reject(abortError(signal)); return; }
-    const maxBuffer = 1024 * 1024, secrets = apiKey ? [apiKey] : undefined;
+    const maxBuffer = 1024 * 1024;
     const child = spawn(binary, [...args], { cwd: cwd?.trim() ? cwd : os.tmpdir(), env, stdio: ["ignore", "pipe", "pipe"], shell: false, windowsHide: true, detached: process.platform !== "win32" });
     const stdout: Buffer[] = [], stderr: Buffer[] = [];
     let outBytes = 0, errBytes = 0, settled = false, aborting = false;
@@ -611,6 +625,7 @@ export async function fetchAgyQuotaStructured(options?: {
   const callerSignal = options?.signal;
   if (callerSignal?.aborted) throw abortError(callerSignal);
   const binary = await resolveAgyBinaryAsync(process.env), authMethod = options?.authMethod;
+  if (callerSignal?.aborted) throw abortError(callerSignal);
   const timeoutMs = options?.timeoutMs ?? 60_000, cacheTtlMs = options?.cacheTtlMs ?? DEFAULT_QUOTA_CACHE_TTL_MS, failureTtlMs = options?.failureCacheTtlMs ?? DEFAULT_FAILURE_TTL_MS, nowMs = options?.nowMs ?? Date.now;
   const forceRefresh = options?.forceRefresh === true;
   const staleWhileRevalidateMs = Math.max(0, options?.staleWhileRevalidateMs ?? 0);
@@ -640,8 +655,17 @@ export async function fetchAgyQuotaStructured(options?: {
   const startInFlightFetch = (): AgyQuotaInFlightEntry => {
     const generation = agyQuotaCacheGeneration;
     const env = buildAgySpawnEnv(process.env, process.platform, authMethod, options?.apiKey);
+    const quotaSecrets = collectQuotaSecrets(options?.apiKey, env);
     const controller = new AbortController();
-    const runUsage = options?.usageRunner ?? ((args: readonly string[]) => runAgyUsage(binary, args, options?.cwd, env, timeoutMs, options?.apiKey, controller.signal));
+    const runUsage = options?.usageRunner ?? ((args: readonly string[]) => runAgyUsage(binary, args, options?.cwd, env, timeoutMs, quotaSecrets, controller.signal));
+    const runScrubbedUsage = async (args: readonly string[]) => {
+      try {
+        return scrubSecrets(await runUsage(args), quotaSecrets);
+      } catch (err) {
+        if (err instanceof Error) err.message = scrubSecrets(err.message, quotaSecrets);
+        throw err;
+      }
+    };
     const entry: AgyQuotaInFlightEntry = {
       controller,
       waiters: 0,
@@ -650,12 +674,12 @@ export async function fetchAgyQuotaStructured(options?: {
           let buckets: AgyQuotaBucket[], text: string | undefined, parsedJson: ParsedAgyUsage | undefined;
           if (tryJson) {
             try {
-              const out = await runUsage(["usage", "--json"]);
+              const out = await runScrubbedUsage(["usage", "--json"]);
               parsedJson = parseAgyUsageJson(out);
               if (parsedJson) buckets = [...parsedJson.buckets];
               else buckets = parseAgyUsageTsv(out);
-            } catch (err) { if (!shouldFallbackToPlainAgyUsage(err)) throw err; buckets = parseAgyUsageTsv(await runUsage(["usage"])); }
-          } else buckets = parseAgyUsageTsv(await runUsage(["usage"]));
+            } catch (err) { if (!shouldFallbackToPlainAgyUsage(err)) throw err; buckets = parseAgyUsageTsv(await runScrubbedUsage(["usage"])); }
+          } else buckets = parseAgyUsageTsv(await runScrubbedUsage(["usage"]));
           const now = nowMs();
           if (parsedJson) text = formatParsedAgyUsage(parsedJson, now);
           const snapshot: AgyQuotaSnapshot = { buckets, ...(text !== undefined ? { text } : {}), fetchedAtMs: now };
@@ -681,16 +705,18 @@ export async function fetchAgyQuotaStructured(options?: {
   const cached = !forceRefresh && cacheTtlMs > 0 ? agyQuotaCache.get(cacheKey) : undefined;
   if (cached) { if (cached.expiresAtMs > nowMs()) return cached.snapshot; agyQuotaCache.delete(cacheKey); }
   const failed = !forceRefresh ? agyQuotaFailureCache.get(cacheKey) : undefined;
-  if (failed) { if (failed.expiresAtMs > nowMs()) throw new Error(failed.message); agyQuotaFailureCache.delete(cacheKey); }
+  const activeFailure = failed && failed.expiresAtMs > nowMs() ? failed : undefined;
+  if (failed && !activeFailure) agyQuotaFailureCache.delete(cacheKey);
   if (!forceRefresh && cacheTtlMs > 0 && staleWhileRevalidateMs > 0) {
     const lastSeen = agyQuotaLastSeen.get(lastSeenKey);
     if (lastSeen && Math.max(0, nowMs() - lastSeen.fetchedAtMs) <= cacheTtlMs + staleWhileRevalidateMs) {
-      if (!agyQuotaInFlight.has(cacheKey) && options?.canBackgroundRefresh?.() !== false) {
+      if (!activeFailure && !agyQuotaInFlight.has(cacheKey) && options?.canBackgroundRefresh?.() !== false) {
         void startInFlightFetch().promise.catch(() => {});
       }
       return lastSeen.snapshot;
     }
   }
+  if (activeFailure) throw new Error(activeFailure.message);
   const inFlight = agyQuotaInFlight.get(cacheKey);
   if (inFlight) return awaitInFlight(inFlight, callerSignal);
 

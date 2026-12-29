@@ -29,12 +29,19 @@ import {
 import plugin from "../src/index.js";
 import { SETTINGS_MIGRATED_STORAGE_KEY, SETTINGS_STORAGE_KEY } from "../src/settings-store.js";
 import {
+  completeSteerPivotTool,
+  createFakeAcpHandlers,
   createReloadTestBridge,
   createReloadTestStorage,
   drainStream,
   drainStreamSummary,
   makeFakeAcpProc,
+  makeFakeSubagentBroker,
   makeTestActiveTurn,
+  runToolResultScenario,
+  streamTurn,
+  withBridgeHarness,
+  withEventQueuePlugin,
 } from "./helpers/bridge-harness.js";
 import { makeGate, withTempDir } from "./helpers/mcp-harness.js";
 
@@ -112,12 +119,7 @@ const createBridgeHarness = (directory: string, options: HarnessOptions = {}) =>
   let nextSessionNum = 0;
 
   const createProc = (procOptions: any): any => {
-    const handlers = {
-      onUpdate: procOptions?.onUpdate,
-      onExit: procOptions?.onExit,
-      onPermissionRequest: procOptions?.onPermissionRequest,
-      onElicitationRequest: procOptions?.onElicitationRequest,
-    };
+    const handlers = createFakeAcpHandlers(procOptions);
     let cancelCallback: (() => void) | undefined;
     const currentModelId = "gemini-4-neon";
     return makeFakeAcpProc({
@@ -284,51 +286,19 @@ const primaryHeaders = (sessionID: string, agent: string) => ({
 
 const userPrompt = [{ role: "user", content: [{ type: "text", text: "Run the turn context test" }] }];
 
-async function withHarness<T>(
-  prefix: string,
-  create: (directory: string) => T,
-  run: (directory: string, harness: T) => Promise<void>,
-): Promise<void> {
-  await withTempDir(prefix, async (directory) => {
-    await run(directory, create(directory));
-  });
-}
-
-async function streamTurn(
-  model: { doStream: (input: never) => Promise<{ stream: ReadableStream<any> }> },
-  sessionID: string,
-  options: { prompt?: unknown; agent?: string; variant?: string; kind?: string; providerOptions?: Record<string, unknown> } = {},
-) {
-  const headers: Record<string, string> = {
-    ...primaryHeaders(sessionID, options.agent ?? "build"),
-    ...(options.kind ? { "x-opencode-request-kind": options.kind } : {}),
-    ...(options.variant ? { "x-opencode-variant": options.variant } : {}),
-  };
-  const input: Record<string, unknown> = { prompt: options.prompt ?? userPrompt, headers };
-  if (options.providerOptions) input.providerOptions = options.providerOptions;
-  const { stream } = await model.doStream(input as never);
-  return drainStream(stream);
-}
+const withHarness = withBridgeHarness;
 
 describe("providerOptions turn context", () => {
   test("doStream prefers per-turn providerOptions over concurrent stored session changes", async () => {
     await withTempDir("agy-turn-context-per-turn-", async (directory) => {
-      let releaseNewSession: () => void = () => {};
-      let markNewSessionStarted: () => void = () => {};
-      const newSessionStarted = new Promise<void>((resolve) => {
-        markNewSessionStarted = resolve;
-      });
-      const newSessionGate = new Promise<void>((resolve) => {
-        releaseNewSession = resolve;
-      });
+      const newSessionGate = makeGate("newSessionStarted");
 
       const harness = createBridgeHarness(directory, {
         beforeNewSession: async () => {
-          markNewSessionStarted();
-          await newSessionGate;
+          newSessionGate.markEntered();
+          await newSessionGate.releasePromise;
         },
-      });
-      const { bridge, promptCalls } = harness;
+      }), { bridge, promptCalls } = harness;
       const sessionID = "ses_turn_context_override";
       writeSkill(directory, "per-turn-skill");
       writeSkill(directory, "stale-skill");
@@ -355,13 +325,13 @@ describe("providerOptions turn context", () => {
           providerOptions,
         } as any);
 
-        await newSessionStarted;
+        await newSessionGate.enteredPromise;
         // A concurrent context hook for another turn rewrites the stored values while this request waits.
         bridge.setSessionAgent(sessionID, "raced-agent");
         bridge.setSessionInstructions(sessionID, "RACED INSTRUCTIONS");
         bridge.setSessionSkills(sessionID, [{ id: "raced-skill", description: "raced skill" }]);
         bridge.setSessionDate(sessionID, "raced-date");
-        releaseNewSession();
+        newSessionGate.release();
 
         const { stream } = await pending;
         await drainStream(stream);
@@ -397,8 +367,7 @@ describe("providerOptions turn context", () => {
         agent: {
           get: async () => ({ data: { mode: "primary", system: "FALLBACK AGENT SYSTEM" } }),
         },
-      });
-      const { bridge, promptCalls } = harness;
+      }), { bridge, promptCalls } = harness;
       const sessionID = "ses_turn_context_fallback";
       writeSkill(directory, "fallback-skill");
       bridge.setSessionAgent(sessionID, "fallback-agent");
@@ -434,8 +403,7 @@ describe("providerOptions turn context", () => {
         agent: {
           get: async () => ({ data: { mode: "primary", system: "SHARED AGENT SYSTEM" } }),
         },
-      });
-      const { bridge, promptCalls } = harness;
+      }), { bridge, promptCalls } = harness;
       const sessionID = "ses_turn_context_dedupe";
 
         const model = bridge.createLanguageModel("gemini-4-neon");
@@ -604,12 +572,7 @@ describe("native /btw generate support", () => {
     const permissionAssertCalls: any[] = [];
     let seq = 0;
     const createProc = (procOptions: any): any => {
-      const handlers: any = {
-        onUpdate: procOptions?.onUpdate,
-        onPermissionRequest: procOptions?.onPermissionRequest,
-        onElicitationRequest: procOptions?.onElicitationRequest,
-        onExit: procOptions?.onExit,
-      };
+      const handlers: any = createFakeAcpHandlers(procOptions);
       const proc: any = makeFakeAcpProc({
         options: procOptions,
         handlers,
@@ -808,8 +771,7 @@ describe("native /btw generate support", () => {
           proc.handlers.onUpdate(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
           return { stopReason: "end_turn" };
         },
-      });
-      const { bridge } = harness;
+      }), { bridge } = harness;
       const sid = "ses_btw_permission";
         const model = bridge.createLanguageModel("gemini-helium");
         const chunks = await streamTurn(model, sid, { prompt: btwPrompt("needs permission?"), kind: "generate" });
@@ -823,32 +785,29 @@ describe("native /btw generate support", () => {
 
   test("case 5: concurrent /btw calls serialize per session and the fourth exceeds the queue cap", async () => {
     await withTempDir("agy-btw-queue-", async (directory) => {
-      let releaseGate: () => void = () => {};
-      const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
-      let markStarted: () => void = () => {};
-      const firstStarted = new Promise<void>((resolve) => { markStarted = resolve; });
+      const gate = makeGate("queue");
+      const firstStarted = makeGate("firstStarted");
       let active = 0;
       let maxActive = 0;
       const harness = createBtwHarness(directory, {
         promptImpl: async (proc, sessionId) => {
           active += 1;
           maxActive = Math.max(maxActive, active);
-          markStarted();
+          firstStarted.markEntered();
           try {
-            await gate;
+            await gate.releasePromise;
           } finally {
             active -= 1;
           }
           proc.handlers.onUpdate(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "queued answer" } });
           return { stopReason: "end_turn" };
         },
-      });
-      const { bridge } = harness;
+      }), { bridge } = harness;
       const sid = "ses_btw_queue";
       try {
         const model = bridge.createLanguageModel("gemini-helium");
         const calls = [0, 1, 2, 3].map(() => model.doStream({ prompt: btwPrompt("queued?"), headers: btwHeaders(sid) } as any));
-        await firstStarted;
+        await firstStarted.enteredPromise;
         const fourth = await calls[3];
         const fourthChunks = await drainStream(fourth.stream);
         const fourthError = fourthChunks.find((c) => c.type === "error");
@@ -856,7 +815,7 @@ describe("native /btw generate support", () => {
         expect(fourthError?.error?.statusCode).toBeUndefined();
         expect(chunksRaw(fourthChunks)).toBe("btw_queue_full");
 
-        releaseGate();
+        gate.release();
         const results = await Promise.all(calls.slice(0, 3));
         for (const result of results) {
           const chunks = await drainStream(result.stream);
@@ -869,7 +828,7 @@ describe("native /btw generate support", () => {
         expect((bridge as any).btwQueuedCounts.size).toBe(0);
         expect((bridge as any).btwChains.size).toBe(0);
       } finally {
-        releaseGate();
+        gate.release();
         await bridge.disposeAll({ allowHandover: false });
       }
     });
@@ -881,8 +840,7 @@ describe("native /btw generate support", () => {
     await withTempDir("agy-btw-quota-", async (directory) => {
       const harness = createBtwHarness(directory, {
         promptImpl: async () => { throw new Error("RESOURCE_EXHAUSTED 429 quota exceeded"); },
-      });
-      const { bridge } = harness;
+      }), { bridge } = harness;
       const sid = "ses_btw_quota";
         const model = bridge.createLanguageModel("gemini-helium");
         const chunks = await streamTurn(model, sid, { prompt: btwPrompt("quota?"), kind: "generate" });
@@ -907,8 +865,7 @@ describe("native /btw generate support", () => {
     await withTempDir("agy-btw-tos-", async (directory) => {
       const harness = createBtwHarness(directory, {
         promptImpl: async () => { throw new Error("Account disabled in this account for violation of Terms of Service"); },
-      });
-      const { bridge } = harness;
+      }), { bridge } = harness;
       const sid = "ses_btw_tos";
         const model = bridge.createLanguageModel("gemini-helium");
         const chunks = await streamTurn(model, sid, { prompt: btwPrompt("tos?"), kind: "generate" });
@@ -971,67 +928,7 @@ describe("native /btw generate support", () => {
 
   test("case 7b: generate hook clears system and tools for agy-client and preserves them for other providers", async () => {
     await withTempDir("agy-btw-generate-hook-", async (directory) => {
-      const storage = createStorage();
-      storage.data.set(SETTINGS_STORAGE_KEY, { codeMode: { enabled: false }, skills: false, worktrees: false, quotaBridge: { enabled: false } });
-      storage.data.set(SETTINGS_MIGRATED_STORAGE_KEY, { migratedAt: 0, version: 1 });
-      const sessionHooks = new Map<string, Array<(input: any) => any>>();
-      const eventQueue = {
-        closed: false,
-        notifyFn: undefined as (() => void) | undefined,
-        subscribe({ signal }: { signal?: AbortSignal } = {}) {
-          const queue: any[] = [];
-          const self = this;
-          signal?.addEventListener("abort", () => { self.closed = true; self.notifyFn?.(); }, { once: true });
-          return {
-            async *[Symbol.asyncIterator]() {
-              while (!self.closed && !signal?.aborted) {
-                if (queue.length > 0) { yield queue.shift(); continue; }
-                await new Promise<void>((resolve) => { self.notifyFn = resolve; });
-              }
-            },
-          };
-        },
-      };
-      const ctx: any = {
-        location: { directory, project: { id: "proj_btw_hook" } },
-        options: {},
-        storage,
-        provider: {
-          transform: async (fn: any) => {
-            const map = new Map<string, any>();
-            fn({ get: (id: string) => map.get(id), add: (entry: any) => map.set(entry?.info?.id, entry), remove: (id: string) => map.delete(id) });
-          },
-          reload: async () => {},
-        },
-        aisdk: { hook: async () => ({ dispose: async () => {} }) },
-        session: {
-          get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }),
-          hook: async (name: string, cb: (input: any) => any) => {
-            const list = sessionHooks.get(name) ?? [];
-            list.push(cb);
-            sessionHooks.set(name, list);
-            return { dispose: async () => {} };
-          },
-        },
-        event: { subscribe: (opts: any) => eventQueue.subscribe(opts) },
-        agent: { list: async () => ({ data: [] }) },
-        model: { default: async () => undefined, list: async () => ({ data: [] }) },
-      };
-      const servicesCtx = {
-        mcp: { transform: async () => ({ dispose: async () => {} }) },
-        websearch: { transform: async () => ({ dispose: async () => {} }) },
-        tool: { transform: async () => ({ dispose: async () => {} }) },
-        integration: {
-          transform: async () => ({ dispose: async () => {} }),
-          connection: { active: async () => undefined, resolve: async () => undefined, status: async () => {} },
-        },
-        command: { transform: async () => ({ dispose: async () => {} }) },
-        ...ctx,
-      };
-      const hydrateSpy = spyOn(AgySessionBridge.prototype, "hydrateCatalog" as any).mockImplementation(async function (this: AgySessionBridge) { void this; });
-      let dispose: (() => Promise<void>) | undefined;
-      try {
-        dispose = (await plugin.setup(servicesCtx as any)) as unknown as () => Promise<void>;
+      await withEventQueuePlugin({ directory, projectID: "proj_btw_hook" }, async ({ sessionHooks }) => {
         const generateHooks = sessionHooks.get("generate") ?? [];
         expect(generateHooks).toHaveLength(1);
         const hook = generateHooks[0];
@@ -1057,10 +954,7 @@ describe("native /btw generate support", () => {
         await hook(otherInput);
         expect(otherInput.system).toEqual(["system prompt"]);
         expect(otherInput.tools).toEqual({ read: {} });
-      } finally {
-        hydrateSpy.mockRestore();
-        await dispose?.().catch(() => {});
-      }
+      });
     });
   });
 
@@ -1069,8 +963,7 @@ describe("native /btw generate support", () => {
       const harness = createBtwHarness(directory, {
         btwTimeoutMs: 60,
         promptImpl: async () => await new Promise<any>(() => {}),
-      });
-      const { bridge } = harness;
+      }), { bridge } = harness;
       const sid = "ses_btw_timeout";
         const model = bridge.createLanguageModel("gemini-helium");
         const chunks = await streamTurn(model, sid, { prompt: btwPrompt("slow?"), kind: "generate" });
@@ -1084,20 +977,18 @@ describe("native /btw generate support", () => {
 
   test("case 8b: disposeAll mid-/btw cancels and disposes the ephemeral proc and removes it from activeProcs", async () => {
     await withTempDir("agy-btw-dispose-", async (directory) => {
-      let markStarted: () => void = () => {};
-      const promptStarted = new Promise<void>((resolve) => { markStarted = resolve; });
+      const promptStarted = makeGate("promptStarted");
       const harness = createBtwHarness(directory, {
         promptImpl: async () => {
-          markStarted();
+          promptStarted.markEntered();
           await new Promise<any>(() => {});
         },
-      });
-      const { bridge } = harness;
+      }), { bridge } = harness;
       const sid = "ses_btw_dispose";
         const model = bridge.createLanguageModel("gemini-helium");
         const { stream } = await model.doStream({ prompt: btwPrompt("hang?"), headers: btwHeaders(sid) } as any);
         const draining = drainStream(stream);
-        await promptStarted;
+        await promptStarted.enteredPromise;
         await bridge.disposeAll({ allowHandover: false });
         const chunks = await draining;
         expect(chunks.find((c) => c.type === "error")).toBeDefined();
@@ -1115,8 +1006,7 @@ describe("native /btw generate support", () => {
           proc.handlers.onUpdate(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `answer-${++answerSeq}` } });
           return { stopReason: "end_turn" };
         },
-      });
-      const { bridge } = harness;
+      }), { bridge } = harness;
       const sid = "ses_btw_warm";
         const model = bridge.createLanguageModel("gemini-helium");
         const firstChunks = await streamTurn(model, sid, { prompt: btwPrompt("first?"), kind: "generate" });
@@ -1139,56 +1029,33 @@ describe("native /btw generate support", () => {
     });
   });
 
-  test("warm slot: sessionID mismatch disposes the parked proc and spawns a fresh initialized proc", async () => {
-    await withHarness("agy-btw-warm-sid-", (directory) => createBtwHarness(directory), async (directory, harness) => {
+  test.each([
+    ["warm slot: sessionID mismatch disposes the parked proc and spawns a fresh initialized proc", "agy-btw-warm-sid-", "sid", "ses_btw_warm_a", "ses_btw_warm_b"],
+    ["warm slot: cwd mismatch disposes the parked proc and spawns a fresh proc", "agy-btw-warm-cwd-", "cwd", "ses_btw_warm_cwd", "ses_btw_warm_cwd"],
+    ["warm slot: auth mismatch disposes the parked proc and spawns a fresh proc", "agy-btw-warm-auth-", "auth", "ses_btw_warm_auth", "ses_btw_warm_auth"],
+  ])("%s", async (_name: string, prefix: string, mode: string, firstSid: string, secondSid: string) => {
+    await withHarness(prefix, (directory) => createBtwHarness(directory), async (directory, harness) => {
       const { bridge } = harness;
-        const model = bridge.createLanguageModel("gemini-helium");
-        await streamTurn(model, "ses_btw_warm_a", { prompt: btwPrompt("one?"), kind: "generate" });
-        await waitForCondition(() => (bridge as any).btwWarmProc?.proc === harness.procs[0]);
-
-        const secondChunks = await streamTurn(model, "ses_btw_warm_b", { prompt: btwPrompt("two?"), kind: "generate" });
-        expect(chunkText(secondChunks)).toContain("side answer");
-        await waitForCondition(() => (bridge as any).btwWarmProc?.proc === harness.procs[1]);
-        expect(harness.procs).toHaveLength(2);
-        expect(harness.procs[0].disposed).toBe(true);
-        expect(harness.procs[1].initializeCalls).toBe(1);
-        expect(harness.procs[1].authenticateCalls).toBe(1);
-    });
-  });
-
-  test("warm slot: cwd mismatch disposes the parked proc and spawns a fresh proc", async () => {
-    await withHarness("agy-btw-warm-cwd-", (directory) => createBtwHarness(directory), async (directory, harness) => {
-      const { bridge } = harness;
-      const sid = "ses_btw_warm_cwd";
-        const model = bridge.createLanguageModel("gemini-helium");
-        await streamTurn(model, sid, { prompt: btwPrompt("one?"), kind: "generate" });
-        await waitForCondition(() => (bridge as any).btwWarmProc?.proc === harness.procs[0]);
-        const parent = (bridge as any).getOrCreateSession(sid);
+      // SAFETY: test reads private warm-slot fields from AgySessionBridge.
+      const bridgeAny = bridge as any;
+      const model = bridge.createLanguageModel("gemini-helium");
+      await streamTurn(model, firstSid, { prompt: btwPrompt("one?"), kind: "generate" });
+      await waitForCondition(() => bridgeAny.btwWarmProc?.proc === harness.procs[0]);
+      if (mode === "cwd") {
+        const parent = bridgeAny.getOrCreateSession(firstSid);
         parent.cwd = `${directory}-elsewhere`;
         parent.acpSessionId = undefined;
-
-        await streamTurn(model, sid, { prompt: btwPrompt("two?"), kind: "generate" });
-        await waitForCondition(() => (bridge as any).btwWarmProc?.proc === harness.procs[1]);
-        expect(harness.procs).toHaveLength(2);
-        expect(harness.procs[0].disposed).toBe(true);
-        expect(harness.procs[1].initializeCalls).toBe(1);
-    });
-  });
-
-  test("warm slot: auth mismatch disposes the parked proc and spawns a fresh proc", async () => {
-    await withHarness("agy-btw-warm-auth-", (directory) => createBtwHarness(directory), async (directory, harness) => {
-      const { bridge } = harness;
-      const sid = "ses_btw_warm_auth";
-        const model = bridge.createLanguageModel("gemini-helium");
-        await streamTurn(model, sid, { prompt: btwPrompt("one?"), kind: "generate" });
-        await waitForCondition(() => (bridge as any).btwWarmProc?.proc === harness.procs[0]);
-        (bridge as any).btwWarmProc.authKey = "stale-auth-key";
-
-        await streamTurn(model, sid, { prompt: btwPrompt("two?"), kind: "generate" });
-        await waitForCondition(() => (bridge as any).btwWarmProc?.proc === harness.procs[1]);
-        expect(harness.procs).toHaveLength(2);
-        expect(harness.procs[0].disposed).toBe(true);
-        expect(harness.procs[1].initializeCalls).toBe(1);
+      }
+      if (mode === "auth") bridgeAny.btwWarmProc.authKey = "stale-auth-key";
+      const secondChunks = await streamTurn(model, secondSid, { prompt: btwPrompt("two?"), kind: "generate" });
+      if (mode === "sid") {
+        expect(chunkText(secondChunks)).toContain("side answer");
+        expect(harness.procs[1].authenticateCalls).toBe(1);
+      }
+      await waitForCondition(() => bridgeAny.btwWarmProc?.proc === harness.procs[1]);
+      expect(harness.procs).toHaveLength(2);
+      expect(harness.procs[0].disposed).toBe(true);
+      expect(harness.procs[1].initializeCalls).toBe(1);
     });
   });
 
@@ -1196,8 +1063,7 @@ describe("native /btw generate support", () => {
     await withTempDir("agy-btw-warm-error-", async (directory) => {
       const harness = createBtwHarness(directory, {
         promptImpl: async () => { throw new Error("boom generic"); },
-      });
-      const { bridge } = harness;
+      }), { bridge } = harness;
         const model = bridge.createLanguageModel("gemini-helium");
         const chunks = await streamTurn(model, "ses_btw_warm_error", { prompt: btwPrompt("boom?"), kind: "generate" });
         expect(chunks.find((c) => c.type === "error")?.error?.message).toContain("boom generic");
@@ -1215,8 +1081,7 @@ describe("native /btw generate support", () => {
           proc.handlers.onUpdate(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "blocked answer" } });
           return { stopReason: "end_turn" };
         },
-      });
-      const { bridge } = harness;
+      }), { bridge } = harness;
       bridgeRef = bridge;
         const model = bridge.createLanguageModel("gemini-helium");
         const chunks = await streamTurn(model, "ses_btw_warm_block", { prompt: btwPrompt("block?"), kind: "generate" });
@@ -1252,117 +1117,29 @@ describe("native /btw generate support", () => {
 
 describe("buildUsage context accounting", () => {
   test("buildUsage and buildTokenUsage cover scaling, exact-fit, missing-field, and absent-active cases", () => {
+    const input = { inputTokens: 1000, cachedReadTokens: 200, cachedWriteTokens: 100, outputTokens: 200, thoughtTokens: 50 };
+    const expectedScaled = {
+      inputTokens: { total: 1000, noCache: 700, cacheRead: 200, cacheWrite: 100 },
+      outputTokens: { total: 200, text: 150, reasoning: 50 },
+    };
     const buildUsageCases: Array<readonly [ReturnType<typeof buildUsage>, ReturnType<typeof buildUsage>]> = [
-      [
-        buildUsage(
-          {
-            inputTokens: 1_500_000,
-            cachedReadTokens: 1_100_000,
-            cachedWriteTokens: 100_000,
-            outputTokens: 1_017_447,
-            thoughtTokens: 244_944,
-          },
-          265_487,
-        ),
-        {
-          inputTokens: { total: 158_188, noCache: 31_637, cacheRead: 116_005, cacheWrite: 10_546 },
-          outputTokens: { total: 107_299, text: 81_467, reasoning: 25_832 },
-        },
-      ],
-      [
-        buildUsage(
-          { inputTokens: 1000, cachedReadTokens: 200, cachedWriteTokens: 100, outputTokens: 200, thoughtTokens: 50 },
-          1200,
-        ),
-        {
-          inputTokens: { total: 1000, noCache: 700, cacheRead: 200, cacheWrite: 100 },
-          outputTokens: { total: 200, text: 150, reasoning: 50 },
-        },
-      ],
-      [
-        buildUsage(undefined, 24_100),
-        {
-          inputTokens: { total: 24_100, noCache: 24_100, cacheRead: undefined, cacheWrite: undefined },
-          outputTokens: { total: undefined, text: undefined, reasoning: undefined },
-        },
-      ],
-      [
-        buildUsage({ outputTokens: 400, thoughtTokens: 100 }, 1000),
-        {
-          inputTokens: { total: 600, noCache: 600, cacheRead: undefined, cacheWrite: undefined },
-          outputTokens: { total: 400, text: 300, reasoning: 100 },
-        },
-      ],
-      [
-        buildUsage({ outputTokens: 1500, thoughtTokens: 100 }, 1000),
-        {
-          inputTokens: { total: 1000, noCache: 1000, cacheRead: undefined, cacheWrite: undefined },
-          outputTokens: { total: 0, text: 0, reasoning: 0 },
-        },
-      ],
-      [
-        buildUsage({ outputTokens: 1500 }, 1000),
-        {
-          inputTokens: { total: 1000, noCache: 1000, cacheRead: undefined, cacheWrite: undefined },
-          outputTokens: { total: 0, text: 0, reasoning: undefined },
-        },
-      ],
-      [
-        buildUsage({ inputTokens: 1000, cachedReadTokens: 200 }, 500),
-        {
-          inputTokens: { total: 500, noCache: 400, cacheRead: 100, cacheWrite: undefined },
-          outputTokens: { total: undefined, text: undefined, reasoning: undefined },
-        },
-      ],
-      [
-        buildUsage({ inputTokens: 1000, outputTokens: 0 }, 500),
-        {
-          inputTokens: { total: 500, noCache: 500, cacheRead: undefined, cacheWrite: undefined },
-          outputTokens: { total: 0, text: 0, reasoning: undefined },
-        },
-      ],
-      [
-        buildUsage({
-          inputTokens: 1000,
-          cachedReadTokens: 200,
-          cachedWriteTokens: 100,
-          outputTokens: 200,
-          thoughtTokens: 50,
-        }),
-        {
-          inputTokens: { total: 1000, noCache: 700, cacheRead: 200, cacheWrite: 100 },
-          outputTokens: { total: 200, text: 150, reasoning: 50 },
-        },
-      ],
-      [
-        buildUsage({ inputTokens: 100, cachedReadTokens: 300, cachedWriteTokens: 50, outputTokens: 20 }),
-        {
-          inputTokens: { total: 450, noCache: 100, cacheRead: 300, cacheWrite: 50 },
-          outputTokens: { total: 20, text: 20, reasoning: undefined },
-        },
-      ],
+      [buildUsage({ inputTokens: 1_500_000, cachedReadTokens: 1_100_000, cachedWriteTokens: 100_000, outputTokens: 1_017_447, thoughtTokens: 244_944 }, 265_487), { inputTokens: { total: 158_188, noCache: 31_637, cacheRead: 116_005, cacheWrite: 10_546 }, outputTokens: { total: 107_299, text: 81_467, reasoning: 25_832 } }],
+      [buildUsage(input, 1200), expectedScaled],
+      [buildUsage(undefined, 24_100), { inputTokens: { total: 24_100, noCache: 24_100, cacheRead: undefined, cacheWrite: undefined }, outputTokens: { total: undefined, text: undefined, reasoning: undefined } }],
+      [buildUsage({ outputTokens: 400, thoughtTokens: 100 }, 1000), { inputTokens: { total: 600, noCache: 600, cacheRead: undefined, cacheWrite: undefined }, outputTokens: { total: 400, text: 300, reasoning: 100 } }],
+      [buildUsage({ outputTokens: 1500, thoughtTokens: 100 }, 1000), { inputTokens: { total: 1000, noCache: 1000, cacheRead: undefined, cacheWrite: undefined }, outputTokens: { total: 0, text: 0, reasoning: 0 } }],
+      [buildUsage({ outputTokens: 1500 }, 1000), { inputTokens: { total: 1000, noCache: 1000, cacheRead: undefined, cacheWrite: undefined }, outputTokens: { total: 0, text: 0, reasoning: undefined } }],
+      [buildUsage({ inputTokens: 1000, cachedReadTokens: 200 }, 500), { inputTokens: { total: 500, noCache: 400, cacheRead: 100, cacheWrite: undefined }, outputTokens: { total: undefined, text: undefined, reasoning: undefined } }],
+      [buildUsage({ inputTokens: 1000, outputTokens: 0 }, 500), { inputTokens: { total: 500, noCache: 500, cacheRead: undefined, cacheWrite: undefined }, outputTokens: { total: 0, text: 0, reasoning: undefined } }],
+      [buildUsage(input), expectedScaled],
+      [buildUsage({ inputTokens: 100, cachedReadTokens: 300, cachedWriteTokens: 50, outputTokens: 20 }), { inputTokens: { total: 450, noCache: 100, cacheRead: 300, cacheWrite: 50 }, outputTokens: { total: 20, text: 20, reasoning: undefined } }],
     ];
     for (const [actual, expected] of buildUsageCases) expect(actual).toEqual(expected);
 
     const buildTokenUsageCases: Array<readonly [ReturnType<typeof buildTokenUsage>, ReturnType<typeof buildTokenUsage>]> = [
-      [
-        buildTokenUsage({
-          inputTokens: 1000,
-          cachedReadTokens: 200,
-          cachedWriteTokens: 100,
-          outputTokens: 200,
-          thoughtTokens: 50,
-        }),
-        { input: 700, output: 150, reasoning: 50, cache: { read: 200, write: 100 } },
-      ],
-      [
-        buildTokenUsage({ inputTokens: 100, cachedReadTokens: 300, cachedWriteTokens: 50, outputTokens: 20 }),
-        { input: 100, output: 20, reasoning: 0, cache: { read: 300, write: 50 } },
-      ],
-      [
-        buildTokenUsage({ outputTokens: 10, thoughtTokens: 50 }),
-        { input: 0, output: 10, reasoning: 50, cache: { read: 0, write: 0 } },
-      ],
+      [buildTokenUsage(input), { input: 700, output: 150, reasoning: 50, cache: { read: 200, write: 100 } }],
+      [buildTokenUsage({ inputTokens: 100, cachedReadTokens: 300, cachedWriteTokens: 50, outputTokens: 20 }), { input: 100, output: 20, reasoning: 0, cache: { read: 300, write: 50 } }],
+      [buildTokenUsage({ outputTokens: 10, thoughtTokens: 50 }), { input: 0, output: 10, reasoning: 50, cache: { read: 0, write: 0 } }],
       [buildTokenUsage(undefined), undefined],
       [buildTokenUsage({}), undefined],
     ];
@@ -1405,12 +1182,7 @@ function createLifecycleHarness(directory: string) {
   const createProc = (procOptions: any): any => {
     const id = ++nextProcId;
     const sessionID: string = procOptions?.env?.OPENCODE_SESSION_ID ?? "";
-    const handlers: any = {
-      onUpdate: procOptions?.onUpdate,
-      onPermissionRequest: procOptions?.onPermissionRequest,
-      onElicitationRequest: procOptions?.onElicitationRequest,
-      onExit: procOptions?.onExit,
-    };
+    const handlers: any = createFakeAcpHandlers(procOptions);
     let exitEmitted = false;
     const proc: LifecycleProc & Record<string, any> = makeFakeAcpProc({
       id,
@@ -1532,16 +1304,12 @@ function createLifecycleHarness(directory: string) {
     provider: { reload: async () => {} },
   } as any;
 
-  const broker = {
-    isEnabled: true,
+  const broker = makeFakeSubagentBroker({ extra: {
     hasActiveRuns: () => false,
     ownsChildSession: (_parentID: string, childID: string) => childID.startsWith("child-"),
     hasOtherActiveRuns: () => false,
     consumeSettledChildIds: () => new Set<string>(),
-    buildMcpServer: async () => undefined,
-    revokeSession: async () => {},
-    getStatusInfo: () => undefined,
-  };
+  } });
 
   const makeBridge = (overrides: Record<string, unknown> = {}) => {
     const bridge = new AgySessionBridge(ctx, directory, {
@@ -1568,18 +1336,11 @@ function createLifecycleHarness(directory: string) {
 }
 
 async function runLifecycleTurn(bridge: AgySessionBridge, sessionID: string, text = "ping") {
-  const parts: any[] = [];
   let rawFinish = "missing_finish";
+  let parts: any[] = [];
   try {
-    const result = await bridge.createLanguageModel("gemini-4-neon").doStream({
-      prompt: [{ role: "user", content: [{ type: "text", text }] }],
-      headers: primaryHeaders(sessionID, "build"),
-    } as any);
-    const reader = result.stream.getReader();
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      parts.push(value);
+    parts = await streamTurn(bridge.createLanguageModel("gemini-4-neon"), sessionID, { prompt: [{ role: "user", content: [{ type: "text", text }] }] });
+    for (const value of parts) {
       if (value?.type === "finish") rawFinish = String(value.finishReason?.raw ?? "unknown");
       if (value?.type === "error") rawFinish = `error:${String(value.error?.message ?? value.error).slice(0, 120)}`;
     }
@@ -1609,7 +1370,7 @@ function createAg151Harness(directory: string, options: Ag151HarnessOptions = {}
   const createProc = (procOptions: any): any => {
     const snapshotIndex = mcpServerSnapshots.length;
     mcpServerSnapshots.push(procOptions?.mcpServers ?? []);
-    const handlers = { onUpdate: procOptions?.onUpdate, onExit: procOptions?.onExit };
+    const handlers: any = createFakeAcpHandlers(procOptions);
     const proc: any = makeFakeAcpProc({
       agentVersion: "1.5.31",
       supportsAudio: () => true,
@@ -1652,12 +1413,10 @@ function createAg151Harness(directory: string, options: Ag151HarnessOptions = {}
     return proc;
   };
 
-  const subagentBroker = {
+  const subagentBroker = makeFakeSubagentBroker({ extra: {
     isEnabled: () => true,
-    hasActiveRuns: () => false,
     buildMcpServer: async () => ({ type: "http", name: "opencode-subagent", url: "http://127.0.0.1:1/subagent", headers: [] }),
-    revokeSession: async () => {},
-  };
+  } });
   const bridge = new AgySessionBridge(
     {
       location: { directory, project: { id: "proj_151" } },
@@ -1718,6 +1477,20 @@ function createAg151Harness(directory: string, options: Ag151HarnessOptions = {}
 }
 
 describe("agy 1.5.31 compatibility", () => {
+  const settle = async () => { await new Promise<void>((resolve) => setTimeout(resolve, 10)); };
+  const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+  const extractReplayBlock = (text: string): string => {
+    const start = text.indexOf("[OpenCode instruction updates re-applied after compaction]");
+    if (start === -1) return "";
+    const endTag = "[End OpenCode instruction updates]";
+    const end = text.indexOf(endTag, start);
+    return end === -1 ? text.slice(start) : text.slice(start, end + endTag.length);
+  };
+  const alphaOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: "SESSION INSTRUCTIONS" } };
+  const buildOptions = { [ACP_PROVIDER_ID]: { agent: "build", instructions: "SESSION INSTRUCTIONS" } };
+  const insA = "CHUNK_A_CORE\n\nInstructions from: /path/AGENTS.md\nCHUNK_A_FILE_RULE";
+  const insAB = "CHUNK_A_CORE\n\nInstructions from: /path/AGENTS.md\nCHUNK_A_FILE_RULE\n\nInstructions from: /path/OTHER.md\nCHUNK_B_FILE_RULE";
+  const assistantOk = { role: "assistant", content: [{ type: "text", text: "Completed" }] };
   test("buildModelCatalog honors server-reported per-family default thought levels", () => {
     const families = ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"] as const;
     const availableModels = families.flatMap((id) => ["low", "medium", "high"].map((level) => ({ modelId: `${id}-${level}`, name: id })));
@@ -2152,8 +1925,6 @@ describe("agy 1.5.31 compatibility", () => {
     await withHarness("agy-agent-append-switch-compact-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true }), async (directory, harness) => {
       const sessionID = "ses_agent_append_switch_compact";
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
-        const alphaOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: "SESSION INSTRUCTIONS" } };
-        const buildOptions = { [ACP_PROVIDER_ID]: { agent: "build", instructions: "SESSION INSTRUCTIONS" } };
         await streamTurn(model, sessionID, { agent: "alpha", providerOptions: alphaOptions });
 
         const beforeSwitchTurn = harness.promptCalls.length;
@@ -2182,8 +1953,6 @@ describe("agy 1.5.31 compatibility", () => {
     await withHarness("agy-compact-ins-delta-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true }), async (directory, harness) => {
       const sessionID = "ses_compact_ins_delta";
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
-        const insA = "CHUNK_A_CORE\n\nInstructions from: /path/AGENTS.md\nCHUNK_A_FILE_RULE";
-        const insAB = "CHUNK_A_CORE\n\nInstructions from: /path/AGENTS.md\nCHUNK_A_FILE_RULE\n\nInstructions from: /path/OTHER.md\nCHUNK_B_FILE_RULE";
         await streamTurn(model, sessionID, { providerOptions: { [ACP_PROVIDER_ID]: { instructions: insA } } });
         expect(harness.newSessionCalls).toHaveLength(1);
         const append = String(harness.newSessionCalls[0][1]?.antigravity?.systemPrompt?.append ?? "");
@@ -2237,8 +2006,6 @@ describe("agy 1.5.31 compatibility", () => {
     await withHarness("agy-compact-ins-resume-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true }), async (directory, harness) => {
       const sessionID = "ses_compact_ins_resume";
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
-        const insA = "CHUNK_A_CORE\n\nInstructions from: /path/AGENTS.md\nCHUNK_A_FILE_RULE";
-        const insAB = "CHUNK_A_CORE\n\nInstructions from: /path/AGENTS.md\nCHUNK_A_FILE_RULE\n\nInstructions from: /path/OTHER.md\nCHUNK_B_FILE_RULE";
         await streamTurn(model, sessionID, { providerOptions: { [ACP_PROVIDER_ID]: { instructions: insA } } });
         const s = (harness.bridge as any).sessions.get(sessionID);
         const baselineHash = s.systemPromptAppendedHash;
@@ -2287,10 +2054,7 @@ describe("agy 1.5.31 compatibility", () => {
   test("silent compaction_update completed rolls back agent and instruction deltas before the next turn", async () => {
     await withHarness("agy-compact-ins-silent-update-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true }), async (directory, harness) => {
       const sessionID = "ses_compact_ins_silent_update";
-      const settle = async () => { await new Promise<void>((resolve) => setTimeout(resolve, 10)); };
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
-        const insA = "CHUNK_A_CORE\n\nInstructions from: /path/AGENTS.md\nCHUNK_A_FILE_RULE";
-        const insAB = "CHUNK_A_CORE\n\nInstructions from: /path/AGENTS.md\nCHUNK_A_FILE_RULE\n\nInstructions from: /path/OTHER.md\nCHUNK_B_FILE_RULE";
         await streamTurn(model, sessionID, { providerOptions: { [ACP_PROVIDER_ID]: { agent: "build", instructions: insA } } });
         const s = (harness.bridge as any).sessions.get(sessionID);
         const baselineHash = s.systemPromptAppendedHash;
@@ -2336,10 +2100,7 @@ describe("agy 1.5.31 compatibility", () => {
   test("silent usage_update drop rolls back only on a same-model large drop", async () => {
     await withHarness("agy-compact-ins-silent-usage-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true }), async (directory, harness) => {
       const sessionID = "ses_compact_ins_silent_usage";
-      const settle = async () => { await new Promise<void>((resolve) => setTimeout(resolve, 10)); };
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
-        const insA = "CHUNK_A_CORE\n\nInstructions from: /path/AGENTS.md\nCHUNK_A_FILE_RULE";
-        const insAB = "CHUNK_A_CORE\n\nInstructions from: /path/AGENTS.md\nCHUNK_A_FILE_RULE\n\nInstructions from: /path/OTHER.md\nCHUNK_B_FILE_RULE";
         await streamTurn(model, sessionID, { providerOptions: { [ACP_PROVIDER_ID]: { agent: "build", instructions: insA } } });
         const s = (harness.bridge as any).sessions.get(sessionID);
         const baselineHash = s.systemPromptAppendedHash;
@@ -2401,9 +2162,7 @@ describe("agy 1.5.31 compatibility", () => {
   test("silent usage_update drop on an unchanged appended session injects no blocks on the next turn", async () => {
     await withHarness("agy-compact-ins-silent-usage-unchanged-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true }), async (directory, harness) => {
       const sessionID = "ses_compact_ins_silent_usage_unchanged";
-      const settle = async () => { await new Promise<void>((resolve) => setTimeout(resolve, 10)); };
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
-        const insA = "CHUNK_A_CORE\n\nInstructions from: /path/AGENTS.md\nCHUNK_A_FILE_RULE";
         await streamTurn(model, sessionID, { providerOptions: { [ACP_PROVIDER_ID]: { agent: "build", instructions: insA } } });
         const s = (harness.bridge as any).sessions.get(sessionID);
         const baselineHash = s.systemPromptAppendedHash;
@@ -2432,7 +2191,6 @@ describe("agy 1.5.31 compatibility", () => {
   test("Gap 2: editing active custom agent prompt mid-session persists systemPromptAgentHash across resume and re-injects H2 after manual and silent compaction", async () => {
     await withHarness("agy-gap2-edit-resume-compact-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true }), async (directory, harness) => {
       const sessionID = "ses_gap2_edit_resume_compact";
-      const settle = async () => { await new Promise<void>((resolve) => setTimeout(resolve, 10)); };
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         const h1Opts = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA PROMPT V1", instructions: "SESSION INS" } };
         const h2Opts = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA PROMPT V2", instructions: "SESSION INS" } };
@@ -2493,7 +2251,6 @@ describe("agy 1.5.31 compatibility", () => {
 
   test("Gap 2: backward compat without systemPromptAgentHash, agent switch alpha(H1)->build->reload->alpha(H2), and fork inheritance", async () => {
     await withHarness("agy-gap2-compat-switch-fork-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true }), async (directory, harness) => {
-      const settle = async () => { await new Promise<void>((resolve) => setTimeout(resolve, 10)); };
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         const h1Hash = createHash("sha256").update("ALPHA PROMPT V1").digest("hex");
         const h2Hash = createHash("sha256").update("ALPHA PROMPT V2").digest("hex");
@@ -2558,7 +2315,6 @@ describe("agy 1.5.31 compatibility", () => {
       const fileB = path.join(directory, "docs", "rule-b.md");
       const fileC = path.join(directory, "docs", "rule-c.md");
       const fileLate = path.join(directory, "nested", "EXTRA.md");
-      const assistantOk = { role: "assistant", content: [{ type: "text", text: "Completed" }] };
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         const opts = { [ACP_PROVIDER_ID]: { agent: "build", instructions: "BASE INS" } };
         const runTurn = async (prompt: readonly any[]) => {
@@ -2653,14 +2409,6 @@ describe("agy 1.5.31 compatibility", () => {
         ];
         await runTurn(history);
 
-        const extractReplayBlock = (text: string): string => {
-          const start = text.indexOf("[OpenCode instruction updates re-applied after compaction]");
-          if (start === -1) return "";
-          const endTag = "[End OpenCode instruction updates]";
-          const end = text.indexOf(endTag, start);
-          return end === -1 ? text.slice(start) : text.slice(start, end + endTag.length);
-        };
-
         // Trigger silent compaction_update completed
         (harness.bridge as any).handleAcpUpdate(s, { sessionUpdate: "compaction_update", status: "completed" });
         expect(s.pendingSilentCompactionInstructionReplay).toBe(true);
@@ -2712,15 +2460,6 @@ describe("agy 1.5.31 compatibility", () => {
       const largeBody = largePrefix + largeTail;
       fs.writeFileSync(largeAgents, largeBody, "utf8");
       const nonNativeFile = path.join(directory, "docs", "custom.md");
-      const assistantOk = { role: "assistant", content: [{ type: "text", text: "Completed" }] };
-      const extractReplayBlock = (text: string): string => {
-        const start = text.indexOf("[OpenCode instruction updates re-applied after compaction]");
-        if (start === -1) return "";
-        const endTag = "[End OpenCode instruction updates]";
-        const end = text.indexOf(endTag, start);
-        return end === -1 ? text.slice(start) : text.slice(start, end + endTag.length);
-      };
-
       const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
       const sessionID = "ses_gap1_native_suppress";
       const largeSessionID = "ses_gap1_native_large";
@@ -2837,8 +2576,6 @@ describe("agy 1.5.31 compatibility", () => {
     await withHarness("agy-agent-append-resume-switch-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true }), async (directory, harness) => {
       const sessionID = "ses_agent_append_resume_switch";
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
-        const alphaOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: "SESSION INSTRUCTIONS" } };
-        const buildOptions = { [ACP_PROVIDER_ID]: { agent: "build", instructions: "SESSION INSTRUCTIONS" } };
         await streamTurn(model, sessionID, { agent: "alpha", providerOptions: alphaOptions });
 
         const secondPrompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
@@ -2896,7 +2633,6 @@ describe("agy 1.5.31 compatibility", () => {
       const sessionID = "ses_compact_fresh_resume_fail";
       const historyKey = `opencode-agy-client:history:${sessionID}`;
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
-        const alphaOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: "SESSION INSTRUCTIONS" } };
         await streamTurn(model, sessionID, { agent: "alpha", providerOptions: alphaOptions });
         const s = (harness.bridge as any).sessions.get(sessionID);
         const historyBefore = s.historyCheckpoints;
@@ -2932,9 +2668,7 @@ describe("agy 1.5.31 compatibility", () => {
   test("unchanged resume after dispose restores the appended agent so compact does not duplicate it on the next turn", async () => {
     await withHarness("agy-agent-append-resume-compact-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true }), async (directory, harness) => {
       const sessionID = "ses_agent_append_resume_compact";
-      const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
-        const alphaOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: "SESSION INSTRUCTIONS" } };
         await streamTurn(model, sessionID, { agent: "alpha", providerOptions: alphaOptions });
         await harness.bridge.disposeSessionProcess(sessionID);
         const beforeResume = harness.promptCalls.length;
@@ -2966,7 +2700,6 @@ describe("agy 1.5.31 compatibility", () => {
       const parentID = "ses_agent_append_fork_parent";
       const childID = "ses_agent_append_fork_child";
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
-        const alphaOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: "SESSION INSTRUCTIONS" } };
         await streamTurn(model, parentID, { agent: "alpha", providerOptions: alphaOptions });
         await harness.bridge.handleSessionForked(childID, { parentID, boundary: { type: "through" } });
         expect(harness.storage.data.get(`opencode-agy-client:system-prompt-agent:${childID}`)).toBe("alpha");
@@ -2991,7 +2724,6 @@ describe("agy 1.5.31 compatibility", () => {
   test("edited custom agent prompt re-injects on a live turn and appends on resume when edited offline", async () => {
     await withHarness("agy-agent-prompt-edited-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true }), async (directory, harness) => {
       const sessionID = "ses_agent_prompt_edited";
-      const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         const optionsFor = (system: string) => ({ [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: system, instructions: "SESSION INSTRUCTIONS" } });
         await streamTurn(model, sessionID, { agent: "alpha", providerOptions: optionsFor("ALPHA V1 SYSTEM") });
@@ -3030,8 +2762,7 @@ describe("agy 1.5.31 compatibility", () => {
       };
       writeMarkedSkill(directory, "SKILL BODY A");
       writeMarkedSkill(workspaceB, "SKILL BODY B");
-      const harness = createBridgeHarness(directory);
-      const { bridge } = harness;
+      const { bridge } = createBridgeHarness(directory);
       const sid = "ses_skills_moved";
       const entry = [{ id: "move-skill", description: "move-skill description" }];
         (bridge as any).ctx.skill.list = async ({ location }: any) => ({ location, data: listSkillCatalog(location.directory) });
@@ -3127,7 +2858,10 @@ describe("isolated bridge lifecycle scenarios", () => {
     await withHarness("agy-compact-lifecycle-", (directory) => createLifecycleHarness(directory), async (directory, harness) => {
       const bridge = harness.makeBridge();
       const sid = "ses_compact_lifecycle";
-      let releaseGate: (() => void) | undefined;
+      const activeStarted = makeGate("activeStarted");
+      const activeRelease = makeGate("activeRelease");
+      const compactStarted = makeGate("compactStarted");
+      const compactRelease = makeGate("compactRelease");
       try {
         expect((await runLifecycleTurn(bridge, sid, "warm")).rawFinish).toBe("end_turn");
         const s = (bridge as any).sessions.get(sid);
@@ -3164,26 +2898,18 @@ describe("isolated bridge lifecycle scenarios", () => {
         expect(s.injectedOpenCodeInstructionsHash).toBeUndefined();
         expect(hasPersistedState()).toBe(false);
 
-        let startedResolve!: () => void;
-        const startedP = new Promise<void>((resolve) => {
-          startedResolve = resolve;
-        });
-        const activeReleaseP = new Promise<void>((resolve) => {
-          releaseGate = resolve;
-        });
         harness.promptHooks.set(sid, async () => {
-          startedResolve();
-          await activeReleaseP;
+          activeStarted.markEntered();
+          await activeRelease.releasePromise;
         });
         const turnP = runLifecycleTurn(bridge, sid, "active race");
-        await startedP;
+        await activeStarted.enteredPromise;
         await seedState("active");
         const activeCompact = await bridge.compactSession(sid);
         expect(activeCompact.compacted).toBe(false);
         expect(hasState()).toBe(true);
         expect(hasPersistedState()).toBe(true);
-        releaseGate?.();
-        releaseGate = undefined;
+        activeRelease.release();
         expect((await turnP).rawFinish).toBe("end_turn");
 
         await seedState("blocked");
@@ -3196,22 +2922,14 @@ describe("isolated bridge lifecycle scenarios", () => {
         (bridge as any).clearGlobalBreaker();
 
         await seedState("dispose");
-        let compactStartedResolve!: () => void;
-        const compactStartedP = new Promise<void>((resolve) => {
-          compactStartedResolve = resolve;
-        });
-        const compactReleaseP = new Promise<void>((resolve) => {
-          releaseGate = resolve;
-        });
         harness.promptHooks.set(sid, async () => {
-          compactStartedResolve();
-          await compactReleaseP;
+          compactStarted.markEntered();
+          await compactRelease.releasePromise;
         });
         const racingCompactP = bridge.compactSession(sid);
-        await compactStartedP;
+        await compactStarted.enteredPromise;
         const disposeP = bridge.disposeAll({ allowHandover: false });
-        releaseGate?.();
-        releaseGate = undefined;
+        compactRelease.release();
         const [racingCompact] = await Promise.all([
           racingCompactP.catch((err) => ({ compacted: false, summary: `throw:${err instanceof Error ? err.message : String(err)}` })),
           disposeP.catch(() => undefined),
@@ -3226,7 +2944,8 @@ describe("isolated bridge lifecycle scenarios", () => {
           expect(s.injectedOpenCodeInstructionsHash).toBeUndefined();
         }
       } finally {
-        releaseGate?.();
+        activeRelease.release();
+        compactRelease.release();
         harness.promptHooks.delete(sid);
         await bridge.disposeAll({ allowHandover: false }).catch(() => {});
       }
@@ -3395,9 +3114,7 @@ describe("isolated bridge lifecycle scenarios", () => {
 
 describe("compactSession token usage", () => {
   test("returns tokens when the ACP /compact prompt returns usage", async () => {
-    await withHarness("agy-compact-tokens-", (directory) => createBridgeHarness(directory, {
-        promptUsage: { inputTokens: 1000, cachedReadTokens: 200, cachedWriteTokens: 100, outputTokens: 200, thoughtTokens: 50 },
-      }), async (directory, harness) => {
+    await withHarness("agy-compact-tokens-", (directory) => createBridgeHarness(directory, { promptUsage: { inputTokens: 1000, cachedReadTokens: 200, cachedWriteTokens: 100, outputTokens: 200, thoughtTokens: 50 } }), async (directory, harness) => {
       const sessionID = "ses_compact_tokens";
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         await streamTurn(model, sessionID);
@@ -3409,11 +3126,11 @@ describe("compactSession token usage", () => {
 
   test("omits tokens when the ACP /compact prompt returns no usage", async () => {
     await withTempDir("agy-compact-no-tokens-", async (directory) => {
-      const harness = createBridgeHarness(directory);
+      const { bridge } = createBridgeHarness(directory);
       const sessionID = "ses_compact_no_tokens";
-        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const model = bridge.createLanguageModel("gemini-4-neon");
         await streamTurn(model, sessionID);
-        const res = await harness.bridge.compactSession(sessionID);
+        const res = await bridge.compactSession(sessionID);
         expect(res.compacted).toBe(true);
         expect(res.tokens).toBeUndefined();
     });
@@ -3435,8 +3152,7 @@ describe("needs_auth connection status on auth failures", () => {
 
   test("401 mid-turn publishes needs_auth, quota 429 does not, and the next successful turn clears it once", async () => {
     await withTempDir("agy-auth-status-", async (directory) => {
-      const harness = createBridgeHarness(directory, { withAuthStatus: true });
-      const { bridge, publishedStatuses, promptControl } = harness;
+      const { bridge, publishedStatuses, promptControl } = createBridgeHarness(directory, { withAuthStatus: true });
       const sessionID = "ses_auth_status";
         await runAuthTurn(bridge, sessionID, "warm up");
         await settleStatuses();
@@ -3470,8 +3186,7 @@ describe("needs_auth connection status on auth failures", () => {
 
   test("auth-failure text recorded as an upstream failure publishes needs_auth", async () => {
     await withTempDir("agy-auth-record-", async (directory) => {
-      const harness = createBridgeHarness(directory, { withAuthStatus: true });
-      const { bridge, publishedStatuses } = harness;
+      const { bridge, publishedStatuses } = createBridgeHarness(directory, { withAuthStatus: true });
         await runAuthTurn(bridge, "ses_auth_record", "warm up");
         await settleStatuses();
         const baseline = publishedStatuses.length;
@@ -3485,8 +3200,7 @@ describe("needs_auth connection status on auth failures", () => {
 
   test("successful compaction clears a reported needs_auth status once", async () => {
     await withTempDir("agy-auth-compact-clear-", async (directory) => {
-      const harness = createBridgeHarness(directory, { withAuthStatus: true });
-      const { bridge, publishedStatuses } = harness;
+      const { bridge, publishedStatuses } = createBridgeHarness(directory, { withAuthStatus: true });
       const sessionID = "ses_auth_compact_clear";
         await runAuthTurn(bridge, sessionID, "warm up");
         await settleStatuses();
@@ -3518,28 +3232,35 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
     type,
     data: { sessionID, inboxID },
   });
-  const fakeTurn = (overrides: Record<string, unknown> = {}) => ({
-    modelID: "gemini-4-neon",
-    partSeq: 0,
-    activeNativeTools: new Map(),
-    emittedStepCallIds: new Set(),
-    pendingStepCallIds: new Set(),
-    resolvedQuestionsByCallId: new Map(),
-    resolvedQuestionQueue: [],
-    hasStreamedContent: false,
-    ...overrides,
-  });
-
+  const createToolGateHarness = (directory: string, toolCallId: string) => {
+    const toolStarted = makeGate("toolStarted");
+    const toolGate = makeGate("toolGate");
+    const harness = createBridgeHarness(directory, {
+      onPrompt: async ({ sessionId, handlers }) => {
+        handlers.onUpdate?.(sessionId, {
+          sessionUpdate: "tool_call",
+          toolCallId,
+          name: "read",
+          title: "Read README.md",
+          rawInput: { path: "README.md" },
+        });
+        toolStarted.markEntered();
+        await toolGate.releasePromise;
+        handlers.onUpdate?.(sessionId, {
+          sessionUpdate: "tool_call_update",
+          toolCallId,
+          status: "completed",
+          rawOutput: "readme contents",
+        });
+        return { stopReason: "end_turn" };
+      },
+    });
+    return { harness, toolStarted, toolGate };
+  };
   test("mid-text queue-to-steer promotion does not cancel turn 1, preserves the live ACP session, and ignores queue and non-user items", async () => {
     await withTempDir("agy-steer-streaming-", async (directory) => {
-      let markPromptStarted: () => void = () => {};
-      const promptStarted = new Promise<void>((resolve) => {
-        markPromptStarted = resolve;
-      });
-      let releaseFirstPrompt: () => void = () => {};
-      const firstGate = new Promise<void>((resolve) => {
-        releaseFirstPrompt = resolve;
-      });
+      const promptStarted = makeGate("promptStarted");
+      const firstGate = makeGate("firstGate");
       const harness = createBridgeHarness(directory, {
         onPrompt: async ({ callIndex, sessionId, handlers, registerCancel }) => {
           if (callIndex === 1) {
@@ -3548,8 +3269,8 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
               content: { type: "text", text: "working" },
             });
             registerCancel(() => {});
-            markPromptStarted();
-            await firstGate;
+            promptStarted.markEntered();
+            await firstGate.releasePromise;
             return { stopReason: "end_turn" };
           }
           if (callIndex === 3) {
@@ -3563,13 +3284,11 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
             ? { stopReason: "end_turn", usage: { inputTokens: 120, outputTokens: 30, thoughtTokens: 10 } }
             : { stopReason: "end_turn" };
         },
-      });
-      const { bridge } = harness;
+      }), { bridge } = harness;
       const sid = "ses_steer_streaming";
         const model = bridge.createLanguageModel("gemini-4-neon");
-        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
-        const drainFirst = drainStream(first.stream);
-        await promptStarted;
+        const drainFirst = streamTurn(model, sid);
+        await promptStarted.enteredPromise;
         const s = (bridge as any).getOrCreateSession(sid);
         const turn1 = s.activeTurn;
         expect(turn1?.promptInFlight).toBe(true);
@@ -3602,7 +3321,7 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(harness.order).not.toContain("notifyCancel");
         expect(turn1?.cancelled).toBeUndefined();
 
-        releaseFirstPrompt();
+        firstGate.release();
         const parts1 = await drainFirst;
         const finish1 = parts1.find((part) => part.type === "finish");
         expect(finish1?.finishReason).toEqual({ unified: "stop", raw: "end_turn" });
@@ -3624,8 +3343,7 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
           { role: "assistant", content: [{ type: "text", text: "working" }] },
           { role: "user", content: [{ type: "text", text: "Continue after steer" }] },
         ];
-        const second = await model.doStream({ prompt: secondPrompt, headers: primaryHeaders(sid, "build") } as any);
-        const parts2 = await drainStream(second.stream);
+        const parts2 = await streamTurn(model, sid, { prompt: secondPrompt });
         const finish2 = parts2.find((part) => part.type === "finish");
         expect(finish2?.finishReason).toEqual({ unified: "stop", raw: "end_turn" });
         expect(finish2?.usage?.inputTokens?.total).toBe(120);
@@ -3637,8 +3355,7 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(harness.promptCalls[1]?.sessionId).toBe(harness.promptCalls[0]?.sessionId);
         expect(harness.interruptCalls).toEqual([]);
 
-        const third = await model.doStream({ prompt: secondPrompt, headers: primaryHeaders(sid, "build") } as any);
-        const parts3 = await drainStream(third.stream);
+        const parts3 = await streamTurn(model, sid, { prompt: secondPrompt });
         const finish3 = parts3.find((part) => part.type === "finish");
         expect(finish3?.usage?.inputTokens?.total).toBe(24_100);
         expect(finish3?.usage?.inputTokens?.noCache).toBe(24_100);
@@ -3650,11 +3367,10 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
 
   test("steer with item type prompt does not cancel mid-text generation on a fake in-flight turn", async () => {
     await withTempDir("agy-steer-prompt-type-", async (directory) => {
-      const harness = createBridgeHarness(directory);
-      const { bridge } = harness;
+      const harness = createBridgeHarness(directory), { bridge } = harness;
       const sid = "ses_steer_prompt_type";
         const s = (bridge as any).getOrCreateSession(sid);
-        const turn = fakeTurn({ promptInFlight: true });
+        const turn = makeTestActiveTurn({ promptInFlight: true });
         s.activeTurn = turn;
         bridge.handleInboxEvent(enqueued(sid, "inbox-p1", "prompt", "steer"));
         await settleMs(5);
@@ -3670,29 +3386,21 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
 
   test("steer arriving before the turn starts is consumed into the starting turn and never self-interrupts", async () => {
     await withTempDir("agy-steer-before-prompt-", async (directory) => {
-      let releaseNewSession: () => void = () => {};
-      let markNewSessionStarted: () => void = () => {};
-      const newSessionStarted = new Promise<void>((resolve) => {
-        markNewSessionStarted = resolve;
-      });
-      const newSessionGate = new Promise<void>((resolve) => {
-        releaseNewSession = resolve;
-      });
+      const newSessionGate = makeGate("newSessionStarted");
       const harness = createBridgeHarness(directory, {
         beforeNewSession: async () => {
-          markNewSessionStarted();
-          await newSessionGate;
+          newSessionGate.markEntered();
+          await newSessionGate.releasePromise;
         },
-      });
-      const { bridge } = harness;
+      }), { bridge } = harness;
       const sid = "ses_steer_before_prompt";
         const model = bridge.createLanguageModel("gemini-4-neon");
         const pending = model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
-        await newSessionStarted;
+        await newSessionGate.enteredPromise;
         bridge.handleInboxEvent(enqueued(sid, "inbox-early", "user", "steer"));
         await settleMs();
         expect(harness.interruptCalls).toHaveLength(0);
-        releaseNewSession();
+        newSessionGate.release();
         const { stream } = await pending;
         await drainStream(stream);
         await settleMs(5);
@@ -3705,31 +3413,26 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
 
   test("idle-admitted prompt with delayed steer enqueued after promptInFlight never self-interrupts", async () => {
     await withTempDir("agy-steer-idle-admitted-", async (directory) => {
-      let markPromptStarted: () => void = () => {};
-      const promptStarted = new Promise<void>((resolve) => {
-        markPromptStarted = resolve;
-      });
+      const promptStarted = makeGate("promptStarted");
       const harness = createBridgeHarness(directory, {
         onPrompt: async ({ sessionId, handlers, registerCancel }) => {
           handlers.onUpdate?.(sessionId, {
             sessionUpdate: "agent_message_chunk",
             content: { type: "text", text: "working" },
           });
-          markPromptStarted();
+          promptStarted.markEntered();
           return await new Promise((resolve) => {
             registerCancel(() => resolve({ stopReason: "cancelled" }));
           });
         },
-      });
-      const { bridge } = harness;
+      }), { bridge } = harness;
       const sid = "ses_steer_idle_admitted";
         const s = (bridge as any).getOrCreateSession(sid);
         bridge.handlePromptAdmitted({ sessionID: sid, messageID: "M2", delivery: "steer" });
         expect(s.ignoredInboxIds?.has("M2")).toBe(true);
         const model = bridge.createLanguageModel("gemini-4-neon");
-        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
-        const drainFirst = drainStream(first.stream);
-        await promptStarted;
+        const drainFirst = streamTurn(model, sid);
+        await promptStarted.enteredPromise;
         expect(s.activeTurn?.promptInFlight).toBe(true);
         bridge.handleInboxEvent(enqueued(sid, "M2", "user", "steer"));
         await settleMs();
@@ -3747,22 +3450,10 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
 
   test("steer pivot Turn 1 to Turn 2 with no delivered event never self-interrupts Turn 2, and a new steer pivots Turn 2", async () => {
     await withTempDir("agy-steer-pivot-no-delivered-", async (directory) => {
-      let markFirstStarted: () => void = () => {};
-      let markSecondStarted: () => void = () => {};
-      const firstStarted = new Promise<void>((resolve) => {
-        markFirstStarted = resolve;
-      });
-      const secondStarted = new Promise<void>((resolve) => {
-        markSecondStarted = resolve;
-      });
-      let releaseFirstTool: () => void = () => {};
-      const firstGate = new Promise<void>((resolve) => {
-        releaseFirstTool = resolve;
-      });
-      let releaseSecondTool: () => void = () => {};
-      const secondGate = new Promise<void>((resolve) => {
-        releaseSecondTool = resolve;
-      });
+      const firstStarted = makeGate("firstStarted");
+      const secondStarted = makeGate("secondStarted");
+      const firstGate = makeGate("firstGate");
+      const secondGate = makeGate("secondGate");
       const harness = createBridgeHarness(directory, {
         onPrompt: async ({ callIndex, sessionId, handlers, registerCancel }) => {
           handlers.onUpdate?.(sessionId, {
@@ -3780,9 +3471,9 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
           const cancelled = new Promise<any>((resolve) => {
             registerCancel(() => resolve({ stopReason: "cancelled" }));
           });
-          if (callIndex === 1) markFirstStarted();
-          if (callIndex === 2) markSecondStarted();
-          await (callIndex === 1 ? firstGate : secondGate);
+          if (callIndex === 1) firstStarted.markEntered();
+          if (callIndex === 2) secondStarted.markEntered();
+          await (callIndex === 1 ? firstGate : secondGate).releasePromise;
           handlers.onUpdate?.(sessionId, {
             sessionUpdate: "tool_call_update",
             toolCallId,
@@ -3791,13 +3482,11 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
           });
           return await cancelled;
         },
-      });
-      const { bridge } = harness;
+      }), { bridge } = harness;
       const sid = "ses_steer_pivot_no_delivered";
         const model = bridge.createLanguageModel("gemini-4-neon");
-        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
-        const drainFirst = drainStream(first.stream);
-        await firstStarted;
+        const drainFirst = streamTurn(model, sid);
+        await firstStarted.enteredPromise;
         const s = (bridge as any).getOrCreateSession(sid);
         const turn1 = s.activeTurn;
         bridge.handleInboxEvent(enqueued(sid, "M1", "user", "steer"));
@@ -3806,7 +3495,7 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(harness.order).not.toContain("notifyCancel");
         expect(turn1?.steerPivotFired).toBeUndefined();
         expect(turn1?.cancelled).toBeUndefined();
-        releaseFirstTool();
+        firstGate.release();
         await settleMs(10);
         expect(turn1?.steerPivotFired).toBe(true);
         expect(turn1?.cancelled).toBe(true);
@@ -3822,9 +3511,8 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
           { role: "assistant", content: [{ type: "text", text: "working" }] },
           { role: "user", content: [{ type: "text", text: "Steered prompt M1" }] },
         ];
-        const second = await model.doStream({ prompt: secondPrompt, headers: primaryHeaders(sid, "build") } as any);
-        const drainSecond = drainStream(second.stream);
-        await secondStarted;
+        const drainSecond = streamTurn(model, sid, { prompt: secondPrompt });
+        await secondStarted.enteredPromise;
         await settleMs();
         expect(s.activeTurn?.promptInFlight).toBe(true);
         expect(harness.interruptCalls).toEqual([]);
@@ -3838,7 +3526,7 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(harness.order.filter((entry) => entry === "notifyCancel")).toHaveLength(notifyCountBeforeM3);
         expect(turn2?.steerPivotFired).toBeUndefined();
         expect(turn2?.cancelled).toBeUndefined();
-        releaseSecondTool();
+        secondGate.release();
         await settleMs(10);
         expect(turn2?.steerPivotFired).toBe(true);
         expect(turn2?.cancelled).toBe(true);
@@ -3851,14 +3539,8 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
 
   test("mid-turn prompt admission with steer delivery does not cancel mid-text and delayed enqueued for the same ID is idempotent", async () => {
     await withTempDir("agy-steer-admitted-midturn-", async (directory) => {
-      let markPromptStarted: () => void = () => {};
-      const promptStarted = new Promise<void>((resolve) => {
-        markPromptStarted = resolve;
-      });
-      let releasePrompt: () => void = () => {};
-      const promptGate = new Promise<void>((resolve) => {
-        releasePrompt = resolve;
-      });
+      const promptStarted = makeGate("promptStarted");
+      const promptGate = makeGate("promptGate");
       const harness = createBridgeHarness(directory, {
         onPrompt: async ({ sessionId, handlers, registerCancel }) => {
           handlers.onUpdate?.(sessionId, {
@@ -3866,17 +3548,15 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
             content: { type: "text", text: "working" },
           });
           registerCancel(() => {});
-          markPromptStarted();
-          await promptGate;
+          promptStarted.markEntered();
+          await promptGate.releasePromise;
           return { stopReason: "end_turn" };
         },
-      });
-      const { bridge } = harness;
+      }), { bridge } = harness;
       const sid = "ses_steer_admitted_midturn";
         const model = bridge.createLanguageModel("gemini-4-neon");
-        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
-        const drainFirst = drainStream(first.stream);
-        await promptStarted;
+        const drainFirst = streamTurn(model, sid);
+        await promptStarted.enteredPromise;
         const s = (bridge as any).getOrCreateSession(sid);
         expect(s.activeTurn?.promptInFlight).toBe(true);
         const turn = s.activeTurn;
@@ -3895,7 +3575,7 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(harness.order).not.toContain("notifyCancel");
         expect(turn?.cancelled).toBeUndefined();
         expect(s.pendingSteerInboxIds?.has("M-hook")).toBe(true);
-        releasePrompt();
+        promptGate.release();
         const parts = await drainFirst;
         expect(parts.find((part) => part.type === "finish")?.finishReason).toEqual({ unified: "stop", raw: "end_turn" });
         expect(parts.filter((part) => part.type === "error")).toEqual([]);
@@ -3904,40 +3584,12 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
 
   test("steer waits for a running native tool and fires after its terminal update", async () => {
     await withTempDir("agy-steer-tool-boundary-", async (directory) => {
-      let markToolStarted: () => void = () => {};
-      const toolStarted = new Promise<void>((resolve) => {
-        markToolStarted = resolve;
-      });
-      let releaseTool: () => void = () => {};
-      const toolGate = new Promise<void>((resolve) => {
-        releaseTool = resolve;
-      });
-      const harness = createBridgeHarness(directory, {
-        onPrompt: async ({ sessionId, handlers }) => {
-          handlers.onUpdate?.(sessionId, {
-            sessionUpdate: "tool_call",
-            toolCallId: "tc_steer",
-            name: "read",
-            title: "Read README.md",
-            rawInput: { path: "README.md" },
-          });
-          markToolStarted();
-          await toolGate;
-          handlers.onUpdate?.(sessionId, {
-            sessionUpdate: "tool_call_update",
-            toolCallId: "tc_steer",
-            status: "completed",
-            rawOutput: "readme contents",
-          });
-          return { stopReason: "end_turn" };
-        },
-      });
+      const { harness, toolStarted, toolGate } = createToolGateHarness(directory, "tc_steer");
       const { bridge } = harness;
       const sid = "ses_steer_tool_boundary";
         const model = bridge.createLanguageModel("gemini-4-neon");
-        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
-        const drainFirst = drainStream(first.stream);
-        await toolStarted;
+        const drainFirst = streamTurn(model, sid);
+        await toolStarted.enteredPromise;
         const s = (bridge as any).getOrCreateSession(sid);
         expect(s.activeTurn?.activeNativeTools.has("tc_steer")).toBe(true);
         const turn = s.activeTurn;
@@ -3946,7 +3598,7 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(harness.interruptCalls).toHaveLength(0);
         expect(turn?.steerPivotFired).toBeUndefined();
         expect(turn?.cancelled).toBeUndefined();
-        releaseTool();
+        toolGate.release();
         const parts = await drainFirst;
         await settleMs(5);
         expect(harness.interruptCalls).toEqual([]);
@@ -3961,47 +3613,19 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
 
   test("steer cancelled before the running tool finishes never fires", async () => {
     await withTempDir("agy-steer-tool-cancelled-", async (directory) => {
-      let markToolStarted: () => void = () => {};
-      const toolStarted = new Promise<void>((resolve) => {
-        markToolStarted = resolve;
-      });
-      let releaseTool: () => void = () => {};
-      const toolGate = new Promise<void>((resolve) => {
-        releaseTool = resolve;
-      });
-      const harness = createBridgeHarness(directory, {
-        onPrompt: async ({ sessionId, handlers }) => {
-          handlers.onUpdate?.(sessionId, {
-            sessionUpdate: "tool_call",
-            toolCallId: "tc_cancelled_steer",
-            name: "read",
-            title: "Read README.md",
-            rawInput: { path: "README.md" },
-          });
-          markToolStarted();
-          await toolGate;
-          handlers.onUpdate?.(sessionId, {
-            sessionUpdate: "tool_call_update",
-            toolCallId: "tc_cancelled_steer",
-            status: "completed",
-            rawOutput: "readme contents",
-          });
-          return { stopReason: "end_turn" };
-        },
-      });
+      const { harness, toolStarted, toolGate } = createToolGateHarness(directory, "tc_cancelled_steer");
       const { bridge } = harness;
       const sid = "ses_steer_tool_cancelled";
         const model = bridge.createLanguageModel("gemini-4-neon");
-        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
-        const drainFirst = drainStream(first.stream);
-        await toolStarted;
+        const drainFirst = streamTurn(model, sid);
+        await toolStarted.enteredPromise;
         const turn = (bridge as any).getOrCreateSession(sid)?.activeTurn;
         bridge.handleInboxEvent(enqueued(sid, "inbox-cancelled-steer", "user", "steer"));
         await settleMs(5);
         expect(harness.interruptCalls).toHaveLength(0);
         expect(turn?.steerPivotFired).toBeUndefined();
         bridge.handleInboxEvent(inboxRemoved(sid, "inbox-cancelled-steer", "session.inbox.cancelled"));
-        releaseTool();
+        toolGate.release();
         await drainFirst;
         await settleMs(5);
         expect(harness.interruptCalls).toHaveLength(0);
@@ -4012,18 +3636,14 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
 
   test("pending steer does not fire after a pending permission settles without a completed tool batch", async () => {
     await withTempDir("agy-steer-permission-settle-", async (directory) => {
-      const harness = createBridgeHarness(directory);
-      const { bridge } = harness;
+      const harness = createBridgeHarness(directory), { bridge } = harness;
       const sid = "ses_steer_permission_settle";
-        let releaseAssert: () => void = () => {};
-        harness.permissionControl.assertImpl = () =>
-          new Promise<void>((resolve) => {
-            releaseAssert = resolve;
-          });
+        const assertGate = makeGate("assertGate");
+        harness.permissionControl.assertImpl = () => assertGate.releasePromise;
         const s = (bridge as any).getOrCreateSession(sid);
         s.cwd = directory;
         s.agent = "build";
-        const turn = fakeTurn({ promptInFlight: true });
+        const turn = makeTestActiveTurn({ promptInFlight: true });
         s.activeTurn = turn;
         const pending = (bridge as any).handlePermissionRequest(s, {
           sessionId: "acp_perm_steer",
@@ -4039,7 +3659,7 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         await settleMs(5);
         expect(harness.interruptCalls).toHaveLength(0);
         expect(turn.cancelled).toBeUndefined();
-        releaseAssert();
+        assertGate.release();
         const outcome = await pending;
         expect(outcome.outcome).toBe("selected");
         await settleMs(5);
@@ -4056,11 +3676,10 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
 
   test("pending steer does not fire after a pending form settles without a completed tool batch", async () => {
     await withTempDir("agy-steer-form-settle-", async (directory) => {
-      const harness = createBridgeHarness(directory);
-      const { bridge } = harness;
+      const harness = createBridgeHarness(directory), { bridge } = harness;
       const sid = "ses_steer_form_settle";
         const s = (bridge as any).getOrCreateSession(sid);
-        const turn = fakeTurn({ promptInFlight: true });
+        const turn = makeTestActiveTurn({ promptInFlight: true });
         s.activeTurn = turn;
         const pending = (bridge as any).handleElicitationRequest(s, {
           sessionId: "acp_form_steer",
@@ -4097,22 +3716,10 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
 
   test("queue-to-steer promotion during parallel tools pivots once only after every active tool completes", async () => {
     await withTempDir("agy-steer-parallel-", async (directory) => {
-      let markToolsStarted: () => void = () => {};
-      const toolsStarted = new Promise<void>((resolve) => {
-        markToolsStarted = resolve;
-      });
-      let markFirstDone: () => void = () => {};
-      const firstDone = new Promise<void>((resolve) => {
-        markFirstDone = resolve;
-      });
-      let releaseFirst: () => void = () => {};
-      const firstGate = new Promise<void>((resolve) => {
-        releaseFirst = resolve;
-      });
-      let releaseSecond: () => void = () => {};
-      const secondGate = new Promise<void>((resolve) => {
-        releaseSecond = resolve;
-      });
+      const toolsStarted = makeGate("toolsStarted");
+      const firstDone = makeGate("firstDone");
+      const firstGate = makeGate("firstGate");
+      const secondGate = makeGate("secondGate");
       const harness = createBridgeHarness(directory, {
         onPrompt: async ({ sessionId, handlers, registerCancel }) => {
           const cancelled = new Promise<any>((resolve) => {
@@ -4127,16 +3734,16 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
               rawInput: { path: "README.md" },
             });
           }
-          markToolsStarted();
-          await firstGate;
+          toolsStarted.markEntered();
+          await firstGate.releasePromise;
           handlers.onUpdate?.(sessionId, {
             sessionUpdate: "tool_call_update",
             toolCallId: "tc_par_1",
             status: "completed",
             rawOutput: "one done",
           });
-          markFirstDone();
-          await secondGate;
+          firstDone.markEntered();
+          await secondGate.releasePromise;
           handlers.onUpdate?.(sessionId, {
             sessionUpdate: "tool_call_update",
             toolCallId: "tc_par_2",
@@ -4145,13 +3752,11 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
           });
           return await cancelled;
         },
-      });
-      const { bridge } = harness;
+      }), { bridge } = harness;
       const sid = "ses_steer_parallel";
         const model = bridge.createLanguageModel("gemini-4-neon");
-        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
-        const drainFirst = drainStream(first.stream);
-        await toolsStarted;
+        const drainFirst = streamTurn(model, sid);
+        await toolsStarted.enteredPromise;
         const s = (bridge as any).getOrCreateSession(sid);
         const turn = s.activeTurn;
         expect(turn?.activeNativeTools.size).toBe(2);
@@ -4161,15 +3766,15 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(s.pendingSteerInboxIds?.has("inbox-par")).toBe(true);
         expect(turn?.steerPivotFired).toBeUndefined();
         expect(turn?.cancelled).toBeUndefined();
-        releaseFirst();
-        await firstDone;
+        firstGate.release();
+        await firstDone.enteredPromise;
         await settleMs(5);
         expect(turn?.activeNativeTools.has("tc_par_1")).toBe(false);
         expect(turn?.activeNativeTools.has("tc_par_2")).toBe(true);
         expect(turn?.steerPivotFired).toBeUndefined();
         expect(turn?.cancelled).toBeUndefined();
         expect(harness.order).not.toContain("notifyCancel");
-        releaseSecond();
+        secondGate.release();
         await settleMs(10);
         expect(turn?.steerPivotFired).toBe(true);
         expect(turn?.cancelled).toBe(true);
@@ -4186,14 +3791,8 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
 
   test("steer arriving during final synthesis after a completed tool batch finishes naturally with end_turn", async () => {
     await withTempDir("agy-steer-final-synthesis-", async (directory) => {
-      let markFinalText: () => void = () => {};
-      const finalText = new Promise<void>((resolve) => {
-        markFinalText = resolve;
-      });
-      let releaseFinal: () => void = () => {};
-      const finalGate = new Promise<void>((resolve) => {
-        releaseFinal = resolve;
-      });
+      const finalText = makeGate("finalText");
+      const finalGate = makeGate("finalGate");
       const harness = createBridgeHarness(directory, {
         onPrompt: async ({ sessionId, handlers, registerCancel }) => {
           registerCancel(() => {});
@@ -4214,17 +3813,15 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
             sessionUpdate: "agent_message_chunk",
             content: { type: "text", text: "final synthesis" },
           });
-          markFinalText();
-          await finalGate;
+          finalText.markEntered();
+          await finalGate.releasePromise;
           return { stopReason: "end_turn" };
         },
-      });
-      const { bridge } = harness;
+      }), { bridge } = harness;
       const sid = "ses_steer_final_synthesis";
         const model = bridge.createLanguageModel("gemini-4-neon");
-        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
-        const drainFirst = drainStream(first.stream);
-        await finalText;
+        const drainFirst = streamTurn(model, sid);
+        await finalText.enteredPromise;
         const s = (bridge as any).getOrCreateSession(sid);
         const turn = s.activeTurn;
         expect(turn?.activeNativeTools.size).toBe(0);
@@ -4233,7 +3830,7 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(harness.order).not.toContain("notifyCancel");
         expect(turn?.steerPivotFired).toBeUndefined();
         expect(turn?.cancelled).toBeUndefined();
-        releaseFinal();
+        finalGate.release();
         const parts = await drainFirst;
         expect(parts.some((part) => part.type === "tool-result" && part.toolCallId === "tc_final_1")).toBe(true);
         expect(parts.find((part) => part.type === "finish")?.finishReason).toEqual({ unified: "stop", raw: "end_turn" });
@@ -4244,22 +3841,10 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
 
   test("steer arriving during final synthesis pivots after a second tool batch completes", async () => {
     await withTempDir("agy-steer-final-second-tool-", async (directory) => {
-      let markFinalText: () => void = () => {};
-      const finalText = new Promise<void>((resolve) => {
-        markFinalText = resolve;
-      });
-      let markSecondStarted: () => void = () => {};
-      const secondStarted = new Promise<void>((resolve) => {
-        markSecondStarted = resolve;
-      });
-      let releaseSecondStart: () => void = () => {};
-      const secondStartGate = new Promise<void>((resolve) => {
-        releaseSecondStart = resolve;
-      });
-      let releaseSecondDone: () => void = () => {};
-      const secondDoneGate = new Promise<void>((resolve) => {
-        releaseSecondDone = resolve;
-      });
+      const finalText = makeGate("finalText");
+      const secondStarted = makeGate("secondStarted");
+      const secondStartGate = makeGate("secondStartGate");
+      const secondDoneGate = makeGate("secondDoneGate");
       const harness = createBridgeHarness(directory, {
         onPrompt: async ({ sessionId, handlers, registerCancel }) => {
           const cancelled = new Promise<any>((resolve) => {
@@ -4282,8 +3867,8 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
             sessionUpdate: "agent_message_chunk",
             content: { type: "text", text: "final synthesis" },
           });
-          markFinalText();
-          await secondStartGate;
+          finalText.markEntered();
+          await secondStartGate.releasePromise;
           handlers.onUpdate?.(sessionId, {
             sessionUpdate: "tool_call",
             toolCallId: "tc_synth_2",
@@ -4291,8 +3876,8 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
             title: "Read second.md",
             rawInput: { path: "second.md" },
           });
-          markSecondStarted();
-          await secondDoneGate;
+          secondStarted.markEntered();
+          await secondDoneGate.releasePromise;
           handlers.onUpdate?.(sessionId, {
             sessionUpdate: "tool_call_update",
             toolCallId: "tc_synth_2",
@@ -4301,13 +3886,11 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
           });
           return await cancelled;
         },
-      });
-      const { bridge } = harness;
+      }), { bridge } = harness;
       const sid = "ses_steer_final_second_tool";
         const model = bridge.createLanguageModel("gemini-4-neon");
-        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
-        const drainFirst = drainStream(first.stream);
-        await finalText;
+        const drainFirst = streamTurn(model, sid);
+        await finalText.enteredPromise;
         const s = (bridge as any).getOrCreateSession(sid);
         const turn = s.activeTurn;
         bridge.handleInboxEvent(enqueued(sid, "inbox-synth", "user", "steer"));
@@ -4315,14 +3898,14 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(harness.order).not.toContain("notifyCancel");
         expect(turn?.steerPivotFired).toBeUndefined();
         expect(turn?.cancelled).toBeUndefined();
-        releaseSecondStart();
-        await secondStarted;
+        secondStartGate.release();
+        await secondStarted.enteredPromise;
         await settleMs(5);
         expect(turn?.activeNativeTools.has("tc_synth_2")).toBe(true);
         expect(turn?.steerPivotPendingAfterGate).toBeFalsy();
         expect(turn?.steerPivotFired).toBeUndefined();
         expect(turn?.cancelled).toBeUndefined();
-        releaseSecondDone();
+        secondDoneGate.release();
         await settleMs(10);
         expect(turn?.steerPivotFired).toBe(true);
         expect(turn?.cancelled).toBe(true);
@@ -4336,18 +3919,14 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
 
   test("steer pivots after a tool batch completes behind a pending permission and the permission settles", async () => {
     await withTempDir("agy-steer-perm-tool-gate-", async (directory) => {
-      const harness = createBridgeHarness(directory);
-      const { bridge } = harness;
+      const harness = createBridgeHarness(directory), { bridge } = harness;
       const sid = "ses_steer_perm_tool_gate";
-        let releaseAssert: () => void = () => {};
-        harness.permissionControl.assertImpl = () =>
-          new Promise<void>((resolve) => {
-            releaseAssert = resolve;
-          });
+        const assertGate = makeGate("assertGate");
+        harness.permissionControl.assertImpl = () => assertGate.releasePromise;
         const s = (bridge as any).getOrCreateSession(sid);
         s.cwd = directory;
         s.agent = "build";
-        const turn = fakeTurn({ promptInFlight: true });
+        const turn = makeTestActiveTurn({ promptInFlight: true });
         s.activeTurn = turn;
         const pending = (bridge as any).handlePermissionRequest(s, {
           sessionId: "acp_perm_tool_gate",
@@ -4362,26 +3941,14 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         bridge.handleInboxEvent(enqueued(sid, "inbox-perm-gate", "user", "steer"));
         await settleMs(5);
         expect(turn.cancelled).toBeUndefined();
-        (bridge as any).handleAcpUpdate(s, {
-          sessionUpdate: "tool_call",
-          toolCallId: "tc_gate_perm",
-          name: "read",
-          title: "Read README.md",
-          rawInput: { path: "README.md" },
-        });
-        (bridge as any).handleAcpUpdate(s, {
-          sessionUpdate: "tool_call_update",
-          toolCallId: "tc_gate_perm",
-          status: "completed",
-          rawOutput: "gate tool done",
-        });
+        completeSteerPivotTool(bridge, s, "tc_gate_perm", { rawOutput: "gate tool done" });
         await settleMs(5);
         expect(turn.activeNativeTools.size).toBe(0);
         expect(turn.steerPivotPendingAfterGate).toBe(true);
         expect(turn.steerPivotFired).toBeUndefined();
         expect(turn.cancelled).toBeUndefined();
         expect(s.activeTurn).toBe(turn);
-        releaseAssert();
+        assertGate.release();
         const outcome = await pending;
         expect(outcome.outcome).toBe("selected");
         await settleMs(5);
@@ -4394,11 +3961,10 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
 
   test("steer pivots after a tool batch completes behind a pending form and the form settles", async () => {
     await withTempDir("agy-steer-form-tool-gate-", async (directory) => {
-      const harness = createBridgeHarness(directory);
-      const { bridge } = harness;
+      const harness = createBridgeHarness(directory), { bridge } = harness;
       const sid = "ses_steer_form_tool_gate";
         const s = (bridge as any).getOrCreateSession(sid);
-        const turn = fakeTurn({ promptInFlight: true });
+        const turn = makeTestActiveTurn({ promptInFlight: true });
         s.activeTurn = turn;
         const pending = (bridge as any).handleElicitationRequest(s, {
           sessionId: "acp_form_tool_gate",
@@ -4417,19 +3983,7 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         bridge.handleInboxEvent(enqueued(sid, "inbox-form-gate", "user", "steer"));
         await settleMs(5);
         expect(turn.cancelled).toBeUndefined();
-        (bridge as any).handleAcpUpdate(s, {
-          sessionUpdate: "tool_call",
-          toolCallId: "tc_gate_form",
-          name: "read",
-          title: "Read README.md",
-          rawInput: { path: "README.md" },
-        });
-        (bridge as any).handleAcpUpdate(s, {
-          sessionUpdate: "tool_call_update",
-          toolCallId: "tc_gate_form",
-          status: "completed",
-          rawOutput: "gate tool done",
-        });
+        completeSteerPivotTool(bridge, s, "tc_gate_form", { rawOutput: "gate tool done" });
         await settleMs(5);
         expect(turn.activeNativeTools.size).toBe(0);
         expect(turn.steerPivotPendingAfterGate).toBe(true);
@@ -4449,10 +4003,7 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
 
   test("cancel-first interrupt notifies cancel synchronously before permission replies, shares one lock, and suppresses post-cancel updates except active tool completion", async () => {
     await withTempDir("agy-cancel-first-", async (directory) => {
-      let markPromptStarted: () => void = () => {};
-      const promptStarted = new Promise<void>((resolve) => {
-        markPromptStarted = resolve;
-      });
+      const promptStarted = makeGate("promptStarted");
       const harness = createBridgeHarness(directory, {
         onPrompt: async ({ sessionId, handlers, registerCancel }) => {
           handlers.onUpdate?.(sessionId, {
@@ -4462,7 +4013,7 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
             title: "Read README.md",
             rawInput: { path: "README.md" },
           });
-          markPromptStarted();
+          promptStarted.markEntered();
           return await new Promise((resolve) => {
             registerCancel(() => {
               handlers.onUpdate?.(sessionId, {
@@ -4490,17 +4041,13 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
             });
           });
         },
-      });
-      const { bridge, permissionControl } = harness;
+      }), { bridge, permissionControl } = harness;
       const sid = "ses_cancel_first";
-        let releaseList: () => void = () => {};
-        permissionControl.listGate = new Promise<void>((resolve) => {
-          releaseList = resolve;
-        });
+        const listGate = makeGate("listGate");
+        permissionControl.listGate = listGate.releasePromise;
         const model = bridge.createLanguageModel("gemini-4-neon");
-        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
-        const drainFirst = drainStream(first.stream);
-        await promptStarted;
+        const drainFirst = streamTurn(model, sid);
+        await promptStarted.enteredPromise;
         const s = (bridge as any).getOrCreateSession(sid);
         expect(s.activeTurn?.activeNativeTools.has("tc_active")).toBe(true);
         permissionControl.assertImpl = () => new Promise<void>(() => {});
@@ -4521,7 +4068,7 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         const secondInterrupt = bridge.handleInterrupt(sid, "Interrupted by user");
         expect(s.cancelWaitLock).toBe(lock);
 
-        releaseList();
+        listGate.release();
         await Promise.all([firstInterrupt, secondInterrupt]);
         const parts = await drainFirst;
 
@@ -4542,12 +4089,11 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
 
   test("cancelled turn drops plan, update_steps, text, thought, and new tools while allowing active tool completion", async () => {
     await withTempDir("agy-cancelled-updates-", async (directory) => {
-      const harness = createBridgeHarness(directory);
-      const { bridge } = harness;
+      const harness = createBridgeHarness(directory), { bridge } = harness;
       const sid = "ses_cancelled_updates";
         const s = (bridge as any).getOrCreateSession(sid);
         const parts: any[] = [];
-        const turn = fakeTurn({
+        const turn = makeTestActiveTurn({
           promptInFlight: true,
           cancelled: true,
           controller: {
@@ -4596,12 +4142,11 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
 
   test("rapid text and thought chunks coalesce into single deltas and flush in order on block switch", async () => {
     await withTempDir("agy-stream-coalesce-", async (directory) => {
-      const harness = createBridgeHarness(directory);
-      const { bridge } = harness;
+      const harness = createBridgeHarness(directory), { bridge } = harness;
       const sid = "ses_stream_coalesce";
         const s = (bridge as any).getOrCreateSession(sid);
         const parts: any[] = [];
-        const turn = fakeTurn({
+        const turn = makeTestActiveTurn({
           promptInFlight: true,
           controller: {
             enqueue: (part: any) => parts.push(part),
@@ -4624,16 +4169,17 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
 
   test("delayed steer interrupt with onlyTurn does not touch a newer active turn", async () => {
     await withTempDir("agy-delayed-steer-guard-", async (directory) => {
-      const harness = createBridgeHarness(directory);
-      const { bridge } = harness;
+      const harness = createBridgeHarness(directory), { bridge } = harness;
       const sid = "ses_delayed_steer_guard";
         const s = (bridge as any).getOrCreateSession(sid);
-        const turn2 = fakeTurn({ promptInFlight: true });
+        const turn2 = makeTestActiveTurn({ promptInFlight: true });
         s.activeTurn = turn2;
-        await bridge.handleInterrupt(sid, "Steered by user", { onlyTurn: fakeTurn({ promptInFlight: true }) as any });
+        // SAFETY: test passes a minimal active-turn stub accepted by handleInterrupt.
+        await bridge.handleInterrupt(sid, "Steered by user", { onlyTurn: makeTestActiveTurn({ promptInFlight: true }) });
         expect(turn2.cancelled).toBeUndefined();
+        // SAFETY: test passes a minimal active-turn stub accepted by handleInterrupt.
         await bridge.handleInterrupt(sid, "Steered by user", {
-          onlyTurn: fakeTurn({ promptInFlight: true, cancelled: true }) as any,
+          onlyTurn: makeTestActiveTurn({ promptInFlight: true, cancelled: true }),
         });
         expect(turn2.cancelled).toBeUndefined();
         expect(turn2.cancelReason).toBeUndefined();
@@ -4643,14 +4189,8 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
 
   test("doStream arriving during /compact waits for sessionOpLock before prompting", async () => {
     await withTempDir("agy-compact-serialization-", async (directory) => {
-      let markCompactStarted: () => void = () => {};
-      const compactStarted = new Promise<void>((resolve) => {
-        markCompactStarted = resolve;
-      });
-      let releaseCompact: () => void = () => {};
-      const compactGate = new Promise<void>((resolve) => {
-        releaseCompact = resolve;
-      });
+      const compactStarted = makeGate("compactStarted");
+      const compactGate = makeGate("compactGate");
       const harness = createBridgeHarness(directory, {
         onPrompt: async ({ sessionId, blocks, handlers }) => {
           const text = blocks.map((block: any) => String(block?.text ?? "")).join("\n");
@@ -4659,8 +4199,8 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
               sessionUpdate: "agent_message_chunk",
               content: { type: "text", text: "compact summary" },
             });
-            markCompactStarted();
-            await compactGate;
+            compactStarted.markEntered();
+            await compactGate.releasePromise;
             return { stopReason: "end_turn" };
           }
           handlers.onUpdate?.(sessionId, {
@@ -4669,17 +4209,15 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
           });
           return { stopReason: "end_turn" };
         },
-      });
-      const { bridge } = harness;
+      }), { bridge } = harness;
       const sid = "ses_compact_serialization";
         const model = bridge.createLanguageModel("gemini-4-neon");
-        const warm = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
-        await drainStream(warm.stream);
+        await streamTurn(model, sid);
         const s = (bridge as any).getOrCreateSession(sid);
         s.availableCommands = new Set(["compact"]);
 
         const compactPromise = bridge.compactSession(sid);
-        await compactStarted;
+        await compactStarted.enteredPromise;
         expect(s.sessionOpLock).toBeDefined();
         expect(harness.promptCalls).toHaveLength(2);
 
@@ -4699,7 +4237,7 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(secondResolved).toBe(false);
         expect(harness.promptCalls).toHaveLength(2);
 
-        releaseCompact();
+        compactGate.release();
         const compactResult = await compactPromise;
         expect(compactResult.compacted).toBe(true);
         const second = await secondPromise;
@@ -4716,8 +4254,7 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
 describe("session reset permission-wait storage lifecycle", () => {
   test("deleteSession clears permission waits immediately while reset without clearTitle preserves them", async () => {
     await withTempDir("agy-permwait-lifecycle-", async (directory) => {
-      const harness = createBridgeHarness(directory);
-      const { bridge, storage } = harness;
+      const { bridge, storage } = createBridgeHarness(directory);
       const permWaitKey = (sessionID: string) => `opencode-agy-client:permission-waits:${sessionID}`;
         storage.data.set(permWaitKey("ses_keep"), [{ waitedMs: 5_000 }]);
         await bridge.resetSession("ses_keep", { reason: "Refreshed by /agy-refresh" });
@@ -4754,15 +4291,11 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
         ["ses_child_ro", { id: "ses_child_ro", parentID: "ses_root", metadata: { opencodeAgyClientSubagent: { parentSessionID: "ses_root", agent: "explore" } }, location: { directory } }],
         ["ses_child_rw", { id: "ses_child_rw", parentID: "ses_root", location: { directory } }],
       ]);
-      const fakeBroker: any = {
-        isEnabled: true,
-        hasActiveRuns: () => false,
+      const fakeBroker: any = makeFakeSubagentBroker({ readOnly: ["ses_child_ro"], extra: {
         isChildSession: (sid: string) => sid === "ses_child_ro" || sid === "ses_child_rw",
-        isReadOnlyChildSession: (sid: string) => sid === "ses_child_ro",
         buildMcpServer: async () => ({ type: "http", name: "opencode-subagent", url: "http://127.0.0.1:1/subagent", headers: [] }),
         getStatusInfo: () => ({ state: "ready", serverName: "opencode-subagent", activeRuns: 0, maxOutputBytes: 32_768, modelResolution: "override > agent.model > OpenCode default (non-orchestrator)" }),
-        revokeSession: async () => {},
-      };
+      } });
       const bridge = trackBridge(new AgySessionBridge(
         {
           location: { directory, project: { id: "proj_child_iso" } },
@@ -4814,8 +4347,7 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
         const prompt = [{ role: "user", content: [{ type: "text", text: "hi" }] }];
         for (const sid of ["ses_root", "ses_child_ro", "ses_child_rw"]) {
           currentSessionId = sid;
-          const { stream } = await model.doStream({ prompt, headers: { "x-opencode-request-kind": "primary", "x-opencode-session-id": sid, "x-opencode-agent": "build" } } as any);
-          await drainStream(stream);
+          await streamTurn(model, sid, { prompt });
         }
 
         expect(mcpSnapshots.get("ses_root")).toEqual(["opencode-worktree", "opencode-subagent", "forwarded"]);
@@ -4838,11 +4370,7 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
         ["ses_root", { id: "ses_root", model: { providerID: "agy-client", id: "gemini-4-neon" }, location: { directory } }],
         ["ses_child_broker", { id: "ses_child_broker", parentID: "ses_root", model: { providerID: "agy-client", id: "gemini-4-neon" }, metadata: { opencodeAgyClientSubagent: { parentSessionID: "ses_root", agent: "explore" } }, location: { directory } }],
       ]);
-      const fakeBroker: any = {
-        isEnabled: true,
-        isChildSession: (sid: string) => sid === "ses_child_broker",
-        revokeSession: async () => {},
-      };
+      const fakeBroker: any = makeFakeSubagentBroker({ owned: ["ses_child_broker"] });
       const bridge = trackBridge(new AgySessionBridge(
         {
           location: { directory, project: { id: "proj_double_resume" } },
@@ -4895,77 +4423,46 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
     await withTempDir("agy-uncapped-concurrency-", async (directory) => {
       let inFlight = 0;
       let maxInFlight = 0;
-      let markFourStarted = () => {};
-      const fourStarted = new Promise<void>((resolve) => {
-        markFourStarted = resolve;
-      });
-      let releaseAll = () => {};
-      const gate = new Promise<void>((resolve) => {
-        releaseAll = resolve;
-      });
+      const fourStarted = makeGate("fourStarted");
+      const gate = makeGate("gate");
       const harness = createBridgeHarness(directory, {
         onPrompt: async ({ sessionId, handlers }) => {
           inFlight += 1;
           maxInFlight = Math.max(maxInFlight, inFlight);
-          if (inFlight === 4) markFourStarted();
-          await gate;
+          if (inFlight === 4) fourStarted.markEntered();
+          await gate.releasePromise;
           inFlight -= 1;
           handlers.onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done" } });
           return { stopReason: "end_turn" };
         },
-      });
-      const { bridge } = harness;
+      }), { bridge } = harness;
       try {
         const model = bridge.createLanguageModel("gemini-4-neon");
         const prompt = [{ role: "user", content: [{ type: "text", text: "parallel" }] }];
         const runs = [1, 2, 3, 4].map(async (n) => {
           return streamTurn(model, `ses_par_${n}`, { prompt });
         });
-        await fourStarted;
+        await fourStarted.enteredPromise;
         expect(maxInFlight).toBe(4);
         expect(bridge.getStatusSnapshot().sessions.activeTurns).toBe(4);
-        releaseAll();
+        gate.release();
         const finishes = await Promise.all(runs);
         for (const chunks of finishes) {
           expect(chunks.find((part: any) => part?.type === "finish")?.finishReason).toEqual({ unified: "stop", raw: "end_turn" });
         }
         expect(bridge.getStatusSnapshot().sessions.activeTurns).toBe(0);
       } finally {
-        releaseAll();
+        gate.release();
       }
     });
   });
-
-const trackedBridge = (ctx: any, directory: string, options: any) =>
-  trackBridge(new AgySessionBridge(ctx, directory, options));
-
-const minimalTrackedBridge = (
-  directory: string,
-  storage: any = createStorage(),
-  options: Record<string, unknown> = {},
-  ctxOverrides: Record<string, unknown> = {},
-) =>
-  trackedBridge(
-    {
-      location: { directory, project: { id: "proj_test" } },
-      storage,
-      permission: { assert: async () => {} },
-      provider: { reload: async () => {} },
-      session: { get: async () => ({ location: { directory } }), context: async () => [] },
-      ...ctxOverrides,
-    },
-    directory,
-    { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true, ...options },
-  );
 
   describe("session bridge performance optimizations (Options 4-7)", () => {
     test("cold-start overlaps proc.initialize() with buildMcpServers(), applies setMcpServers() before newSession, and disposes proc on prep error", async () => {
       await withTempDir("agy-perf-cold-overlap-", async (directory) => {
         const events: string[] = [];
-        let releaseInit!: () => void;
-        let initStarted!: () => void;
-        const initGate = new Promise<void>((r) => { releaseInit = r; });
-        const initStartedPromise = new Promise<void>((r) => { initStarted = r; });
+        const initGate = makeGate("initGate");
+        const initStartedPromise = makeGate("initStarted");
         let prepStartedWhileInitInFlight = false;
         let initInFlight = false;
         const setMcpCalls: ReadonlyArray<any>[] = [];
@@ -4987,7 +4484,7 @@ const minimalTrackedBridge = (
             skills: false,
             worktrees: true,
             disableHandover: true,
-            createProc: ((opts: any) => {
+            createProc: (opts: any) => {
               let currentServers: ReadonlyArray<any> = opts?.mcpServers ?? [];
               const handlers = { onUpdate: opts?.onUpdate, onExit: opts?.onExit };
               const proc: any = makeFakeAcpProc({
@@ -5001,8 +4498,8 @@ const minimalTrackedBridge = (
                 initialize: async () => {
                   events.push("init:start");
                   initInFlight = true;
-                  initStarted();
-                  await initGate;
+                  initStartedPromise.markEntered();
+                  await initGate.releasePromise;
                   initInFlight = false;
                   events.push("init:end");
                   return { agentInfo: { version: "1.5.31" } };
@@ -5027,7 +4524,7 @@ const minimalTrackedBridge = (
                 }
               });
               return proc;
-            }) as any,
+            },
           },
         );
 
@@ -5036,10 +4533,10 @@ const minimalTrackedBridge = (
         (bridge as any).worktreeBridgeHost = {
           isEnabled: true,
           buildMcpServer: async () => {
-            await initStartedPromise;
+            await initStartedPromise.enteredPromise;
             prepStartedWhileInitInFlight = initInFlight;
             events.push("buildMcpServer");
-            releaseInit();
+            initGate.release();
             return { type: "http", name: "opencode-worktree", url: "http://127.0.0.1:1/wt", headers: [] };
           },
           revokeSession: async () => {},
@@ -5049,11 +4546,7 @@ const minimalTrackedBridge = (
         };
 
           const model = bridge.createLanguageModel("gemini-4-neon");
-          const { stream } = await model.doStream({
-            prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
-            headers: primaryHeaders("ses_overlap_ok", "build"),
-          } as any);
-          await drainStream(stream);
+          await streamTurn(model, "ses_overlap_ok", { prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }] });
           expect(prepStartedWhileInitInFlight).toBe(true);
           expect(setMcpCalls.length).toBe(1);
           expect(newSessionMcpSnapshot?.map((s: any) => s.name)).toContain("opencode-worktree");
@@ -5066,6 +4559,7 @@ const minimalTrackedBridge = (
           throw new Error("prep boom");
         };
           const failingModel = failingBridge.createLanguageModel("gemini-4-neon");
+          // SAFETY: test passes minimal stream options accepted by doStream.
           await expect(failingModel.doStream({
             prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
             headers: primaryHeaders("ses_overlap_fail", "build"),
@@ -5298,29 +4792,16 @@ describe("core turn trim consistency", () => {
       const secret = `ghp_${"A".repeat(20)}`;
       const rawOutput = `${secret} ${"x".repeat(120_000)}`;
       expect(rawOutput.length).toBeGreaterThan(TOOL_OUTPUT_MAX_CHARS + 32_768);
-      const harness = createBridgeHarness(directory, {
-        onPrompt: async ({ sessionId, handlers }) => {
-          handlers.onUpdate?.(sessionId, {
-            sessionUpdate: "tool_call",
-            toolCallId: "tc_huge",
-            name: "read",
-            title: "Read huge",
-            rawInput: { path: "huge.txt" },
-          });
-          handlers.onUpdate?.(sessionId, {
-            sessionUpdate: "tool_call_update",
-            toolCallId: "tc_huge",
-            status: "completed",
-            rawOutput,
-          });
-          return { stopReason: "end_turn" };
+      const { parts } = runToolResultScenario(createBridgeHarness(directory).bridge, "ses_core_trim_scrub", [
+        {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc_huge",
+          name: "read",
+          title: "Read huge",
+          rawInput: { path: "huge.txt" },
         },
-      });
-      const { bridge } = harness;
-      const sid = "ses_core_trim_scrub";
-        const model = bridge.createLanguageModel("gemini-4-neon");
-        const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
-        const parts = await drainStream(stream);
+        { sessionUpdate: "tool_call_update", toolCallId: "tc_huge", status: "completed", rawOutput },
+      ]);
         const toolResult = parts.find((part) => part.type === "tool-result" && part.toolCallId === "tc_huge");
         expect(toolResult).toBeDefined();
         const outText = typeof toolResult.result === "string" ? toolResult.result : toolResult.result?.value;
@@ -5337,29 +4818,16 @@ describe("core turn trim consistency", () => {
       const secret = `ghp_${"A".repeat(20)}`;
       const rawOutput = { note: secret, blob: "x".repeat(120_000) };
       expect(JSON.stringify(rawOutput).length).toBeGreaterThan(TOOL_OUTPUT_MAX_CHARS + 32_768);
-      const harness = createBridgeHarness(directory, {
-        onPrompt: async ({ sessionId, handlers }) => {
-          handlers.onUpdate?.(sessionId, {
-            sessionUpdate: "tool_call",
-            toolCallId: "tc_huge_structured",
-            name: "read",
-            title: "Read huge structured",
-            rawInput: { path: "huge.json" },
-          });
-          handlers.onUpdate?.(sessionId, {
-            sessionUpdate: "tool_call_update",
-            toolCallId: "tc_huge_structured",
-            status: "completed",
-            rawOutput,
-          });
-          return { stopReason: "end_turn" };
+      const { parts } = runToolResultScenario(createBridgeHarness(directory).bridge, "ses_core_trim_scrub_structured", [
+        {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc_huge_structured",
+          name: "read",
+          title: "Read huge structured",
+          rawInput: { path: "huge.json" },
         },
-      });
-      const { bridge } = harness;
-      const sid = "ses_core_trim_scrub_structured";
-        const model = bridge.createLanguageModel("gemini-4-neon");
-        const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
-        const parts = await drainStream(stream);
+        { sessionUpdate: "tool_call_update", toolCallId: "tc_huge_structured", status: "completed", rawOutput },
+      ]);
         const toolResult = parts.find((part) => part.type === "tool-result" && part.toolCallId === "tc_huge_structured");
         expect(toolResult).toBeDefined();
         const outText = typeof toolResult.result === "string" ? toolResult.result : toolResult.result?.value;
@@ -5375,29 +4843,16 @@ describe("core turn trim consistency", () => {
     await withTempDir("agy-core-trim-scrub-small-structured-", async (directory) => {
       const secret = `ghp_${"B".repeat(20)}`;
       const rawOutput = { note: `token ${secret}`, count: 42, nested: { ok: true } };
-      const harness = createBridgeHarness(directory, {
-        onPrompt: async ({ sessionId, handlers }) => {
-          handlers.onUpdate?.(sessionId, {
-            sessionUpdate: "tool_call",
-            toolCallId: "tc_small_structured",
-            name: "read",
-            title: "Read small structured",
-            rawInput: { path: "small.json" },
-          });
-          handlers.onUpdate?.(sessionId, {
-            sessionUpdate: "tool_call_update",
-            toolCallId: "tc_small_structured",
-            status: "completed",
-            rawOutput,
-          });
-          return { stopReason: "end_turn" };
+      const { parts } = runToolResultScenario(createBridgeHarness(directory).bridge, "ses_core_trim_scrub_small_structured", [
+        {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc_small_structured",
+          name: "read",
+          title: "Read small structured",
+          rawInput: { path: "small.json" },
         },
-      });
-      const { bridge } = harness;
-      const sid = "ses_core_trim_scrub_small_structured";
-        const model = bridge.createLanguageModel("gemini-4-neon");
-        const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
-        const parts = await drainStream(stream);
+        { sessionUpdate: "tool_call_update", toolCallId: "tc_small_structured", status: "completed", rawOutput },
+      ]);
         const toolResult = parts.find((part) => part.type === "tool-result" && part.toolCallId === "tc_small_structured");
         expect(toolResult).toBeDefined();
         const result = typeof toolResult.result === "string" ? toolResult.result : toolResult.result?.value ?? toolResult.result;
@@ -5419,29 +4874,16 @@ describe("core turn trim consistency", () => {
         config: `api_key="${apiSecret}"`,
         ok: true,
       };
-      const harness = createBridgeHarness(directory, {
-        onPrompt: async ({ sessionId, handlers }) => {
-          handlers.onUpdate?.(sessionId, {
-            sessionUpdate: "tool_call",
-            toolCallId: "tc_escaped_structured",
-            name: "read",
-            title: "Read escaped structured",
-            rawInput: { path: "escaped.json" },
-          });
-          handlers.onUpdate?.(sessionId, {
-            sessionUpdate: "tool_call_update",
-            toolCallId: "tc_escaped_structured",
-            status: "completed",
-            rawOutput,
-          });
-          return { stopReason: "end_turn" };
+      const { parts } = runToolResultScenario(createBridgeHarness(directory).bridge, "ses_core_trim_scrub_escaped", [
+        {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc_escaped_structured",
+          name: "read",
+          title: "Read escaped structured",
+          rawInput: { path: "escaped.json" },
         },
-      });
-      const { bridge } = harness;
-      const sid = "ses_core_trim_scrub_escaped";
-        const model = bridge.createLanguageModel("gemini-4-neon");
-        const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
-        const parts = await drainStream(stream);
+        { sessionUpdate: "tool_call_update", toolCallId: "tc_escaped_structured", status: "completed", rawOutput },
+      ]);
         const toolResult = parts.find((part) => part.type === "tool-result" && part.toolCallId === "tc_escaped_structured");
         expect(toolResult).toBeDefined();
         const result = typeof toolResult.result === "string" ? toolResult.result : toolResult.result?.value ?? toolResult.result;
@@ -5458,8 +4900,7 @@ describe("core turn trim consistency", () => {
 
   test("reuses resolvedOpenCodeSkills when signature and generation match, and clears on change or invalidation", async () => {
     await withTempDir("agy-core-trim-skills-", async (directory) => {
-      const harness = createBridgeHarness(directory);
-      const { bridge } = harness;
+      const harness = createBridgeHarness(directory), { bridge } = harness;
       const sid = "ses_core_trim_skills";
       writeSkill(directory, "reuse-skill");
         (bridge as any).skillBridgeHost = undefined;
@@ -5508,10 +4949,7 @@ describe("core turn trim consistency", () => {
       let getCalls = 0;
       let resolveCalls = 0;
       let gated = true;
-      let releaseGet: () => void = () => {};
-      const getGate = new Promise<void>((resolve) => {
-        releaseGet = resolve;
-      });
+      const getGate = makeGate("getGate");
       const connections = [
         { id: "conn-a", type: "credential", method: "external", label: "Antigravity Client (ACP)" },
         { id: "conn-b", type: "credential", method: "external", label: "Antigravity Client (ACP) 2" },
@@ -5522,7 +4960,7 @@ describe("core turn trim consistency", () => {
         integration: {
           get: async () => {
             getCalls += 1;
-            if (gated) await getGate;
+            if (gated) await getGate.releasePromise;
             return { data: { connections } };
           },
           connection: {
@@ -5537,7 +4975,7 @@ describe("core turn trim consistency", () => {
       });
         const first = bridge.refreshDuplicateConnectionWarning();
         const second = bridge.refreshDuplicateConnectionWarning();
-        releaseGet();
+        getGate.release();
         const [firstResult, secondResult] = await Promise.all([first, second]);
         expect(firstResult).toBeDefined();
         expect(secondResult).toBe(firstResult);
@@ -5554,8 +4992,7 @@ describe("core turn trim consistency", () => {
 
   test("getStatusFormatted derives summary and markdown from a single snapshot", async () => {
     await withTempDir("agy-core-trim-status-", async (directory) => {
-      const harness = createBridgeHarness(directory);
-      const { bridge } = harness;
+      const harness = createBridgeHarness(directory), { bridge } = harness;
         const orig = (bridge as any).getStatusSnapshot.bind(bridge) as (sid?: string) => any;
         let snapshotCalls = 0;
         (bridge as any).getStatusSnapshot = (sid?: string) => {
@@ -5575,8 +5012,7 @@ describe("core turn trim consistency", () => {
 describe("summarized history checkpoint reuse in doStream", () => {
   test("reuses full prior groups on >512-group summarized turns and detects mutated prefixes", async () => {
     await withTempDir("agy-summarized-reuse-", async (directory) => {
-      const harness = createBridgeHarness(directory);
-      const { bridge, storage, newSessionCalls, resumeSessionCalls } = harness;
+      const { bridge, storage, newSessionCalls, resumeSessionCalls } = createBridgeHarness(directory);
       const sid = "ses_summarized_reuse";
 
       const priorPrompt: any[] = [];
@@ -5608,11 +5044,7 @@ describe("summarized history checkpoint reuse in doStream", () => {
       const expectedWindow = buildHistoryCheckpointWindow(effectivePrompt);
 
         const model = bridge.createLanguageModel("gemini-4-neon");
-        const { stream } = await model.doStream({
-          prompt: effectivePrompt,
-          headers: primaryHeaders(sid, "build"),
-        } as any);
-        await drainStream(stream);
+        await streamTurn(model, sid, { prompt: effectivePrompt });
 
         expect(resumeSessionCalls).toEqual(["acp-prior-summarized"]);
         expect(newSessionCalls).toEqual([]);
@@ -5630,11 +5062,7 @@ describe("summarized history checkpoint reuse in doStream", () => {
           idx === 0 ? { role: "user", content: [{ type: "text", text: "turn 0 mutated" }] } : msg,
         );
         const expectedMutatedWindow = buildHistoryCheckpointWindow(mutatedPrompt);
-        const second = await model.doStream({
-          prompt: mutatedPrompt,
-          headers: primaryHeaders(sid, "build"),
-        } as any);
-        await drainStream(second.stream);
+        await streamTurn(model, sid, { prompt: mutatedPrompt });
 
         expect(newSessionCalls).toHaveLength(1);
         const savedAfterReset = await (bridge as any).loadHistoryCheckpoints(session);
@@ -5683,6 +5111,40 @@ describe("summarized history checkpoint reuse in doStream", () => {
     });
   });
 
+  const runPermissionAssertPrompt = async (
+    directory: string,
+    options: { readonly sid: string; readonly promptText: string; readonly toolCalls: readonly Record<string, unknown>[] },
+  ) => {
+    const asserted: any[] = [];
+    const harness = createBridgeHarness(directory, {
+      onPrompt: async ({ sessionId, handlers }) => {
+        for (const toolCall of options.toolCalls) {
+          await handlers.onPermissionRequest?.({
+            sessionId,
+            toolCall,
+            options: [
+              { optionId: "allow_once", kind: "allow_once", name: "Allow" },
+              { optionId: "reject_once", kind: "reject_once", name: "Deny" },
+            ],
+          });
+        }
+        return { stopReason: "end_turn" };
+      },
+    });
+    const { bridge } = harness;
+    // SAFETY: test reads and wraps the bridge's injected permission.assert fake.
+    const permission = (bridge as any).ctx.permission;
+    const origAssert = permission.assert;
+    permission.assert = async (input: any) => {
+      asserted.push(input);
+      return origAssert(input);
+    };
+    await streamTurn(bridge.createLanguageModel("gemini-4-neon"), options.sid, {
+      prompt: [{ role: "user", content: [{ type: "text", text: options.promptText }] }],
+    });
+    return asserted;
+  };
+
   test("bounds permission.assert metadata.rawInput scrubbing with head+tail elision and preserves structure", async () => {
     await withTempDir("agy-perm-rawinput-bound-", async (directory) => {
       const headSecret = `ghp_${"A".repeat(20)}`;
@@ -5705,39 +5167,18 @@ describe("summarized history checkpoint reuse in doStream", () => {
       expect(direct.content).toMatch(/\n\.\.\.\[truncated \d+ chars by agy-client at 65536 chars\]\.\.\.\n/);
       expect(direct.nested).toEqual({ list: [1, true, null, "ok"] });
 
-      const asserted: any[] = [];
-      const harness = createBridgeHarness(directory, {
-        onPrompt: async ({ sessionId, handlers }) => {
-          await handlers.onPermissionRequest?.({
-            sessionId,
-            toolCall: {
-              toolCallId: "tc_perm_huge",
-              kind: "edit",
-              name: "write_file",
-              title: "Write large file",
-              locations: [{ path: path.join(directory, "big.txt") }],
-              rawInput: { Path: path.join(directory, "big.txt"), Content: huge },
-            },
-            options: [
-              { optionId: "allow_once", kind: "allow_once", name: "Allow" },
-              { optionId: "reject_once", kind: "reject_once", name: "Deny" },
-            ],
-          });
-          return { stopReason: "end_turn" };
-        },
+      const asserted = await runPermissionAssertPrompt(directory, {
+        sid: "ses_perm_huge",
+        promptText: "write file",
+        toolCalls: [{
+          toolCallId: "tc_perm_huge",
+          kind: "edit",
+          name: "write_file",
+          title: "Write large file",
+          locations: [{ path: path.join(directory, "big.txt") }],
+          rawInput: { Path: path.join(directory, "big.txt"), Content: huge },
+        }],
       });
-      const { bridge } = harness;
-      const origAssert = (bridge as any).ctx.permission.assert;
-      (bridge as any).ctx.permission.assert = async (input: any) => {
-        asserted.push(input);
-        return origAssert(input);
-      };
-        const model = bridge.createLanguageModel("gemini-4-neon");
-        const { stream } = await model.doStream({
-          prompt: [{ role: "user", content: [{ type: "text", text: "write file" }] }],
-          headers: primaryHeaders("ses_perm_huge", "build"),
-        } as any);
-        await drainStream(stream);
 
         expect(asserted).toHaveLength(1);
         expect(asserted[0].resources).toEqual([path.join(directory, "big.txt")]);
@@ -5755,38 +5196,17 @@ describe("summarized history checkpoint reuse in doStream", () => {
   test("populates scrubbed plain-object metadata.input alongside metadata.rawInput for non-Code-Mode permissions", async () => {
     await withTempDir("agy-perm-input-obj-", async (directory) => {
       const secret = `ghp_${"Z".repeat(20)}`;
-      const asserted: any[] = [];
-      const harness = createBridgeHarness(directory, {
-        onPrompt: async ({ sessionId, handlers }) => {
-          await handlers.onPermissionRequest?.({
-            sessionId,
-            toolCall: {
-              toolCallId: "tc_perm_shell_obj",
-              kind: "execute",
-              name: "run_command",
-              title: "Run check",
-              rawInput: { CommandLine: `echo ${secret}`, Cwd: directory },
-            },
-            options: [
-              { optionId: "allow_once", kind: "allow_once", name: "Allow" },
-              { optionId: "reject_once", kind: "reject_once", name: "Deny" },
-            ],
-          });
-          return { stopReason: "end_turn" };
-        },
+      const asserted = await runPermissionAssertPrompt(directory, {
+        sid: "ses_perm_input_obj",
+        promptText: "run check",
+        toolCalls: [{
+          toolCallId: "tc_perm_shell_obj",
+          kind: "execute",
+          name: "run_command",
+          title: "Run check",
+          rawInput: { CommandLine: `echo ${secret}`, Cwd: directory },
+        }],
       });
-      const { bridge } = harness;
-      const origAssert = (bridge as any).ctx.permission.assert;
-      (bridge as any).ctx.permission.assert = async (input: any) => {
-        asserted.push(input);
-        return origAssert(input);
-      };
-        const model = bridge.createLanguageModel("gemini-4-neon");
-        const { stream } = await model.doStream({
-          prompt: [{ role: "user", content: [{ type: "text", text: "run check" }] }],
-          headers: primaryHeaders("ses_perm_input_obj", "build"),
-        } as any);
-        await drainStream(stream);
 
         expect(asserted).toHaveLength(1);
         const metadata = asserted[0].metadata;
@@ -5799,52 +5219,26 @@ describe("summarized history checkpoint reuse in doStream", () => {
   test("omits metadata.input while keeping metadata.rawInput for non-object and array rawInput", async () => {
     await withTempDir("agy-perm-input-nonobj-", async (directory) => {
       const secret = `ghp_${"Y".repeat(20)}`;
-      const asserted: any[] = [];
-      const harness = createBridgeHarness(directory, {
-        onPrompt: async ({ sessionId, handlers }) => {
-          await handlers.onPermissionRequest?.({
-            sessionId,
-            toolCall: {
-              toolCallId: "tc_perm_str",
-              kind: "read",
-              name: "read_file",
-              title: "Read string input",
-              rawInput: `token=${secret}`,
-            },
-            options: [
-              { optionId: "allow_once", kind: "allow_once", name: "Allow" },
-              { optionId: "reject_once", kind: "reject_once", name: "Deny" },
-            ],
-          });
-          await handlers.onPermissionRequest?.({
-            sessionId,
-            toolCall: {
-              toolCallId: "tc_perm_arr",
-              kind: "read",
-              name: "read_file",
-              title: "Read array input",
-              rawInput: ["README.md", `secret=${secret}`],
-            },
-            options: [
-              { optionId: "allow_once", kind: "allow_once", name: "Allow" },
-              { optionId: "reject_once", kind: "reject_once", name: "Deny" },
-            ],
-          });
-          return { stopReason: "end_turn" };
-        },
+      const asserted = await runPermissionAssertPrompt(directory, {
+        sid: "ses_perm_input_nonobj",
+        promptText: "read inputs",
+        toolCalls: [
+          {
+            toolCallId: "tc_perm_str",
+            kind: "read",
+            name: "read_file",
+            title: "Read string input",
+            rawInput: `token=${secret}`,
+          },
+          {
+            toolCallId: "tc_perm_arr",
+            kind: "read",
+            name: "read_file",
+            title: "Read array input",
+            rawInput: ["README.md", `secret=${secret}`],
+          },
+        ],
       });
-      const { bridge } = harness;
-      const origAssert = (bridge as any).ctx.permission.assert;
-      (bridge as any).ctx.permission.assert = async (input: any) => {
-        asserted.push(input);
-        return origAssert(input);
-      };
-        const model = bridge.createLanguageModel("gemini-4-neon");
-        const { stream } = await model.doStream({
-          prompt: [{ role: "user", content: [{ type: "text", text: "read inputs" }] }],
-          headers: primaryHeaders("ses_perm_input_nonobj", "build"),
-        } as any);
-        await drainStream(stream);
 
         expect(asserted).toHaveLength(2);
         const strMeta = asserted[0].metadata;
@@ -5862,38 +5256,17 @@ describe("summarized history checkpoint reuse in doStream", () => {
   test("Code Mode permission passes readOnly and network and omits metadata.input and metadata.rawInput", async () => {
     await withTempDir("agy-perm-input-codemode-", async (directory) => {
       const scriptText = "return await tools.glob({ pattern: '**/*.ts' });";
-      const asserted: any[] = [];
-      const harness = createBridgeHarness(directory, {
-        onPrompt: async ({ sessionId, handlers }) => {
-          await handlers.onPermissionRequest?.({
-            sessionId,
-            toolCall: {
-              toolCallId: "tc_perm_codemode",
-              kind: "other",
-              name: "mcp_code_execute",
-              title: "Execute Code Mode",
-              rawInput: { code: scriptText },
-            },
-            options: [
-              { optionId: "allow_once", kind: "allow_once", name: "Allow" },
-              { optionId: "reject_once", kind: "reject_once", name: "Deny" },
-            ],
-          });
-          return { stopReason: "end_turn" };
-        },
+      const asserted = await runPermissionAssertPrompt(directory, {
+        sid: "ses_perm_input_codemode",
+        promptText: "run code mode",
+        toolCalls: [{
+          toolCallId: "tc_perm_codemode",
+          kind: "other",
+          name: "mcp_code_execute",
+          title: "Execute Code Mode",
+          rawInput: { code: scriptText },
+        }],
       });
-      const { bridge } = harness;
-      const origAssert = (bridge as any).ctx.permission.assert;
-      (bridge as any).ctx.permission.assert = async (input: any) => {
-        asserted.push(input);
-        return origAssert(input);
-      };
-        const model = bridge.createLanguageModel("gemini-4-neon");
-        const { stream } = await model.doStream({
-          prompt: [{ role: "user", content: [{ type: "text", text: "run code mode" }] }],
-          headers: primaryHeaders("ses_perm_input_codemode", "build"),
-        } as any);
-        await drainStream(stream);
 
         expect(asserted).toHaveLength(1);
         expect(asserted[0].action).toBe("antigravity.opencode_execute");
@@ -5921,38 +5294,17 @@ describe("summarized history checkpoint reuse in doStream", () => {
       const expectedDropped = fullText.length - headLimit - tailLimit;
       const expectedOutput = joinHeadTailWithCap(expectedHead, expectedTail, expectedDropped);
 
-      const harness = createBridgeHarness(directory, {
-        onPrompt: async ({ sessionId, handlers }) => {
-          handlers.onUpdate?.(sessionId, {
-            sessionUpdate: "tool_call",
-            toolCallId: "tc_cursor",
-            name: "read",
-            title: "Stream many chunks",
-            rawInput: { path: "stream.log" },
-          });
-          for (const chunk of chunks) {
-            handlers.onUpdate?.(sessionId, {
-              sessionUpdate: "tool_call_update",
-              toolCallId: "tc_cursor",
-              status: "in_progress",
-              content: [{ type: "text", text: chunk }],
-            });
-          }
-          handlers.onUpdate?.(sessionId, {
-            sessionUpdate: "tool_call_update",
-            toolCallId: "tc_cursor",
-            status: "completed",
-          });
-          return { stopReason: "end_turn" };
-        },
-      });
-      const { bridge } = harness;
-        const model = bridge.createLanguageModel("gemini-4-neon");
-        const { stream } = await model.doStream({
-          prompt: [{ role: "user", content: [{ type: "text", text: "stream chunks" }] }],
-          headers: primaryHeaders("ses_tail_cursor", "build"),
-        } as any);
-        const parts = await drainStream(stream);
+      const updates = [
+        { sessionUpdate: "tool_call", toolCallId: "tc_cursor", name: "read", title: "Stream many chunks", rawInput: { path: "stream.log" } },
+        ...chunks.map((chunk) => ({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc_cursor",
+          status: "in_progress",
+          content: [{ type: "text", text: chunk }],
+        })),
+        { sessionUpdate: "tool_call_update", toolCallId: "tc_cursor", status: "completed" },
+      ];
+      const { parts } = runToolResultScenario(createBridgeHarness(directory).bridge, "ses_tail_cursor", updates);
         const toolResult = parts.find((part) => part.type === "tool-result" && part.toolCallId === "tc_cursor");
         expect(toolResult).toBeDefined();
         const outText = typeof toolResult.result === "string" ? toolResult.result : toolResult.result?.value;
@@ -5962,8 +5314,7 @@ describe("summarized history checkpoint reuse in doStream", () => {
 
   test("cross-turn capturedPriorGroups matches full fingerprinting, falls back on mismatch, and clears on reset", async () => {
     await withTempDir("agy-captured-prior-groups-", async (directory) => {
-      const harness = createBridgeHarness(directory);
-      const { bridge, newSessionCalls } = harness;
+      const { bridge, newSessionCalls } = createBridgeHarness(directory);
       const sid = "ses_captured_prior_groups";
         const model = bridge.createLanguageModel("gemini-4-neon");
         const sys = { role: "system", content: "System instructions" };
@@ -5975,8 +5326,7 @@ describe("summarized history checkpoint reuse in doStream", () => {
 
         // Turn 1 populates session.capturedPriorGroups.
         const p1 = [sys, u1];
-        const s1 = await model.doStream({ prompt: p1, headers: primaryHeaders(sid, "build") } as any);
-        await drainStream(s1.stream);
+        await streamTurn(model, sid, { prompt: p1 });
         const session = (bridge as any).sessions.get(sid);
         expect(newSessionCalls).toHaveLength(1);
         expect(session.capturedPriorGroups).toBeDefined();
@@ -5985,8 +5335,7 @@ describe("summarized history checkpoint reuse in doStream", () => {
 
         // Turn 2 reuses prefix from Turn 1.
         const p2 = [sys, u1, a1, u2];
-        const s2 = await model.doStream({ prompt: p2, headers: primaryHeaders(sid, "build") } as any);
-        await drainStream(s2.stream);
+        await streamTurn(model, sid, { prompt: p2 });
         expect(newSessionCalls).toHaveLength(1);
         expect(session.capturedPriorGroups.groups).toEqual(fingerprintPromptGroups([u1, a1, u2], []));
         const saved2 = await (bridge as any).loadHistoryCheckpoints(session);
@@ -5994,8 +5343,7 @@ describe("summarized history checkpoint reuse in doStream", () => {
 
         // Turn 3 reuses prefix from Turn 2.
         const p3 = [sys, u1, a1, u2, a2, u3];
-        const s3 = await model.doStream({ prompt: p3, headers: primaryHeaders(sid, "build") } as any);
-        await drainStream(s3.stream);
+        await streamTurn(model, sid, { prompt: p3 });
         expect(newSessionCalls).toHaveLength(1);
         expect(session.capturedPriorGroups.groups).toEqual(fingerprintPromptGroups([u1, a1, u2, a2, u3], []));
         const saved3 = await (bridge as any).loadHistoryCheckpoints(session);
@@ -6003,8 +5351,7 @@ describe("summarized history checkpoint reuse in doStream", () => {
 
         // Mutating an earlier message forces fallback and session rebuild.
         const mutated = [sys, { role: "user", content: [{ type: "text", text: "turn 1 edited" }] }, a1, u2, a2, u3];
-        const s4 = await model.doStream({ prompt: mutated, headers: primaryHeaders(sid, "build") } as any);
-        await drainStream(s4.stream);
+        await streamTurn(model, sid, { prompt: mutated });
         expect(newSessionCalls).toHaveLength(2);
         const saved4 = await (bridge as any).loadHistoryCheckpoints(session);
         expect(saved4.checkpoints).toEqual(buildHistoryCheckpointWindow(mutated).checkpoints);

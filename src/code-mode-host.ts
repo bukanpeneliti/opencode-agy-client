@@ -258,16 +258,26 @@ function touchMapEntry<K, V>(map: Map<K, V>, key: K, value: V): V {
 
 const firstScore = (...matches: Array<readonly [boolean, number]>): number => matches.find(([ok]) => ok)?.[1] ?? 0;
 
-function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined, message: string, onAbort?: () => void): Promise<T> {
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined, message: string | (() => string), onAbort?: () => void): Promise<T> {
   if (!signal) return promise;
   let remove = () => {};
   const aborted = new Promise<never>((_resolve, reject) => {
-    const onSignal = () => { onAbort?.(); reject(new Error(message)); };
+    const onSignal = () => { onAbort?.(); reject(new Error(typeof message === "function" ? message() : message)); };
     remove = () => signal.removeEventListener("abort", onSignal);
     if (signal.aborted) onSignal();
     else signal.addEventListener("abort", onSignal, { once: true });
   });
   return Promise.race([promise, aborted]).finally(remove);
+}
+
+function raceWithTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<{ readonly timedOut: false; readonly value: T } | { readonly timedOut: true }> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<{ readonly timedOut: true }>((resolve) => {
+    timer = setTimeout(() => resolve({ timedOut: true }), Math.max(0, timeoutMs));
+    timer.unref?.();
+  });
+  const settled = promise.then((value): { readonly timedOut: false; readonly value: T } => ({ timedOut: false, value }));
+  return Promise.race([settled, timeout]).finally(() => { if (timer) clearTimeout(timer); });
 }
 
 function linkAbortTimeout(timeoutMs: number, abortSignal?: AbortSignal): { readonly signal: AbortSignal; readonly dispose: () => void } {
@@ -754,10 +764,13 @@ class StdioMcpProxyClient {
   }
 
   private async fetchAllTools(timeoutMs: number, signal?: AbortSignal): Promise<{ readonly tools: unknown[] }> {
-    const tools: unknown[] = [], seenCursors = new Set<string>();
+    const tools: unknown[] = [], seenCursors = new Set<string>(), deadline = Date.now() + timeoutMs;
     let cursor: string | undefined;
     for (let page = 0; page < 50; page += 1) {
-      const res = (await this.requestReadOnlyWithRetry("tools/list", cursor === undefined ? {} : { cursor }, timeoutMs, signal)) as { readonly tools?: unknown; readonly nextCursor?: unknown } | undefined;
+      if (signal?.aborted) throw new Error(`MCP request ${this.target.name}.tools/list was aborted`);
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error(`MCP request ${this.target.name}.tools/list timed out after ${timeoutMs}ms`);
+      const res = (await this.requestReadOnlyWithRetry("tools/list", cursor === undefined ? {} : { cursor }, remaining, signal)) as { readonly tools?: unknown; readonly nextCursor?: unknown } | undefined;
       if (Array.isArray(res?.tools)) tools.push(...res.tools);
       const nextCursor = typeof res?.nextCursor === "string" && res.nextCursor.length > 0 ? res.nextCursor : undefined;
       if (!nextCursor || seenCursors.has(nextCursor)) break;
@@ -771,7 +784,14 @@ class StdioMcpProxyClient {
     for (let pass = 0; pass < 3 && this.toolsStale; pass += 1) {
       const elapsed = Date.now() - startedAt;
       if (maxTimeoutMs !== undefined && elapsed >= maxTimeoutMs) return;
-      if (this.toolsRefreshPromise) { await this.toolsRefreshPromise; continue; }
+      if (this.toolsRefreshPromise) {
+        if (maxTimeoutMs === undefined) { await this.toolsRefreshPromise; continue; }
+        const remaining = maxTimeoutMs - (Date.now() - startedAt);
+        if (remaining <= 0) return;
+        const waited = await raceWithTimeout(this.toolsRefreshPromise, remaining);
+        if (waited.timedOut) return;
+        continue;
+      }
       const base = this.getCatalogTimeoutMs(), remaining = maxTimeoutMs !== undefined ? Math.max(1, maxTimeoutMs - elapsed) : base;
       const timeout = maxTimeoutMs !== undefined ? Math.min(base, parseClampedTimeoutMs(maxTimeoutMs) ?? base, remaining) : base, startGen = this.toolsGeneration;
       const refresh = (async () => this.applyTools(await this.fetchAllTools(timeout), startGen))()
@@ -947,6 +967,7 @@ export class CodeModeHost {
   private readonly warmWorkers = new Map<string, WarmWorkspacePool>();
   private warmWorkerSpawnSeq = 0;
   private readonly proxiedSearchConnectLimit = createLimit(3);
+  private readonly setupAbortControllers = new Map<string, Set<AbortController>>();
   private readonly activeWorkspaceExecutions = new Map<string, number>();
   private readonly activeJobs = new Map<string, ActiveCodeModeJob>();
   private readonly completedJobs = new Map<string, CompletedCodeModeJob>();
@@ -1185,7 +1206,7 @@ export class CodeModeHost {
     }
     this.lastResolvedNodeBinary ??= await resolveNodeBinaryAsync();
     if (!this.websearchStateInitialized) await (this.websearchRefreshPromise ?? this.refreshWebsearchState(resolvedCwd));
-    const server = await this.server.issueSessionServer({ serverName: CODE_MODE_SERVER_NAME, sessionID, canReuse: (e) => normalizePathKey(e.cwd) === normalizePathKey(resolvedCwd), create: (base) => ({ ...base, cwd: resolvedCwd }) });
+    const server = await this.server.issueSessionServer({ serverName: CODE_MODE_SERVER_NAME, sessionID, canReuse: (e) => normalizePathKey(e.cwd) === normalizePathKey(resolvedCwd), onBeforeRotate: async (existing) => { await this.revokeSession(existing.sessionID); }, create: (base) => ({ ...base, cwd: resolvedCwd }) });
     if (server && this.limits.enabled && !this.server.disposed) {
       const key = normalizePathKey(resolvedCwd);
       const pool = this.warmWorkers.get(key);
@@ -1215,6 +1236,8 @@ export class CodeModeHost {
   async revokeSession(sessionID: string): Promise<void> {
     const revokedCap = this.server.capabilities.get(sessionID);
     const revokedWorkspaceKey = revokedCap ? normalizePathKey(path.resolve(revokedCap.cwd)) : undefined;
+    const setupControllers = this.setupAbortControllers.get(sessionID);
+    if (setupControllers) for (const controller of setupControllers) controller.abort();
     this.rejectWaiters("Code Mode session was revoked", sessionID);
     revokeSessionCapability(this.server, sessionID);
     const jobs = [...this.activeJobs.values()].filter((job) => job.sessionID === sessionID);
@@ -1234,6 +1257,8 @@ export class CodeModeHost {
   dispose(): Promise<void> {
     if (this.disposePromise) return this.disposePromise;
     clearInterval(this.reaperTimer); this.reaperTimer = undefined; this.rejectWaiters("Code Mode server has been shut down");
+    for (const controllers of this.setupAbortControllers.values()) for (const controller of controllers) controller.abort();
+    this.setupAbortControllers.clear();
     for (const job of [...this.activeJobs.values()]) job.cancel();
     this.completedJobs.clear(); this.jobWaiters.clear();
     const serverDispose = this.server.dispose(), allWorkers = [...this.activeWorkers.values()].flatMap((set) => [...set]), warmChildren = this.evictAllWarmWorkers(), clients = [...this.proxiedClients.values()];
@@ -1387,7 +1412,7 @@ export class CodeModeHost {
       for (const t of this.resolveMcpTargets()) if (t.name === trimmed && t.type === "stdio") targetSigs.add(proxiedTargetSignature(t));
       const existing = this.proxiedClients.get(trimmed), inflight = this.proxiedConnectLocks.get(trimmed);
       if (existing?.target) targetSigs.add(proxiedTargetSignature(existing.target));
-      if (inflight) targetSigs.add(inflight.signature);
+      if (inflight) { targetSigs.add(inflight.signature); inflight.stale = true; }
     }
     this.clearStdioAnnotationCache((sig) => !trimmed || targetSigs.has(sig));
     if (trimmed) {
@@ -1395,6 +1420,7 @@ export class CodeModeHost {
       this.proxiedClients.get(trimmed)?.invalidateTools();
       return;
     }
+    for (const lock of this.proxiedConnectLocks.values()) lock.stale = true;
     this.proxiedCatalogCache.clear();
     for (const c of this.proxiedClients.values()) c.invalidateTools();
   }
@@ -1858,6 +1884,7 @@ export class CodeModeHost {
     const providerID = nonEmptyStr(args.providerID), limit = optIntArg(args.limit, "websearch limit", 10, 1, 20), maxContentChars = optIntArg(args.maxContentChars, "websearch maxContentChars", 4_000, 100, 20_000), agent = this.getSessionAgent?.(cap.sessionID);
     await this.assertPermissionAbortable(cap.sessionID, { ...(agent ? { agent } : {}), action: "websearch", resources: [query], save: ["*"], metadata: { query, ...(providerID ? { providerID } : {}) } }, abortSignal);
     this.assertSessionCapabilityActive(cap);
+    if (!this.isWebsearchEnabledNow()) throw new Error("tools.opencode.websearch is unavailable in this OpenCode host");
     const requestAbort = linkAbortTimeout(Math.max(1_000, deadlineMs - Date.now()), abortSignal);
     let raw: any;
     try { raw = await this.openCodeCtx!.websearch!.query!({ location: { directory: cap.cwd }, query, ...(providerID ? { providerID } : {}) }, { signal: requestAbort.signal }); this.assertSessionCapabilityActive(cap); }
@@ -2087,8 +2114,12 @@ export class CodeModeHost {
       tool: { call: () => { throw new Error("Nested tool calls are not supported inside Code Mode"); } } as any,
     };
     let rawResult: any;
-    try { rawResult = await tool.execute(callArgs as any, toolContext as any); this.assertSessionCapabilityActive(cap); }
-    finally { callAbort.dispose(); }
+    // SAFETY: Registered OpenCode tools accept the validated argument object and a synthesized execution context.
+    const executePromise = Promise.resolve().then(() => tool.execute(callArgs as any, toolContext as any));
+    try {
+      rawResult = await raceWithAbort(executePromise, callAbort.signal, () => abortSignal?.aborted ? "Code Mode execution was cancelled" : `Tool "${tool.name}" on "${target.name}" timed out after ${timeoutMs}ms`);
+      this.assertSessionCapabilityActive(cap);
+    } finally { callAbort.dispose(); }
     return extractRegisteredMcpToolResult(rawResult, cachedSecrets ?? this.collectProxiedEnvSecrets());
   }
 
@@ -2540,16 +2571,30 @@ export class CodeModeHost {
       return { targets: cachedRunTargets, secrets: cachedRunSecrets };
     };
     let child!: ChildProcessWithoutNullStreams, workerSpawnedAt!: number, workerSpawnSeq!: number, mcpServerNames!: string[], deadlineMs!: number, bareMcpToolNames: string[] = [], workspaceRoot!: string, workspaceKey!: string;
+    const setupAbort = new AbortController();
+    const abortSetup = () => setupAbort.abort();
+    if (abortSignal.aborted) abortSetup();
+    else abortSignal.addEventListener("abort", abortSetup, { once: true });
+    const setupControllers = this.setupAbortControllers.get(cap.sessionID) ?? new Set<AbortController>();
+    setupControllers.add(setupAbort); this.setupAbortControllers.set(cap.sessionID, setupControllers);
+    let setupRegistered = true;
+    const disposeSetupAbort = () => {
+      if (!setupRegistered) return;
+      setupRegistered = false;
+      abortSignal.removeEventListener("abort", abortSetup);
+      const controllers = this.setupAbortControllers.get(cap.sessionID);
+      if (controllers) { controllers.delete(setupAbort); if (controllers.size === 0) this.setupAbortControllers.delete(cap.sessionID); }
+    };
     try {
       requireActive();
-      await this.getOpenCodeRegisteredTools().catch(() => []);
+      await raceWithAbort(this.getOpenCodeRegisteredTools().catch(() => []), setupAbort.signal, "Code Mode execution was cancelled");
       requireActive();
       refreshRunTargetsAndSecrets();
       mcpServerNames = [...(this.getOpenCodeVirtualTools().length > 0 ? [OPENCODE_NAMESPACE] : []), ...cachedRunTargets.map((t) => t.name)];
       deadlineMs = Date.now() + CODE_MODE_BACKGROUND_TIMEOUT_MS;
       const sentinelRunTarget = cachedRunTargets.find((target) => target.name === CODE_MODE_PLUGIN_TOOL_TARGET);
       if (sentinelRunTarget) {
-        const sentinelMatch = await this.getRegisteredMcpToolsForTarget(sentinelRunTarget, cachedRunSecrets);
+        const sentinelMatch = await raceWithAbort(this.getRegisteredMcpToolsForTarget(sentinelRunTarget, cachedRunSecrets), setupAbort.signal, "Code Mode execution was cancelled");
         requireActive();
         const activeRunTargetNames = new Set(cachedRunTargets.map((target) => target.name));
         bareMcpToolNames = (sentinelMatch?.tools ?? [])
@@ -2561,7 +2606,7 @@ export class CodeModeHost {
       const taken = this.takeWarmWorker(workspaceRoot, nodeBinary);
       if (taken) { child = taken.child; workerSpawnedAt = taken.spawnedAt; workerSpawnSeq = taken.spawnSeq; }
       else { child = this.spawnWorkerProcess(nodeBinary, workspaceRoot); workerSpawnedAt = Date.now(); workerSpawnSeq = ++this.warmWorkerSpawnSeq; }
-    } catch (error) { this.releaseExecutionSlot(); throw error; }
+    } catch (error) { this.releaseExecutionSlot(); throw error; } finally { disposeSetupAbort(); }
     this.activeWorkspaceExecutions.set(workspaceKey, (this.activeWorkspaceExecutions.get(workspaceKey) ?? 0) + 1);
     const nextActive = this.activeWorkspaceExecutions.get(workspaceKey)!;
     if (nextActive <= 1) {

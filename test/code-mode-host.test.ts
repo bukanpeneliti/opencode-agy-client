@@ -7611,3 +7611,250 @@ rl.on("line", (line) => {
     }, { cwd, options: { enabled: true, mcpAllow: ["pingsrv"] }, servers: () => [["pingsrv", { type: "local", command: [process.execPath, "-e", script] }]] });
   }, 15_000);
 });
+
+describe("Bugs B34-B35 regressions", () => {
+  const invalidationCases = [
+    { label: "server-scoped", invalidate: (hostAny: any) => hostAny.invalidateProxiedToolList("race") },
+    { label: "global", invalidate: (hostAny: any) => hostAny.invalidateProxiedToolList() },
+  ] as const;
+
+  test.each(invalidationCases)("B34(a) invalidateProxiedToolList marks in-flight connect stale ($label)", async ({ invalidate }) => {
+    await withTempDir("cm-b34-invalidate-", async (root) => {
+      const ready = path.join(root, "ready"), release = path.join(root, "release");
+      const script = `
+const fs = require("node:fs");
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (!msg || typeof msg !== "object" || msg.id === undefined) return;
+  if (msg.method === "initialize") {
+    fs.writeFileSync(process.env.READY_FILE, "1");
+    const timer = setInterval(() => {
+      if (!fs.existsSync(process.env.RELEASE_FILE)) return;
+      clearInterval(timer);
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "race", version: "1.0.0" } } }) + "\\n");
+    }, 10);
+    return;
+  }
+  if (msg.method === "tools/list") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [] } }) + "\\n");
+  }
+});
+`;
+      const entries: Array<readonly [string, any]> = [
+        ["race", {
+          type: "local",
+          enabled: true,
+          command: [process.execPath, "-e", script],
+          environment: { READY_FILE: ready, RELEASE_FILE: release },
+        }],
+      ];
+      await withHost(async (host) => {
+        // SAFETY: test probes private proxied client connection state.
+        const hostAny = host as any;
+        const target = hostAny.resolveMcpTargets().find((t: any) => t.name === "race");
+        expect(target).toBeDefined();
+        const settled = hostAny.getOrConnectProxiedClient(target).then(
+          () => ({ status: "resolved" as const }),
+          (error: unknown) => ({ status: "rejected" as const, error }),
+        );
+        await waitUntil(() => fs.existsSync(ready), 5_000, 10);
+        expect(fs.existsSync(ready)).toBe(true);
+        const lock = hostAny.proxiedConnectLocks.get("race");
+        expect(lock).toBeDefined();
+        invalidate(hostAny);
+        const stale = lock.stale as boolean;
+        fs.writeFileSync(release, "1");
+        const outcome = await settled;
+        expect(stale).toBe(true);
+        expect(outcome.status).toBe("rejected");
+        if (outcome.status === "rejected") {
+          expect(outcome.error).toBeInstanceOf(Error);
+          expect((outcome.error as Error).message).toContain('MCP server "race" was reconfigured or removed');
+        }
+        expect(hostAny.proxiedClients.has("race")).toBe(false);
+        expect(hostAny.proxiedCatalogCache.has("race")).toBe(false);
+      }, { cwd: root, options: { enabled: true, mcpAllow: ["race"] }, servers: () => entries });
+    });
+  }, 15_000);
+
+  test("B34(b) buildMcpServer rotation cancels old jobs and evicts old-cwd warm workers", async () => {
+    await withTempDir("cm-b34-rotate-", async (root) => {
+      const dirA = path.join(root, "a"), dirB = path.join(root, "b");
+      fs.mkdirSync(dirA); fs.mkdirSync(dirB);
+      await withHost(async (host) => {
+        // SAFETY: test inspects private jobs, workers, and capabilities across rotation.
+        const hostAny = host as any;
+        const target = await buildMcpTarget(host, "rot-s1", dirA);
+        const started = await runExecute(target, "return await tools.fake.get_weather({ delayMs: 4000 });", { background: true });
+        expect(started.ok).toBe(true);
+        const oldKey = normalizePathKey(path.resolve(dirA));
+        await waitUntil(() => (hostAny.warmWorkers.get(oldKey)?.slots.length ?? 0) >= 1, 3_000, 10);
+        expect(hostAny.warmWorkers.get(oldKey)?.slots.length ?? 0).toBeGreaterThanOrEqual(1);
+        expect(hostAny.activeJobs.size).toBe(1);
+        const oldWarmChild = hostAny.warmWorkers.get(oldKey).slots[0].child;
+        const jobWorkers = [...(hostAny.activeWorkers.get("rot-s1") ?? [])];
+        expect(jobWorkers).toHaveLength(1);
+
+        const rotated = await host.buildMcpServer("rot-s1", dirB);
+        expect(rotated).toBeDefined();
+        expect(rotated!.headers?.[0]?.value).not.toBe(target.auth);
+        const cap = hostAny.server.capabilities.get("rot-s1");
+        expect(normalizePathKey(cap.cwd)).toBe(normalizePathKey(dirB));
+        expect(hostAny.activeJobs.size).toBe(0);
+        expect(hostAny.activeWorkers.size).toBe(0);
+        expect(hostAny.warmWorkers.has(oldKey)).toBe(false);
+        expect(await waitForProcessExit(oldWarmChild)).toBe(true);
+        expect(await waitForProcessExit(jobWorkers[0])).toBe(true);
+      }, { cwd: root, options: { enabled: true, mcpAllow: ["fake"] }, servers: () => [["fake", fakeMcpEntry()]] });
+    });
+  }, 20_000);
+
+  test("B34(c) fetchAllTools enforces a total pagination deadline and ensureToolsFresh bounds shared refresh waits", () => withHost(async (host) => {
+    // SAFETY: test stubs private stdio client refresh behavior and promise state.
+    const client: any = await (host as any).getOrConnectProxiedClient({ type: "stdio", name: "fake", command: process.execPath, args: ["-e", FAKE_MCP_INLINE] });
+    let pageCalls = 0;
+    const timeouts: number[] = [];
+    client.requestReadOnlyWithRetry = async (_method: string, _params: unknown, timeoutMs: number) => {
+      pageCalls += 1;
+      timeouts.push(timeoutMs);
+      await sleep(12);
+      return { tools: [{ name: `page_${pageCalls}_read`, description: "page", inputSchema: { type: "object", properties: {} } }], nextCursor: `page-${pageCalls}` };
+    };
+    const startedAt = Date.now();
+    await expect(client.fetchAllTools(30)).rejects.toThrow(/timed out/);
+    expect(Date.now() - startedAt).toBeLessThan(500);
+    expect(pageCalls).toBeLessThanOrEqual(5);
+    expect(timeouts.length).toBeGreaterThanOrEqual(2);
+    expect(timeouts[1]!).toBeLessThan(timeouts[0]!);
+
+    client.toolsStale = true;
+    client.toolsRefreshPromise = new Promise<void>(() => {});
+    const sharedStartedAt = Date.now();
+    const outcome = await Promise.race([
+      client.ensureToolsFresh(50).then(() => "settled" as const, () => "rejected" as const),
+      sleep(500).then(() => "hung" as const),
+    ]);
+    expect(outcome).toBe("settled");
+    expect(Date.now() - sharedStartedAt).toBeLessThan(500);
+  }, fakeMcpSpec("fake")));
+
+  const setupAbortCases = [
+    {
+      label: "abortSignal",
+      trigger: async ({ controller }: { readonly host: CodeModeHost; readonly controller: AbortController }) => { controller.abort(); },
+    },
+    {
+      label: "revokeSession",
+      trigger: async ({ host }: { readonly host: CodeModeHost; readonly controller: AbortController }) => { await host.revokeSession("s1"); },
+    },
+    {
+      label: "dispose",
+      trigger: async ({ host }: { readonly host: CodeModeHost; readonly controller: AbortController }) => { await host.dispose(); },
+    },
+  ] as const;
+
+  test.each(setupAbortCases)("B35(a) post-slot setup stops promptly on $label", async ({ trigger }) => {
+    const gate = makeGate("tool-list");
+    const host = createTestHost(process.cwd(), {
+      // SAFETY: minimal OpenCode context supplies a gated tool list for runInWorker setup.
+      ctx: {
+        tool: {
+          list: async () => {
+            gate.markEntered();
+            await gate.releasePromise;
+            return [];
+          },
+        },
+      },
+    });
+    try {
+      // SAFETY: test probes private execution slot position and setup abort state.
+      const hostAny = host as any;
+      hostAny.server.capabilities.set("s1", { sessionID: "s1", token: "tok", tokenHash: Buffer.from("tok"), cwd: process.cwd() });
+      const cap = hostAny.server.capabilities.get("s1");
+      const controller = new AbortController();
+      const runP = hostAny.runInWorker(cap, "return 1;", controller.signal).then(
+        () => ({ status: "resolved" as const }),
+        (error: unknown) => ({ status: "rejected" as const, error }),
+      );
+      await gate.enteredPromise;
+      const startedAt = Date.now();
+      await trigger({ host, controller });
+      const outcome = await Promise.race([
+        runP,
+        sleep(500).then(() => ({ status: "hung" as const })),
+      ]);
+      expect(outcome.status).toBe("rejected");
+      if (outcome.status === "rejected") {
+        expect(outcome.error).toBeInstanceOf(Error);
+        expect((outcome.error as Error).message).toContain("cancelled");
+      }
+      expect(Date.now() - startedAt).toBeLessThan(500);
+      expect(hostAny.activeExecutions).toBe(0);
+      expect(hostAny.activeWorkers.size).toBe(0);
+      expect(hostAny.warmWorkers.size).toBe(0);
+    } finally {
+      gate.release();
+      await host.dispose().catch(() => {});
+    }
+  }, 10_000);
+
+  test("B35(b) hung registered tool execute rejects on timeout", () => withHost(async (host, cwd) => {
+    let toolSignal: AbortSignal | undefined;
+    const tool = makeRegisteredTool("hung_tool", {
+      id: "demo_hung_tool",
+      options: { namespace: "demo", annotations: { readOnlyHint: true } },
+      execute: (_args: unknown, context: any) => {
+        toolSignal = context.signal;
+        return new Promise(() => {});
+      },
+    });
+    // SAFETY: test inspects private registered tool execution.
+    const hostAny = host as any;
+    await host.buildMcpServer("b35-b", cwd);
+    const cap = hostAny.server.capabilities.get("b35-b");
+    const outcome = await Promise.race([
+      hostAny.executeRegisteredMcpTool(cap, { type: "registered", name: "demo" }, tool, {}, Date.now() + 1, undefined, [], true).then(
+        () => ({ status: "resolved" as const }),
+        (error: unknown) => ({ status: "rejected" as const, error }),
+      ),
+      sleep(1_600).then(() => ({ status: "timeout" as const })),
+    ]);
+    expect(outcome.status).toBe("rejected");
+    if (outcome.status === "rejected") {
+      expect(outcome.error).toBeInstanceOf(Error);
+      expect((outcome.error as Error).message).toMatch(/timed out/i);
+    }
+    expect(toolSignal?.aborted).toBe(true);
+  }));
+
+  test("B35(c) disabling websearch during permission await prevents provider query", async () => {
+    let disabled = false, queryCalls = 0;
+    // SAFETY: minimal OpenCode context toggles websearch disabled inside permission.assert.
+    const ctx = {
+      isWebsearchDisabled: () => disabled,
+      permission: { assert: async () => { disabled = true; } },
+      websearch: {
+        providers: async () => ({ data: [{ id: "tavily", name: "Tavily" }] }),
+        query: async () => {
+          queryCalls += 1;
+          return { data: { providerID: "tavily", results: [] } };
+        },
+      },
+    };
+    await withHost(async (host, cwd) => {
+      expect(await host.refreshWebsearchState(cwd)).toBe(true);
+      // SAFETY: test supplies a private session capability for direct handleProxiedCall.
+      const hostAny = host as any;
+      hostAny.server.capabilities.set("b35-c", { sessionID: "b35-c", token: "tok", tokenHash: Buffer.from("tok"), cwd });
+      const cap = hostAny.server.capabilities.get("b35-c");
+      const error = await hostAny.handleProxiedCall(cap, { server: "opencode", tool: "websearch", args: { query: "mid-permission disable" } }, Date.now() + 5_000).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toContain("unavailable");
+      expect(queryCalls).toBe(0);
+    }, { ctx });
+  });
+});

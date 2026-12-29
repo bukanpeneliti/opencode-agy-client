@@ -147,9 +147,8 @@ const SENSITIVE_GLOB_PROBES = SENSITIVE_GLOB_NAMES.flatMap((name) => [name, `${n
 
 export function isBlockedSubagentName(name: string, namespace?: string): boolean {
   const ns = (namespace ?? "").trim().toLowerCase().replace(BLOCKED_HASH_SUFFIX_RE, "$1");
-  if (ns && BLOCKED_SUBAGENT_NAMESPACES.has(ns)) return true;
   const lower = name.trim().toLowerCase().replace(BLOCKED_HASH_SUFFIX_RE, "$1");
-  return BLOCKED_SUBAGENT_NAMES.has(lower) || BLOCKED_PREFIXES.some((p) => lower.startsWith(p));
+  return (ns !== "" && BLOCKED_SUBAGENT_NAMESPACES.has(ns)) || BLOCKED_SUBAGENT_NAMES.has(lower) || BLOCKED_PREFIXES.some((p) => lower.startsWith(p));
 }
 
 interface LatestAssistantScan {
@@ -159,10 +158,7 @@ interface LatestAssistantScan {
 
 function isLocalStatusMessage(message: any): boolean {
   return message?.[ACP_PROVIDER_ID]?.localStatus === true
-    || message?.metadata?.[ACP_PROVIDER_ID]?.localStatus === true
-    || message?.metadata?.localStatus === true
-    || message?.native?.[ACP_PROVIDER_ID]?.localStatus === true
-    || message?.native?.localStatus === true
+    || [message?.metadata, message?.native].some((p) => p?.localStatus === true || p?.[ACP_PROVIDER_ID]?.localStatus === true)
     || message?.providerMetadata?.[ACP_PROVIDER_ID]?.localStatus === true
     || message?.providerOptions?.[ACP_PROVIDER_ID]?.localStatus === true;
 }
@@ -241,6 +237,8 @@ function readCommandSubstitutionBacktick(text: string, startIndex: number): { re
 }
 
 const joinShellWords = (tokens: readonly ShellWord[]): string => tokens.length === 1 ? tokens[0]!.value : tokens.map((token) => token.raw).join(" ");
+const joinRemaining = (tokens: readonly ShellWord[]): string | undefined => tokens.length === 0 ? undefined : joinShellWords(tokens);
+const finiteNumber = (value: unknown): number | undefined => (typeof value === "number" && Number.isFinite(value) ? value : undefined);
 
 function shellLineContinuationLength(command: string, index: number): number {
   const ch = command[index];
@@ -374,16 +372,14 @@ function splitOptionTokenValue(value: string): { readonly flag: string; readonly
   if (!value.startsWith("-")) return { flag: value };
   const colon = value.indexOf(":"), eq = value.indexOf("=");
   const sep = colon > 0 && eq > 0 ? Math.min(colon, eq) : colon > 0 ? colon : eq;
-  if (sep <= 0) return { flag: value };
-  return { flag: value.slice(0, sep), inline: value.slice(sep + 1) };
+  return sep > 0 ? { flag: value.slice(0, sep), inline: value.slice(sep + 1) } : { flag: value };
 }
 
 function matchPowerShellEncodedOption(value: string): { readonly inline?: string } | undefined {
   const { flag, inline } = splitOptionTokenValue(value);
   const lower = flag.toLowerCase();
   const matches = lower === "-encodedcommand" || lower === "-ec" || (lower.length >= 3 && "-encodedcommand".startsWith(lower));
-  if (!matches) return undefined;
-  return inline !== undefined ? { inline } : {};
+  return matches ? (inline !== undefined ? { inline } : {}) : undefined;
 }
 
 function decodePowerShellEncodedCommand(raw: string): string | undefined {
@@ -398,15 +394,13 @@ function decodePowerShellEncodedCommand(raw: string): string | undefined {
 }
 
 function powershellNestedCommands(after: readonly ShellWord[]): string[] {
-  const joinRemaining = (tokens: readonly ShellWord[]): string | undefined => tokens.length === 0 ? undefined : joinShellWords(tokens);
   for (let i = 0; i < after.length; i += 1) {
     const raw = after[i]!.value, value = raw.toLowerCase();
     if (value === "-file") return [];
     if (!value.startsWith("-")) continue;
     const encoded = matchPowerShellEncodedOption(raw);
     if (encoded) {
-      const payload = encoded.inline ?? after[i + 1]?.value;
-      if (encoded.inline === undefined) i += 1;
+      const payload = encoded.inline ?? after[++i]?.value;
       const decoded = payload ? decodePowerShellEncodedCommand(payload) : undefined;
       if (decoded) return [decoded];
       continue;
@@ -503,18 +497,13 @@ function scanShellWrappers(words: readonly ShellWord[]): ShellWrapperScan {
 function nestedShellCommandStrings(words: readonly ShellWord[], execIndex: number): string[] {
   const base = executableBasename(words[execIndex]?.value ?? "");
   const after = words.slice(execIndex + 1);
-  const joinRemaining = (tokens: readonly ShellWord[]): string | undefined => tokens.length === 0 ? undefined : joinShellWords(tokens);
   const joinRaw = (first: string, rest: readonly ShellWord[]): string | undefined => [first, ...rest.map((token) => token.raw)].join(" ").trim() || undefined;
   const asList = (command: string | undefined): string[] => command ? [command] : [];
   if (base === "cmd" || base === "cmd.exe") {
-    const optionIndex = after.findIndex((word) => {
-      const value = word.value.toLowerCase();
-      return value === "/c" || value === "/k" || ((value.startsWith("/c") || value.startsWith("/k")) && word.value.length > 2);
-    });
+    const optionIndex = after.findIndex((word) => /^\/[ck]/i.test(word.value));
     if (optionIndex < 0) return [];
-    const optionWord = after[optionIndex]!, optionLower = optionWord.value.toLowerCase();
-    const attached = (optionLower.startsWith("/c") || optionLower.startsWith("/k")) && optionWord.value.length > 2;
-    return asList(attached ? joinRaw(optionWord.value.slice(2), after.slice(optionIndex + 1)) : joinRemaining(after.slice(optionIndex + 1)));
+    const optionWord = after[optionIndex]!;
+    return asList(optionWord.value.length > 2 ? joinRaw(optionWord.value.slice(2), after.slice(optionIndex + 1)) : joinRemaining(after.slice(optionIndex + 1)));
   }
   if (base === "pwsh" || base === "pwsh.exe" || base === "powershell" || base === "powershell.exe") {
     return powershellNestedCommands(after);
@@ -580,15 +569,13 @@ function isSensitiveSearchOptionValue(rawValue: string, isAllowedPath?: (candida
 function isSensitiveShellToken(token: string, isAllowedPath?: (candidate: string) => boolean): boolean {
   const cleaned = token.replace(/^["'`]+|["'`,;]+$/g, "");
   if (!cleaned) return false;
-  const cands = [cleaned];
-  if (cleaned.includes("\\")) cands.push(cleaned.replace(/\\(.)/g, "$1"));
+  const cands = cleaned.includes("\\") ? [cleaned, cleaned.replace(/\\(.)/g, "$1")] : [cleaned];
   if (cleaned.includes("^")) for (const cand of [...cands]) cands.push(cand.replace(/\^(.)?/g, "$1"));
   for (const cand of cands) {
     if (isAllowedPath?.(cand)) return false;
     const eq = cand.indexOf("=");
     if (eq > 0 && eq < cand.length - 1) {
-      const key = cand.slice(0, eq);
-      const val = cand.slice(eq + 1).replace(/^["'`]+|["'`]+$/g, "");
+      const key = cand.slice(0, eq), val = cand.slice(eq + 1).replace(/^["'`]+|["'`]+$/g, "");
       if (val && isAllowedPath?.(val) && !isSensitiveResource(key) && !isSensitiveGlobToken(key)) return false;
       const checkedVal = val && isAllowedPath ? redactAllowedStepOutputPaths(val, isAllowedPath) : val;
       if (checkedVal && (isSensitiveResource(checkedVal) || isSensitiveGlobToken(checkedVal))) return true;
@@ -597,26 +584,18 @@ function isSensitiveShellToken(token: string, isAllowedPath?: (candidate: string
     if (isSensitiveResource(checkedCand) || isSensitiveGlobToken(checkedCand)) return true;
     const attached = attachedShortSearchOption(cand);
     if (attached && (attached.flag === "f" || attached.flag === "g") && isSensitiveSearchOptionValue(attached.value, isAllowedPath)) return true;
-    const colonOption = splitOptionColon(cand);
+    const colonOption = splitOptionAt(cand, ":");
     if (colonOption && isSearchValueFlag(colonOption.name) && isSensitiveSearchOptionValue(colonOption.value, isAllowedPath)) return true;
   }
   return false;
 }
 
-function splitOptionEquals(value: string): { readonly name: string; readonly lowerName: string; readonly value: string } | undefined {
+function splitOptionAt(value: string, sep: ":" | "="): { readonly name: string; readonly lowerName: string; readonly value: string } | undefined {
   if (!value.startsWith("-")) return undefined;
-  const eq = value.indexOf("=");
-  if (eq <= 1) return undefined;
-  const name = value.slice(0, eq);
-  return { name, lowerName: name.toLowerCase(), value: value.slice(eq + 1) };
-}
-
-function splitOptionColon(value: string): { readonly name: string; readonly lowerName: string; readonly value: string } | undefined {
-  if (!value.startsWith("-")) return undefined;
-  const colon = value.indexOf(":");
-  if (colon <= 1) return undefined;
-  const name = value.slice(0, colon);
-  return { name, lowerName: name.toLowerCase(), value: value.slice(colon + 1) };
+  const idx = value.indexOf(sep);
+  if (idx <= 1) return undefined;
+  const name = value.slice(0, idx);
+  return { name, lowerName: name.toLowerCase(), value: value.slice(idx + 1) };
 }
 
 function isPatternOptionToken(value: string, isSearch: boolean): boolean {
@@ -665,7 +644,7 @@ function searchPatternExemptIndices(words: readonly ShellWord[], scanStart: numb
     }
     if (!optionsEnded && value === "--") { optionsEnded = true; i += 1; continue; }
     if (!optionsEnded && value.startsWith("-") && value.length > 1) {
-      const eqOption = splitOptionEquals(value);
+      const eqOption = splitOptionAt(value, "=");
       if (eqOption) {
         if (isSearch && (PATTERN_OPTION_NAMES.has(eqOption.lowerName) || eqOption.name === "-e")) {
           exempt.add(i); explicitPatternOptionSeen = true;
@@ -674,7 +653,7 @@ function searchPatternExemptIndices(words: readonly ShellWord[], scanStart: numb
         }
         i += 1; continue;
       }
-      const colonOption = splitOptionColon(value);
+      const colonOption = splitOptionAt(value, ":");
       if (isSearch && colonOption && PATTERN_OPTION_NAMES.has(colonOption.lowerName)) {
         exempt.add(i); explicitPatternOptionSeen = true; i += 1; continue;
       }
@@ -785,10 +764,15 @@ export function hasSensitiveShellToken(command: string, isAllowedPath?: (candida
 const shouldDetachWithoutInterrupt = (r: SubagentRun, reason: "reload" | "shutdown"): boolean =>
   r.promptDispatched === true && (r.awaitingBackground || (reason === "reload" && r.model.providerID.toLowerCase() !== ACP_PROVIDER_ID));
 function isChildSessionBusy(child: any): boolean {
-  const busy = typeof child?.time?.busy === "number" && Number.isFinite(child.time.busy) ? child.time.busy : undefined;
-  if (busy === undefined) return false;
-  const idle = typeof child?.time?.idle === "number" && Number.isFinite(child.time.idle) ? child.time.idle : undefined;
-  return idle === undefined || busy > idle;
+  const busy = finiteNumber(child?.time?.busy), idle = finiteNumber(child?.time?.idle);
+  return busy !== undefined && (idle === undefined || busy > idle);
+}
+function backgroundJobKey(kind: string, source: { readonly shellID?: unknown; readonly jobID?: unknown; readonly childSessionID?: unknown; readonly path?: unknown }, codemodeID = ""): string | undefined {
+  if (kind === "shell") { const id = nonEmpty(source.shellID); return id ? `shell:${id}` : undefined; }
+  if (kind === "codemode") { const id = nonEmpty(source.jobID) || codemodeID; return id ? `codemode:${id}` : undefined; }
+  if (kind === "subagent") { const id = nonEmpty(source.childSessionID); return id ? `subagent:${id}` : undefined; }
+  if (kind === "image" || kind === "video") { const p = nonEmpty(source.path); return p ? `${kind}:${p}` : undefined; }
+  return undefined;
 }
 const isReadOnlySubagent = (readOnly: unknown, agent: string): boolean => readOnly === true || agent === "explore";
 function normalizeRunDescription(description: string): string { return description.trim().replace(/\s+/g, " ").toLowerCase(); }
@@ -1259,10 +1243,9 @@ export class SubagentBroker {
     return this.cancelledNoticeSuppressionReason(childSessionID) !== undefined;
   }
 
-  private interruptedRunsStorageKey = () =>
-    `${INTERRUPTED_SUBAGENT_RUNS_STORAGE_KEY}:${crypto.createHash("sha256").update(normalizePathKey(this.workspaceRoot)).digest("hex").slice(0, 16)}`;
-
-  private reloadCancelledStorageKey = () => `${RELOAD_CANCELLED_CHILDREN_STORAGE_KEY}:${crypto.createHash("sha256").update(normalizePathKey(this.workspaceRoot)).digest("hex").slice(0, 16)}`;
+  private storageKey = (base: string) => `${base}:${crypto.createHash("sha256").update(normalizePathKey(this.workspaceRoot)).digest("hex").slice(0, 16)}`;
+  private interruptedRunsStorageKey = () => this.storageKey(INTERRUPTED_SUBAGENT_RUNS_STORAGE_KEY);
+  private reloadCancelledStorageKey = () => this.storageKey(RELOAD_CANCELLED_CHILDREN_STORAGE_KEY);
 
   private async persistReloadCancelledChildren(): Promise<void> {
     this.pruneMapByAge(this.reloadCancelledChildren, SHUTDOWN_RESUME_TTL_MS);
@@ -1520,12 +1503,9 @@ export class SubagentBroker {
           .then((r: any) => (Array.isArray(r) ? r : Array.isArray(r?.data) ? r.data : []))
           .catch(() => []);
     const contextMsgs: any[] = Array.isArray(contextRaw) ? contextRaw : Array.isArray((contextRaw as any)?.data) ? (contextRaw as any).data : [];
-    const extractText = (m: any): string => {
-      if (typeof m?.text === "string") return m.text;
-      if (typeof m?.content === "string") return m.content;
-      if (Array.isArray(m?.content)) return m.content.flatMap((p: any) => (p?.type === "text" && typeof p.text === "string" ? [p.text] : [])).join("\n");
-      return "";
-    };
+    const extractText = (m: any): string => typeof m?.text === "string" ? m.text : typeof m?.content === "string" ? m.content
+      : Array.isArray(m?.content) ? m.content.flatMap((p: any) => (p?.type === "text" && typeof p.text === "string" ? [p.text] : [])).join("\n")
+      : "";
     let lastAssistantIdx = -1;
     for (let i = contextMsgs.length - 1; i >= 0; i--) {
       const m = contextMsgs[i];
@@ -1711,20 +1691,14 @@ export class SubagentBroker {
     run.backgroundJobs.clear();
     for (const item of Array.isArray(event?.background) ? event.background : []) {
       if (!isRecord(item)) continue;
-      const kind = nonEmpty(item.kind);
+      const kind = nonEmpty(item.kind), key = backgroundJobKey(kind, item);
+      if (!key) continue;
       if (kind === "shell") {
         const shellID = nonEmpty(item.shellID);
-        if (shellID && !run.persistentShellIds.has(shellID)) run.backgroundJobs.set(`shell:${shellID}`, { kind, label: nonEmpty(item.command) || shellID, shellID });
-      } else if (kind === "codemode") {
-        const jobID = nonEmpty(item.jobID);
-        if (jobID) run.backgroundJobs.set(`codemode:${jobID}`, { kind, label: jobID });
-      } else if (kind === "subagent") {
-        const childSessionID = nonEmpty(item.childSessionID);
-        if (childSessionID) run.backgroundJobs.set(`subagent:${childSessionID}`, { kind, label: nonEmpty(item.description) || nonEmpty(item.agent) || childSessionID });
-      } else if (kind === "image" || kind === "video") {
-        const p = nonEmpty(item.path);
-        if (p) run.backgroundJobs.set(`${kind}:${p}`, { kind, label: p });
-      }
+        if (!run.persistentShellIds.has(shellID)) run.backgroundJobs.set(key, { kind, label: nonEmpty(item.command) || shellID, shellID });
+      } else if (kind === "codemode") run.backgroundJobs.set(key, { kind, label: nonEmpty(item.jobID) });
+      else if (kind === "subagent") run.backgroundJobs.set(key, { kind, label: nonEmpty(item.description) || nonEmpty(item.agent) || nonEmpty(item.childSessionID) });
+      else run.backgroundJobs.set(key, { kind, label: nonEmpty(item.path) });
     }
     if (run.backgroundJobs.size > 0) {
       run.idleHasBackground = true;
@@ -1769,15 +1743,8 @@ export class SubagentBroker {
       return;
     }
     run.activeJobs.delete(jobId);
-    if (kind === "shell" && shellID) run.backgroundJobs.delete(`shell:${shellID}`);
-    else if (kind === "codemode") run.backgroundJobs.delete(`codemode:${jobId}`);
-    else if (kind === "subagent") {
-      const childSessionID = nonEmpty(info?.childSessionID);
-      if (childSessionID) run.backgroundJobs.delete(`subagent:${childSessionID}`);
-    } else if (kind === "image" || kind === "video") {
-      const p = nonEmpty(info?.path);
-      if (p) run.backgroundJobs.delete(`${kind}:${p}`);
-    }
+    const jobKey = backgroundJobKey(kind, { shellID, childSessionID: info?.childSessionID, path: info?.path }, jobId);
+    if (jobKey) run.backgroundJobs.delete(jobKey);
     if (run.awaitingBackground && run.activeJobs.size === 0 && run.backgroundJobs.size === 0) {
       run.idleHasBackground = false;
       run.wokenByJobEnd = true;
@@ -1935,10 +1902,7 @@ export class SubagentBroker {
       const serializedBgJobs = r.awaitingBackground ? this.serializeBackgroundJobs(r) : undefined;
       const existingItem = existing ? mergedByChild.get(r.childSessionID!) : undefined;
       const existingSameRun = existingItem && nonEmpty(existingItem.runID) === r.runID ? existingItem : undefined;
-      const savedAt = r.persistedSavedAt
-        ?? (existingSameRun
-          ? (typeof existingSameRun.savedAt === "number" && Number.isFinite(existingSameRun.savedAt) ? existingSameRun.savedAt : undefined)
-          : existing ? now : undefined);
+      const savedAt = r.persistedSavedAt ?? (existingSameRun ? finiteNumber(existingSameRun.savedAt) : existing ? now : undefined);
       mergedByChild.set(r.childSessionID!, {
         runID: r.runID, parentSessionID: r.parentSessionID, childSessionID: r.childSessionID!,
         parentCwd: r.parentCwd, description: r.description, agent: r.agent, model: r.model, readOnly: r.readOnly,
@@ -1971,11 +1935,7 @@ export class SubagentBroker {
     }
     if (payload === this.persistedInterruptedRunsPayload && mergedReason === this.persistedInterruptedRunsReason) return;
     const allRestored = activeRuns.length > 0 && activeRuns.every((r) => r.persistedSavedAt !== undefined);
-    const savedAt = existing
-      ? Math.min(existing.savedAt, now)
-      : allRestored
-        ? Math.min(...activeRuns.map((r) => r.persistedSavedAt!))
-        : now;
+    const savedAt = existing ? Math.min(existing.savedAt, now) : allRestored ? Math.min(...activeRuns.map((r) => r.persistedSavedAt!)) : now;
     const updatedAt = existing && existing.savedAt < now ? now : undefined;
     this.persistedInterruptedRunsPayload = payload;
     this.persistedInterruptedRunsReason = mergedReason;

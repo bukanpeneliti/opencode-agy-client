@@ -83,11 +83,7 @@ const maskSecretToken = (token: string): string => (token.length >= 16 ? `••
 
 function normalizeStringList(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
-  const seen = new Set<string>();
-  for (const item of raw) {
-    if (typeof item === "string" && item.trim()) seen.add(item.trim());
-  }
-  return [...seen];
+  return [...new Set(raw.filter((item): item is string => typeof item === "string" && Boolean(item.trim())).map((item) => item.trim()))];
 }
 
 function normalizeAuthMethodValue(raw: unknown): AgyAuthMethodSetting | undefined {
@@ -119,25 +115,23 @@ function writeSpec(obj: Record<string, any>, spec: SettingFieldSpec, value: unkn
 
 const cloneSpec = (spec: SettingFieldSpec, value: unknown): unknown => (spec.kind === "stringList" && Array.isArray(value) ? [...value] : value);
 
-function copyOverrides(raw: unknown, sanitize: boolean, publicOnly = false): Record<string, any> {
+function mapOverrides(raw: unknown, transform: (spec: SettingFieldSpec, value: unknown) => unknown, publicOnly = false): Record<string, any> {
   if (!isPlainRecord(raw)) return {};
   const out: Record<string, any> = {};
   for (const spec of SETTING_FIELDS) {
     if (publicOnly && spec.secret) continue;
-    const val = readSpec(raw, spec);
-    const next = sanitize ? SPEC_HANDLERS[spec.kind].sanitize(val) : val;
+    const next = transform(spec, readSpec(raw, spec));
     if (next !== undefined) writeSpec(out, spec, cloneSpec(spec, next));
   }
   return out;
 }
 
-export function sanitizeStoredOverrides(raw: unknown): StoredSettingsOverrides {
-  return copyOverrides(raw, true) as StoredSettingsOverrides;
-}
+const copyOverrides = (raw: unknown, sanitize: boolean, publicOnly = false): Record<string, any> =>
+  mapOverrides(raw, (spec, val) => (sanitize ? SPEC_HANDLERS[spec.kind].sanitize(val) : val), publicOnly);
 
-export function pruneEmptyOverrides(overrides: StoredSettingsOverrides): StoredSettingsOverrides {
-  return copyOverrides(overrides, false) as StoredSettingsOverrides;
-}
+export const sanitizeStoredOverrides = (raw: unknown): StoredSettingsOverrides => copyOverrides(raw, true) as StoredSettingsOverrides;
+
+export const pruneEmptyOverrides = (overrides: StoredSettingsOverrides): StoredSettingsOverrides => copyOverrides(overrides, false) as StoredSettingsOverrides;
 
 export const areStoredOverridesEqual = (a: StoredSettingsOverrides, b: StoredSettingsOverrides): boolean =>
   JSON.stringify(copyOverrides(a, false)) === JSON.stringify(copyOverrides(b, false));
@@ -149,20 +143,26 @@ export function toPublicOverrides(overrides: StoredSettingsOverrides): AgySettin
 }
 
 export function mergeEffectiveSettings(overrides: StoredSettingsOverrides, externalEnvPort?: number): AgyEffectiveSettings {
-  const merged: Record<string, any> = {};
-  for (const spec of SETTING_FIELDS) {
-    if (spec.secret) continue;
-    const val = readSpec(overrides as Record<string, any>, spec);
-    writeSpec(merged, spec, cloneSpec(spec, val !== undefined ? val : readSpec(DEFAULT_EFFECTIVE_SETTINGS as unknown as Record<string, any>, spec)));
-  }
+  const merged = mapOverrides(overrides, (spec, val) => val !== undefined ? val : readSpec(DEFAULT_EFFECTIVE_SETTINGS as unknown as Record<string, any>, spec), true);
   merged.quotaBridge = { ...(isPlainRecord(merged.quotaBridge) ? merged.quotaBridge : {}), port: resolveQuotaBridgePortState(overrides, externalEnvPort).effectivePort };
   return merged as AgyEffectiveSettings;
 }
 
 const cloneSection = (value: unknown): unknown =>
-  Array.isArray(value) ? [...value]
-    : isPlainRecord(value) ? Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined).map(([k, v]) => [k, Array.isArray(v) ? [...v] : v]))
-    : value;
+  isPlainRecord(value) ? Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined).map(([k, v]) => [k, Array.isArray(v) ? [...v] : v]))
+    : Array.isArray(value) ? [...value] : value;
+
+type LegacyPicker = (value: unknown) => unknown;
+const falseOnly = (v: unknown): false | undefined => (v === false ? false : undefined);
+const legacyBoolean = (v: unknown): boolean | undefined => (typeof v === "boolean" ? v : undefined);
+const nonEmptyStringList = (v: unknown): string[] | undefined => { const list = normalizeStringList(v); return list.length > 0 ? list : undefined; };
+const LEGACY_IMPORT_GROUPS: ReadonlyArray<readonly [string, Readonly<Record<string, unknown>>, ReadonlyArray<readonly [string, LegacyPicker]>]> = [
+  ["tui", { quotaIndicator: false, sidebar: false, commands: false }, [["quotaIndicator", legacyBoolean], ["sidebar", falseOnly], ["commands", falseOnly]]],
+  ["gui", { quotaPill: "off", commands: false }, [["quotaPill", (v) => (v === false || v === "off" ? "off" : v === "always" ? "always" : undefined)], ["commands", falseOnly]]],
+  ["updates", { autoCheck: false }, [["autoCheck", falseOnly]]],
+  ["codeMode", { enabled: false }, [["enabled", falseOnly], ["mcpAllow", nonEmptyStringList], ["mcpDeny", nonEmptyStringList]]],
+  ["mcpForward", { enabled: false }, [["enabled", falseOnly], ["allow", nonEmptyStringList], ["deny", nonEmptyStringList]]],
+];
 
 export const hasLegacyPluginOptions = (rawOpts: unknown): boolean => isPlainRecord(rawOpts) && Object.keys(rawOpts).length > 0;
 
@@ -171,42 +171,21 @@ export const hasLegacyPluginOptions = (rawOpts: unknown): boolean => isPlainReco
  * differ from built-in defaults and recording warnings for invalid quota bridge settings.
  */
 export function importLegacyPluginOptions(rawOpts: unknown): { readonly imported: StoredSettingsOverrides; readonly warnings: string[] } {
-  const warnings: string[] = [];
-  const imported: Record<string, any> = {};
+  const warnings: string[] = [], imported: Record<string, any> = {};
   if (!isPlainRecord(rawOpts)) return { imported, warnings };
-
-  const falseOnly = (v: unknown) => (v === false ? false : undefined);
-  const nonEmptyList = (v: unknown) => {
-    const list = normalizeStringList(v);
-    return list.length > 0 ? list : undefined;
-  };
-  const importGroup = (
-    section: string,
-    allOff: Record<string, unknown>,
-    fields: ReadonlyArray<readonly [string, (v: unknown) => unknown]>,
-  ) => {
+  for (const [section, allOff, fields] of LEGACY_IMPORT_GROUPS) {
     const raw = rawOpts[section];
-    if (raw === false) { imported[section] = allOff; return; }
-    if (!isPlainRecord(raw)) return;
+    if (raw === false) { imported[section] = { ...allOff }; continue; }
+    if (!isPlainRecord(raw)) continue;
     const out: Record<string, unknown> = raw.enabled === false ? { ...allOff } : {};
-    for (const [k, pick] of fields) {
-      const val = pick(raw[k]);
-      if (val !== undefined) out[k] = val;
-    }
+    for (const [k, pick] of fields) { const val = pick(raw[k]); if (val !== undefined) out[k] = val; }
     if (Object.keys(out).length > 0) imported[section] = out;
-  };
-
-  importGroup("tui", { quotaIndicator: false, sidebar: false, commands: false }, [["quotaIndicator", (v) => (typeof v === "boolean" ? v : undefined)], ["sidebar", falseOnly], ["commands", falseOnly]]);
-  importGroup("gui", { quotaPill: "off", commands: false }, [["quotaPill", (v) => (v === false || v === "off" ? "off" : v === "always" ? "always" : undefined)], ["commands", falseOnly]]);
-  importGroup("updates", { autoCheck: false }, [["autoCheck", falseOnly]]);
-  importGroup("codeMode", { enabled: false }, [["enabled", falseOnly], ["mcpAllow", nonEmptyList], ["mcpDeny", nonEmptyList]]);
-  importGroup("mcpForward", { enabled: false }, [["enabled", falseOnly], ["allow", nonEmptyList], ["deny", nonEmptyList]]);
+  }
   for (const key of ["skills", "worktrees"] as const) if (rawOpts[key] === false) imported[key] = false;
   const authMethod = normalizeAuthMethodValue(rawOpts.authMethod);
   if (authMethod) imported.authMethod = authMethod;
-
-  if (isPlainRecord(rawOpts.quotaBridge)) {
-    const rawQb = rawOpts.quotaBridge;
+  const rawQb = rawOpts.quotaBridge;
+  if (isPlainRecord(rawQb)) {
     const qb: NonNullable<StoredSettingsOverrides["quotaBridge"]> = {};
     if (rawQb.enabled === false) qb.enabled = false;
     if (rawQb.port !== undefined) {
@@ -220,7 +199,6 @@ export function importLegacyPluginOptions(rawOpts: unknown): { readonly imported
     }
     if (Object.keys(qb).length > 0) imported.quotaBridge = qb;
   }
-
   return { imported: pruneEmptyOverrides(imported as StoredSettingsOverrides), warnings };
 }
 

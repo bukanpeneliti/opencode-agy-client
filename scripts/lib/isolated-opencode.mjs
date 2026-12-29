@@ -155,32 +155,20 @@ function extractList(data, keys) {
 function pluginEntryMatches(entry, worktreePath) {
   if (!entry || typeof entry !== "object") return false;
   const values = [
-    entry.id,
-    entry.name,
-    entry.package,
-    entry.packageName,
-    entry.path,
-    entry.dir,
-    entry.directory,
+    entry.id, entry.name, entry.package, entry.packageName, entry.path, entry.dir, entry.directory,
     typeof entry.source === "string" ? entry.source : undefined,
-    entry.source?.target,
-    entry.source?.path,
-    entry.source?.name,
-    entry.source?.package,
+    entry.source?.target, entry.source?.path, entry.source?.name, entry.source?.package,
   ].filter((value) => typeof value === "string");
   const pathCandidates = values.filter((value) => value.includes("/") || value.includes("\\") || value.includes(":"));
   if (pathCandidates.length > 0) {
     if (typeof worktreePath !== "string" || !worktreePath.trim()) return false;
     return pathCandidates.some((candidate) => {
-      let target = candidate;
-      if (/^file:\/\//i.test(candidate)) {
-        try {
-          target = fileURLToPath(candidate);
-        } catch {
-          return false;
-        }
+      if (!/^file:\/\//i.test(candidate)) return samePath(candidate, worktreePath);
+      try {
+        return samePath(fileURLToPath(candidate), worktreePath);
+      } catch {
+        return false;
       }
-      return samePath(target, worktreePath);
     });
   }
   return values.some((value) => value.trim().toLowerCase() === "opencode-agy-client");
@@ -198,12 +186,7 @@ function pluginEntryError(entry) {
 }
 
 function summarizePluginEntry(entry) {
-  const summary = {
-    id: entry?.id ?? null,
-    source: entry?.source ?? null,
-    features: entry?.features ?? null,
-    state: entry?.state ?? null,
-  };
+  const summary = { id: entry?.id ?? null, source: entry?.source ?? null, features: entry?.features ?? null, state: entry?.state ?? null };
   if (typeof entry?.name === "string") summary.name = entry.name;
   if (typeof entry?.package === "string") summary.package = entry.package;
   return summary;
@@ -211,9 +194,7 @@ function summarizePluginEntry(entry) {
 
 function extractModelVariants(entry) {
   if (!Array.isArray(entry?.variants)) return [];
-  return entry.variants
-    .map((variant) => (typeof variant === "string" ? variant.trim() : typeof variant?.id === "string" ? variant.id.trim() : ""))
-    .filter(Boolean);
+  return entry.variants.map((variant) => (typeof variant === "string" ? variant.trim() : typeof variant?.id === "string" ? variant.id.trim() : "")).filter(Boolean);
 }
 
 function normalizeModelEntry(entry) {
@@ -221,29 +202,15 @@ function normalizeModelEntry(entry) {
   const rawId = typeof entry?.id === "string" && entry.id ? entry.id : typeof entry?.modelID === "string" ? entry.modelID : "";
   if (!providerID || !rawId) return undefined;
   const modelID = typeof entry.modelID === "string" && entry.modelID ? entry.modelID : rawId;
-  return {
-    ...entry,
-    providerID,
-    id: rawId,
-    modelID,
-    variants: extractModelVariants(entry),
-  };
-}
-
-function extractAllModels(modelData) {
-  const list = extractList(modelData, ["data", "items", "models"]);
-  const models = [];
-  for (const entry of list) {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-    const normalized = normalizeModelEntry(entry);
-    if (normalized) models.push(normalized);
-  }
-  return models;
+  return { ...entry, providerID, id: rawId, modelID, variants: extractModelVariants(entry) };
 }
 
 function extractAgyModelIds(modelData) {
   const list = extractList(modelData, ["data", "items", "models"]);
-  const allModels = extractAllModels(modelData);
+  const allModels = list
+    .filter((entry) => entry && typeof entry === "object" && !Array.isArray(entry))
+    .map((entry) => normalizeModelEntry(entry))
+    .filter(Boolean);
   const models = allModels.filter((entry) => entry.providerID === "agy-client");
   return { totalReturned: list.length, ids: models.map((entry) => entry.id), models, allModels };
 }
@@ -405,8 +372,7 @@ function lockFileStat(lockPath) {
     const info = statSync(lockPath);
     return { exists: true, isFile: info.isFile(), size: info.size, mtimeMs: info.mtimeMs };
   } catch (error) {
-    if (error && error.code === "ENOENT") return { exists: false, isFile: false, size: 0, mtimeMs: 0 };
-    return { exists: true, isFile: false, size: 0, mtimeMs: 0 };
+    return { exists: !(error && error.code === "ENOENT"), isFile: false, size: 0, mtimeMs: 0 };
   }
 }
 
@@ -551,8 +517,7 @@ export function createIsolatedHarness(options = {}) {
   let cleanupPromise;
   let signalHandlersInstalled = false;
   let signalCleanupStarted = false;
-  let sigintHandler;
-  let sigtermHandler;
+  const signalHandlers = new Map();
 
   const lockPath = path.join(tempBase, "agy-live.lock");
 
@@ -582,6 +547,7 @@ export function createIsolatedHarness(options = {}) {
     writeFileSync(path.join(configDir, "opencode.jsonc"), JSON.stringify(config, null, 2) + "\n");
   };
 
+  const lockTimeoutMessage = `timed out waiting for isolated run lock at ${lockPath}`;
   const acquireLock = async (waitMs = 120000) => {
     if (lockHeld) return;
     mkdirSync(tempBase, { recursive: true });
@@ -589,6 +555,10 @@ export function createIsolatedHarness(options = {}) {
     const waitOrThrow = async (message) => {
       if (Date.now() >= deadline) throw new Error(message);
       await sleep(LOCK_RETRY_MS);
+    };
+    const tryUnlink = (check) => {
+      if (!check()) return false;
+      try { unlinkSync(lockPath); return true; } catch { return false; }
     };
     for (;;) {
       try {
@@ -601,42 +571,21 @@ export function createIsolatedHarness(options = {}) {
       const existing = readLockFile(lockPath);
       if (!existing) {
         const state = lockFileStat(lockPath);
-        const freshEmptyLock = state.exists
-          && state.isFile
-          && state.size === 0
-          && Math.abs(Date.now() - state.mtimeMs) < LOCK_FRESH_FILE_MS;
-        if (freshEmptyLock) {
-          await waitOrThrow(`timed out waiting for isolated run lock at ${lockPath}`);
-          continue;
-        }
-        const recheck = readLockFile(lockPath);
-        if (!recheck) {
-          let removed = false;
-          try {
-            unlinkSync(lockPath);
-            removed = true;
-          } catch {}
-          if (removed) continue;
-        }
-        await waitOrThrow(`timed out waiting for isolated run lock at ${lockPath}`);
+        const freshEmptyLock = state.exists && state.isFile && state.size === 0 && Math.abs(Date.now() - state.mtimeMs) < LOCK_FRESH_FILE_MS;
+        if (!freshEmptyLock && tryUnlink(() => !readLockFile(lockPath))) continue;
+        await waitOrThrow(lockTimeoutMessage);
         continue;
       }
       if (!isProcessAlive(existing.pid)) {
-        const recheck = readLockFile(lockPath);
-        if (recheck && recheck.pid === existing.pid) {
-          let removed = false;
-          try {
-            unlinkSync(lockPath);
-            removed = true;
-          } catch {}
-          if (removed) continue;
-        }
-        await waitOrThrow(`timed out waiting for isolated run lock at ${lockPath}`);
+        const stale = () => {
+          const recheck = readLockFile(lockPath);
+          return Boolean(recheck && recheck.pid === existing.pid);
+        };
+        if (tryUnlink(stale)) continue;
+        await waitOrThrow(lockTimeoutMessage);
         continue;
       }
-      if (Date.now() >= deadline) {
-        throw new Error(`timed out waiting for isolated run lock at ${lockPath} held by PID ${existing.pid}`);
-      }
+      if (Date.now() >= deadline) throw new Error(`${lockTimeoutMessage} held by PID ${existing.pid}`);
       await sleep(LOCK_RETRY_MS);
     }
   };
@@ -918,10 +867,7 @@ export function createIsolatedHarness(options = {}) {
       const send = async (value = defaultValue, extra) => {
         if (record.replied) return record.replyResult;
         const res = await respond(id, value, extra);
-        record.replied = true;
-        record[field] = value;
-        record.replyStatus = res.status;
-        record.replyResult = res;
+        Object.assign(record, { replied: true, [field]: value, replyStatus: res.status, replyResult: res });
         return res;
       };
       try {
@@ -933,11 +879,7 @@ export function createIsolatedHarness(options = {}) {
     };
 
     const handlePermission = makeHandler({
-      seen: seenPermissions,
-      observed: permissionsObserved,
-      initial: { decision: null },
-      field: "decision",
-      defaultValue: "once",
+      seen: seenPermissions, observed: permissionsObserved, initial: { decision: null }, field: "decision", defaultValue: "once",
       callback: onPermission,
       respond: (id, decision, message) => replyPermission(sessionID, id, decision, message),
       context: (id, send) => ({ harness, sessionID, id, reply: send, replyPermission: (decision, message) => send(decision, message) }),
@@ -946,21 +888,14 @@ export function createIsolatedHarness(options = {}) {
         if (normalized) await send(normalized.decision, normalized.message);
       },
     });
-
     const handleForm = makeHandler({
-      seen: seenForms,
-      observed: formsObserved,
-      initial: { answer: undefined },
-      field: "answer",
+      seen: seenForms, observed: formsObserved, initial: { answer: undefined }, field: "answer",
       callback: onForm,
       respond: (id, answer) => replyForm(sessionID, id, answer),
       context: (id, send) => ({ harness, sessionID, id, answer: send, reply: send, replyForm: (answer) => send(answer) }),
       autoReply: async (result, send) => {
         if (result === undefined) return;
-        const answer =
-          result && typeof result === "object" && !Array.isArray(result) && Object.prototype.hasOwnProperty.call(result, "answer")
-            ? result.answer
-            : result;
+        const answer = result && typeof result === "object" && !Array.isArray(result) && Object.prototype.hasOwnProperty.call(result, "answer") ? result.answer : result;
         await send(answer);
       },
     });
@@ -995,12 +930,7 @@ export function createIsolatedHarness(options = {}) {
     const turnPaceMs = runOptions.paceMs ?? paceMs;
     const hasInteractiveHandler = typeof runOptions.onPermission === "function" || typeof runOptions.onForm === "function";
     const watcher = hasInteractiveHandler
-      ? startInteractiveWatcher({
-          sessionID,
-          onPermission: runOptions.onPermission,
-          onForm: runOptions.onForm,
-          pollIntervalMs: runOptions.pollIntervalMs ?? 300,
-        })
+      ? startInteractiveWatcher({ sessionID, onPermission: runOptions.onPermission, onForm: runOptions.onForm, pollIntervalMs: runOptions.pollIntervalMs ?? 300 })
       : null;
     let waitRes;
     try {
@@ -1031,23 +961,20 @@ export function createIsolatedHarness(options = {}) {
     const makeHandler = (exitCode) => () => {
       if (signalCleanupStarted) return;
       signalCleanupStarted = true;
-      cleanup()
-        .catch(() => {})
-        .finally(() => process.exit(exitCode));
+      cleanup().catch(() => {}).finally(() => process.exit(exitCode));
     };
-    sigintHandler = makeHandler(130);
-    sigtermHandler = makeHandler(143);
-    process.on("SIGINT", sigintHandler);
-    process.on("SIGTERM", sigtermHandler);
+    for (const [signal, exitCode] of [["SIGINT", 130], ["SIGTERM", 143]]) {
+      const handler = makeHandler(exitCode);
+      signalHandlers.set(signal, handler);
+      process.on(signal, handler);
+    }
   };
 
   const removeSignalHandlers = () => {
     if (!signalHandlersInstalled) return;
     signalHandlersInstalled = false;
-    if (sigintHandler) process.removeListener("SIGINT", sigintHandler);
-    if (sigtermHandler) process.removeListener("SIGTERM", sigtermHandler);
-    sigintHandler = undefined;
-    sigtermHandler = undefined;
+    for (const [signal, handler] of signalHandlers) process.removeListener(signal, handler);
+    signalHandlers.clear();
   };
 
   const startServer = async () => {
@@ -1099,16 +1026,10 @@ export function createIsolatedHarness(options = {}) {
       if (process.platform === "win32") {
         if (pid) runSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"]);
       } else if (pid) {
-        try {
-          state.proc.kill("SIGTERM");
-        } catch {}
+        try { state.proc.kill("SIGTERM"); } catch {}
         const termDeadline = Date.now() + 3000;
         while (!state.exited && Date.now() < termDeadline) await sleep(100);
-        if (!state.exited) {
-          try {
-            state.proc.kill("SIGKILL");
-          } catch {}
-        }
+        if (!state.exited) try { state.proc.kill("SIGKILL"); } catch {}
       }
       const stopDeadline = Date.now() + 5000;
       while (!state.exited && Date.now() < stopDeadline) await sleep(100);
@@ -1162,11 +1083,8 @@ export function createIsolatedHarness(options = {}) {
           for (const directory of pendingLocations) {
             const evictRes = await api("DELETE", `/api/debug/location?${locationQueryFor(directory)}`, undefined, 20000);
             lastLocationEvictStatus = evictRes.status;
-            if (is2xx(evictRes.status)) {
-              evictedLocations.add(directory);
-            } else {
-              pushCleanupError(httpFailure("DELETE location", evictRes, 300));
-            }
+            if (is2xx(evictRes.status)) evictedLocations.add(directory);
+            else pushCleanupError(httpFailure("DELETE location", evictRes, 300));
           }
           locationEvicted = [...visitedLocations].every((directory) => evictedLocations.has(directory));
         } else {
@@ -1179,11 +1097,9 @@ export function createIsolatedHarness(options = {}) {
       releaseLock();
 
       for (let attempt = 0; attempt < 8; attempt += 1) {
-        try {
-          rmSync(probeRoot, { recursive: true, force: true });
-        } catch {}
-        if (!existsSync(probeRoot)) break;
-        if (attempt < 7) await sleep(500);
+        try { rmSync(probeRoot, { recursive: true, force: true }); } catch {}
+        if (!existsSync(probeRoot) || attempt === 7) break;
+        await sleep(500);
       }
       probeRootRemoved = !existsSync(probeRoot);
       if (!probeRootRemoved) pushCleanupError(`probe root still exists after cleanup: ${probeRoot}`);

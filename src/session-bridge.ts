@@ -6036,7 +6036,10 @@ export class AgySessionBridge {
           if (!sessionID) return { stream: bridge.immediateStream("session_required", "Refused request: missing x-opencode-session-id header.") };
           return bridge.runEphemeralGenerate({ sessionID, modelID, headers: hdrs, prompt: options?.prompt ?? [], abortSignal });
         }
-        if (kind !== "primary") return { stream: bridge.immediateStream("auxiliary_refused", `Blocked background request (${kind || "unspecified"}): Antigravity runs user messages only.`) };
+        if (!kind) {
+          return { stream: bridge.immediateErrorStream(createAcpApiCallError({ message: "Stateless and unhooked background requests are not supported on agy-client: Antigravity runs interactive OpenCode session messages only.", statusCode: 400, errorCode: "invalid_request_error" }), "auxiliary_refused") };
+        }
+        if (kind !== "primary") return { stream: bridge.immediateStream("auxiliary_refused", `Blocked background request (${kind}): Antigravity runs user messages only.`) };
         if (!sessionID) return { stream: bridge.immediateStream("session_required", "Refused request: missing x-opencode-session-id header.") };
 
         const pendingReply = bridge.consumePendingCommandReply(sessionID, options?.prompt);

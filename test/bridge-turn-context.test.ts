@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { APICallError } from "@ai-sdk/provider";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -934,6 +935,37 @@ describe("native /btw generate support", () => {
           expect(chunkText(chunks)).toContain(`Blocked background request (${kind})`);
         }
         expect(harness.procs).toHaveLength(0);
+    });
+  });
+
+  test("case 7a-stateless: missing x-opencode-request-kind rejects with non-retryable 400 APICallError and spawns no proc", async () => {
+    await withHarness("agy-stateless-refused-", (directory) => createBtwHarness(directory), async (_directory, harness) => {
+      const { bridge } = harness;
+      const model = bridge.createLanguageModel("gemini-helium");
+      let caught: unknown;
+      try {
+        // SAFETY: test passes minimal OpenCode call options accepted by doGenerate.
+        await model.doGenerate({ headers: { "x-opencode-session": "ses_stateless_synthetic" }, prompt: btwPrompt("summarize diff") } as any);
+      } catch (err) {
+        caught = err;
+      }
+      expect(APICallError.isInstance(caught)).toBe(true);
+      const apiErr = caught as APICallError;
+      expect(apiErr.statusCode).toBe(400);
+      expect(apiErr.isRetryable).toBe(false);
+      expect(apiErr.responseBody).toContain("invalid_request_error");
+      expect(apiErr.message).toContain("Stateless and unhooked background requests are not supported");
+      expect(apiErr.message).not.toMatch(/tool[_ ]?choice/i);
+
+      // SAFETY: test passes minimal OpenCode stream options accepted by doStream.
+      const { stream } = await model.doStream({ headers: { "x-opencode-request-kind": "   ", "x-opencode-session": "ses_stateless_ws" }, prompt: btwPrompt("summarize diff") } as any);
+      const chunks = await drainStream(stream);
+      expect(chunksRaw(chunks)).toBe("auxiliary_refused");
+      const errChunk = chunks.find((c) => c.type === "error")?.error;
+      expect(APICallError.isInstance(errChunk)).toBe(true);
+      expect((errChunk as APICallError).statusCode).toBe(400);
+      expect((errChunk as APICallError).isRetryable).toBe(false);
+      expect(harness.procs).toHaveLength(0);
     });
   });
 

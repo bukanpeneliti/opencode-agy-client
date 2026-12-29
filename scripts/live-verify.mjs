@@ -54,9 +54,7 @@ function fail(message) {
 }
 
 function parsePositiveInt(flag, value) {
-  if (!/^[0-9]+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) <= 0) {
-    fail(`${flag} requires a positive integer value`);
-  }
+  if (!/^[0-9]+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) <= 0) fail(`${flag} requires a positive integer value`);
   return Number(value);
 }
 
@@ -65,6 +63,30 @@ function splitVariantRef(value) {
   if (hash < 0) return { base: value, variant: undefined };
   return { base: value.slice(0, hash), variant: value.slice(hash + 1) || undefined };
 }
+
+const VALUE_FLAG_HANDLERS = {
+  "--suite": (options, value) => {
+    if (!["smoke", "no-llm", "full", "all"].includes(value)) fail("--suite must be one of: smoke, no-llm, full, all");
+    options.suite = value;
+    options.suiteExplicit = true;
+  },
+  "--scenarios": (options, value) => {
+    const ids = value.split(",").map((item) => item.trim()).filter(Boolean);
+    if (ids.length === 0) fail("--scenarios requires at least one scenario id");
+    options.scenarios = ids;
+  },
+  "--worktree": (options, value) => { options.worktree = path.resolve(value); },
+  "--model": (options, value) => {
+    options.model = value;
+    options.variant = splitVariantRef(value).variant;
+  },
+  "--cross-model": (options, value) => {
+    const { base, variant } = splitVariantRef(value);
+    options.crossModel = base;
+    options.crossVariant = variant;
+  },
+  "--timeout-ms": (options, value) => { options.timeoutMs = parsePositiveInt("--timeout-ms", value); },
+};
 
 function parseArgs(argv) {
   const options = {
@@ -81,49 +103,14 @@ function parseArgs(argv) {
     paceMs: PACE_MS,
     prompt: "Reply with exactly: OK",
   };
-  const valueFlags = new Set([
-    "--suite",
-    "--scenarios",
-    "--worktree",
-    "--model",
-    "--cross-model",
-    "--timeout-ms",
-  ]);
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--help" || arg === "-h") {
       options.help = true;
-    } else if (valueFlags.has(arg)) {
+    } else if (Object.prototype.hasOwnProperty.call(VALUE_FLAG_HANDLERS, arg)) {
       const value = argv[i + 1];
-      if (!value || value.startsWith("--")) {
-        fail(`${arg} requires a value`);
-      }
-      if (arg === "--suite") {
-        if (value !== "smoke" && value !== "no-llm" && value !== "full" && value !== "all") {
-          fail("--suite must be one of: smoke, no-llm, full, all");
-        }
-        options.suite = value;
-        options.suiteExplicit = true;
-      } else if (arg === "--scenarios") {
-        const ids = value
-          .split(",")
-          .map((item) => item.trim())
-          .filter(Boolean);
-        if (ids.length === 0) fail("--scenarios requires at least one scenario id");
-        options.scenarios = ids;
-      } else if (arg === "--worktree") {
-        options.worktree = path.resolve(value);
-      } else if (arg === "--model") {
-        const { variant } = splitVariantRef(value);
-        options.model = value;
-        options.variant = variant;
-      } else if (arg === "--cross-model") {
-        const { base, variant } = splitVariantRef(value);
-        options.crossModel = base;
-        options.crossVariant = variant;
-      } else if (arg === "--timeout-ms") {
-        options.timeoutMs = parsePositiveInt("--timeout-ms", value);
-      }
+      if (!value || value.startsWith("--")) fail(`${arg} requires a value`);
+      VALUE_FLAG_HANDLERS[arg](options, value);
       i += 1;
     } else {
       console.error(`error: unknown flag "${arg}"`);
@@ -141,10 +128,7 @@ function scenarioFailed(result) {
 
 function normalizeVariantIds(variants) {
   if (!Array.isArray(variants)) return [];
-  return variants
-    .map((variant) => (typeof variant === "string" ? variant : variant?.id))
-    .map((variant) => (typeof variant === "string" ? variant.trim() : ""))
-    .filter(Boolean);
+  return variants.map((variant) => (typeof variant === "string" ? variant : variant?.id)).map((variant) => (typeof variant === "string" ? variant.trim() : "")).filter(Boolean);
 }
 
 function normalizeCleanup(report = {}) {
@@ -169,14 +153,8 @@ async function main() {
   }
 
   const worktreePath = path.resolve(options.worktree);
-  if (!existsSync(worktreePath) || !statSync(worktreePath).isDirectory()) {
-    fail(`worktree directory does not exist: ${worktreePath}`);
-  }
-
-  if (process.platform === "win32" && !findOpenCodeExeOnWindows()) {
-    fail("opencode.exe was not found on PATH; cannot run isolated live verification");
-  }
-
+  if (!existsSync(worktreePath) || !statSync(worktreePath).isDirectory()) fail(`worktree directory does not exist: ${worktreePath}`);
+  if (process.platform === "win32" && !findOpenCodeExeOnWindows()) fail("opencode.exe was not found on PATH; cannot run isolated live verification");
   let scenarioNames;
   try {
     scenarioNames = resolveScenarioNames({
@@ -186,9 +164,7 @@ async function main() {
   } catch (error) {
     fail(errorMessage(error));
   }
-  if (!Array.isArray(scenarioNames)) {
-    fail("live-scenarios resolveScenarioNames did not return an array");
-  }
+  if (!Array.isArray(scenarioNames)) fail("live-scenarios resolveScenarioNames did not return an array");
   const scenarioRequiresLlm = Boolean(requiresLlm(scenarioNames));
 
   const useLock = scenarioRequiresLlm;
@@ -325,9 +301,7 @@ async function main() {
       const startedAt = new Date().toISOString();
       try {
         const rawResult = await runScenario(name, ctx);
-        const normalized = rawResult && typeof rawResult === "object" && !Array.isArray(rawResult)
-          ? { id: name, name, ...rawResult }
-          : { id: name, name, result: rawResult === undefined ? null : rawResult };
+        const normalized = rawResult && typeof rawResult === "object" && !Array.isArray(rawResult) ? { id: name, name, ...rawResult } : { id: name, name, result: rawResult === undefined ? null : rawResult };
         const defaults = { id: name, name, status: normalized.ok === false || normalized.passed === false || rawResult === false ? "failed" : "ok", startedAt, finishedAt: new Date().toISOString() };
         for (const [key, value] of Object.entries(defaults)) if (normalized[key] === undefined) normalized[key] = value;
         results.push(normalized);
@@ -389,19 +363,11 @@ async function main() {
       cleanupReport = normalizeCleanup({ serverStarted: harness.serverStarted, serverPid: harness.serverPid ?? null, errors: [errorMessage(error)] });
     }
     summary.cleanup = normalizeCleanup(cleanupReport);
-
     const cleanupOk = isCleanupOk(summary);
-
-    if (failure) {
-      summary.error = harness.redact(errorMessage(failure));
-    } else if (!cleanupOk) {
-      summary.error = harness.redact(`cleanup failed: ${summary.cleanup.errors.join("; ") || "unknown cleanup error"}`);
-    }
+    if (failure) summary.error = harness.redact(errorMessage(failure));
+    else if (!cleanupOk) summary.error = harness.redact(`cleanup failed: ${summary.cleanup.errors.join("; ") || "unknown cleanup error"}`);
     summary.status = failure || !cleanupOk ? "failed" : "ok";
-
-    if (summary.status === "failed") {
-      summary.serverLogTail = harness.getServerLogTail();
-    }
+    if (summary.status === "failed") summary.serverLogTail = harness.getServerLogTail();
   }
 
   const cleanupOk = isCleanupOk(summary);

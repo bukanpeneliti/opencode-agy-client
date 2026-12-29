@@ -2,10 +2,11 @@
 // Subprocess CLI runner for isolated ConPTY TUI verification against an existing `opencode serve`.
 // Invoked by scripts/lib/live-scenarios.mjs (`--run-json <config>`). Usage: node scripts/lib/tui-verify.mjs --help
 
-import { spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { deleteEnvKeys, errorMessage, findNpmCli, sleep } from "./isolated-opencode.mjs";
 
 const USAGE = `Usage: node scripts/lib/tui-verify.mjs [--help | --run-json <config>]
@@ -24,6 +25,7 @@ const INSTALL_TIMEOUT_MS = 180000;
 const MAX_TRANSCRIPT_TAIL = 1000;
 const TUI_COLS = 120;
 const TUI_ROWS = 36;
+const execFileAsync = promisify(execFile);
 
 const FATAL_PATTERNS = [
   /\bUnhandled(?:PromiseRejection|Exception|Error)\b/i,
@@ -104,72 +106,34 @@ function validateOptions(options) {
 }
 
 function createRedactor(password) {
-  if (typeof password !== "string" || password.length === 0) {
-    return (value) => (typeof value === "string" ? value : String(value ?? ""));
-  }
-  return (value) => {
-    const text = typeof value === "string" ? value : String(value ?? "");
-    return text.split(password).join("[REDACTED]");
-  };
+  const asText = (value) => (typeof value === "string" ? value : String(value ?? ""));
+  if (typeof password !== "string" || password.length === 0) return asText;
+  return (value) => asText(value).split(password).join("[REDACTED]");
 }
 
 async function installTuiTest(tuiRunnerDir, redact) {
   const npmCli = findNpmCli() ?? path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
-  if (!existsSync(npmCli)) {
-    throw new Error(`npm CLI not found beside node at ${npmCli}`);
-  }
+  if (!existsSync(npmCli)) throw new Error(`npm CLI not found beside node at ${npmCli}`);
   const env = { ...process.env };
-  deleteEnvKeys(env, [
-    "OPENCODE_PASSWORD",
-    "GOOGLE_APPLICATION_CREDENTIALS",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "OPENCODE_AGY_QUOTA_BRIDGE_PORT",
-    "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN",
-  ]);
+  deleteEnvKeys(env, ["OPENCODE_PASSWORD", "GOOGLE_APPLICATION_CREDENTIALS", "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENCODE_AGY_QUOTA_BRIDGE_PORT", "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN"]);
   const args = [npmCli, "install", "--no-audit", "--no-fund", "--no-package-lock", "@microsoft/tui-test"];
-  return await new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, args, {
+  try {
+    const { stdout, stderr } = await execFileAsync(process.execPath, args, {
       cwd: tuiRunnerDir,
       env,
       shell: false,
       windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
+      timeout: INSTALL_TIMEOUT_MS,
+      maxBuffer: 64 * 1024 * 1024,
     });
-    let collected = "";
-    let settled = false;
-    const append = (chunk) => {
-      collected = tailText(collected + chunk, 8192);
-    };
-    const finish = (error, value) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (error) reject(error);
-      else resolve(value);
-    };
-    const timer = setTimeout(() => {
-      try {
-        child.kill();
-      } catch {}
-      finish(new Error(`npm install @microsoft/tui-test timed out after ${INSTALL_TIMEOUT_MS}ms`));
-    }, INSTALL_TIMEOUT_MS);
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    child.stdout.on("data", append);
-    child.stderr.on("data", append);
-    child.on("error", (error) => {
-      finish(new Error(redact(`failed to start npm install: ${errorMessage(error)}`)));
-    });
-    child.on("close", (code, signal) => {
-      if (code === 0) {
-        finish(undefined, collected);
-        return;
-      }
-      const status = code === null ? `signal ${signal ?? "unknown"}` : `code ${code}`;
-      finish(new Error(redact(`npm install @microsoft/tui-test failed (${status}): ${collected.trim()}`)));
-    });
-  });
+    return tailText(`${stdout}${stderr}`, 8192);
+  } catch (error) {
+    if (typeof error.code === "string") throw new Error(redact(`failed to start npm install: ${errorMessage(error)}`));
+    if (error.killed) throw new Error(`npm install @microsoft/tui-test timed out after ${INSTALL_TIMEOUT_MS}ms`);
+    const status = error.code === null || error.code === undefined ? `signal ${error.signal ?? "unknown"}` : `code ${error.code}`;
+    const collected = `${error.stdout ?? ""}${error.stderr ?? ""}`;
+    throw new Error(redact(`npm install @microsoft/tui-test failed (${status}): ${tailText(collected, 8192).trim()}`));
+  }
 }
 
 function resolveExportsEntry(value) {
@@ -237,17 +201,10 @@ function hasBootChrome(text) {
 }
 
 function findExistingTuiTestDir(tuiRunnerDir) {
-  const candidates = [];
   const envDir = process.env.OPENCODE_TUI_TEST_DIR;
-  if (typeof envDir === "string" && envDir.trim()) {
-    candidates.push(path.resolve(envDir.trim()));
-  }
-  candidates.push(tuiRunnerDir);
-  for (const dir of candidates) {
-    const pkgPath = path.join(dir, "node_modules", "@microsoft", "tui-test", "package.json");
-    if (existsSync(pkgPath)) return dir;
-  }
-  return undefined;
+  const candidates = [tuiRunnerDir];
+  if (typeof envDir === "string" && envDir.trim()) candidates.unshift(path.resolve(envDir.trim()));
+  return candidates.find((dir) => existsSync(path.join(dir, "node_modules", "@microsoft", "tui-test", "package.json")));
 }
 
 async function waitForCommandScreen(terminal, beforeLength, predicate, timeoutMs) {
@@ -272,8 +229,7 @@ async function waitForScreen(terminal, predicate, timeoutMs) {
 }
 
 function commandStillInInput(visibleText, command) {
-  return typeof visibleText === "string"
-    && visibleText.split(/\r?\n/).some((line) => line.includes("┃") && line.includes(command));
+  return typeof visibleText === "string" && visibleText.split(/\r?\n/).some((line) => line.includes("┃") && line.includes(command));
 }
 
 async function submitCommand(terminal, command) {
@@ -283,15 +239,10 @@ async function submitCommand(terminal, command) {
     await terminal.press("Enter");
     await sleep(350);
     const visible = await terminal.text();
-    if (commandStillInInput(visible, command)) {
-      await terminal.press("Enter");
-    }
+    if (commandStillInInput(visible, command)) await terminal.press("Enter");
     return;
   }
-  if (typeof terminal.submit === "function") {
-    await terminal.submit(command);
-    return;
-  }
+  if (typeof terminal.submit === "function") return await terminal.submit(command);
   throw new Error("TUI client does not support keyboard input");
 }
 

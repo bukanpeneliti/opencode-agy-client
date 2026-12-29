@@ -80,6 +80,134 @@ const RUNE_MANIFEST_FILES = [
 
 const run = (cmd, cmdArgs) => runSync(cmd, cmdArgs, { cwd: repoRoot, maxBuffer: 64 * 1024 * 1024 });
 
+function runTool(cmd, cmdArgs, options = {}) {
+  return spawnSync(cmd, cmdArgs, { encoding: "utf8", shell: false, windowsHide: true, ...options });
+}
+
+function runNpmJson(npmArgs, label, jsonLabel = `${label} output parses as JSON`) {
+  const res = runNpm(npmArgs, { cwd: repoRoot });
+  if (res.error) {
+    fail(`${label} runs (${res.error.message})`);
+    return { commandOk: false, data: null };
+  }
+  if (res.status !== 0) {
+    fail(`${label} succeeds (exit ${res.status}: ${(res.stderr || "").trim().split("\n").slice(0, 3).join(" ")})`);
+    return { commandOk: false, data: null };
+  }
+  try {
+    return { commandOk: true, data: JSON.parse((res.stdout || "").trim()) };
+  } catch (err) {
+    fail(`${jsonLabel} (${err.message})`);
+    return { commandOk: true, data: null };
+  }
+}
+
+function getExportTargets(pkg) {
+  return (pkg.exports && typeof pkg.exports === "object" && !Array.isArray(pkg.exports) ? Object.values(pkg.exports) : [])
+    .filter((value) => typeof value === "string")
+    .map((value) => value.replace(/^\.\//, ""));
+}
+
+async function verifyPackedTarball(pkg) {
+  const tmpDir = mkdtempSync(join(tmpdir(), "opencode-agy-pack-"));
+  try {
+    const { data: packData } = runNpmJson(["pack", "--json", "--pack-destination", tmpDir], "npm pack tarball", "npm pack tarball JSON parses");
+    const entry = Array.isArray(packData) ? packData[0] : packData && typeof packData === "object" ? packData[pkg.name] || Object.values(packData)[0] : null;
+    const filename = entry && typeof entry.filename === "string" ? entry.filename : null;
+    if (packData !== null && !filename) {
+      fail("npm pack tarball JSON includes filename");
+      return;
+    }
+    if (!filename) return;
+    const tgzPath = join(tmpDir, filename);
+    if (!existsSync(tgzPath)) {
+      fail(`npm pack tarball exists (${tgzPath})`);
+      return;
+    }
+    const unpackedDir = join(tmpDir, "unpacked");
+    mkdirSync(unpackedDir, { recursive: true });
+    const extract = runTool("tar", ["-xzf", tgzPath, "-C", unpackedDir]);
+    if (extract.error) {
+      fail(`tar extracts packed tarball (${extract.error.message})`);
+      return;
+    }
+    if (extract.status !== 0) {
+      fail(`tar extracts packed tarball (exit ${extract.status}: ${(extract.stderr || "").trim().split("\n").slice(0, 3).join(" ")})`);
+      return;
+    }
+    const pkgDir = join(unpackedDir, "package");
+    let packedPkg = null;
+    try {
+      packedPkg = JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8"));
+    } catch (err) {
+      fail(`packed package.json parses (${err.message})`);
+    }
+    if (packedPkg !== null) {
+      if (packedPkg.version === pkg.version) {
+        pass(`packed package.json version matches (${pkg.version})`);
+      } else {
+        fail(`packed package.json version matches (expected ${pkg.version}, got ${JSON.stringify(packedPkg.version)})`);
+      }
+    }
+
+    const exportTargets = getExportTargets(pkg);
+    const requiredFiles = [...new Set([...exportTargets, ...RUNE_MANIFEST_FILES])];
+    const missingInTar = requiredFiles.filter((rel) => !existsSync(join(pkgDir, rel)));
+    if (missingInTar.length === 0) {
+      pass(`packed tarball contains all exports and Rune manifest files (${requiredFiles.length} files)`);
+    } else {
+      fail(`packed tarball contains all exports and Rune manifest files (missing: ${missingInTar.join(", ")})`);
+    }
+
+    const syntaxTargets = ["src/code-mode-mcp.mjs", "src/security.mjs", "src/rune/init.js", "src/rune/helpers.js"];
+    const syntaxFailures = [];
+    for (const rel of syntaxTargets) {
+      const check = runTool(process.execPath, ["--check", join(pkgDir, rel)]);
+      if (check.error) {
+        syntaxFailures.push(`${rel}: ${check.error.message}`);
+      } else if (check.status !== 0) {
+        syntaxFailures.push(`${rel}: exit ${check.status} ${(check.stderr || "").trim().split("\n")[0] || ""}`.trim());
+      }
+    }
+    if (syntaxFailures.length === 0) {
+      pass(`packed JS/MJS files pass node --check (${syntaxTargets.length} files)`);
+    } else {
+      fail(`packed JS/MJS files pass node --check (${syntaxFailures.join("; ")})`);
+    }
+
+    try {
+      const securityMod = await import(pathToFileURL(join(pkgDir, "src/security.mjs")).href);
+      if (
+        typeof securityMod.scrubSecrets === "function" &&
+        typeof securityMod.isSensitiveRelativePath === "function" &&
+        typeof securityMod.isSensitiveExternalPath === "function"
+      ) {
+        pass("packed src/security.mjs exports scrubSecrets, isSensitiveRelativePath, and isSensitiveExternalPath");
+      } else {
+        fail("packed src/security.mjs exports scrubSecrets, isSensitiveRelativePath, and isSensitiveExternalPath");
+      }
+    } catch (err) {
+      fail(`packed src/security.mjs imports cleanly (${err.message})`);
+    }
+
+    const bundleOut = join(tmpDir, "bundle-out");
+    const entrypoints = ["src/index.ts", "src/rpc.ts", "src/tui.tsx"];
+    const externals = ["@opencode/*", "@ai-sdk/*", "psychoscript", "@opentui/*", "solid-js"];
+    const bundleArgs = ["build", ...entrypoints, "--target=bun", "--outdir", bundleOut, ...externals.flatMap((ext) => ["--external", ext])];
+    const bundle = runTool("bun", bundleArgs, { cwd: pkgDir });
+    if (bundle.error) {
+      fail(`packed entrypoints bundle with bun build (${bundle.error.message})`);
+    } else if (bundle.status !== 0) {
+      const details = `${bundle.stderr || ""}\n${bundle.stdout || ""}`.trim().split("\n").slice(0, 5).join(" ");
+      fail(`packed entrypoints bundle with bun build (exit ${bundle.status}: ${details})`);
+    } else {
+      pass(`packed entrypoints bundle cleanly with bun build (${entrypoints.length} entrypoints)`);
+    }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 function summarizeFailureOutput(res) {
   const lines = `${res.stdout || ""}\n${res.stderr || ""}`
     .split(/\r?\n/)
@@ -343,221 +471,69 @@ if (skipGit) {
 if (skipPack) {
   console.log("SKIP pack check (--skip-pack)");
 } else {
-  const pack = runNpm(["pack", "--dry-run", "--json"], { cwd: repoRoot });
-  if (pack.error) {
-    fail(`npm pack --dry-run --json runs (${pack.error.message})`);
-  } else if (pack.status !== 0) {
-    fail(`npm pack --dry-run --json succeeds (exit ${pack.status}: ${(pack.stderr || "").trim().split("\n").slice(0, 3).join(" ")})`);
-  } else {
-    let data = null;
-    try {
-      data = JSON.parse((pack.stdout || "").trim());
-    } catch (err) {
-      fail(`npm pack --dry-run --json output parses as JSON (${err.message})`);
+  const { commandOk, data } = runNpmJson(["pack", "--dry-run", "--json"], "npm pack --dry-run --json");
+  if (data !== null) {
+    let packedFiles = null;
+    const packEntry = Array.isArray(data) ? data[0] : data[pkg.name] || Object.values(data)[0];
+    if (packEntry && Array.isArray(packEntry.files)) {
+      packedFiles = packEntry.files.map((f) => (typeof f === "string" ? f : f.path));
     }
-    if (data !== null) {
-      let packedFiles = null;
-      const packEntry = Array.isArray(data) ? data[0] : data[pkg.name] || Object.values(data)[0];
-      if (packEntry && Array.isArray(packEntry.files)) {
-        packedFiles = packEntry.files.map((f) => (typeof f === "string" ? f : f.path));
-      }
-      if (packedFiles === null) {
-        fail("npm pack --dry-run --json output has the expected shape (files[].path)");
-      } else {
-        const expected = new Set(["package.json", "README.md", "LICENSE"]);
-        const excludedFiles = new Set(
-          (Array.isArray(pkg.files) ? pkg.files : [])
-            .filter((entry) => typeof entry === "string" && entry.startsWith("!"))
-            .map((entry) => entry.slice(1).split("\\").join("/").replace(/^\.\//, "")),
-        );
-        if (existsSync(srcDir)) {
-          for (const f of walkSrc(srcDir)) {
-            const rel = relative(repoRoot, f).split("\\").join("/");
-            if (!excludedFiles.has(rel)) {
-              expected.add(rel);
-            }
-          }
-        }
-        // npm pack includes src files matching pkg.files (minus exact "!" exclusions)
-        // plus the always-included package.json/README.md/LICENSE.
-        const missingRune = RUNE_MANIFEST_FILES.filter((f) => !expected.has(f));
-        if (missingRune.length === 0) {
-          pass(`npm pack expected files cover every Rune plugin file (${RUNE_MANIFEST_FILES.length} files)`);
-        } else {
-          fail(`npm pack expected files cover every Rune plugin file (missing: ${missingRune.join(", ")})`);
-        }
-        const actual = new Set(packedFiles);
-        const exportsTargets = (pkg.exports && typeof pkg.exports === "object" && !Array.isArray(pkg.exports) ? Object.values(pkg.exports) : [])
-          .filter((value) => typeof value === "string")
-          .map((value) => value.replace(/^\.\//, ""));
-        const missingExportsExpected = exportsTargets.filter((target) => !expected.has(target));
-        const missingExportsActual = exportsTargets.filter((target) => !actual.has(target));
-        if (exportsTargets.length === 0) {
-          fail("npm pack expected and actual files include every package.json exports target (no exports targets)");
-        } else if (missingExportsExpected.length === 0 && missingExportsActual.length === 0) {
-          pass(`npm pack expected and actual files include every package.json exports target (${exportsTargets.length} targets)`);
-        } else {
-          const details = [];
-          if (missingExportsExpected.length) details.push(`expected missing: ${missingExportsExpected.join(", ")}`);
-          if (missingExportsActual.length) details.push(`packed missing: ${missingExportsActual.join(", ")}`);
-          fail(`npm pack expected and actual files include every package.json exports target (${details.join("; ")})`);
-        }
-        const missing = [...expected].filter((f) => !actual.has(f)).sort();
-        const extra = [...actual].filter((f) => !expected.has(f)).sort();
-        if (missing.length === 0) {
-          pass(`npm pack contents include every expected file (${expected.size} files)`);
-        } else {
-          fail(`npm pack contents include every expected file (missing: ${missing.join(", ")})`);
-        }
-        if (extra.length === 0) {
-          pass("npm pack contents have no unexpected extra files");
-        } else {
-          warn(`npm pack contents have unexpected extra files: ${extra.join(", ")}`);
-        }
-      }
-    }
-
-    // Clean-temp tarball smoke test: verify packed archive extracts and resolves internal imports.
-    const tmpDir = mkdtempSync(join(tmpdir(), "opencode-agy-pack-"));
-    try {
-      const realPack = runNpm(["pack", "--json", "--pack-destination", tmpDir], { cwd: repoRoot });
-      if (realPack.error) {
-        fail(`npm pack tarball runs (${realPack.error.message})`);
-      } else if (realPack.status !== 0) {
-        fail(`npm pack tarball succeeds (exit ${realPack.status}: ${(realPack.stderr || "").trim().split("\n").slice(0, 3).join(" ")})`);
-      } else {
-        let packData = null;
-        try {
-          packData = JSON.parse((realPack.stdout || "").trim());
-        } catch (err) {
-          fail(`npm pack tarball JSON parses (${err.message})`);
-        }
-        const entry = Array.isArray(packData)
-          ? packData[0]
-          : packData && typeof packData === "object"
-            ? packData[pkg.name] || Object.values(packData)[0]
-            : null;
-        const filename = entry && typeof entry.filename === "string" ? entry.filename : null;
-        if (packData !== null && !filename) {
-          fail("npm pack tarball JSON includes filename");
-        } else if (filename) {
-          const tgzPath = join(tmpDir, filename);
-          if (!existsSync(tgzPath)) {
-            fail(`npm pack tarball exists (${tgzPath})`);
-          } else {
-            const unpackedDir = join(tmpDir, "unpacked");
-            mkdirSync(unpackedDir, { recursive: true });
-            const extract = spawnSync("tar", ["-xzf", tgzPath, "-C", unpackedDir], {
-              encoding: "utf8",
-              shell: false,
-              windowsHide: true,
-            });
-            if (extract.error) {
-              fail(`tar extracts packed tarball (${extract.error.message})`);
-            } else if (extract.status !== 0) {
-              fail(`tar extracts packed tarball (exit ${extract.status}: ${(extract.stderr || "").trim().split("\n").slice(0, 3).join(" ")})`);
-            } else {
-              const pkgDir = join(unpackedDir, "package");
-              let packedPkg = null;
-              try {
-                packedPkg = JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8"));
-              } catch (err) {
-                fail(`packed package.json parses (${err.message})`);
-              }
-              if (packedPkg !== null) {
-                if (packedPkg.version === pkg.version) {
-                  pass(`packed package.json version matches (${pkg.version})`);
-                } else {
-                  fail(`packed package.json version matches (expected ${pkg.version}, got ${JSON.stringify(packedPkg.version)})`);
-                }
-              }
-
-              const exportTargets = (pkg.exports && typeof pkg.exports === "object" && !Array.isArray(pkg.exports)
-                ? Object.values(pkg.exports)
-                : [])
-                .filter((value) => typeof value === "string")
-                .map((value) => value.replace(/^\.\//, ""));
-              const requiredFiles = [...new Set([...exportTargets, ...RUNE_MANIFEST_FILES])];
-              const missingInTar = requiredFiles.filter((rel) => !existsSync(join(pkgDir, rel)));
-              if (missingInTar.length === 0) {
-                pass(`packed tarball contains all exports and Rune manifest files (${requiredFiles.length} files)`);
-              } else {
-                fail(`packed tarball contains all exports and Rune manifest files (missing: ${missingInTar.join(", ")})`);
-              }
-
-              const syntaxTargets = [
-                "src/code-mode-mcp.mjs",
-                "src/security.mjs",
-                "src/rune/init.js",
-                "src/rune/helpers.js",
-              ];
-              const syntaxFailures = [];
-              for (const rel of syntaxTargets) {
-                const check = spawnSync(process.execPath, ["--check", join(pkgDir, rel)], {
-                  encoding: "utf8",
-                  shell: false,
-                  windowsHide: true,
-                });
-                if (check.error) {
-                  syntaxFailures.push(`${rel}: ${check.error.message}`);
-                } else if (check.status !== 0) {
-                  syntaxFailures.push(`${rel}: exit ${check.status} ${(check.stderr || "").trim().split("\n")[0] || ""}`.trim());
-                }
-              }
-              if (syntaxFailures.length === 0) {
-                pass(`packed JS/MJS files pass node --check (${syntaxTargets.length} files)`);
-              } else {
-                fail(`packed JS/MJS files pass node --check (${syntaxFailures.join("; ")})`);
-              }
-
-              try {
-                const securityMod = await import(pathToFileURL(join(pkgDir, "src/security.mjs")).href);
-                if (
-                  typeof securityMod.scrubSecrets === "function" &&
-                  typeof securityMod.isSensitiveRelativePath === "function" &&
-                  typeof securityMod.isSensitiveExternalPath === "function"
-                ) {
-                  pass("packed src/security.mjs exports scrubSecrets, isSensitiveRelativePath, and isSensitiveExternalPath");
-                } else {
-                  fail("packed src/security.mjs exports scrubSecrets, isSensitiveRelativePath, and isSensitiveExternalPath");
-                }
-              } catch (err) {
-                fail(`packed src/security.mjs imports cleanly (${err.message})`);
-              }
-
-              const bundleOut = join(tmpDir, "bundle-out");
-              const entrypoints = ["src/index.ts", "src/rpc.ts", "src/tui.tsx"];
-              const externals = ["@opencode/*", "@ai-sdk/*", "psychoscript", "@opentui/*", "solid-js"];
-              const bundleArgs = [
-                "build",
-                ...entrypoints,
-                "--target=bun",
-                "--outdir",
-                bundleOut,
-                ...externals.flatMap((ext) => ["--external", ext]),
-              ];
-              const bundle = spawnSync("bun", bundleArgs, {
-                cwd: pkgDir,
-                encoding: "utf8",
-                shell: false,
-                windowsHide: true,
-              });
-              if (bundle.error) {
-                fail(`packed entrypoints bundle with bun build (${bundle.error.message})`);
-              } else if (bundle.status !== 0) {
-                const details = `${bundle.stderr || ""}\n${bundle.stdout || ""}`.trim().split("\n").slice(0, 5).join(" ");
-                fail(`packed entrypoints bundle with bun build (exit ${bundle.status}: ${details})`);
-              } else {
-                pass(`packed entrypoints bundle cleanly with bun build (${entrypoints.length} entrypoints)`);
-              }
-            }
+    if (packedFiles === null) {
+      fail("npm pack --dry-run --json output has the expected shape (files[].path)");
+    } else {
+      const expected = new Set(["package.json", "README.md", "LICENSE"]);
+      const excludedFiles = new Set(
+        (Array.isArray(pkg.files) ? pkg.files : [])
+          .filter((entry) => typeof entry === "string" && entry.startsWith("!"))
+          .map((entry) => entry.slice(1).split("\\").join("/").replace(/^\.\//, "")),
+      );
+      if (existsSync(srcDir)) {
+        for (const f of walkSrc(srcDir)) {
+          const rel = relative(repoRoot, f).split("\\").join("/");
+          if (!excludedFiles.has(rel)) {
+            expected.add(rel);
           }
         }
       }
-    } finally {
-      rmSync(tmpDir, { recursive: true, force: true });
+      // npm pack includes src files matching pkg.files (minus exact "!" exclusions)
+      // plus the always-included package.json/README.md/LICENSE.
+      const missingRune = RUNE_MANIFEST_FILES.filter((f) => !expected.has(f));
+      if (missingRune.length === 0) {
+        pass(`npm pack expected files cover every Rune plugin file (${RUNE_MANIFEST_FILES.length} files)`);
+      } else {
+        fail(`npm pack expected files cover every Rune plugin file (missing: ${missingRune.join(", ")})`);
+      }
+      const actual = new Set(packedFiles);
+      const exportsTargets = getExportTargets(pkg);
+      const missingExportsExpected = exportsTargets.filter((target) => !expected.has(target));
+      const missingExportsActual = exportsTargets.filter((target) => !actual.has(target));
+      if (exportsTargets.length === 0) {
+        fail("npm pack expected and actual files include every package.json exports target (no exports targets)");
+      } else if (missingExportsExpected.length === 0 && missingExportsActual.length === 0) {
+        pass(`npm pack expected and actual files include every package.json exports target (${exportsTargets.length} targets)`);
+      } else {
+        const details = [];
+        if (missingExportsExpected.length) details.push(`expected missing: ${missingExportsExpected.join(", ")}`);
+        if (missingExportsActual.length) details.push(`packed missing: ${missingExportsActual.join(", ")}`);
+        fail(`npm pack expected and actual files include every package.json exports target (${details.join("; ")})`);
+      }
+      const missing = [...expected].filter((f) => !actual.has(f)).sort();
+      const extra = [...actual].filter((f) => !expected.has(f)).sort();
+      if (missing.length === 0) {
+        pass(`npm pack contents include every expected file (${expected.size} files)`);
+      } else {
+        fail(`npm pack contents include every expected file (missing: ${missing.join(", ")})`);
+      }
+      if (extra.length === 0) {
+        pass("npm pack contents have no unexpected extra files");
+      } else {
+        warn(`npm pack contents have unexpected extra files: ${extra.join(", ")}`);
+      }
     }
   }
+
+  // Clean-temp tarball smoke test: verify packed archive extracts and resolves internal imports.
+  if (commandOk) await verifyPackedTarball(pkg);
 }
 
 // --- 6. Registry (online only) ------------------------------------------------------

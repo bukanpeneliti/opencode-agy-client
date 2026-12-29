@@ -6004,3 +6004,205 @@ describe("SubagentBroker B16-B18 shell guard regressions", () => {
     expect(hasSensitiveShellToken(command)).toBe(expected);
   });
 });
+
+describe("SubagentBroker B19-B21 regressions", () => {
+  const encodePowerShell = (text: string) => Buffer.from(text, "utf16le").toString("base64");
+  const encodedAgy = encodePowerShell("agy status");
+  const encodedBenign = encodePowerShell("echo hello");
+  const encodedSensitive = encodePowerShell("Get-Content .env");
+
+  test.each([
+    [`powershell -EncodedCommand ${encodedAgy}`, true],
+    [`pwsh -NoProfile -enc ${encodedAgy}`, true],
+    [`powershell -ec ${encodePowerShell("Write-Output hi; agy acp")}`, true],
+    [`Start-Process -ArgumentList "-EncodedCommand ${encodedAgy}"`, true],
+    [`powershell -EncodedCommand ${encodedBenign}`, false],
+    ["powershell -EncodedCommand !!!", false],
+    ["powershell -Command:", false],
+    ["powershell -Command: agy status", false],
+    ['Start-Process -ArgumentList "-Command agy status"', true],
+    ['Start-Process powershell -ArgumentList "-Command agy status"', true],
+    ['Start-Process -FilePath powershell -ArgumentList "-Command agy status"', true],
+    ['Start-Process -Args "-Command agy status"', true],
+    ['Start-Process -ArgumentList:"-Command agy status"', true],
+    ['Start-Process -ArgumentList "-Command echo hi"', false],
+    ['Start-Process -ArgumentList "-Command:"', false],
+  ])("B19 isAgyCommand inspects PowerShell encoded and ArgumentList commands for %s", (command, expected) => {
+    expect(isAgyCommand(command)).toBe(expected);
+  });
+
+  test.each([
+    [`powershell -EncodedCommand ${encodedSensitive}`, true],
+    ['Start-Process -ArgumentList "-Command cat .env"', true],
+    [`powershell -EncodedCommand ${encodedBenign}`, false],
+  ])("B19 hasSensitiveShellToken inspects PowerShell encoded and ArgumentList commands for %s", (command, expected) => {
+    expect(hasSensitiveShellToken(command)).toBe(expected);
+  });
+
+  test("B20 issueCapability rejects a parent revoked during async validation", async () => {
+    await withHarness(async (harness, ctx) => {
+      const gate = makeGate("b20-issue");
+      const originalGet = ctx.session.get.bind(ctx.session);
+      let gated = false;
+      ctx.session.get = async (input: any) => {
+        if (input.sessionID === "p1" && !gated) {
+          gated = true;
+          gate.markEntered();
+          await gate.releasePromise;
+        }
+        return originalGet(input);
+      };
+      const pending = harness.broker.issueCapability("p1", process.cwd(), "build");
+      const outcomeP = pending.then(() => ({ ok: true as const, code: "" }), (err: any) => ({ ok: false as const, code: err?.code }));
+      try {
+        await gate.enteredPromise;
+        await harness.broker.revokeSession("p1");
+        gate.release();
+        const outcome = await outcomeP;
+        expect(outcome.ok).toBe(false);
+        expect(outcome.code).toBe("REVOKED");
+        expect(brokerInternals(harness.broker).mcpServer.capabilities.has("p1")).toBe(false);
+      } finally {
+        gate.release();
+        await outcomeP;
+      }
+    });
+  });
+
+  test("B20 buildMcpServer returns undefined when a parent is revoked during agent discovery", async () => {
+    await withHarness(async (harness, ctx) => {
+      const gate = makeGate("b20-build");
+      const originalList = ctx.agent.list.bind(ctx.agent);
+      let gated = false;
+      ctx.agent.list = async (input: any) => {
+        if (!gated) {
+          gated = true;
+          gate.markEntered();
+          await gate.releasePromise;
+        }
+        return originalList(input);
+      };
+      const pending = harness.broker.buildMcpServer("p1", process.cwd(), "build");
+      try {
+        await gate.enteredPromise;
+        await harness.broker.revokeSession("p1");
+        gate.release();
+        await expect(pending).resolves.toBeUndefined();
+        expect(brokerInternals(harness.broker).mcpServer.capabilities.has("p1")).toBe(false);
+      } finally {
+        gate.release();
+        await pending.catch(() => undefined);
+      }
+    });
+  });
+
+  test("B20 reconcileActiveRuns does not attach a child when the parent is revoked during parent validation", async () => {
+    await withHarness(async (harness, ctx) => {
+      const gate = makeGate("b20-reconcile");
+      const childID = "b20-busy-child";
+      const busyTs = Date.now();
+      const child = makeSubagentChildState({
+        id: childID,
+        parentID: "p1",
+        agent: "explore",
+        model: { providerID: "openai", id: "gpt-5.4" },
+        location: { directory: process.cwd() },
+        metadata: {
+          opencodeAgyClientSubagent: {
+            parentSessionID: "p1",
+            agent: "explore",
+            runID: "b20-run",
+            model: "openai/gpt-5.4",
+            description: "busy reconciled child",
+          },
+        },
+        time: { busy: busyTs, idle: busyTs - 10 },
+        inFlightPrompts: 1,
+      });
+      harness.sessions.set(childID, child);
+      ctx.session.list = async () => ({ data: [child] });
+      const originalGet = ctx.session.get.bind(ctx.session);
+      let gated = false;
+      ctx.session.get = async (input: any) => {
+        if (input.sessionID === "p1" && !gated) {
+          gated = true;
+          gate.markEntered();
+          await gate.releasePromise;
+        }
+        return originalGet(input);
+      };
+      const pending = harness.broker.reconcileActiveRuns("p1");
+      try {
+        await gate.enteredPromise;
+        await harness.broker.revokeSession("p1");
+        gate.release();
+        await pending;
+        expect(harness.broker.hasActiveRuns("p1")).toBe(false);
+        expect(brokerInternals(harness.broker).childRuns.has(childID)).toBe(false);
+      } finally {
+        gate.release();
+        await pending.catch(() => undefined);
+      }
+    });
+  });
+
+  test.each(["parent-interrupt", "revoke", "pending-clear"] as const)(
+    "B21 restoreInterruptedRuns skips synthetic resume when %s occurs during an awaited step",
+    async (action) => {
+      await withHarness(async (harness, ctx) => {
+        const broker = brokerInternals(harness.broker);
+        const childID = `b21-${action}-child`;
+        const now = Date.now();
+        const gate = makeGate(`b21-${action}`);
+        let syntheticCalls = 0;
+        ctx.session.synthetic = async () => {
+          syntheticCalls += 1;
+        };
+        ctx.session.prompt = async () => {
+          syntheticCalls += 1;
+        };
+        const originalContext = ctx.session.context.bind(ctx.session);
+        let gated = false;
+        ctx.session.context = async (input: any) => {
+          if (input.sessionID === childID && !gated) {
+            gated = true;
+            gate.markEntered();
+            await gate.releasePromise;
+          }
+          return originalContext(input);
+        };
+        let restoreP: Promise<void> | undefined;
+        try {
+          await harness.broker.start();
+          harness.sessions.set(childID, makeSubagentChildState({
+            id: childID,
+            metadata: { opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "explore", runID: `b21-run-${action}`, model: "openai/gpt-5.4" } },
+            time: { idle: now - 5_000, updated: now - 2_000 },
+          }));
+          seedInterruptedRuns(harness, harness.broker, [
+            { runID: `b21-run-${action}`, childSessionID: childID, description: `b21 ${action}` },
+          ], { savedAt: now - 1_000 });
+          await harness.broker.hydrateReloadCancelledChildren();
+          expect(broker.pendingReloadRuns.has(childID)).toBe(true);
+          restoreP = harness.broker.restoreInterruptedRuns();
+          await gate.enteredPromise;
+          if (action === "parent-interrupt") {
+            await harness.broker.handleEvent({ type: "session.execution.interrupted", data: { sessionID: "p1", reason: "user" } });
+          } else if (action === "revoke") {
+            await harness.broker.revokeSession("p1");
+          } else {
+            broker.pendingReloadRuns.delete(childID);
+          }
+          gate.release();
+          await restoreP;
+          expect(syntheticCalls).toBe(0);
+          expect(harness.broker.hasActiveRuns("p1")).toBe(false);
+          expect(broker.childRuns.has(childID)).toBe(false);
+        } finally {
+          gate.release();
+          await (restoreP ?? Promise.resolve()).catch(() => undefined);
+        }
+      });
+    },
+  );
+});

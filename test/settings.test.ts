@@ -85,6 +85,7 @@ async function setupMockPlugin(params?: {
   readonly integrationCredential?: any;
   readonly integrationGet?: (input: any) => any;
   readonly connectExternal?: (input: any) => Promise<any>;
+  readonly onStorageWrite?: (operation: "set" | "remove", key: string) => void | Promise<void>;
 }) {
   const dir = params?.directory ?? createTempWorkspace();
   const storageMap = new Map<string, any>(Object.entries(params?.initialStorage ?? {}));
@@ -160,9 +161,11 @@ async function setupMockPlugin(params?: {
         return val === undefined ? undefined : structuredClone(val);
       },
       set: async (key: string, value: any) => {
+        if (params?.onStorageWrite) await params.onStorageWrite("set", key);
         storageMap.set(key, structuredClone(value));
       },
       remove: async (key: string) => {
+        if (params?.onStorageWrite) await params.onStorageWrite("remove", key);
         storageMap.delete(key);
       },
     },
@@ -2265,6 +2268,238 @@ describe("multi-workspace quota bridge token isolation and lifecycle escalation"
     } finally {
       if (prevToken === undefined) delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
       else process.env[QUOTA_BRIDGE_TOKEN_ENV] = prevToken;
+    }
+  });
+});
+
+function writeFakeUsageScript(dir: string, mode: "success" | "quota-error" | "tos-error"): void {
+  const payload = JSON.stringify({ command: { data: { groups: [{ name: "Gemini", buckets: [{ name: "5 Hour Remaining", remaining_fraction: 0.75, reset_time: "2026-12-12T05:00:00Z" }] }] } } });
+  const script = [
+    'const fs = require("node:fs");',
+    'const path = require("node:path");',
+    'const dir = process.cwd();',
+    'fs.writeFileSync(path.join(dir, "started"), "1");',
+    `const mode = ${JSON.stringify(mode)};`,
+    `const payload = ${JSON.stringify(payload)};`,
+    "const finish = () => {",
+    '  if (mode === "success") { process.stdout.write(payload); process.exit(0); }',
+    '  process.stderr.write(mode === "tos-error" ? "PERMISSION_DENIED (code 403): account disabled in this account for violation of Terms of Service" : "RESOURCE_EXHAUSTED (code 429) Individual quota reached");',
+    "  process.exit(1);",
+    "};",
+    "const deadline = Date.now() + 5000;",
+    "const wait = () => {",
+    '  if (fs.existsSync(path.join(dir, "release")) || Date.now() >= deadline) finish();',
+    "  else setTimeout(wait, 10);",
+    "};",
+    "wait();",
+  ].join("\n");
+  fs.writeFileSync(path.join(dir, "usage"), script, "utf8");
+}
+
+async function waitForFile(filePath: string, timeoutMs = 3_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!fs.existsSync(filePath)) {
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${filePath}`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+async function withFakeAgyUsage<T>(mode: "success" | "quota-error" | "tos-error", run: (dir: string, release: () => void) => Promise<T>): Promise<T> {
+  const dir = createTempWorkspace();
+  writeFakeUsageScript(dir, mode);
+  try {
+    return await withEnv({ AGY_BIN: process.execPath, TEMP: dir, TMP: dir }, async () => {
+      clearAgyQuotaCache();
+      try {
+        return await run(dir, () => { fs.writeFileSync(path.join(dir, "release"), "1", "utf8"); });
+      } finally {
+        clearAgyQuotaCache();
+      }
+    });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+describe("B4 pre-fetch auth identity attribution for quota callbacks", () => {
+  test.each([
+    { name: "429 cooldown", mode: "quota-error" as const },
+    { name: "403 ToS latch", mode: "tos-error" as const },
+  ])("rpc.quota $name finishing after account switch does not mutate account B", async ({ mode }) => {
+    await withFakeAgyUsage(mode, async (scriptDir, release) => {
+      const connection = { id: "acct-a", label: "Account A" };
+      const harness = await setupMockPlugin({
+        initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } },
+        integrationConnection: connection,
+        integrationCredential: { type: "external", methodID: "oauth-personal" },
+      });
+      try {
+        const quotaPromise = harness.callRpc("quota");
+        await waitForFile(path.join(scriptDir, "started"));
+        connection.id = "acct-b";
+        connection.label = "Account B";
+        const switched = await harness.callRpc("status", { verbose: true });
+        expect(switched.block).toEqual({ kind: "none" });
+        release();
+        expectRpcError(await quotaPromise, undefined, "quota_failed");
+        const after = await harness.callRpc("status", { verbose: true });
+        expect(after.block).toEqual({ kind: "none" });
+        expect(after.cooldowns).toEqual([]);
+      } finally {
+        release();
+        await harness.cleanup();
+      }
+    });
+  });
+
+  test("rpc.quota healthy bucket completion after account switch does not clear account B cooldown", async () => {
+    await withFakeAgyUsage("success", async (scriptDir, release) => {
+      const now = Date.now();
+      const connection = { id: "acct-a", label: "Account A" };
+      const harness = await setupMockPlugin({
+        initialStorage: {
+          [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } },
+          "opencode-agy-client:cooldowns:v1": {
+            identity: "conn:acct-b:oauth-personal",
+            gemini: { until: now + 3_600_000, reason: "5h limit", kind: "allowance", startedAt: now - 120_000 },
+          },
+        },
+        integrationConnection: connection,
+        integrationCredential: { type: "external", methodID: "oauth-personal" },
+      });
+      try {
+        const quotaPromise = harness.callRpc("quota");
+        await waitForFile(path.join(scriptDir, "started"));
+        connection.id = "acct-b";
+        connection.label = "Account B";
+        const switched = await harness.callRpc("status", { verbose: true });
+        expect(switched.block).toEqual({ kind: "none" });
+        expect(switched.cooldowns.some((cooldown: any) => cooldown.bucket === "gemini")).toBe(true);
+        release();
+        const result = await quotaPromise;
+        expect(isRpcError(result)).toBe(false);
+        const after = await harness.callRpc("status", { verbose: true });
+        expect(after.cooldowns.some((cooldown: any) => cooldown.bucket === "gemini")).toBe(true);
+      } finally {
+        release();
+        await harness.cleanup();
+      }
+    });
+  });
+
+  test("quota bridge passes pre-fetch auth identity to onQuotaError", async () => {
+    const token = "u".repeat(40);
+    const expected = { authMethod: "gemini-api-key", apiKey: "b4-test-key", identity: "conn:acct-a:gemini-api-key" };
+    const callbacks: Array<{ readonly err: unknown; readonly auth: any }> = [];
+    await withMissingAgyBinary(async () => {
+      const handle = await startAgyQuotaBridge({
+        getAgyVersion: () => undefined,
+        resolveAuth: async () => expected,
+        getQuotaPauseReason: () => undefined,
+        onQuotaError: (err, auth) => { callbacks.push({ err, auth }); },
+        token, port: 0, timeoutMs: 200, cacheTtlMs: 0,
+      });
+      try {
+        const res = await fetch(handle.url, { headers: { Authorization: `Bearer ${token}` } });
+        expect(res.status).toBe(502);
+        const deadline = Date.now() + 1_000;
+        while (callbacks.length === 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));
+        expect(callbacks).toHaveLength(1);
+        expect(quotaErrorText(callbacks[0]!.err).length).toBeGreaterThan(0);
+        expect(callbacks[0]!.auth).toEqual(expected);
+      } finally {
+        await handle.close();
+      }
+    });
+  });
+
+  test("quota-bridge onQuotaError finishing after account switch does not mutate account B", async () => {
+    await withFakeAgyUsage("quota-error", async (scriptDir, release) => {
+      const token = "q".repeat(32) + "b4b4";
+      const connection = { id: "acct-a", label: "Account A" };
+      const harness = await setupMockPlugin({
+        initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: true, token } } },
+        integrationConnection: connection,
+        integrationCredential: { type: "external", methodID: "oauth-personal" },
+      });
+      try {
+        const initial = await harness.callRpc("status", { verbose: true });
+        const url = initial.summary.match(/http:\/\/127\.0\.0\.1:\d+\/quota/)?.[0];
+        expect(typeof url).toBe("string");
+        if (!url) return;
+        const responsePromise = fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+        await waitForFile(path.join(scriptDir, "started"));
+        connection.id = "acct-b";
+        connection.label = "Account B";
+        const switched = await harness.callRpc("status", { verbose: true });
+        expect(switched.block).toEqual({ kind: "none" });
+        release();
+        const res = await responsePromise;
+        expect(res.status).toBe(502);
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        const after = await harness.callRpc("status", { verbose: true });
+        expect(after.block).toEqual({ kind: "none" });
+        expect(after.cooldowns).toEqual([]);
+      } finally {
+        release();
+        await harness.cleanup();
+      }
+    });
+  });
+});
+
+describe("B14 settings mutation stopped recheck", () => {
+  test.each([
+    { name: "during settings storage write", phase: "write" as const },
+    { name: "during pre-emit snapshot refresh", phase: "snapshot" as const },
+  ])("shutdown $name returns disposing error without stale settings_changed emit", async ({ phase }) => {
+    let armed = false;
+    let harness!: MockPlugin;
+    let disposePromise: Promise<void> | undefined;
+    let releaseGate: () => void = () => {};
+    let markGateEntered: () => void = () => {};
+    const gateEntered = new Promise<void>((resolve) => { markGateEntered = resolve; });
+    const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+    const triggerShutdown = () => {
+      armed = false;
+      markGateEntered();
+      disposePromise = harness.cleanup();
+    };
+    harness = await setupMockPlugin({
+      initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } },
+      ...(phase === "write"
+        ? {
+            onStorageWrite: async (operation, key) => {
+              if (!armed || operation !== "set" || key !== SETTINGS_STORAGE_KEY) return;
+              triggerShutdown();
+              await gate;
+            },
+          }
+        : {
+            mcpList: async () => {
+              if (armed) {
+                triggerShutdown();
+                await gate;
+              }
+              return { data: [] };
+            },
+          }),
+    });
+    try {
+      const emittedBefore = harness.emittedEvents.filter((event) => event.type === "settings_changed").length;
+      armed = true;
+      const updatePromise = harness.callRpc("updateSettings", { skills: false });
+      await gateEntered;
+      releaseGate();
+      const result = await updatePromise;
+      expectRpcError(result, "storage_failed", "settings_error");
+      expect((result as RpcErrorEnvelope).message).toBe("Plugin is disposing.");
+      expect(harness.emittedEvents.filter((event) => event.type === "settings_changed").length).toBe(emittedBefore);
+      expect(harness.storageMap.get(SETTINGS_STORAGE_KEY)?.skills).toBe(false);
+      await disposePromise;
+    } finally {
+      releaseGate();
+      if (!disposePromise) await harness.cleanup();
     }
   });
 });

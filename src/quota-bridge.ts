@@ -36,7 +36,7 @@ interface AgyQuotaBridgeOptions {
     readonly text: string;
     readonly updatedAt: number;
   }) => void | Promise<void>;
-  readonly onQuotaError?: (err: unknown) => void | Promise<void>;
+  readonly onQuotaError?: (err: unknown, auth: { readonly authMethod?: string; readonly apiKey?: string; readonly identity?: string }) => void | Promise<void>;
   readonly cwd?: string;
   readonly port?: number;
   readonly token?: string;
@@ -130,11 +130,11 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
 
   let closed = false;
   let lastEmittedSnapshot: unknown;
-  const fireCallback = <T>(cb: ((arg: T) => void | Promise<void>) | undefined, arg: T) => {
+  const fireCallback = <A extends readonly unknown[]>(cb: ((...args: A) => void | Promise<void>) | undefined, ...args: A) => {
     if (typeof cb !== "function" || closed) return;
     void (async () => {
       if (closed) return;
-      try { await cb(arg); } catch {}
+      try { await cb(...args); } catch {}
     })();
   };
 
@@ -181,7 +181,7 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
         return send(200, payload);
       } catch (err) {
         lastEmittedSnapshot = undefined;
-        fireCallback(options.onQuotaError, err);
+        fireCallback(options.onQuotaError, err, { authMethod, apiKey, identity: authIdentity });
         return fail(502, scrub(err instanceof Error ? err.message : String(err)));
       }
     } catch {

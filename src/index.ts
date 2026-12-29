@@ -208,7 +208,7 @@ export default Plugin.define({
           resolveAuth: async () => { const a = await bridge.resolveAuth(); return { authMethod: a.method, apiKey: a.apiKey, identity: a.identity }; },
           getQuotaPauseReason: (id) => bridge.checkGlobalBlockReason(id),
           onQuotaFetched: ({ entries, text, updatedAt }) => emitQuotaUpdated(entries, text, updatedAt),
-          onQuotaError: async (err) => { const a = await bridge.resolveAuth().catch(() => undefined); bridge.recordUsageFailure(err, { authMethod: a?.method ?? (effectiveSettings.authMethod || undefined), apiKey: a?.apiKey }); },
+          onQuotaError: (err, auth) => { bridge.recordUsageFailure(err, { authMethod: auth.authMethod ?? (effectiveSettings.authMethod || undefined), apiKey: auth.apiKey, identity: auth.identity }); },
           port: desiredPort, token: desiredTok,
         });
         if (stopped) { await handle.close().catch(() => {}); return; }
@@ -294,14 +294,17 @@ export default Plugin.define({
               }),
           signal: options?.signal,
         });
-        bridge.reconcileCooldownsFromQuota(snap.buckets, { fetchedAtMs: snap.fetchedAtMs ?? Date.now() });
+        const currentIdentity = bridge.getLastAuthIdentity();
+        if (!auth?.identity || !currentIdentity || auth.identity === currentIdentity) {
+          bridge.reconcileCooldownsFromQuota(snap.buckets, { fetchedAtMs: snap.fetchedAtMs ?? Date.now() });
+        }
         const text = snap.text ?? formatAgyQuotaBuckets(snap.buckets);
         const entries = mapQuotaEntries(snap.buckets);
         await emitQuotaUpdated(entries, text);
         return { ok: true as const, text, entries };
       } catch (err) {
         if (options?.signal?.aborted || isAbortError(err)) throw err;
-        const b = bridge.recordUsageFailure(err, { authMethod, apiKey: auth?.apiKey });
+        const b = bridge.recordUsageFailure(err, { authMethod, apiKey: auth?.apiKey, identity: auth?.identity });
         return { ok: false as const, blocked: false as const, block: b, message: scrubSecrets(err instanceof Error ? err.message : String(err), auth?.apiKey ? [auth.apiKey] : undefined) };
       }
     };
@@ -340,6 +343,7 @@ export default Plugin.define({
           const snapshotChanged = changedKeys.length > 0 || !areStoredOverridesEqual(storedOverrides, nextOv);
           if (Object.keys(nextOv).length === 0) await ctx.storage.remove(SETTINGS_STORAGE_KEY);
           else await ctx.storage.set(SETTINGS_STORAGE_KEY, nextOv as any);
+          if (stopped) return settingsDisposingError(rpcCtx);
           storedOverrides = nextOv; effectiveSettings = nextEff;
           if (snapshotChanged) settingsUpdatedAt = Date.now();
           const requiresRefresh = changedKeys.some((k) => REFRESH_REQUIRED_SETTING_KEYS.has(k));
@@ -351,6 +355,7 @@ export default Plugin.define({
             await reconcileQuotaBridge();
           }
           const snapshot = await buildCurrentSettingsSnapshot();
+          if (stopped) return settingsDisposingError(rpcCtx);
           if (snapshotChanged) await rpcRegistration?.events.emit("settings_changed", { ...snapshot, requiresRefresh, changedKeys }).catch(() => {});
           return { ...snapshot, requiresRefresh, changedKeys };
         } catch (err) {

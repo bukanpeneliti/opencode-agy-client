@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { AGY_RPC_EVENT_TYPES } from "../src/rpc-events.js";
-import { SESSION_RESET_TOAST_MESSAGE, filterSelectOptions } from "../src/tui-helpers.js";
+import { QUOTA_REFRESH_INTERVAL_MS, SESSION_RESET_TOAST_MESSAGE, filterSelectOptions } from "../src/tui-helpers.js";
 import { createFakeTuiContext, deferred, findAll, flushMicrotasks, globalCommand, registerTuiModuleMocks } from "./helpers/tui-harness.ts";
 
 const { core: coreState, solid: solidState } = registerTuiModuleMocks();
@@ -1645,4 +1645,98 @@ describe("src/tui.tsx", () => {
     ticker!.fn();
     expect(homeSlot.render({}).props.when).toBeUndefined();
   }, { clock: true });
+  {
+    const hydrateLocalCases = ["runStatus", "quotaError", "quotaSuccess", "reconnect"] as const;
+    test.each(hydrateLocalCases)("B39 hydration ignores slow status after local %s block mutation", async (mode) => {
+      let quota!: ReturnType<typeof installQuotaMemory>;
+      let clockNow = Date.now();
+      let oldBlock: any;
+      let statusCalls = 0;
+      const hydration = deferred<any>();
+      const freshBlock = () => ({ kind: "cooldown" as const, untilMs: clockNow + 60_000, message: "Fresh cooldown." });
+      await runTui(sessionRouter, { clock: true, setup: (h, clock) => {
+        clockNow = clock.now();
+        oldBlock = { kind: "cooldown" as const, untilMs: clockNow + 30_000, message: "Old cooldown." };
+        quota = installQuotaMemory(h, mode === "quotaSuccess" ? { entries: [], alert: oldBlock.message, block: oldBlock } : undefined);
+        h.rpc.status = () => {
+          statusCalls += 1;
+          return statusCalls === 1 ? hydration.promise : Promise.resolve({ ...baseStatus, block: freshBlock() });
+        };
+        h.rpc.quota = async () => {
+          if (mode === "quotaError") throw { message: "Fresh cooldown.", data: freshBlock() };
+          return { text: "", entries: [{ name: "gemini", label: "Gemini", percentRemaining: 50 }] };
+        };
+      } }, async (h, _cleanup, clock) => {
+        await flushMicrotasks(5);
+        if (mode === "runStatus") {
+          await globalCommand(h, "agy-client.status").run();
+        } else if (mode === "quotaError" || mode === "quotaSuccess") {
+          await globalCommand(h, "agy-client.quota").run();
+        } else {
+          h.handlers.get("server.connected")?.[0]?.();
+          await flushMicrotasks(5);
+          const debounce = clock.timers.filter((timer) => !timer.cleared && timer.delay === 2_000).at(-1);
+          expect(debounce).toBeDefined();
+          debounce!.fn();
+        }
+        await flushMicrotasks(15);
+        const expectFresh = () => {
+          if (mode === "quotaSuccess") {
+            expect(quota.stored.block).toBeUndefined();
+            expect(quota.stored.alert).toBeUndefined();
+            expect(quota.stored.entries[0]?.percentRemaining).toBe(50);
+          } else if (mode === "quotaError") {
+            expect(quota.stored.block).toMatchObject({ kind: "cooldown", message: "Fresh cooldown." });
+            expect(quota.stored.alert).toBe("Fresh cooldown.");
+          } else {
+            expect(quota.stored.block).toEqual(freshBlock());
+            expect(quota.stored.alert).toBe("Fresh cooldown.");
+          }
+        };
+        expectFresh();
+        hydration.resolve({ ...baseStatus, block: mode === "quotaSuccess" ? oldBlock : { kind: "none" } });
+        await flushMicrotasks(20);
+        expectFresh();
+      });
+    });
+  }
+  test.each([
+    ["untilMs-less cooldown", { kind: "cooldown", message: "Rate limited; retry later." }, false, 0],
+    ["infinite cooldown", { kind: "cooldown", untilMs: Infinity, message: "Rate limited; retry later." }, false, 0],
+    ["finite cooldown", { kind: "cooldown", untilMs: 60_000, message: "Rate limited; retry later." }, true, 60_000],
+  ])("B39 quota timers are bounded for %s", async (_label, template: any, expectTicker, expectWakeDelay) => {
+    await runTui(sessionRouter, { clock: true }, async (h, _cleanup, clock) => {
+      await flushMicrotasks(25);
+      const block = { ...template, ...(typeof template.untilMs === "number" && Number.isFinite(template.untilMs) ? { untilMs: clock.now() + template.untilMs } : {}) };
+      emitState(h, block);
+      const activeIntervals = () => clock.intervals.filter((item) => !item.cleared && item.delay === 60_000);
+      const pendingWakes = () => clock.timers.filter((timer) => !timer.cleared && timer.delay > 0);
+      expect(activeIntervals().length).toBe(expectTicker ? 1 : 0);
+      expect(pendingWakes().map((timer) => timer.delay)).toEqual(expectWakeDelay === 0 ? [] : [expectWakeDelay]);
+      if (expectTicker) {
+        clock.setNow(block.untilMs + 1);
+        activeIntervals()[0]!.fn();
+        expect(activeIntervals().length).toBe(0);
+      }
+    });
+  });
+  test("B39 bounded cooldown wake re-arms until expiry without clearing the block early", async () => {
+    await runTui(sessionRouter, { clock: true }, async (h, _cleanup, clock) => {
+      await flushMicrotasks(25);
+      const untilMs = clock.now() + 6 * QUOTA_REFRESH_INTERVAL_MS;
+      emitState(h, { kind: "cooldown", untilMs, message: "Rate limited; retry later." });
+      const pendingWakes = () => clock.timers.filter((timer) => !timer.cleared && timer.delay > 0);
+      let wake = pendingWakes().at(-1);
+      expect(wake).toBeDefined();
+      expect(wake!.delay).toBe(QUOTA_REFRESH_INTERVAL_MS);
+      clock.setNow(clock.now() + QUOTA_REFRESH_INTERVAL_MS);
+      wake!.fn();
+      await flushMicrotasks(10);
+      wake = pendingWakes().at(-1);
+      expect(wake).toBeDefined();
+      expect(wake!.delay).toBe(QUOTA_REFRESH_INTERVAL_MS);
+      const homeSlot = h.slots.find((entry) => entry.append === "home.footer.status")!;
+      expect(homeSlot.render({}).props.when).toMatchObject({ text: "Rate limited; retry later." });
+    });
+  });
 });

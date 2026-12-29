@@ -196,14 +196,22 @@ export default Plugin.define({
     const [nowTick, setNowTick] = createSignal(Date.now());
     let nowTimer: ReturnType<typeof setInterval> | undefined;
     const clearNowTimer = () => { if (nowTimer !== undefined) { clearInterval(nowTimer); nowTimer = undefined; } };
-    const syncNowTimer = () => {
+    const hasTimedNowData = (nowMs: number) => {
       const entries = Array.isArray(quotaState.entries) ? quotaState.entries : [];
       const block = quotaState.block;
-      const timed = entries.some((entry) => typeof entry.resetTimeIso === "string" && entry.resetTimeIso !== "") || (block?.kind === "cooldown" && isBlockActive(block, Date.now()));
-      if (disposed || !timed) { clearNowTimer(); return; }
+      const blockTimed = block?.kind === "cooldown" && typeof block.untilMs === "number" && Number.isFinite(block.untilMs) && block.untilMs > nowMs;
+      return entries.some((entry) => typeof entry.resetTimeIso === "string" && entry.resetTimeIso !== "") || blockTimed;
+    };
+    const syncNowTimer = () => {
+      const now = Date.now();
+      if (disposed || !hasTimedNowData(now)) { clearNowTimer(); return; }
       if (nowTimer !== undefined) return;
-      setNowTick(Date.now());
-      nowTimer = setInterval(() => setNowTick(Date.now()), 60_000);
+      setNowTick(now);
+      nowTimer = setInterval(() => {
+        const tickNow = Date.now();
+        setNowTick(tickNow);
+        if (disposed || !hasTimedNowData(tickNow)) clearNowTimer();
+      }, 60_000);
       (nowTimer as unknown as { unref?: () => void }).unref?.();
     };
     cleanups.push(clearNowTimer);
@@ -277,8 +285,9 @@ export default Plugin.define({
 
     function applyQuotaRpcError(err: unknown): void {
       const block = extractBlockStateFromRpcError(err);
-      if (isBlockedKind(block)) { setQuotaAlert(block, block.message); return; }
+      if (isBlockedKind(block)) { blockStateVersion += 1; setQuotaAlert(block, block.message); return; }
       if (isQuotaPollingPaused()) return;
+      blockStateVersion += 1;
       setQuotaAlert(undefined, block.message);
     }
 
@@ -300,6 +309,7 @@ export default Plugin.define({
         const res = parseQuotaResponse(await rpc.quota({}, currentRpcOptions(options?.sessionID ?? currentSessionID())));
         if (disposed) return;
         if (quotaSeq.isLatest(seq)) {
+          blockStateVersion += 1;
           lastRefreshedAt = Date.now();
           applyBlockTransition({ kind: "quota_updated" }, res.entries);
         }
@@ -326,15 +336,17 @@ export default Plugin.define({
     function scheduleQuotaTimer(delay: number): void {
       clearQuotaTimer();
       if (disposed) return;
+      const boundedDelay = Number.isFinite(delay) ? Math.max(1, Math.min(QUOTA_REFRESH_INTERVAL_MS, delay)) : QUOTA_REFRESH_INTERVAL_MS;
       quotaTimer = setTimeout(() => {
         quotaTimer = undefined;
         const block = quotaState.block;
-        if (block?.kind === "cooldown" && typeof block.untilMs === "number" && block.untilMs <= Date.now()) {
+        if (block?.kind === "cooldown" && typeof block.untilMs === "number" && Number.isFinite(block.untilMs) && block.untilMs <= Date.now()) {
+          blockStateVersion += 1;
           setQuotaAlert({ kind: "none" }, undefined);
           lastRefreshedAt = 0;
         }
         maybeRefreshQuota();
-      }, delay);
+      }, boundedDelay);
       (quotaTimer as unknown as { unref?: () => void }).unref?.();
     }
     function scheduleQuotaPoll(): void {
@@ -342,8 +354,9 @@ export default Plugin.define({
       if (disposed) return;
       if (!quotaPollingActive()) {
         const block = quotaState.block;
-        if (block?.kind === "cooldown" && isBlockActive(block, Date.now()) && typeof block.untilMs === "number") {
-          const delay = block.untilMs - Date.now();
+        const now = Date.now();
+        if (block?.kind === "cooldown" && isBlockActive(block, now) && typeof block.untilMs === "number" && Number.isFinite(block.untilMs)) {
+          const delay = block.untilMs - now;
           if (delay > 0) scheduleQuotaTimer(delay);
         }
         return;
@@ -362,6 +375,7 @@ export default Plugin.define({
     async function syncAfterReconnect(): Promise<void> {
       if (reconnectSyncInFlight || disposed) return;
       reconnectSyncInFlight = true;
+      const startBlockStateVersion = blockStateVersion;
       try {
         const rpcOpts = currentRpcOptions(currentSessionID());
         const [status, latestRaw] = await Promise.all([rpc.status({}, rpcOpts).catch(() => undefined), rpc.getSettings({}, rpcOpts).catch(() => undefined)]);
@@ -370,10 +384,12 @@ export default Plugin.define({
         if (latestSettings) applySettingsSnapshot(latestSettings);
         if (!checkedQuotaPlugin && tuiOpts().quotaIndicator !== false) void ensureQuotaPluginChecked();
         if (status === undefined) return;
-        lastRefreshedAt = 0;
         const block = parseStatusResponse(status).block;
+        if (block && blockStateVersion !== startBlockStateVersion) return;
+        lastRefreshedAt = 0;
         if (block) {
           quotaSeq.invalidate();
+          blockStateVersion += 1;
           applyBlockTransition({ kind: "state_changed", block });
           if (isBlockActive(block, Date.now())) { scheduleQuotaPoll(); return; }
         }
@@ -502,10 +518,16 @@ export default Plugin.define({
     async function runStatus(verbose = false): Promise<void> {
       const sessionID = currentSessionID();
       const title = verbose ? "Antigravity Status (Verbose)" : "Antigravity Status";
+      const startBlockStateVersion = blockStateVersion;
       try {
         const res = parseStatusResponse(await rpc.status({ ...(sessionID ? { sessionID } : {}), ...(verbose ? { verbose: true } : {}) }, currentRpcOptions(sessionID)));
         if (disposed) return;
-        if (res.block) { quotaSeq.invalidate(); applyBlockTransition({ kind: "state_changed", block: res.block }); scheduleQuotaPoll(); }
+        if (res.block && blockStateVersion === startBlockStateVersion) {
+          quotaSeq.invalidate();
+          blockStateVersion += 1;
+          applyBlockTransition({ kind: "state_changed", block: res.block });
+          scheduleQuotaPoll();
+        }
         await ensureMarkdownSyntaxStyle();
         if (disposed) return;
         showTextDialog(title, res.markdown ?? res.summary, verbose ? "xlarge" : "large", { markdown: true });
@@ -923,8 +945,12 @@ export default Plugin.define({
         if (status !== undefined && blockStateVersion === startBlockStateVersion) {
           const block = parseStatusResponse(status).block;
           if (block && isBlockActive(block)) {
+            quotaSeq.invalidate();
+            blockStateVersion += 1;
             updateQuotaState((d) => { d.block = block; d.alert = block.message; });
           } else if (quotaState.block !== undefined || quotaState.alert !== undefined) {
+            quotaSeq.invalidate();
+            blockStateVersion += 1;
             updateQuotaState((d) => { d.block = undefined; d.alert = undefined; });
           }
           syncNowTimer();

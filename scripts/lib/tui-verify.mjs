@@ -257,7 +257,7 @@ async function waitForCommandScreen(terminal, beforeLength, predicate, timeoutMs
     const visibleText = await readText(terminal, false);
     const deltaText = fullText.length > beforeLength ? fullText.slice(beforeLength) : "";
     const candidate = `${deltaText}\n${visibleText}`;
-    if (predicate(candidate, fullText) || Date.now() >= deadline) return { fullText, visibleText, deltaText, candidate };
+    if (predicate(candidate, fullText, deltaText) || Date.now() >= deadline) return { fullText, visibleText, deltaText, candidate };
     await sleep(POLL_INTERVAL_MS);
   }
 }
@@ -357,8 +357,8 @@ async function runTuiVerification(options) {
           key: "quotaCommand",
           command: "/agy-quota",
           gate: async () => checks.boot && !matchesAny(FATAL_PATTERNS, lastText) && (await readExitCode(terminal)) === null,
-          ready: (candidate, fullText) => matchesAny(FATAL_PATTERNS, fullText) || matchesAny(QUOTA_FAILURE_PATTERNS, candidate) || matchesAny(QUOTA_SUCCESS_PATTERNS, candidate),
-          ok: async (screen) => !matchesAny(FATAL_PATTERNS, screen.fullText) && !matchesAny(QUOTA_FAILURE_PATTERNS, screen.candidate) && matchesAny(QUOTA_SUCCESS_PATTERNS, screen.candidate) && (await readExitCode(terminal)) === null,
+          ready: (candidate, fullText, deltaText) => matchesAny(FATAL_PATTERNS, fullText) || matchesAny(QUOTA_FAILURE_PATTERNS, deltaText) || matchesAny(QUOTA_SUCCESS_PATTERNS, deltaText),
+          ok: async (screen) => !matchesAny(FATAL_PATTERNS, screen.fullText) && !matchesAny(QUOTA_FAILURE_PATTERNS, screen.deltaText) && matchesAny(QUOTA_SUCCESS_PATTERNS, screen.deltaText) && (await readExitCode(terminal)) === null,
         },
       ];
       for (const check of commandChecks) {

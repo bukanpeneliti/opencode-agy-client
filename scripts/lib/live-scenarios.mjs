@@ -21,6 +21,8 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..
 const DEFAULT_TIMEOUT_MS = 60_000;
 const FIXTURE_MCP_LOG_FILE_NAME = "fixture-mcp-write.log";
 const FIXTURE_MCP_READ_NONCE = "FIXTURE-READ-OK";
+const FIXTURE_MCP_FORWARD_SERVER = "fixture-mcp-forward";
+const FIXTURE_MCP_FORWARD_NONCE_FILE_NAME = "fixture-mcp-forward-nonce.txt";
 const FIXTURE_MCP_WRITE_NONCE = "FIXTURE-WRITE-OK";
 const FIXTURE_MCP_OP_NONCE = "FIXTURE-OP-OK";
 const BARE_PLUGIN_TOOL_NONCE = "BARE-PLUGIN-TOOL-OK";
@@ -144,6 +146,7 @@ export function buildInitialConfig({ scenarioNames = [], probeRoot, fixtureMcpPa
     const resolvedFixtureMcpPath = path.resolve(fixtureMcpPath);
     config.plugins = [...(pluginPackage ? [{ package: pluginPackage }] : []), { package: path.resolve(fixtureBarePluginPath).replaceAll("\\", "/") }];
     const logFile = probeRoot ? path.join(probeRoot, FIXTURE_MCP_LOG_FILE_NAME) : undefined;
+    const mcpForwardNonce = freshNonce("MCPFWD");
     config.mcp = {
       servers: {
         "fixture-mcp": {
@@ -156,10 +159,18 @@ export function buildInitialConfig({ scenarioNames = [], probeRoot, fixtureMcpPa
             ...(logFile ? { FIXTURE_MCP_LOG_FILE: logFile } : {}),
           },
         },
+        [FIXTURE_MCP_FORWARD_SERVER]: {
+          type: "local",
+          command: [process.execPath, resolvedFixtureMcpPath],
+          environment: {
+            FIXTURE_MCP_READ_NONCE: mcpForwardNonce,
+          },
+        },
       },
     };
     if (probeRoot) {
       seedSkillFixturesAt(path.join(probeRoot, "config", "opencode"));
+      writeFileSync(path.join(probeRoot, FIXTURE_MCP_FORWARD_NONCE_FILE_NAME), `${mcpForwardNonce}\n`, "utf8");
     }
   }
   const wantsAgents = names.has("subagents") || names.has("cross-provider") || names.has("session-core") || names.has("permission-guards");
@@ -994,12 +1005,13 @@ async function switchModel(ctx, sessionID, modelRefValue) {
 }
 
 async function runDelegatedTask(ctx, options) {
-  const { sessionID, prompt, nonce, label, onPermission, isRequiredPermission, requireChild = true, promptOptions } = options;
+  const { sessionID, prompt, nonce, label, onPermission, onChildren, isRequiredPermission, requireChild = true, promptOptions } = options;
   return await withSoftMissRetry(async () => {
     const childCache = { at: 0, ids: [] };
     const extraSessionIds = async () => {
       if (Date.now() - childCache.at > 400) {
         const children = await getChildSessions(ctx, sessionID).catch(() => []);
+        if (typeof onChildren === "function") onChildren(children);
         childCache.ids = children.map(sessionEntryId).filter(Boolean);
         childCache.at = Date.now();
       }
@@ -1010,6 +1022,7 @@ async function runDelegatedTask(ctx, options) {
       const turn = await runTurnAsserted(ctx, sessionID, prompt, promptOptions ?? {}, label);
       let replyWithNonce = turn.reply.includes(nonce) ? turn.reply : "";
       const children = await waitForChildSessions(ctx, sessionID, 5000);
+      if (typeof onChildren === "function") onChildren(children);
       if (!replyWithNonce) {
         const found = await waitForAssistantTextContaining(ctx, sessionID, nonce, Math.min(timeoutOf(ctx), 45_000));
         if (found) replyWithNonce = found;
@@ -1039,13 +1052,22 @@ const allowAgySubagentOrRead = (permission) => { const info = permissionInfo(per
 
 async function withDelegatedTaskSession(ctx, sessionOptions, options, onResult) {
   return await withSession(ctx, sessionOptions, async (sessionID) => {
-    let childSessions = [];
+    const trackedChildren = new Map();
+    const trackChildren = (children) => {
+      if (!Array.isArray(children)) return;
+      for (const child of children) {
+        const id = sessionEntryId(child);
+        if (id) trackedChildren.set(id, child);
+      }
+    };
     try {
-      const result = await runDelegatedTask(ctx, { sessionID, ...options });
-      childSessions = result.children;
+      const result = await runDelegatedTask(ctx, { sessionID, ...options, onChildren: trackChildren });
+      trackChildren(result?.children);
       return await onResult(result, sessionID);
     } finally {
-      for (const child of childSessions) await deleteSessionSafe(ctx.harness, sessionEntryId(child));
+      const existingChildren = await getChildSessions(ctx, sessionID).catch(() => []);
+      trackChildren(existingChildren);
+      for (const id of trackedChildren.keys()) await deleteSessionSafe(ctx.harness, id);
     }
   });
 }
@@ -1370,8 +1392,19 @@ async function scenarioSessionCore(ctx) {
 
       const compactResult = await harness.compactSession(sessionID);
       const compactPayload = compactResult?.data?.data ?? compactResult?.data ?? compactResult;
-      if (compactPayload && typeof compactPayload === "object" && compactPayload.compacted === false) {
-        throw new Error(`session-core turn 6: compactSession reported compacted=false: ${truncate(compactPayload.reason ?? compactPayload.message ?? "", 200)}`);
+      if (compactPayload && typeof compactPayload === "object") {
+        const compactMetadata = compactPayload.metadata
+          ?? compactPayload.info?.metadata
+          ?? compactPayload.message?.metadata
+          ?? compactPayload.data?.metadata
+          ?? compactPayload;
+        const agyCompactionSkipped = compactMetadata?.["agy-client"]?.compactionSkipped;
+        if (agyCompactionSkipped) {
+          throw new Error(`session-core turn 6: compactSession skipped local compaction (compactionSkipped=${JSON.stringify(agyCompactionSkipped)}): ${truncate(compactPayload.summary ?? compactPayload.message?.summary ?? compactPayload.reason ?? compactPayload.message ?? "", 200)}`);
+        }
+        if (compactPayload.compacted === false) {
+          throw new Error(`session-core turn 6: compactSession reported compacted=false: ${truncate(compactPayload.reason ?? compactPayload.message ?? "", 200)}`);
+        }
       }
       await waitForSessionResult(ctx, sessionID);
       await pace();
@@ -1422,6 +1455,9 @@ async function scenarioBridgesCore(ctx) {
   const extFilePosix = extFile.replaceAll("\\", "/");
   const writeToken = freshNonce("FIXWRITE");
   const logFile = harness.probeRoot ? path.join(harness.probeRoot, FIXTURE_MCP_LOG_FILE_NAME) : undefined;
+  const forwardNonceFile = harness.probeRoot ? path.join(harness.probeRoot, FIXTURE_MCP_FORWARD_NONCE_FILE_NAME) : undefined;
+  const mcpForwardNonce = forwardNonceFile && existsSync(forwardNonceFile) ? readFileSync(forwardNonceFile, "utf8").trim() : "";
+  if (!mcpForwardNonce) throw new Error("bridges-core: missing fixture-mcp-forward nonce file");
 
   const enabled = await updateSettings(ctx, {
     codeMode: { enabled: true },
@@ -1444,6 +1480,7 @@ async function scenarioBridgesCore(ctx) {
   ];
   return await withSession(ctx, { title: "[TEST] bridges-core", model, permissions }, async (sessionID) => {
     await waitForMcpServer(ctx, "fixture-mcp", Math.min(timeoutOf(ctx), 15_000));
+    await waitForMcpServer(ctx, FIXTURE_MCP_FORWARD_SERVER, Math.min(timeoutOf(ctx), 15_000));
 
     await withWatcher(ctx, sessionID, {
       onPermission: (permission) => {
@@ -1506,9 +1543,9 @@ async function scenarioBridgesCore(ctx) {
     });
     await pace();
 
-    const forwardPatch = await updateSettings(ctx, { mcpForward: { enabled: true, allow: ["fixture-mcp"] } });
-    if (forwardPatch.effective.mcpForward?.enabled !== true || !Array.isArray(forwardPatch.effective.mcpForward?.allow) || !forwardPatch.effective.mcpForward.allow.includes("fixture-mcp")) {
-      throw new Error("bridges-core: mcpForward allow list did not include fixture-mcp");
+    const forwardPatch = await updateSettings(ctx, { mcpForward: { enabled: true, allow: ["fixture-mcp", FIXTURE_MCP_FORWARD_SERVER] } });
+    if (forwardPatch.effective.mcpForward?.enabled !== true || !Array.isArray(forwardPatch.effective.mcpForward?.allow) || !forwardPatch.effective.mcpForward.allow.includes("fixture-mcp") || !forwardPatch.effective.mcpForward.allow.includes(FIXTURE_MCP_FORWARD_SERVER)) {
+      throw new Error("bridges-core: mcpForward allow list did not include fixture-mcp and fixture-mcp-forward");
     }
     await sendCommand(ctx, sessionID, "agy-refresh", "");
     await waitForCommandSettled(ctx, sessionID);
@@ -1522,13 +1559,13 @@ async function scenarioBridgesCore(ctx) {
       const turn = await runTurnAsserted(
         ctx,
         sessionID,
-        "Use the forwarded fixture-mcp server directly (do not use Code Mode) to call its fixture_read tool, then reply with the nonce it returns.",
+        `Use the forwarded ${FIXTURE_MCP_FORWARD_SERVER} server directly (do not use Code Mode) to call its fixture_read tool, then reply with the nonce it returns.`,
         {},
         "bridges-core MCP forwarding turn",
       );
       await settle();
-      if (!turn.reply.includes(FIXTURE_MCP_READ_NONCE)) {
-        throw new SoftMissError(`bridges-core MCP forwarding reply did not include fixture_read nonce: ${truncate(turn.reply, 200)}`);
+      if (!turn.reply.includes(mcpForwardNonce)) {
+        throw new SoftMissError(`bridges-core MCP forwarding reply did not include the forwarded fixture_read nonce: ${truncate(turn.reply, 200)}`);
       }
     });
     await pace();
@@ -1846,37 +1883,53 @@ async function scenarioPermissionGuards(ctx) {
   });
 }
 
+function messageProviderID(message) {
+  if (!message || typeof message !== "object") return undefined;
+  const pid = message.providerID
+    ?? message.model?.providerID
+    ?? message.info?.providerID
+    ?? message.info?.model?.providerID;
+  if (typeof pid === "string" && pid) return pid;
+  if (typeof message.model === "string" && message.model.includes("/")) return message.model.split("/")[0];
+  return undefined;
+}
+
 async function assertChildProvider(ctx, childSessions, expectedProviderID, label) {
   for (const child of childSessions) {
     const childId = sessionEntryId(child);
     if (!childId) continue;
-    const providers = [];
-    const childModel = child && typeof child === "object" ? child.model : undefined;
-    if (childModel && typeof childModel === "object" && typeof childModel.providerID === "string" && childModel.providerID) {
-      providers.push(childModel.providerID);
-    } else if (typeof childModel === "string" && childModel.includes("/")) {
-      providers.push(childModel.split("/")[0]);
-    }
     const messages = await getMessages(ctx, childId).catch(() => []);
+    const assistantProviders = [];
     for (const message of messages) {
       if (!message || typeof message !== "object") continue;
       if ((message.role ?? message.type) !== "assistant") continue;
-      const pid = message.providerID
-        ?? message.model?.providerID
-        ?? message.info?.providerID
-        ?? message.info?.model?.providerID;
-      if (typeof pid === "string" && pid) {
-        providers.push(pid);
-      } else if (typeof message.model === "string" && message.model.includes("/")) {
-        providers.push(message.model.split("/")[0]);
-      }
+      const pid = messageProviderID(message);
+      if (pid) assistantProviders.push(pid);
     }
-    if (providers.length === 0) {
-      throw new Error(`${label}: child session ${childId} did not record any providerID`);
+    if (assistantProviders.length === 0) {
+      throw new Error(`${label}: child session ${childId} did not record any assistant message providerID`);
     }
-    if (!providers.includes(expectedProviderID)) {
-      throw new Error(`${label}: child ${childId} ran on provider(s) ${JSON.stringify([...new Set(providers)])}; expected ${JSON.stringify(expectedProviderID)}`);
+    const mismatched = [...new Set(assistantProviders.filter((pid) => pid !== expectedProviderID))];
+    if (mismatched.length > 0) {
+      throw new Error(`${label}: child ${childId} assistant message provider(s) ${JSON.stringify(mismatched)}; expected ${JSON.stringify(expectedProviderID)}`);
     }
+  }
+}
+
+async function assertTurnAssistantProvider(ctx, sessionID, turn, expectedProviderID, label) {
+  let providerID = messageProviderID(turn?.assistant);
+  if (!providerID && Array.isArray(turn?.messages)) {
+    providerID = messageProviderID(latestMessage(turn.messages, "assistant"));
+  }
+  if (!providerID) {
+    const messages = await getMessages(ctx, sessionID).catch(() => []);
+    providerID = messageProviderID(latestMessage(messages, "assistant"));
+  }
+  if (!providerID) {
+    throw new Error(`${label}: assistant message did not record any providerID`);
+  }
+  if (providerID !== expectedProviderID) {
+    throw new Error(`${label}: assistant message provider=${JSON.stringify(providerID)}; expected ${JSON.stringify(expectedProviderID)}`);
   }
 }
 
@@ -1905,12 +1958,14 @@ async function scenarioCrossProvider(ctx) {
     if (!crossTurn.reply.includes(switchNonce)) {
       throw new Error("cross-provider: cross-provider model did not recall the code from the agy-client turn");
     }
+    await assertTurnAssistantProvider(ctx, sessionID, crossTurn, cross.providerID, "cross-provider switch recall on cross model");
     await pace();
     await switchModel(ctx, sessionID, agyModel);
     const agyTurn = await runTurnAsserted(ctx, sessionID, "Confirm the verification code from my first message and summarize your previous answer. Include the verification code.", {}, "cross-provider switch recall back on agy-client");
     if (!agyTurn.reply.includes(switchNonce)) {
       throw new Error("cross-provider: agy-client model did not recall the code after switching back");
     }
+    await assertTurnAssistantProvider(ctx, sessionID, agyTurn, "agy-client", "cross-provider switch recall back on agy-client");
   });
 
   const nonceB = freshNonce("CROSSB");

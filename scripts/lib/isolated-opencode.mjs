@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -8,6 +8,8 @@ import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 
 const LOG_TAIL_LIMIT = 16384;
+const LOCK_FRESH_FILE_MS = 2000;
+const LOCK_RETRY_MS = 250;
 
 export function truncate(text, maxLength = 500) {
   const value = typeof text === "string" ? text : String(text ?? "");
@@ -398,6 +400,16 @@ function readLockFile(lockPath) {
   }
 }
 
+function lockFileStat(lockPath) {
+  try {
+    const info = statSync(lockPath);
+    return { exists: true, isFile: info.isFile(), size: info.size, mtimeMs: info.mtimeMs };
+  } catch (error) {
+    if (error && error.code === "ENOENT") return { exists: false, isFile: false, size: 0, mtimeMs: 0 };
+    return { exists: true, isFile: false, size: 0, mtimeMs: 0 };
+  }
+}
+
 function buildQueryString(query) {
   const params = new URLSearchParams();
   if (!query || typeof query !== "object") return "";
@@ -574,6 +586,10 @@ export function createIsolatedHarness(options = {}) {
     if (lockHeld) return;
     mkdirSync(tempBase, { recursive: true });
     const deadline = Date.now() + Math.max(0, waitMs);
+    const waitOrThrow = async (message) => {
+      if (Date.now() >= deadline) throw new Error(message);
+      await sleep(LOCK_RETRY_MS);
+    };
     for (;;) {
       try {
         writeFileSync(lockPath, JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }, null, 2) + "\n", { flag: "wx" });
@@ -584,29 +600,44 @@ export function createIsolatedHarness(options = {}) {
       }
       const existing = readLockFile(lockPath);
       if (!existing) {
+        const state = lockFileStat(lockPath);
+        const freshEmptyLock = state.exists
+          && state.isFile
+          && state.size === 0
+          && Math.abs(Date.now() - state.mtimeMs) < LOCK_FRESH_FILE_MS;
+        if (freshEmptyLock) {
+          await waitOrThrow(`timed out waiting for isolated run lock at ${lockPath}`);
+          continue;
+        }
         const recheck = readLockFile(lockPath);
         if (!recheck) {
+          let removed = false;
           try {
             unlinkSync(lockPath);
+            removed = true;
           } catch {}
+          if (removed) continue;
         }
-        if (Date.now() > deadline) throw new Error(`timed out waiting for isolated run lock at ${lockPath}`);
+        await waitOrThrow(`timed out waiting for isolated run lock at ${lockPath}`);
         continue;
       }
       if (!isProcessAlive(existing.pid)) {
         const recheck = readLockFile(lockPath);
         if (recheck && recheck.pid === existing.pid) {
+          let removed = false;
           try {
             unlinkSync(lockPath);
+            removed = true;
           } catch {}
+          if (removed) continue;
         }
-        if (Date.now() > deadline) throw new Error(`timed out waiting for isolated run lock at ${lockPath}`);
+        await waitOrThrow(`timed out waiting for isolated run lock at ${lockPath}`);
         continue;
       }
       if (Date.now() >= deadline) {
         throw new Error(`timed out waiting for isolated run lock at ${lockPath} held by PID ${existing.pid}`);
       }
-      await sleep(250);
+      await sleep(LOCK_RETRY_MS);
     }
   };
 

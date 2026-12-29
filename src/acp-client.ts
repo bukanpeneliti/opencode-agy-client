@@ -1,8 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import os from "node:os";
-import { StringDecoder } from "node:string_decoder";
 import type { AcpMcpServer } from "./code-mode-config.js";
-import { createNdjsonLineParser } from "./mcp-http.js";
+import { armTimer, clearTimers, createNdjsonLineParser } from "./mcp-http.js";
 import { SECRET_ENV_KEY_RE } from "./security.mjs";
 import { PLUGIN_VERSION } from "./prompt-guard.js";
 import {
@@ -231,8 +230,7 @@ export class AcpProcess {
   private nextId = 1;
   private pending = new Map<number, PendingRpc>();
   private stdoutParser: ReturnType<typeof createNdjsonLineParser>;
-  private stderrDecoder = new StringDecoder("utf8");
-  private stderrBuffer = "";
+  private stderrParser: ReturnType<typeof createNdjsonLineParser>;
   private stderrLines: string[] = [];
   private stderrTotalChars = 0;
   private closed = false;
@@ -261,6 +259,7 @@ export class AcpProcess {
         void this.dispose(0);
       },
     });
+    this.stderrParser = createNdjsonLineParser((line) => this.pushStderrLine(line), { raw: true, maxLineChars: MAX_STDERR_BUFFER_CHARS });
     this.proc = spawn(this.binary, options.args ? [...options.args] : [...DEFAULT_ACP_ARGS], {
       cwd: typeof options.spawnCwd === "string" && options.spawnCwd.trim() ? options.spawnCwd : os.tmpdir(),
       stdio: ["pipe", "pipe", "pipe"],
@@ -273,55 +272,25 @@ export class AcpProcess {
     this.proc.stdin.on("error", (err) => {
       this.closed = true;
       if (this.exitFinalized || this.disposePromise || this.proc.exitCode !== null || this.proc.signalCode !== null) return;
-      if (!this.stdinErrorTimer) {
-        this.stdinErrorTimer = setTimeout(() => {
-          this.stdinErrorTimer = undefined;
-          if (this.exitFinalized || this.disposePromise) return;
-          this.failAllPending(err);
-          void this.dispose(0);
-        }, this.resolveExitCloseGraceMs());
-        this.stdinErrorTimer.unref?.();
-      }
+      this.stdinErrorTimer = armTimer(this.stdinErrorTimer, () => {
+        this.stdinErrorTimer = undefined;
+        if (this.exitFinalized || this.disposePromise) return;
+        this.failAllPending(err);
+        void this.dispose(0);
+      }, this.resolveExitCloseGraceMs());
     });
     this.proc.stdout.on("error", () => {});
     this.proc.stderr.on("error", () => {});
     this.proc.stdout.on("data", (chunk: Buffer) => this.stdoutParser.push(chunk));
-    this.proc.stderr.on("data", (chunk: Buffer) => {
-      const text = this.stderrDecoder.write(chunk);
-      if (!text) return;
-      const parts = text.split(/\r?\n/);
-      if (parts.length === 1) {
-        this.stderrBuffer += parts[0];
-        if (this.stderrBuffer.length > MAX_STDERR_BUFFER_CHARS) this.stderrBuffer = this.stderrBuffer.slice(-MAX_STDERR_BUFFER_CHARS);
-        return;
-      }
-      const prev = text.charCodeAt(0) === 10 && this.stderrBuffer.charCodeAt(this.stderrBuffer.length - 1) === 13
-        ? this.stderrBuffer.slice(0, -1)
-        : this.stderrBuffer;
-      const firstLine = prev + parts[0];
-      this.stderrBuffer = parts[parts.length - 1];
-      if (this.stderrBuffer.length > MAX_STDERR_BUFFER_CHARS) this.stderrBuffer = this.stderrBuffer.slice(-MAX_STDERR_BUFFER_CHARS);
-      for (let i = 0; i < parts.length - 1; i++) {
-        const raw = i === 0 ? firstLine : parts[i];
-        const line = raw.length > MAX_STDERR_BUFFER_CHARS ? raw.slice(-MAX_STDERR_BUFFER_CHARS) : raw;
-        if (!line.trim()) continue;
-        this.pushStderrLine(line);
-      }
-    });
+    this.proc.stderr.on("data", (chunk: Buffer) => this.stderrParser.push(chunk));
     this.proc.on("error", (err) => {
       this.closed = true;
       this.failAllPending((err as NodeJS.ErrnoException)?.code === "ENOENT" ? new AgyNotFoundError(this.binary) : err);
     });
     this.proc.on("exit", (code: number | null, signal: NodeJS.Signals | null) => {
-      if (this.stdinErrorTimer) {
-        clearTimeout(this.stdinErrorTimer);
-        this.stdinErrorTimer = undefined;
-      }
+      this.stdinErrorTimer = clearTimers(this.stdinErrorTimer);
       this.closed = true;
-      if (!this.exitFinalized && !this.exitCloseTimer) {
-        this.exitCloseTimer = setTimeout(() => this.finalizeExit(code, signal, true), this.resolveExitCloseGraceMs());
-        this.exitCloseTimer.unref?.();
-      }
+      if (!this.exitFinalized) this.exitCloseTimer = armTimer(this.exitCloseTimer, () => this.finalizeExit(code, signal, true), this.resolveExitCloseGraceMs());
     });
     this.proc.on("close", (code: number | null, signal: NodeJS.Signals | null) => {
       this.finalizeExit(code, signal, false);
@@ -335,23 +304,11 @@ export class AcpProcess {
   }
 
   private finalizeExit(code: number | null, signal: NodeJS.Signals | null, fromExitTimer: boolean): void {
-    if (this.stdinErrorTimer) {
-      clearTimeout(this.stdinErrorTimer);
-      this.stdinErrorTimer = undefined;
-    }
-    if (this.exitCloseTimer) {
-      clearTimeout(this.exitCloseTimer);
-      this.exitCloseTimer = undefined;
-    }
+    this.stdinErrorTimer = this.exitCloseTimer = clearTimers(this.stdinErrorTimer, this.exitCloseTimer);
     this.closed = true;
     if (this.exitFinalized) return;
     this.exitFinalized = true;
-    const rest = this.stderrDecoder.end();
-    if (rest) this.stderrBuffer += rest;
-    if (this.stderrBuffer.length > 0) {
-      this.pushStderrLine(this.stderrBuffer);
-      this.stderrBuffer = "";
-    }
+    this.stderrParser.flush();
     const tail = this.stderrLines.join("\n");
     this.failAllPending(new Error(`agy acp exited unexpectedly (code=${code}, signal=${signal})${tail ? `\n${tail}` : ""}`));
     if (!this.exitNotified) {
@@ -415,7 +372,7 @@ export class AcpProcess {
   private settlePending(id: number): PendingRpc | undefined {
     const entry = this.pending.get(id);
     if (!entry) return undefined;
-    clearTimeout(entry.timer);
+    clearTimers(entry.timer);
     if (entry.signal && entry.onAbort) { try { entry.signal.removeEventListener("abort", entry.onAbort); } catch {} }
     this.pending.delete(id);
     return entry;
@@ -590,14 +547,7 @@ export class AcpProcess {
       }
       return this.disposePromise;
     }
-    if (this.stdinErrorTimer) {
-      clearTimeout(this.stdinErrorTimer);
-      this.stdinErrorTimer = undefined;
-    }
-    if (this.exitCloseTimer) {
-      clearTimeout(this.exitCloseTimer);
-      this.exitCloseTimer = undefined;
-    }
+    this.stdinErrorTimer = this.exitCloseTimer = clearTimers(this.stdinErrorTimer, this.exitCloseTimer);
     const immediate = this.closed || this.proc.exitCode !== null || this.proc.signalCode !== null || graceMs <= 0;
     this.disposeImmediate = immediate;
     this.closed = true;

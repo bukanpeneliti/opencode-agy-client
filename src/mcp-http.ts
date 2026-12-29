@@ -280,13 +280,21 @@ export function listenLoopback(server: http.Server, port: number, label = "Loopb
   });
 }
 
+type Timer = ReturnType<typeof setTimeout>;
+export const clearTimers = (...timers: Array<Timer | undefined>): undefined => { for (const timer of timers) if (timer) clearTimeout(timer); return undefined; };
+export const armTimer = (timer: Timer | undefined, fn: () => void, ms: number): Timer => {
+  if (timer) return timer;
+  const armed = setTimeout(fn, ms);
+  armed.unref?.();
+  return armed;
+};
+
 export async function closeNodeHttpServer(server: http.Server, timeoutMs = 1_000): Promise<void> {
   const closeAll = () => { try { server.closeAllConnections?.(); } catch {} };
   try { server.closeIdleConnections?.(); } catch {}
   await new Promise<void>((resolve) => {
-    const timers = [setTimeout(closeAll, Math.max(0, Math.min(100, timeoutMs))), setTimeout(() => { closeAll(); resolve(); }, timeoutMs)];
-    for (const t of timers) t.unref?.();
-    const finish = () => { for (const t of timers) clearTimeout(t); resolve(); };
+    const timers = [armTimer(undefined, closeAll, Math.max(0, Math.min(100, timeoutMs))), armTimer(undefined, () => { closeAll(); resolve(); }, timeoutMs)];
+    const finish = () => { clearTimers(...timers); resolve(); };
     try { server.close(finish); } catch { finish(); }
   });
 }
@@ -577,36 +585,47 @@ export abstract class LoopbackMcpBridgeHost<TCap extends McpSessionCapability & 
 
 export function createNdjsonLineParser(
   onLine: (line: string) => void,
-  options?: { readonly maxBytes?: number; readonly onOverflow?: () => void },
-): { push(chunk: Buffer): void } {
-  const decoder = new StringDecoder("utf8"), maxBytes = options?.maxBytes;
+  options?: { readonly maxBytes?: number; readonly onOverflow?: () => void; readonly raw?: boolean; readonly maxLineChars?: number },
+): { push(chunk: Buffer): void; flush(): void } {
+  const decoder = new StringDecoder("utf8"), maxBytes = options?.maxBytes, raw = options?.raw === true, maxChars = options?.maxLineChars;
   let chunks: string[] = [], pendingBytes = 0;
   const utf8Bytes = (s: string) => Buffer.byteLength(s, "utf8");
   const exceedsMax = (s: string, limit: number) => s.length > limit || (s.length * 3 > limit && utf8Bytes(s) > limit);
   const reset = () => { chunks = []; pendingBytes = 0; };
+  const capTail = (s: string) => (maxChars !== undefined && s.length > maxChars ? s.slice(-maxChars) : s);
   const append = (s: string, accumulate = true) => {
     chunks.push(s);
     pendingBytes = accumulate ? pendingBytes + utf8Bytes(s) : utf8Bytes(s);
+    if (raw) { const joined = capTail(chunks.join("")); chunks = joined ? [joined] : []; pendingBytes = utf8Bytes(joined); }
     if (maxBytes !== undefined && pendingBytes > maxBytes) { reset(); options?.onOverflow?.(); }
+  };
+  const writeLine = (rawLine: string): boolean => {
+    const line = raw ? capTail(rawLine.replace(/\r$/, "")) : rawLine.trim();
+    if (raw) { if (line.trim()) onLine(line); return true; }
+    if (maxBytes !== undefined && exceedsMax(line, maxBytes)) { options?.onOverflow?.(); return false; }
+    if (line.length > 0) onLine(line);
+    return true;
   };
   return {
     push(chunk: Buffer) {
       const decoded = decoder.write(chunk);
       if (decoded.length === 0) return;
-      let cursor = 0;
-      let nl = decoded.indexOf("\n");
+      let cursor = 0, nl = decoded.indexOf("\n");
       if (nl === -1) return append(decoded);
       while (nl !== -1) {
         const segment = decoded.slice(cursor, nl);
         cursor = nl + 1;
         const rawLine = chunks.length > 0 ? (chunks.push(segment), chunks.join("")) : segment;
         reset();
-        const line = rawLine.trim();
-        if (maxBytes !== undefined && exceedsMax(line, maxBytes)) { options?.onOverflow?.(); return; }
-        if (line.length > 0) onLine(line);
+        if (!writeLine(rawLine)) return;
         nl = decoded.indexOf("\n", cursor);
       }
       if (cursor < decoded.length) append(decoded.slice(cursor), false);
+    },
+    flush() {
+      const rest = decoder.end();
+      if (raw) { const line = chunks.join("") + rest; reset(); if (line.length > 0) onLine(line); return; }
+      if (rest) append(rest, false);
     },
   };
 }

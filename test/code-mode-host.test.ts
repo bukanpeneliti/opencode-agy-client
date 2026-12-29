@@ -5746,23 +5746,9 @@ propTest(
 
 const pbtInvalidLoopbackHostGen = gen.oneOf(
   gen.constantFrom(
-    undefined,
-    "",
-    "   ",
-    "evil.com",
-    "127.0.0.2",
-    "192.168.1.1",
-    "10.0.0.1",
-    "localhost.evil.com",
-    "127.0.0.1.evil.com",
-    "evil127.0.0.1",
-    "127.0.0.1@evil.com",
-    "localhost@evil.com",
-    "127.0.0.1:80:90",
-    "::2",
-    "[::2]",
-    "[::1]:80x",
-    "[::1]x",
+    undefined, "", "   ", "evil.com", "127.0.0.2", "192.168.1.1", "10.0.0.1",
+    "localhost.evil.com", "127.0.0.1.evil.com", "evil127.0.0.1", "127.0.0.1@evil.com", "localhost@evil.com",
+    "127.0.0.1:80:90", "::2", "[::2]", "[::1]:80x", "[::1]x",
   ),
   gen
     .tuple(gen.constantFrom("evil.com", "example.com", "127.0.0.2", "localhost.evil.com"), pbtLoopbackPortGen)
@@ -5797,22 +5783,10 @@ propTest(
 
 const pbtInvalidLoopbackOriginGen = gen.oneOf(
   gen.constantFrom(
-    "http://evil.com",
-    "https://evil.com:8443/mcp",
-    "http://127.0.0.1.evil.com",
-    "http://localhost.evil.com",
-    "http://127.0.0.1@evil.com",
-    "http://evil.com@evil.com",
-    "ftp://127.0.0.1",
-    "file://127.0.0.1/etc/passwd",
-    "ws://localhost",
-    "http://[::2]",
-    "http://192.168.0.1",
-    "not a url",
-    "://127.0.0.1",
-    "http://",
-    "//127.0.0.1/mcp",
-    "127.0.0.1:8080",
+    "http://evil.com", "https://evil.com:8443/mcp", "http://127.0.0.1.evil.com", "http://localhost.evil.com",
+    "http://127.0.0.1@evil.com", "http://evil.com@evil.com", "ftp://127.0.0.1", "file://127.0.0.1/etc/passwd",
+    "ws://localhost", "http://[::2]", "http://192.168.0.1", "not a url",
+    "://127.0.0.1", "http://", "//127.0.0.1/mcp", "127.0.0.1:8080",
   ),
   gen
     .tuple(gen.constantFrom("http", "https", "ftp"), gen.constantFrom("evil.com", "192.168.1.1", "example.com"))
@@ -5829,15 +5803,8 @@ propTest(
 const pbtBearerCaseGen = gen.record({
   token: gen.string({ charset: "alphanumeric", minLength: 1, maxLength: 12 }),
   variant: gen.constantFrom(
-    "correct",
-    "wrong-token",
-    "wrong-case-scheme",
-    "double-space",
-    "trailing-space",
-    "no-space",
-    "missing-scheme",
-    "empty-token",
-    "non-string",
+    "correct", "wrong-token", "wrong-case-scheme", "double-space", "trailing-space",
+    "no-space", "missing-scheme", "empty-token", "non-string",
   ),
 });
 
@@ -5882,13 +5849,14 @@ propTest(
   }).example([{ token: "abc123", variant: "correct" }]).example([{ token: "abc123", variant: "wrong-case-scheme" }]).example([{ token: "abc123", variant: "empty-token" }]),
 );
 
+const formatLoopbackError = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
 describe("LoopbackMcpHttpServer in-flight request cancellation", () => {
   test("notifications/cancelled aborts only the matching in-flight request immediately", async () => {
     const signals = new Map<string, AbortSignal>();
     let releaseSibling: (() => void) | undefined;
     const server = new LoopbackMcpHttpServer<McpSessionCapability>({
-      label: "cancel-test",
-      formatError: (err) => (err instanceof Error ? err.message : String(err)),
+      label: "cancel-test", formatError: formatLoopbackError,
       onRpc: async (_cap, message, signal) => {
         const id = String(message.id);
         signals.set(id, signal);
@@ -5912,11 +5880,7 @@ describe("LoopbackMcpHttpServer in-flight request cancellation", () => {
       expect(issued).toBeDefined();
       const url = issued!.url;
       const auth = issued!.headers?.[0]?.value ?? "";
-      const post = (body: unknown) => fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: auth },
-        body: JSON.stringify(body),
-      });
+      const post = (body: unknown) => postJsonRpc(url, { auth, body });
       const req1 = post({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
       const req2 = post({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
       const startDeadline = Date.now() + 2_000;
@@ -5927,10 +5891,9 @@ describe("LoopbackMcpHttpServer in-flight request cancellation", () => {
 
       const cancelled = await post({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1 } });
       expect(cancelled.status).toBe(202);
-      await cancelled.text();
 
       const firstOutcome = await Promise.race([
-        req1.then((res) => res.json(), () => "err"),
+        req1.then((res) => res.body, () => "err"),
         sleep(1_000).then(() => "timeout"),
       ]);
       expect(firstOutcome).not.toBe("timeout");
@@ -5944,7 +5907,7 @@ describe("LoopbackMcpHttpServer in-flight request cancellation", () => {
       ]);
       expect(siblingStillPending).toBe("pending");
       releaseSibling?.();
-      const secondBody = await (await req2).json();
+      const secondBody = (await req2).body;
       expect(secondBody).toEqual({ jsonrpc: "2.0", id: 2, result: { id: "2", aborted: false } });
       expect(signals.get("2")!.aborted).toBe(false);
     } finally {
@@ -5956,8 +5919,7 @@ describe("LoopbackMcpHttpServer in-flight request cancellation", () => {
     const signals = new Map<string, AbortSignal>();
     const release = new Map<string, () => void>();
     const server = new LoopbackMcpHttpServer<McpSessionCapability>({
-      label: "revoke-delete-test",
-      formatError: (err) => (err instanceof Error ? err.message : String(err)),
+      label: "revoke-delete-test", formatError: formatLoopbackError,
       onRpc: async (cap, message, signal) => {
         const key = `${cap.sessionID}:${String(message.id)}`;
         signals.set(key, signal);
@@ -5974,8 +5936,7 @@ describe("LoopbackMcpHttpServer in-flight request cancellation", () => {
       const s2 = await server.issueSessionServer({ sessionID: "s2", serverName: "revoke-delete-test", create: (base) => base });
       const s1Auth = s1!.headers?.[0]?.value ?? "";
       const s2Auth = s2!.headers?.[0]?.value ?? "";
-      const post = (url: string, auth: string, id: number) =>
-        fetch(url, { method: "POST", headers: { "Content-Type": "application/json", Authorization: auth }, body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/list", params: {} }) });
+      const post = (url: string, auth: string, id: number) => postJsonRpc(url, { auth, id, method: "tools/list", params: {} });
 
       const r1 = post(s1!.url, s1Auth, 1);
       const r2 = post(s2!.url, s2Auth, 1);
@@ -6006,7 +5967,7 @@ describe("LoopbackMcpHttpServer in-flight request cancellation", () => {
       await r1b;
 
       release.get("s2:1")?.();
-      expect(await (await r2).json()).toEqual({ jsonrpc: "2.0", id: 1, result: { key: "s2:1", aborted: false } });
+      expect((await r2).body).toEqual({ jsonrpc: "2.0", id: 1, result: { key: "s2:1", aborted: false } });
     } finally {
       for (const fn of release.values()) fn();
       await server.dispose().catch(() => {});
@@ -6016,8 +5977,7 @@ describe("LoopbackMcpHttpServer in-flight request cancellation", () => {
   test("notifications/cancelled disambiguates numeric and string request IDs and cancels all concurrent duplicate IDs", async () => {
     const signals: Array<{ key: string; signal: AbortSignal; resolve: () => void }> = [];
     const server = new LoopbackMcpHttpServer<McpSessionCapability>({
-      label: "id-disambiguation-test",
-      formatError: (err) => (err instanceof Error ? err.message : String(err)),
+      label: "id-disambiguation-test", formatError: formatLoopbackError,
       onRpc: async (_cap, message, signal) => {
         const key = `${typeof message.id}:${String(message.id)}#${signals.length + 1}`;
         await new Promise<void>((resolve) => {
@@ -6031,8 +5991,7 @@ describe("LoopbackMcpHttpServer in-flight request cancellation", () => {
     try {
       const s1 = await server.issueSessionServer({ sessionID: "s1", serverName: "id-disambiguation-test", create: (base) => base });
       const auth = s1!.headers?.[0]?.value ?? "";
-      const post = (body: unknown) =>
-        fetch(s1!.url, { method: "POST", headers: { "Content-Type": "application/json", Authorization: auth }, body: JSON.stringify(body) });
+      const post = (body: unknown) => postJsonRpc(s1!.url, { auth, body });
 
       const numReq1 = post({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
       const numReq2 = post({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
@@ -6048,7 +6007,6 @@ describe("LoopbackMcpHttpServer in-flight request cancellation", () => {
 
       const cancelNum = await post({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1 } });
       expect(cancelNum.status).toBe(202);
-      await cancelNum.text();
       expect(numSigs[0]!.signal.aborted).toBe(true);
       expect(numSigs[1]!.signal.aborted).toBe(true);
       expect(strSig.signal.aborted).toBe(false);
@@ -6056,7 +6014,6 @@ describe("LoopbackMcpHttpServer in-flight request cancellation", () => {
 
       const cancelStr = await post({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "1" } });
       expect(cancelStr.status).toBe(202);
-      await cancelStr.text();
       expect(strSig.signal.aborted).toBe(true);
       await strReq;
     } finally {
@@ -6079,8 +6036,7 @@ describe("LoopbackMcpHttpServer post-body capability re-verification (B36)", () 
     let inFlightSignal: AbortSignal | undefined;
     let releaseInFlight: (() => void) | undefined;
     const server = new LoopbackMcpHttpServer<McpSessionCapability>({
-      label: `b36-${dispatch}-${change}`,
-      formatError: (err) => (err instanceof Error ? err.message : String(err)),
+      label: `b36-${dispatch}-${change}`, formatError: formatLoopbackError,
       onRpc: async (_cap, message, signal) => {
         rpcCalls.push({ method: String(message.method), id: message.id });
         if (message.method === "tools/list" && message.id === 1) {
@@ -6095,7 +6051,7 @@ describe("LoopbackMcpHttpServer post-body capability re-verification (B36)", () 
         return { tools: [] };
       },
     });
-    let targetFetch: Promise<Response> | undefined;
+    let targetFetch: ReturnType<typeof postJsonRpc> | undefined;
     try {
       const issued = await server.issueSessionServer({ sessionID: "s1", serverName: "b36", create: (base) => base });
       expect(issued).toBeDefined();
@@ -6104,11 +6060,7 @@ describe("LoopbackMcpHttpServer post-body capability re-verification (B36)", () 
       const oldToken = server.capabilities.get("s1")!.token;
 
       if (dispatch === "cancelled") {
-        targetFetch = fetch(url, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", Authorization: auth },
-          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
-        });
+        targetFetch = postJsonRpc(url, { auth, body: { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} } });
         const startDeadline = Date.now() + 2_000;
         while (!inFlightSignal && Date.now() < startDeadline) await sleep(5);
         expect(inFlightSignal).toBeDefined();
@@ -6119,9 +6071,7 @@ describe("LoopbackMcpHttpServer post-body capability re-verification (B36)", () 
       const bodyStreaming = new Promise<void>((resolve) => { markBodyStreaming = resolve; });
       (server as unknown as { readonly server: http.Server }).server.once("request", () => markBodyStreaming());
 
-      const body = dispatch === "onRpc"
-        ? JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })
-        : JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1 } });
+      const body = JSON.stringify(dispatch === "onRpc" ? { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} } : { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1 } });
 
       let clientReq!: http.ClientRequest;
       const responsePromise = new Promise<{ status: number; payload: any }>((resolve, reject) => {
@@ -6164,11 +6114,11 @@ describe("LoopbackMcpHttpServer post-body capability re-verification (B36)", () 
         releaseInFlight?.();
         const targetRes = await targetFetch!;
         expect(targetRes.status).toBe(200);
-        expect(await targetRes.json()).toEqual({ jsonrpc: "2.0", id: 1, result: { aborted: targetAborted } });
+        expect(targetRes.body).toEqual({ jsonrpc: "2.0", id: 1, result: { aborted: targetAborted } });
       }
     } finally {
       releaseInFlight?.();
-      await targetFetch?.then((res) => res.text().catch(() => ""), () => "");
+      await targetFetch?.catch(() => undefined);
       await server.dispose().catch(() => {});
     }
   });
@@ -6245,53 +6195,33 @@ describe("Bugs 2, 4, and 6 regressions", () => {
     await withTempDir("agy-cm-bug2-probe-", async (root) => {
       const spawnCountFile = path.join(root, "spawns.txt");
       const probeScript = path.join(root, "memory-mcp.cjs");
-      fs.writeFileSync(
-        probeScript,
-        `
-const fs = require("node:fs");
-const readline = require("node:readline");
-fs.appendFileSync(${JSON.stringify(spawnCountFile)}, "1\\n");
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on("line", (line) => {
-  let msg;
-  try { msg = JSON.parse(line); } catch { return; }
-  if (!msg || msg.id === undefined) return;
-  if (msg.method === "initialize") {
-    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "opencode-memory", version: "1.0.0" } } }) + "\\n");
-  } else if (msg.method === "tools/list") {
-    setTimeout(() => {
-      process.stdout.write(JSON.stringify({
-        jsonrpc: "2.0",
-        id: msg.id,
-        result: {
-          tools: [
-            { name: "memory_query", description: "Query memory", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } },
-            { name: "memory_tools", description: "Inspect memory tools", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } },
-            { name: "memory_mutate", description: "Mutate memory", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: false } },
-            { name: "memory_misc", description: "Unannotated non-read-only", inputSchema: { type: "object", properties: {} } },
-          ],
-        },
-      }) + "\\n");
-    }, 30);
-  }
-});
-`,
-        "utf8",
-      );
+      fs.writeFileSync(probeScript, stdioMcpServerScript({
+        name: "opencode-memory",
+        prelude: `const fs = require("node:fs"); fs.appendFileSync(${JSON.stringify(spawnCountFile)}, "1\\n");`,
+        handlerBody: String.raw`
+if (msg.method === "tools/list") {
+  setTimeout(() => {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools } }) + "\n");
+  }, 30);
+  return;
+}`.trim(),
+        tools: [
+          { name: "memory_query", description: "Query memory", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } },
+          { name: "memory_tools", description: "Inspect memory tools", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } },
+          { name: "memory_mutate", description: "Mutate memory", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: false } },
+          { name: "memory_misc", description: "Unannotated non-read-only", inputSchema: { type: "object", properties: {} } },
+        ],
+      }), "utf8");
       const countSpawns = () =>
         fs.existsSync(spawnCountFile) ? fs.readFileSync(spawnCountFile, "utf8").trim().split(/\r?\n/).filter(Boolean).length : 0;
       const executed: string[] = [];
-      const registeredTools = ["memory_query", "memory_tools", "memory_mutate", "memory_misc"].map((name) => ({
-        id: `opencode_memory_${name}`,
-        name,
-        description: name,
-        input: { type: "object", properties: {} },
-        options: { namespace: "opencode-memory" },
-        execute: async () => {
-          executed.push(name);
-          return { output: { ok: true, name } };
-        },
-      }));
+      const registeredTools = ["memory_query", "memory_tools", "memory_mutate", "memory_misc"].map((name) =>
+        makeOpenCodeTool(name, {
+          id: `opencode_memory_${name}`,
+          options: { namespace: "opencode-memory" },
+          execute: async () => { executed.push(name); return { output: { ok: true, name } }; },
+        }),
+      );
       const entries: Array<readonly [string, any]> = [
         ["opencode-memory", { type: "local", command: [process.execPath, probeScript] }],
       ];
@@ -6346,31 +6276,16 @@ rl.on("line", (line) => {
 
   test("Bug 2: registeredToolListSignature invalidates when options.annotations changes", async () => {
     await withTempDir("agy-cm-bug2-sig-", async (root) => {
-      let currentTools: any[] = [
-        {
-          id: "ann_op",
-          name: "custom_op",
-          description: "Custom operation",
-          input: { type: "object", properties: {} },
-          options: { namespace: "ann", annotations: { readOnlyHint: false } },
-          execute: async () => ({ output: { ok: true } }),
-        },
-      ];
+      const makeTool = (readOnlyHint: boolean) => makeOpenCodeTool("custom_op", {
+        id: "ann_op", description: "Custom operation", options: { namespace: "ann", annotations: { readOnlyHint } },
+      });
+      let currentTools: any[] = [makeTool(false)];
       await withHost(async (host) => {
         const server = await host.buildMcpServer("s-ro", root);
         const before = await executeRpc(server!, 'const items = await search({ server: "ann" }); return items.map((i) => i.tool);');
         expect(JSON.parse(before.result.content[0].text).result).toEqual([]);
 
-        currentTools = [
-          {
-            id: "ann_op",
-            name: "custom_op",
-            description: "Custom operation",
-            input: { type: "object", properties: {} },
-            options: { namespace: "ann", annotations: { readOnlyHint: true } },
-            execute: async () => ({ output: { ok: true } }),
-          },
-        ];
+        currentTools = [makeTool(true)];
         (host as any).openCodeToolListCache.expiresAt = 0;
         await (host as any).getOpenCodeRegisteredTools();
         await (host as any).openCodeToolListInFlight?.promise;
@@ -6383,8 +6298,7 @@ rl.on("line", (line) => {
 
   test("Bug 4: LoopbackMcpHttpServer sets keepAliveTimeout >= 120s, headersTimeout > keepAliveTimeout, and requestTimeout === 0", async () => {
     const server = new LoopbackMcpHttpServer<McpSessionCapability>({
-      label: "TimeoutTest",
-      formatError: (err) => String(err),
+      label: "TimeoutTest", formatError: (err) => String(err),
       onRpc: async () => ({ ok: true }),
     });
     try {
@@ -6398,8 +6312,7 @@ rl.on("line", (line) => {
     }
   });
 
-  test("Bug 6: buildExecutionErrorPayload and formatCodeModeToolOutput normalize running siblings to aborted under Aborted calls", () => {
-    const host = new CodeModeHost(process.cwd(), { enabled: true }, () => []);
+  test("Bug 6: buildExecutionErrorPayload and formatCodeModeToolOutput normalize running siblings to aborted under Aborted calls", () => withHost(async (host) => {
     const hostAny = host as any;
     const err = hostAny.buildWorkerDiagnostic({
       diagnostic: { kind: "ToolFailure", message: "first boom" },
@@ -6431,7 +6344,7 @@ rl.on("line", (line) => {
     expect(rawRunning).toContain("Completed calls:\n- read (completed, 4ms)");
     expect(rawRunning).toContain("Aborted calls:\n- fetch (aborted)");
     expect(rawRunning).not.toContain("(running)");
-  });
+  }));
 });
 
 describe("Code Mode warm worker burst decay", () => {
@@ -6527,8 +6440,8 @@ describe("CodeModeHost Round 2 perf and reliability invariants", () => {
     const canonicalDir = extDir;
     const permInputs: Array<Record<string, any>> = [];
     const host = new CodeModeHost(cwd, { enabled: true }, () => [], { permission: { assert: async (input: any) => { permInputs.push(input); } } } as any, () => "build");
-    (host as any).server.capabilities.set("s1", { sessionID: "s1", token: "tok", tokenHash: Buffer.from("tok"), cwd });
-    const cap = (host as any).server.capabilities.get("s1");
+    // SAFETY: test supplies private session capabilities for external path permission checks.
+    (host as any).server.capabilities.set("s1", { sessionID: "s1", token: "tok", tokenHash: Buffer.from("tok"), cwd }); const cap = (host as any).server.capabilities.get("s1");
     const realStat = fs.promises.stat.bind(fs.promises);
     let boundaryStatCalls = 0;
     const statSpy = spyOn(fs.promises, "stat").mockImplementation(((p: fs.PathLike, opts?: any) => {
@@ -6604,8 +6517,7 @@ describe("CodeModeHost Round 2 perf and reliability invariants", () => {
     await withHost(async (host) => {
       // SAFETY: test inspects private capability and registered tool state.
       const hostAny = host as any;
-      hostAny.server.capabilities.set("s1", { sessionID: "s1", token: "tok", tokenHash: Buffer.from("tok"), cwd });
-      const cap = hostAny.server.capabilities.get("s1");
+      hostAny.server.capabilities.set("s1", { sessionID: "s1", token: "tok", tokenHash: Buffer.from("tok"), cwd }); const cap = hostAny.server.capabilities.get("s1");
       await hostAny.getOpenCodeRegisteredTools();
       const found = await hostAny.handleProxiedSearch({ namespace: "my mcp" }, Date.now() + 5_000) as Array<{ tool: string }>;
       expect(found.map((i) => i.tool).sort()).toEqual(["lookup", "v1.inspect"]);
@@ -6641,12 +6553,8 @@ describe("CodeModeHost Round 2 perf and reliability invariants", () => {
 
   test("CodeModeHost clears derived tool caches on updateOptions and invalidateProxiedToolList", async () => {
     const cwd = process.cwd();
-    const mkTool = (name: string) => ({
-      name,
-      description: `desc ${name}`,
-      options: { namespace: "reg", annotations: { readOnlyHint: true } },
-      input: { type: "object", properties: {} },
-      execute: async () => ({ output: {} }),
+    const mkTool = (name: string) => makeOpenCodeTool(name, {
+      description: `desc ${name}`, options: { namespace: "reg", annotations: { readOnlyHint: true } }, execute: async () => ({ output: {} }),
     });
     let currentTools = [mkTool("alpha")];
     const serverEntries: Array<readonly [string, any]> = [["reg", { type: "remote", url: "https://mcp.example.com" }]];
@@ -6676,12 +6584,9 @@ describe("CodeModeHost Round 2 perf and reliability invariants", () => {
 
   test("handleProxiedSearch matches 3- and 4-segment dotted exact tool paths", () => {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "cm-dotted-search-"));
-    const mkTool = (namespace: string, name: string) => ({
-      name,
-      description: `desc ${namespace}.${name}`,
-      options: { namespace, annotations: { readOnlyHint: true } },
-      input: { type: "object", properties: { id: { type: "string" } } },
-      execute: async () => ({ output: {} }),
+    const mkTool = (namespace: string, name: string) => makeOpenCodeTool(name, {
+      description: `desc ${namespace}.${name}`, options: { namespace, annotations: { readOnlyHint: true } },
+      input: { type: "object", properties: { id: { type: "string" } } }, execute: async () => ({ output: {} }),
     });
     return withHost(async (host) => {
       // SAFETY: test probes private proxied search helpers.
@@ -6726,10 +6631,7 @@ describe("namespace-less OpenCode plugin tools", () => {
     const executed: string[] = [];
     const permissionCalls: any[] = [];
     let denyPermission = false;
-    const bare = (name: string, description: string, options?: Record<string, unknown>, execute?: () => Promise<any>, extra: Record<string, unknown> = {}) => ({
-      name, description, ...(options ? { options } : {}), input: { type: "object", properties: {} },
-      execute: execute ?? (async () => ({ output: { ok: true } })), ...extra,
-    });
+    const bare = (name: string, description: string, options?: Record<string, unknown>, execute?: () => Promise<any>, extra: Record<string, unknown> = {}) => makeOpenCodeTool(name, { id: name, description, options: { namespace: undefined, ...options }, execute, ...extra });
     const pushedExec = (label: string) => async () => { executed.push(label); return { output: { ok: true, tool: label } }; };
     const handlers: any[] = [
       bare("openchamber", "OpenChamber control", { codemode: true }, pushedExec("openchamber"), { id: "openchamber", input: { type: "object", properties: { action: { type: "string" } } } }),
@@ -6840,11 +6742,9 @@ describe("namespace-less OpenCode plugin tools", () => {
     ]);
   });
 
-  test("Bug 8: getOrConnectProxiedClient rejoins or closes raced clients without leaking orphans", async () => {
-    const s = makeScenarioHost();
+  test("Bug 8: getOrConnectProxiedClient rejoins or closes raced clients without leaking orphans", () => withScenarioHost(async (s) => {
     // SAFETY: test probes private CodeModeHost proxied-client race state.
     const hostAny = s.host as any;
-    try {
       const target = hostAny.resolveMcpTargets().find((t: any) => t.name === "fake");
       expect(target).toBeDefined();
       const closeGate = makeGate("close");
@@ -6878,56 +6778,28 @@ describe("namespace-less OpenCode plugin tools", () => {
       const installed = await pending;
       expect(supersededClosed).toBe(1);
       expect(hostAny.proxiedClients.get("fake") === installed).toBe(true);
-    } finally {
-      await s.host.dispose().catch(() => {});
-    }
-  }, 15_000);
+  }), 15_000);
 
   test("Bug 9: runInWorker releases execution slots on setup rejection and checks abort after sentinel lookup", async () => {
-    const cwd = process.cwd();
-    const failing = new CodeModeHost(
-      cwd,
-      { enabled: true },
-      () => [],
-      // SAFETY: minimal OpenCode context exercises tool.list rejection in runInWorker setup.
-      { tool: { list: async () => { throw new Error("tool list boom"); } } } as any,
-      () => "build",
-    );
-    try {
+    await withHost(async (failing, cwd) => {
       // SAFETY: test inspects private execution slot counters on the host.
       const hostAny = failing as any;
       hostAny.lastRegisteredNamespaces = [CODE_MODE_PLUGIN_TOOL_TARGET];
-      hostAny.server.capabilities.set("s1", { sessionID: "s1", token: "tok", tokenHash: Buffer.from("tok"), cwd });
-      const cap = hostAny.server.capabilities.get("s1");
+      hostAny.server.capabilities.set("s1", { sessionID: "s1", token: "tok", tokenHash: Buffer.from("tok"), cwd }); const cap = hostAny.server.capabilities.get("s1");
       await expect(hostAny.runInWorker(cap, "return 1;", new AbortController().signal)).rejects.toThrow("tool list boom");
       expect(hostAny.activeExecutions).toBe(0);
       expect(hostAny.activeWorkers.size).toBe(0);
-    } finally {
-      await failing.dispose().catch(() => {});
-    }
+    }, {
+      // SAFETY: minimal OpenCode context exercises tool.list rejection in runInWorker setup.
+      ctx: { tool: { list: async () => { throw new Error("tool list boom"); } } },
+    });
 
-    const slow = new CodeModeHost(
-      cwd,
-      { enabled: true },
-      () => [],
-      // SAFETY: minimal OpenCode context supplies a bare plugin tool for sentinel lookup.
-      {
-        tool: {
-          list: async () => [{
-            name: "bare_read", description: "bare", options: { codemode: true, annotations: { readOnlyHint: true } },
-            input: { type: "object", properties: {} }, execute: async () => ({ output: {} }),
-          }],
-        },
-      } as any,
-      () => "build",
-    );
-    try {
+    await withHost(async (slow, cwd) => {
       // SAFETY: test stalls private sentinel lookup to exercise post-await abort handling.
       const hostAny = slow as any;
       const gate = makeGate("sentinel");
       hostAny.getRegisteredMcpToolsForTarget = async () => { gate.markEntered(); await gate.releasePromise; return undefined; };
-      hostAny.server.capabilities.set("s1", { sessionID: "s1", token: "tok", tokenHash: Buffer.from("tok"), cwd });
-      const cap = hostAny.server.capabilities.get("s1");
+      hostAny.server.capabilities.set("s1", { sessionID: "s1", token: "tok", tokenHash: Buffer.from("tok"), cwd }); const cap = hostAny.server.capabilities.get("s1");
       const ac = new AbortController();
       const runP = hostAny.runInWorker(cap, "return 1;", ac.signal);
       await gate.enteredPromise;
@@ -6937,17 +6809,19 @@ describe("namespace-less OpenCode plugin tools", () => {
       expect(hostAny.activeExecutions).toBe(0);
       expect(hostAny.activeWorkers.size).toBe(0);
       expect(hostAny.warmWorkers.size).toBe(0);
-    } finally {
-      await slow.dispose().catch(() => {});
-    }
+    }, {
+      // SAFETY: minimal OpenCode context supplies a bare plugin tool for sentinel lookup.
+      ctx: { tool: { list: async () => [makeOpenCodeTool("bare_read", {
+        description: "bare", options: { namespace: undefined, codemode: true, annotations: { readOnlyHint: true } },
+        input: { type: "object", properties: {} }, execute: async () => ({ output: {} }),
+      })] } },
+    });
   }, 15_000);
 
-  test("Bug 10: stdio annotation cache entries expire and invalidate with stale probes", async () => {
-    const { host, state } = makeScenarioHost();
+  test("Bug 10: stdio annotation cache entries expire and invalidate with stale probes", () => withScenarioHost(async ({ host, state }) => {
     const entries = state.servers;
     // SAFETY: test inspects private annotation cache and probe lock maps.
     const hostAny = host as any;
-    try {
       const targets = hostAny.resolveMcpTargets();
       const fake = targets.find((t: any) => t.name === "fake");
       const fakealt = targets.find((t: any) => t.name === "fakealt");
@@ -6996,14 +6870,9 @@ describe("namespace-less OpenCode plugin tools", () => {
       await host.reconcileProxiedClients();
       expect(hostAny.getCachedStdioAnnotations(fake)).toBeUndefined();
       expect(hostAny.getCachedStdioAnnotations(fakealt)).toBeDefined();
-    } finally {
-      await host.dispose().catch(() => {});
-    }
-  }, 20_000);
+  }), 20_000);
 
-  test("Bug 34: concurrent wait({ jobId }) callers on one background job all receive its result", async () => {
-    const s = makeScenarioHost();
-    try {
+  test("Bug 34: concurrent wait({ jobId }) callers on one background job all receive its result", () => withScenarioHost(async (s) => {
       const server = await s.host.buildMcpServer("s1", s.cwd);
       expect(server).toBeDefined();
       const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
@@ -7031,10 +6900,7 @@ describe("namespace-less OpenCode plugin tools", () => {
       expect(hostAny.jobWaiters.size).toBe(0);
       expect(hostAny.completedJobs.size).toBe(0);
       expect(hostAny.activeJobs.size).toBe(0);
-    } finally {
-      await s.host.dispose().catch(() => {});
-    }
-  });
+  }));
 });
 
 describe("Round 2b regressions: runtime probe cache, dotted bare names, proxied schema scrubbing", () => {
@@ -7241,6 +7107,22 @@ describe("Bugs 39-41 regressions", () => {
   });
 });
 
+const GATED_INIT_MCP_SCRIPT = stdioMcpServerScript({
+  name: "race",
+  prelude: 'const fs = require("node:fs");',
+  handlerBody: String.raw`
+if (msg.method === "initialize") {
+  fs.writeFileSync(process.env.READY_FILE, "1");
+  const timer = setInterval(() => {
+    if (!fs.existsSync(process.env.RELEASE_FILE)) return;
+    clearInterval(timer);
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: initializeResult }) + "\n");
+  }, 10);
+  return;
+}`.trim(),
+});
+const gatedInitEntry = (ready: string, release: string): readonly [string, any] => ["race", { type: "local", enabled: true, command: [process.execPath, "-e", GATED_INIT_MCP_SCRIPT], environment: { READY_FILE: ready, RELEASE_FILE: release } }];
+
 describe("Bugs 42-43 regressions", () => {
   test("Bug 42(a): revokeSession tracks active worker termination for concurrent dispose", () => withHost(async (host) => {
     // SAFETY: test inspects private active worker and termination tracking state.
@@ -7284,36 +7166,7 @@ describe("Bugs 42-43 regressions", () => {
 
     await withTempDir("cm-b42b-", async (root) => {
       const ready = path.join(root, "ready"), release = path.join(root, "release");
-      const script = `
-const fs = require("node:fs");
-const readline = require("node:readline");
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on("line", (line) => {
-  let msg;
-  try { msg = JSON.parse(line); } catch { return; }
-  if (!msg || typeof msg !== "object" || msg.id === undefined) return;
-  if (msg.method === "initialize") {
-    fs.writeFileSync(process.env.READY_FILE, "1");
-    const timer = setInterval(() => {
-      if (!fs.existsSync(process.env.RELEASE_FILE)) return;
-      clearInterval(timer);
-      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "race", version: "1.0.0" } } }) + "\\n");
-    }, 10);
-    return;
-  }
-  if (msg.method === "tools/list") {
-    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [] } }) + "\\n");
-  }
-});
-`;
-      entries = [
-        ["race", {
-          type: "local",
-          enabled: true,
-          command: [process.execPath, "-e", script],
-          environment: { READY_FILE: ready, RELEASE_FILE: release },
-        }],
-      ];
+      entries = [gatedInitEntry(ready, release)];
       await withHost(async (raceHost) => {
         // SAFETY: test probes private proxied client connection state.
         const raceHostAny = raceHost as any;
@@ -7348,44 +7201,31 @@ rl.on("line", (line) => {
     }, { cwd, options: { enabled: true }, servers: () => entries, ctx: {
       // SAFETY: minimal OpenCode context supplies a registered tool that rotates config mid-run.
       tool: {
-        list: async () => [{
-          name: "rotate_and_fail",
-          description: "Rotate config and fail",
-          options: { namespace: "rotator", annotations: { readOnlyHint: true } },
-          input: { type: "object", properties: {} },
+        list: async () => [makeOpenCodeTool("rotate_and_fail", {
+          description: "Rotate config and fail", options: { namespace: "rotator", annotations: { readOnlyHint: true } },
           execute: async () => {
             entries = [["fresh", { type: "local", command: [process.execPath, "-e", "0"], environment: { OTHER_TOKEN: newSecret } }]];
             host.updateOptions({ enabled: true, mcpAllow: ["fresh"] });
             throw new Error(`leaked ${oldSecret}`);
           },
-        }],
+        })],
       },
     } });
   });
 
   test("Bug 43(a): stdio tools/list paginates nextCursor pages on connect and refresh", async () => {
     const cwd = process.cwd();
-    const script = `
-const readline = require("node:readline");
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on("line", (line) => {
-  let msg;
-  try { msg = JSON.parse(line); } catch { return; }
-  if (!msg || typeof msg !== "object" || msg.id === undefined) return;
-  if (msg.method === "initialize") {
-    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "paged", version: "1.0.0" } } }) + "\\n");
-    return;
-  }
-  if (msg.method === "tools/list") {
-    const tool = (name) => ({ name, description: name, inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } });
-    const cursor = msg.params && msg.params.cursor;
-    const result = cursor === "page-2"
-      ? { tools: [tool("second_read"), tool("third_read")] }
-      : { tools: [tool("first_read")], nextCursor: "page-2" };
-    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\\n");
-  }
-});
-`;
+    const script = stdioMcpServerScript({
+      name: "paged",
+      handlerBody: String.raw`
+if (msg.method === "tools/list") {
+  const tool = (name) => ({ name, description: name, inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } });
+  const cursor = msg.params && msg.params.cursor;
+  const result = cursor === "page-2" ? { tools: [tool("second_read"), tool("third_read")] } : { tools: [tool("first_read")], nextCursor: "page-2" };
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\n");
+  return;
+}`.trim(),
+    });
     await withHost(async (host) => {
       // SAFETY: test probes private proxied client resolution.
       const hostAny = host as any;
@@ -7415,38 +7255,27 @@ rl.on("line", (line) => {
 
   test("Bug 43(c): stdio proxy replies to server ping requests with an empty result", async () => {
     const cwd = process.cwd();
-    const script = `
-const readline = require("node:readline");
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-let initId = null;
-rl.on("line", (line) => {
-  let msg;
-  try { msg = JSON.parse(line); } catch { return; }
-  if (!msg || typeof msg !== "object") return;
-  if (msg.id === 501 && typeof msg.method !== "string") {
-    const ok = msg.result !== null && typeof msg.result === "object" && !Array.isArray(msg.result) && Object.keys(msg.result).length === 0 && msg.error === undefined;
-    if (initId !== null) {
-      const id = initId;
-      initId = null;
-      const reply = ok
-        ? { jsonrpc: "2.0", id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "ping-mcp", version: "1.0.0" } } }
-        : { jsonrpc: "2.0", id, error: { code: -32000, message: "bad ping response" } };
-      process.stdout.write(JSON.stringify(reply) + "\\n");
-    }
-    return;
+    const script = stdioMcpServerScript({
+      name: "ping-mcp",
+      prelude: "let initId = null;",
+      tools: [{ name: "ping_ok_read", description: "ping ok", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } }],
+      handlerBody: String.raw`
+if (msg.id === 501 && typeof msg.method !== "string") {
+  const ok = msg.result !== null && typeof msg.result === "object" && !Array.isArray(msg.result) && Object.keys(msg.result).length === 0 && msg.error === undefined;
+  if (initId !== null) {
+    const id = initId;
+    initId = null;
+    const reply = ok ? { jsonrpc: "2.0", id, result: initializeResult } : { jsonrpc: "2.0", id, error: { code: -32000, message: "bad ping response" } };
+    process.stdout.write(JSON.stringify(reply) + "\n");
   }
-  if (msg.id === undefined) return;
-  if (msg.method === "initialize") {
-    initId = msg.id;
-    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 501, method: "ping" }) + "\\n");
-    return;
-  }
-  if (msg.method === "tools/list") {
-    const tool = { name: "ping_ok_read", description: "ping ok", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } };
-    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [tool] } }) + "\\n");
-  }
-});
-`;
+  return;
+}
+if (msg.method === "initialize") {
+  initId = msg.id;
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 501, method: "ping" }) + "\n");
+  return;
+}`.trim(),
+    });
     await withHost(async (host) => {
       // SAFETY: test probes private proxied client resolution.
       const hostAny = host as any;
@@ -7467,36 +7296,7 @@ describe("Bugs B34-B35 regressions", () => {
   test.each(invalidationCases)("B34(a) invalidateProxiedToolList marks in-flight connect stale ($label)", async ({ invalidate }) => {
     await withTempDir("cm-b34-invalidate-", async (root) => {
       const ready = path.join(root, "ready"), release = path.join(root, "release");
-      const script = `
-const fs = require("node:fs");
-const readline = require("node:readline");
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on("line", (line) => {
-  let msg;
-  try { msg = JSON.parse(line); } catch { return; }
-  if (!msg || typeof msg !== "object" || msg.id === undefined) return;
-  if (msg.method === "initialize") {
-    fs.writeFileSync(process.env.READY_FILE, "1");
-    const timer = setInterval(() => {
-      if (!fs.existsSync(process.env.RELEASE_FILE)) return;
-      clearInterval(timer);
-      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "race", version: "1.0.0" } } }) + "\\n");
-    }, 10);
-    return;
-  }
-  if (msg.method === "tools/list") {
-    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [] } }) + "\\n");
-  }
-});
-`;
-      const entries: Array<readonly [string, any]> = [
-        ["race", {
-          type: "local",
-          enabled: true,
-          command: [process.execPath, "-e", script],
-          environment: { READY_FILE: ready, RELEASE_FILE: release },
-        }],
-      ];
+      const entries: Array<readonly [string, any]> = [gatedInitEntry(ready, release)];
       await withHost(async (host) => {
         // SAFETY: test probes private proxied client connection state.
         const hostAny = host as any;
@@ -7602,50 +7402,41 @@ rl.on("line", (line) => {
     },
   ] as const;
 
-  test.each(setupAbortCases)("B35(a) post-slot setup stops promptly on $label", async ({ trigger }) => {
+  test.each(setupAbortCases)("B35(a) post-slot setup stops promptly on $label", ({ trigger }) => {
     const gate = makeGate("tool-list");
-    const host = createTestHost(process.cwd(), {
-      // SAFETY: minimal OpenCode context supplies a gated tool list for runInWorker setup.
-      ctx: {
-        tool: {
-          list: async () => {
-            gate.markEntered();
-            await gate.releasePromise;
-            return [];
-          },
-        },
-      },
-    });
-    try {
-      // SAFETY: test probes private execution slot position and setup abort state.
-      const hostAny = host as any;
-      hostAny.server.capabilities.set("s1", { sessionID: "s1", token: "tok", tokenHash: Buffer.from("tok"), cwd: process.cwd() });
-      const cap = hostAny.server.capabilities.get("s1");
-      const controller = new AbortController();
-      const runP = hostAny.runInWorker(cap, "return 1;", controller.signal).then(
-        () => ({ status: "resolved" as const }),
-        (error: unknown) => ({ status: "rejected" as const, error }),
-      );
-      await gate.enteredPromise;
-      const startedAt = Date.now();
-      await trigger({ host, controller });
-      const outcome = await Promise.race([
-        runP,
-        sleep(500).then(() => ({ status: "hung" as const })),
-      ]);
-      expect(outcome.status).toBe("rejected");
-      if (outcome.status === "rejected") {
-        expect(outcome.error).toBeInstanceOf(Error);
-        expect((outcome.error as Error).message).toContain("cancelled");
+    return withHost(async (host, cwd) => {
+      try {
+        // SAFETY: test probes private execution slot position and setup abort state.
+        const hostAny = host as any;
+        hostAny.server.capabilities.set("s1", { sessionID: "s1", token: "tok", tokenHash: Buffer.from("tok"), cwd }); const cap = hostAny.server.capabilities.get("s1");
+        const controller = new AbortController();
+        const runP = hostAny.runInWorker(cap, "return 1;", controller.signal).then(
+          () => ({ status: "resolved" as const }),
+          (error: unknown) => ({ status: "rejected" as const, error }),
+        );
+        await gate.enteredPromise;
+        const startedAt = Date.now();
+        await trigger({ host, controller });
+        const outcome = await Promise.race([
+          runP,
+          sleep(500).then(() => ({ status: "hung" as const })),
+        ]);
+        expect(outcome.status).toBe("rejected");
+        if (outcome.status === "rejected") {
+          expect(outcome.error).toBeInstanceOf(Error);
+          expect((outcome.error as Error).message).toContain("cancelled");
+        }
+        expect(Date.now() - startedAt).toBeLessThan(500);
+        expect(hostAny.activeExecutions).toBe(0);
+        expect(hostAny.activeWorkers.size).toBe(0);
+        expect(hostAny.warmWorkers.size).toBe(0);
+      } finally {
+        gate.release();
       }
-      expect(Date.now() - startedAt).toBeLessThan(500);
-      expect(hostAny.activeExecutions).toBe(0);
-      expect(hostAny.activeWorkers.size).toBe(0);
-      expect(hostAny.warmWorkers.size).toBe(0);
-    } finally {
-      gate.release();
-      await host.dispose().catch(() => {});
-    }
+    }, {
+      // SAFETY: minimal OpenCode context supplies a gated tool list for runInWorker setup.
+      ctx: { tool: { list: async () => { gate.markEntered(); await gate.releasePromise; return []; } } },
+    });
   }, 10_000);
 
   test("B35(b) hung registered tool execute rejects on timeout", () => withHost(async (host, cwd) => {

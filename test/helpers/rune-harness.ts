@@ -175,6 +175,18 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
     };
   }
 
+  function trackHostConnection(name: string, remove: () => void) {
+    let active = true;
+    const close = (record: boolean) => {
+      if (!active) return;
+      active = false;
+      remove();
+      if (record) disconnected.push(name);
+    };
+    hostDisconnects.push(() => close(false));
+    return { Disconnect: () => close(true) };
+  }
+
   function createSignal() {
     const signal = {
       fireCount: 0,
@@ -262,29 +274,13 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
       RoutedChanged: {
         Connect(handler: () => void) {
           const remove = addListener("routed-changed", handler);
-          let active = true;
-          const disconnect = () => {
-            if (!active) return;
-            active = false;
-            remove();
-            disconnected.push("routed-changed");
-          };
-          hostDisconnects.push(disconnect);
-          return { Disconnect: disconnect };
+          return trackHostConnection("routed-changed", remove);
         },
       },
       Changed: {
         Connect(handler: (updated: any) => void) {
           const remove = addListener("session-changed", handler);
-          let active = true;
-          const disconnect = () => {
-            if (!active) return;
-            active = false;
-            remove();
-            disconnected.push("session-changed");
-          };
-          hostDisconnects.push(disconnect);
-          return { Disconnect: disconnect };
+          return trackHostConnection("session-changed", remove);
         },
       },
     },
@@ -333,15 +329,7 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
       Connected: {
         Connect(handler: (connected: boolean) => void) {
           const remove = addListener("connected", handler);
-          let active = true;
-          const disconnect = () => {
-            if (!active) return;
-            active = false;
-            remove();
-            disconnected.push("connected");
-          };
-          hostDisconnects.push(disconnect);
-          return { Disconnect: disconnect };
+          return trackHostConnection("connected", remove);
         },
       },
     },
@@ -435,15 +423,9 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
       Changed: {
         Connect(handler: () => void) {
           serverState.changedHandler = handler;
-          let active = true;
-          return {
-            Disconnect() {
-              if (!active) return;
-              active = false;
-              if (serverState.changedHandler === handler) serverState.changedHandler = undefined;
-              disconnected.push("servers-changed");
-            },
-          };
+          return trackHostConnection("servers-changed", () => {
+            if (serverState.changedHandler === handler) serverState.changedHandler = undefined;
+          });
         },
       },
     };
@@ -461,15 +443,9 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
       Changed: {
         Connect(handler: () => void) {
           modelsChangedHandler = handler;
-          let active = true;
-          const disconnect = () => {
-            if (!active) return;
-            active = false;
+          return trackHostConnection("models-changed", () => {
             if (modelsChangedHandler === handler) modelsChangedHandler = undefined;
-            disconnected.push("models-changed");
-          };
-          hostDisconnects.push(disconnect);
-          return { Disconnect: disconnect };
+          });
         },
       },
     };
@@ -477,15 +453,9 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
       VisibilityChanged: {
         Connect(handler: (visible: boolean) => void) {
           visibilityHandler = handler;
-          let active = true;
-          const disconnect = () => {
-            if (!active) return;
-            active = false;
+          return trackHostConnection("app-visibility", () => {
             if (visibilityHandler === handler) visibilityHandler = undefined;
-            disconnected.push("app-visibility");
-          };
-          hostDisconnects.push(disconnect);
-          return { Disconnect: disconnect };
+          });
         },
       },
     };
@@ -498,15 +468,9 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
       PickerChanged: {
         Connect(handler: (kind: string) => void) {
           composerPickerHandler = handler;
-          let active = true;
-          const disconnect = () => {
-            if (!active) return;
-            active = false;
+          return trackHostConnection("composer-picker", () => {
             if (composerPickerHandler === handler) composerPickerHandler = undefined;
-            disconnected.push("composer-picker");
-          };
-          hostDisconnects.push(disconnect);
-          return { Disconnect: disconnect };
+          });
         },
       },
     };
@@ -528,6 +492,14 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
         return options.i18nNumber ? options.i18nNumber(value, format) : format?.style === "percent" ? `${Math.round(value * 100)}%` : String(value);
       },
     };
+  }
+
+  function assertNoTaskErrors() {
+    if (taskErrors.length === 0) return;
+    const details = taskErrors
+      .map((error) => (error instanceof Error ? error.message : typeof error === "string" ? error : JSON.stringify(error) ?? String(error)))
+      .join("; ");
+    throw new AggregateError([...taskErrors], `Rune harness task failed (${taskErrors.length}): ${details}`);
   }
 
   const eachCache = new Map<string, { version: string; node: any }>();
@@ -684,6 +656,7 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
     taskHandles,
     taskWaits,
     taskErrors,
+    assertNoTaskErrors,
     sessions,
     modelBadgesCalls,
     modelListCallCount: () => modelListCalls,
@@ -753,6 +726,7 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
       memoCache.clear();
       if (disposingHandler) disposingHandler();
       if (includeHostCleanup) for (const disconnect of hostDisconnects.splice(0)) disconnect();
+      assertNoTaskErrors();
     },
     isDisposed() {
       return disposedFlag;

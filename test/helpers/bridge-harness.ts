@@ -19,10 +19,10 @@ export function createReloadTestStorage(options?: {
     data,
     get: async (key) => {
       if (beforeGet) await beforeGet();
-      return data.get(key);
+      return structuredClone(data.get(key));
     },
     set: async (key, value) => {
-      data.set(key, value);
+      data.set(key, structuredClone(value));
     },
     remove: async (key) => {
       data.delete(key);
@@ -59,15 +59,70 @@ export function createReloadTestBridge(options: {
  * always receives the transforms a real v2.6.7 host provides.
  */
 export function withPluginServices(ctx: any) {
+  const transformStub = (editor: () => any) => async (callback: (draft: any) => unknown) => {
+    await callback(editor());
+    return { dispose: async () => {} };
+  };
+  const integrationEditor = () => {
+    const integrations = new Map<string, any>();
+    const methods: any[] = [];
+    return {
+      get: (id: string) => integrations.get(id),
+      list: () => [...integrations.entries()],
+      update(id: string, update: (draft: any) => void) {
+        const draft = integrations.get(id) ?? { id };
+        update(draft);
+        integrations.set(id, draft);
+        return draft;
+      },
+      remove: (id: string) => {
+        integrations.delete(id);
+      },
+      method: {
+        update(entry: any) {
+          methods.push(entry);
+          return entry;
+        },
+        remove: (id: string) => {
+          const index = methods.findIndex((entry) => entry?.method?.id === id);
+          if (index >= 0) methods.splice(index, 1);
+        },
+      },
+    };
+  };
   return {
-    mcp: { transform: async () => ({ dispose: async () => {} }) },
-    websearch: { transform: async () => ({ dispose: async () => {} }) },
-    tool: { transform: async () => ({ dispose: async () => {} }) },
+    mcp: {
+      transform: transformStub(() => ({
+        list: () => [],
+        get: () => undefined,
+        update: (_name: string, update: (draft: any) => void) => {
+          const draft: any = {};
+          update(draft);
+          return draft;
+        },
+        remove: () => {},
+      })),
+    },
+    websearch: { transform: transformStub(() => ({ default: { get: () => undefined, set: () => {} } })) },
+    tool: {
+      transform: transformStub(() => ({
+        list: () => [],
+        get: () => undefined,
+        add: () => {},
+        remove: () => {},
+      })),
+    },
     integration: {
-      transform: async () => ({ dispose: async () => {} }),
+      transform: transformStub(integrationEditor),
       connection: { active: async () => undefined, resolve: async () => undefined, status: async () => {} },
     },
-    command: { transform: async () => ({ dispose: async () => {} }) },
+    command: {
+      transform: transformStub(() => ({
+        add: (entry: any) => entry,
+        list: () => [],
+        remove: () => {},
+      })),
+    },
     ...ctx,
   };
 }

@@ -112,7 +112,14 @@ const BLOCKED_AGY_CHILD_ANTIGRAVITY_ACTIONS = new Set([
 ]);
 const AGY_EXECUTABLE_BASENAME_RE = /^agy(?:\.(?:exe|cmd|bat|ps1))?$/i;
 const SHELL_ENV_ASSIGNMENT_TOKEN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
-const SHELL_WRAPPER_KEYWORDS = new Set(["env", "command", "exec", "nohup", "nice", "time", "timeout", "sudo", "start-process", "eval", "iex", "invoke-expression"]);
+const SHELL_WRAPPER_KEYWORDS = new Set([
+  "env", "command", "exec", "nohup", "nice", "time", "timeout", "sudo", "start-process", "eval", "iex", "invoke-expression",
+  "if", "then", "do", "else", "elif", "!", "{", "xargs", "find", "start", "call",
+]);
+const XARGS_VALUE_OPTIONS = new Set([
+  "-I", "-L", "-P", "-E", "-n", "-s", "-d", "-a",
+  "--replace", "--max-args", "--max-lines", "--max-procs", "--max-chars", "--delimiter", "--eof", "--arg-file", "--process-slot-var",
+]);
 const SHELL_WRAPPER_OPTION_TOKEN_RE = /^(?:--|-{1,2}[A-Za-z0-9].*)$/;
 const SHELL_WRAPPER_VALUE_OPTIONS = new Set([
   "-u", "--user", "-g", "--group", "-n", "-s", "--signal", "-k", "--kill-after", "-c", "--close-from", "-p", "--prompt", "-r", "--role", "-t", "--type", "-U", "--other-user",
@@ -225,6 +232,15 @@ function readCommandSubstitutionBacktick(text: string, startIndex: number): { re
 
 const joinShellWords = (tokens: readonly ShellWord[]): string => tokens.length === 1 ? tokens[0]!.value : tokens.map((token) => token.raw).join(" ");
 
+function shellLineContinuationLength(command: string, index: number): number {
+  const ch = command[index];
+  if (ch !== "\\" && ch !== "`") return 0;
+  const next = command[index + 1];
+  if (next === "\n") return 2;
+  if (next === "\r" && command[index + 2] === "\n") return 3;
+  return 0;
+}
+
 function parseShell(command: string): ShellSegment[] {
   const segments: ShellSegment[] = [];
   let words: ShellWord[] = [];
@@ -248,6 +264,8 @@ function parseShell(command: string): ShellSegment[] {
   const length = command.length;
   let i = 0;
   while (i < length) {
+    const continuation = shellLineContinuationLength(command, i);
+    if (continuation > 0) { i += continuation; continue; }
     const ch = command[i]!;
     if (ch === "$" && command[i + 1] === '"') { ensureCurrent().raw += "$"; i += 1; continue; }
     if (ch === "'" || (ch === "$" && command[i + 1] === "'")) {
@@ -287,6 +305,8 @@ function parseShell(command: string): ShellSegment[] {
       const word = ensureCurrent();
       word.quoted = true; word.quoteChar ??= '"'; word.raw += ch; i += 1;
       while (i < length && command[i] !== '"') {
+        const continuation = shellLineContinuationLength(command, i);
+        if (continuation > 0) { i += continuation; continue; }
         const c = command[i]!;
         if (c === "\\") {
           const nextCh = command[i + 1];
@@ -350,6 +370,17 @@ function scanShellWrappers(words: readonly ShellWord[]): ShellWrapperScan {
     const wrapper = word.value.toLowerCase();
     if (!SHELL_WRAPPER_KEYWORDS.has(wrapper)) return { index: i, startProcessAgy, nestedCommands };
     i += 1;
+    if (wrapper === "find") {
+      let foundExec = false;
+      while (i < words.length) {
+        const token = words[i]!.value.toLowerCase();
+        if (token === "-exec" || token === "-execdir" || token === "-ok" || token === "-okdir") { i += 1; foundExec = true; break; }
+        i += 1;
+      }
+      if (foundExec) continue;
+      return { index: i, startProcessAgy, nestedCommands };
+    }
+    if (wrapper === "start" && i < words.length && words[i]!.value === "") i += 1;
     if (wrapper === "eval" || wrapper === "iex" || wrapper === "invoke-expression") {
       const rest = words.slice(i);
       while (rest.length > 0 && (wrapper === "eval" ? rest[0]!.value === "--" : /^-(?:c|command)$/i.test(rest[0]!.value))) rest.shift();
@@ -375,6 +406,7 @@ function scanShellWrappers(words: readonly ShellWord[]): ShellWrapperScan {
           const filePath = /^-filepath[:=](.+)$/i.exec(value);
           if (filePath && isAgyExecutableToken(filePath[1]!.replace(/^["']|["']$/g, ""))) startProcessAgy = true;
         }
+        if (wrapper === "xargs" && (XARGS_VALUE_OPTIONS.has(value) || XARGS_VALUE_OPTIONS.has(lower))) { i += 2; continue; }
         i += SHELL_WRAPPER_VALUE_OPTIONS.has(lower) ? 2 : 1;
         continue;
       }
@@ -512,8 +544,8 @@ function splitOptionColon(value: string): { readonly name: string; readonly lowe
 }
 
 function isPatternOptionToken(value: string, isSearch: boolean): boolean {
-  if (value === "-e") return isSearch;
-  return PATTERN_OPTION_NAMES.has(value.toLowerCase());
+  if (!isSearch) return false;
+  return value === "-e" || PATTERN_OPTION_NAMES.has(value.toLowerCase());
 }
 
 function isExplicitPatternFlag(value: string): boolean {
@@ -559,7 +591,7 @@ function searchPatternExemptIndices(words: readonly ShellWord[], scanStart: numb
     if (!optionsEnded && value.startsWith("-") && value.length > 1) {
       const eqOption = splitOptionEquals(value);
       if (eqOption) {
-        if (PATTERN_OPTION_NAMES.has(eqOption.lowerName) || (isSearch && eqOption.name === "-e")) {
+        if (isSearch && (PATTERN_OPTION_NAMES.has(eqOption.lowerName) || eqOption.name === "-e")) {
           exempt.add(i); explicitPatternOptionSeen = true;
         } else if (isSearch && (SEARCH_LONG_VALUE_FLAGS.has(eqOption.lowerName) || SEARCH_SHORT_VALUE_FLAGS.has(eqOption.name))) {
           if (eqOption.lowerName === "--file" || eqOption.name === "-f") explicitPatternOptionSeen = true;
@@ -567,7 +599,7 @@ function searchPatternExemptIndices(words: readonly ShellWord[], scanStart: numb
         i += 1; continue;
       }
       const colonOption = splitOptionColon(value);
-      if (colonOption && PATTERN_OPTION_NAMES.has(colonOption.lowerName)) {
+      if (isSearch && colonOption && PATTERN_OPTION_NAMES.has(colonOption.lowerName)) {
         exempt.add(i); explicitPatternOptionSeen = true; i += 1; continue;
       }
       const attached = isSearch ? attachedShortSearchOption(value) : undefined;

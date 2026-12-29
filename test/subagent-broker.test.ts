@@ -5934,3 +5934,73 @@ describe("SubagentBroker B33-B35 regressions", () => {
     }, { resolveSessionProviderID: async (sessionID) => { providerCalls.push(sessionID); return "agy-client"; } });
   });
 });
+
+describe("SubagentBroker B16-B18 shell guard regressions", () => {
+  test.each([
+    ["a\\\ngy status", true],
+    ["a\\\r\ngy status", true],
+    ["a`\ngy status", true],
+    ["a`\r\ngy status", true],
+    ['"a\\\ngy" status', true],
+    ['"a`\ngy" status', true],
+    ["echo 'a\\\ngy status'", false],
+    ["echo 'a`\ngy status'", false],
+  ])("B16 isAgyCommand strips shell line continuations for %j", (command, expected) => {
+    expect(isAgyCommand(command)).toBe(expected);
+  });
+
+  test.each([
+    ['cat ".\\\nenv"', true],
+    ['cat ".\\\r\nenv"', true],
+    ['cat ".`\nenv"', true],
+    ['cat ".`\r\nenv"', true],
+    ["cat .\\\nenv", true],
+    ["cat .`\nenv", true],
+    ["cat '.\\\nenv'", false],
+    ["cat '.`\nenv'", false],
+  ])("B16 hasSensitiveShellToken strips line continuations except in single quotes for %j", (command, expected) => {
+    expect(hasSensitiveShellToken(command)).toBe(expected);
+  });
+
+  test.each([
+    ["if agy status; then echo ok; fi", true],
+    ["if true; then agy status; fi", true],
+    ["for f in a b; do agy status; done", true],
+    ["else agy status", true],
+    ["elif agy status", true],
+    ["! agy status", true],
+    ["{ agy status; }", true],
+    ["echo x | xargs agy status", true],
+    ["xargs -0 agy status", true],
+    ["xargs -I {} agy status", true],
+    ['find . -name "*.ts" -exec agy status {} +', true],
+    ["find . -exec agy status \\;", true],
+    ["start agy status", true],
+    ['start "" agy status', true],
+    ["call agy status", true],
+    ["if true; then echo agy; fi", false],
+    ["xargs echo agy", false],
+    ['start "" echo agy', false],
+    ["find . -name agy", false],
+  ])("B17 isAgyCommand detects wrappers and reserved words for %s", (command, expected) => {
+    expect(isAgyCommand(command)).toBe(expected);
+  });
+
+  test.each([
+    ["echo --pattern .env", true],
+    ["echo --match .env", true],
+    ["echo --regexp .env", true],
+    ["echo -pattern .env", true],
+    ["echo --pattern=.env", true],
+    ["echo --pattern:.env", true],
+    ['cmd --match ".env"', true],
+    ['rg --pattern "credential" src/index.ts', false],
+    ['rg --match "credential" src/index.ts', false],
+    ["grep --regexp=credential src/index.ts", false],
+    ["grep --pattern:credential src/index.ts", false],
+    ["grep -pattern credential src/index.ts", false],
+    ['rg -e "credential" src/index.ts', false],
+  ])("B18 hasSensitiveShellToken applies pattern exemptions only to searches for %s", (command, expected) => {
+    expect(hasSensitiveShellToken(command)).toBe(expected);
+  });
+});

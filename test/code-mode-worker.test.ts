@@ -4767,6 +4767,112 @@ describe("Bugs 46-48: code-mode fetch, webfetch, cache, BOM, globstar, and surro
   });
 });
 
+describe("Bugs 32-33: grep window/PEM redaction and htmlToMarkdown nesting", () => {
+  const htmlCases: ReadonlyArray<{
+    readonly name: string;
+    readonly html: string;
+    readonly exact?: string;
+    readonly contains?: readonly string[];
+    readonly excludes?: readonly string[];
+  }> = [
+    {
+      name: "resolves a pre block nested inside a list item",
+      html: '<ul><li><pre><code class="language-js">a();\n\nb();</code></pre></li></ul>',
+      contains: ["- ", "```js", "a();\n\nb();"],
+      excludes: ["<pre", "<code", "\u0000"],
+    },
+    {
+      name: "resolves a pre block nested inside a table cell",
+      html: "<table><tr><td><pre>x</pre></td></tr></table>",
+      contains: ["| ", "```", "x"],
+      excludes: ["<pre", "\u0000"],
+    },
+    {
+      name: "preserves decoded entities through nested emphasis tags",
+      html: "<strong><em>&amp;lt;</em></strong>",
+      exact: "***&lt;***",
+    },
+    {
+      name: "preserves decoded entities through nested code tags",
+      html: "<strong><code>&amp;lt;</code></strong>",
+      exact: "**`&lt;`**",
+    },
+    {
+      name: "preserves a single decode inside nested link and strong tags",
+      html: '<a href="https://example.com/"><strong>&amp;amp;</strong></a>',
+      exact: "[**&amp;**](https://example.com/)",
+    },
+    {
+      name: "preserves multiple blank lines inside pre code blocks",
+      html: '<pre><code class="language-ts">line1\n\n\nline2</code></pre>',
+      exact: "```ts\nline1\n\n\nline2\n```",
+    },
+    {
+      name: "preserves consecutive blank lines inside pre blocks",
+      html: "<pre><code>alpha\n\n\n\nomega</code></pre>",
+      exact: "```\nalpha\n\n\n\nomega\n```",
+    },
+  ];
+  test.each(htmlCases)("B33 $name", ({ html, exact, contains, excludes }) => {
+    const md = htmlToMarkdown(html, "https://example.com/");
+    if (exact !== undefined) expect(md).toBe(exact);
+    for (const fragment of contains ?? []) expect(md).toContain(fragment);
+    for (const fragment of excludes ?? []) expect(md).not.toContain(fragment);
+  });
+
+  const grepCases: ReadonlyArray<{
+    readonly name: string;
+    readonly files: Readonly<Record<string, string>>;
+    readonly code: string;
+    readonly check: (result: any) => void;
+  }> = [
+    {
+      name: "scrubs long lines before windowing when the key name is outside the window",
+      files: {
+        "long-secret.txt": "token=" + "a".repeat(800) + "LEAKMEneedle" + "b".repeat(300) + "\n",
+      },
+      code: [
+        'const line = await tools.grep({ pattern: "needle", path: "long-secret.txt" });',
+        'const multi = await tools.grep({ pattern: "needle", path: "long-secret.txt", multiline: true });',
+        "return { line, multi };",
+      ].join("\n"),
+      check: (result) => {
+        for (const grep of [result.line, result.multi]) {
+          expect(grep.matches).toHaveLength(1);
+          expect(grep.matches[0].text).toBe("token=[REDACTED]");
+        }
+        expect(JSON.stringify(result)).not.toContain("LEAKME");
+      },
+    },
+    {
+      name: "redacts PEM blocks before multiline regex matching",
+      files: {
+        "pem-multi.txt": ["visible before", "-----BEGIN PRIVATE KEY-----", "MIIEsecretbody", "-----END PRIVATE KEY-----", "visible needle"].join("\n") + "\n",
+      },
+      code: [
+        'const pattern = "MIIEsecret";',
+        'const matches = await tools.grep({ pattern, path: "pem-multi.txt", multiline: true });',
+        'const files = await tools.grep({ pattern, path: "pem-multi.txt", multiline: true, filesOnly: true });',
+        'const visible = await tools.grep({ pattern: "needle", path: "pem-multi.txt", multiline: true, contextLines: 1 });',
+        "return { matches, files, visible };",
+      ].join("\n"),
+      check: (result) => {
+        expect(result.matches.matches).toEqual([]);
+        expect(result.files.files).toEqual([]);
+        expect(result.visible.matches).toHaveLength(1);
+        expect(result.visible.matches[0]).toMatchObject({ line: 5, text: "visible needle", before: ["[REDACTED]"] });
+      },
+    },
+  ];
+  test.each(grepCases)("B32 $name", async ({ files, code, check }) => {
+    await withTempDir("cm-b32-", async (ws) => {
+      for (const [rel, content] of Object.entries(files)) writeWorkspaceFile(ws, rel, content);
+      const res = await runDirectScript(ws, code, { maxFileBytes: 512 * 1024 });
+      check(res.output.result);
+    });
+  });
+});
+
 type HostCall = (code: string) => Promise<{ readonly isError: boolean; readonly payload: any; readonly text: string }>;
 
 function withHost(root: string, fn: (call: HostCall) => Promise<any>, permissionAssert?: (req: any) => Promise<void> | void): Promise<any> {

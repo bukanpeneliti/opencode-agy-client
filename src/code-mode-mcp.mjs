@@ -60,6 +60,11 @@ async function mapWithBoundedConcurrency(items, limit, fn) {
 const CODE_MODE_ENV_KEYS = ["OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES", "OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES", "OPENCODE_AGY_CLIENT_CODE_MODE_TIMEOUT_MS", "OPENCODE_AGY_CLIENT_WORKSPACE_ROOT"];
 const BINARY_EXTENSIONS = new Set([".7z", ".avi", ".bmp", ".db", ".dll", ".dta", ".dylib", ".eot", ".exe", ".gif", ".gz", ".ico", ".jpeg", ".jpg", ".lockb", ".mov", ".mp3", ".mp4", ".parquet", ".pdf", ".png", ".pyc", ".rar", ".so", ".sqlite", ".sqlite3", ".tar", ".ttf", ".wasm", ".wav", ".webp", ".woff", ".woff2", ".zip"]);
 const DIAGNOSTIC_KINDS = new Set(["ParseError", "UnsupportedSyntax", "UnknownTool", "InvalidToolInput", "InvalidToolOutput", "InvalidDataValue", "ToolCallLimitExceeded", "TimeoutExceeded", "ToolFailure", "ExecutionFailure", "Truncated"]);
+const DIAGNOSTIC_HINTS = [
+  [/(?:Unknown identifier '?)(setTimeout|setInterval|setImmediate|clearTimeout|clearInterval)'?\b|\b(setTimeout|setInterval|setImmediate|clearTimeout|clearInterval)\b[^.\n]*\bnot defined\b/, "No timers (setTimeout/setInterval) exist in Code Mode; use tool wait_for/timeout options or return immediately."],
+  [/(?:Unknown identifier '?)(eval|Function)'?\b|\b(eval|Function)\b[^.\n]*\bnot defined\b/, "Dynamic eval/Function is unavailable in Code Mode; run static JS directly."],
+  [/(?:Unknown identifier '?)(require|process|Buffer)'?\b|\b(require|process|Buffer)\b[^.\n]*\bnot defined\b|Cannot import\s+"[^"]+": this runtime doesn'?t provide it/, "Node globals (require/process/Buffer) are unavailable in Code Mode; use tools.* and standard JS."],
+];
 const NAMED_HTML_ENTITIES = { "&nbsp;": " ", "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'", "&apos;": "'", "&ndash;": "-", "&mdash;": "--", "&hellip;": "...", "&copy;": "(c)", "&rarr;": "->", "&larr;": "<-" };
 
 const readEnvNumber = (name, fallback, min, max) => { const value = Number(process.env[name]); return process.env[name] !== undefined && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.floor(value))) : fallback; };
@@ -76,16 +81,7 @@ function normalizeDiagnostic(raw) {
   }
   const message = formatError(raw?.message ?? raw);
   if (kind === "ExecutionFailure") {
-    const timerRe = /(?:Unknown identifier '?)(setTimeout|setInterval|setImmediate|clearTimeout|clearInterval)'?\b|\b(setTimeout|setInterval|setImmediate|clearTimeout|clearInterval)\b[^.\n]*\bnot defined\b/;
-    const evalRe = /(?:Unknown identifier '?)(eval|Function)'?\b|\b(eval|Function)\b[^.\n]*\bnot defined\b/;
-    const nodeGlobalRe = /(?:Unknown identifier '?)(require|process|Buffer)'?\b|\b(require|process|Buffer)\b[^.\n]*\bnot defined\b|Cannot import\s+"[^"]+": this runtime doesn'?t provide it/;
-    const extra = timerRe.test(message)
-      ? "No timers (setTimeout/setInterval) exist in Code Mode; use tool wait_for/timeout options or return immediately."
-      : evalRe.test(message)
-        ? "Dynamic eval/Function is unavailable in Code Mode; run static JS directly."
-        : nodeGlobalRe.test(message)
-          ? "Node globals (require/process/Buffer) are unavailable in Code Mode; use tools.* and standard JS."
-          : undefined;
+    const extra = DIAGNOSTIC_HINTS.find(([re]) => re.test(message))?.[1];
     if (extra && !seen.has(extra) && suggestions.length < 6) suggestions.push(extra);
   }
   return { kind, message, ...(loc ? { location: loc } : {}), ...(suggestions.length > 0 ? { suggestions } : {}) };
@@ -125,12 +121,18 @@ function formatDisplayPath(root, absolute, isExternal) {
   return isExternal ? toPosixPath(absolute) : (toPosixPath(path.relative(root, absolute)) || ".");
 }
 
+const isMissingPathError = (error) => Boolean(error) && typeof error === "object" && (error.code === "ENOENT" || error.code === "ENOTDIR");
+async function safeRealpath(target) { try { return await fs.realpath(target); } catch { return undefined; } }
+async function realDirectoryInsideRoot(root, target) {
+  const real = await safeRealpath(target);
+  if (!real || !isPathInsideRoot(root, real)) return undefined;
+  try { return (await fs.stat(real)).isDirectory() ? real : undefined; } catch { return undefined; }
+}
+
 async function resolveAccessiblePath(root, candidate, context) {
   if (typeof candidate !== "string" || !candidate.trim()) throw new TypeError("path must be a non-empty string");
   if (hasNonDriveColon(candidate)) throw new Error(`Refusing to access path with a colon or Alternate Data Stream: ${candidate}`);
-  const checkExternalPath = context?.checkExternalPath;
-  const tool = context?.tool ?? "read";
-  const pattern = context?.pattern;
+  const checkExternalPath = context?.checkExternalPath, tool = context?.tool ?? "read", pattern = context?.pattern;
   const requestExternalApproval = async (targetPath, boundaryDir) => {
     for (const p of [boundaryDir, targetPath]) assertReadablePath(p, toPosixPath(p), true);
     const approved = await checkExternalPath({ tool, targetPath, boundaryDir, ...(pattern !== undefined ? { pattern } : {}) });
@@ -139,12 +141,11 @@ async function resolveAccessiblePath(root, candidate, context) {
     assertReadablePath(approvedBoundary, toPosixPath(approvedBoundary), true);
     return approvedBoundary;
   };
-  const lexical = path.resolve(root, candidate);
-  let real;
+  const lexical = path.resolve(root, candidate); let real;
   if (isPathInsideRoot(root, lexical)) {
     assertReadablePath(lexical, root);
     try { real = await fs.realpath(lexical); } catch (error) {
-      if (!error || typeof error !== "object" || (error.code !== "ENOENT" && error.code !== "ENOTDIR")) throw error;
+      if (!isMissingPathError(error)) throw error;
       const recovered = await recoverCanonicalPath(root, lexical);
       if (!recovered) throw await buildMissingReadError(root, candidate, lexical);
       real = recovered;
@@ -154,9 +155,8 @@ async function resolveAccessiblePath(root, candidate, context) {
     assertReadablePath(lexical, toPosixPath(lexical), true);
     if (typeof checkExternalPath !== "function") throw new Error(`Path is outside the workspace: ${candidate}`);
     try { real = await fs.realpath(lexical); } catch (error) {
-      if (!error || typeof error !== "object" || (error.code !== "ENOENT" && error.code !== "ENOTDIR")) throw error;
-      let cursor = lexical, ancestorReal;
-      const suffixSegments = [];
+      if (!isMissingPathError(error)) throw error;
+      let cursor = lexical, ancestorReal, suffixSegments = [];
       for (;;) {
         const parent = path.dirname(cursor);
         if (parent === cursor) break;
@@ -339,11 +339,8 @@ async function* iterateSafeFiles(root, start, pattern, options) {
   const globPrecheck = createGlobPrecheck(pattern);
   const dirRealCache = new Map();
   const resolveDirReal = async (dir) => {
-    if (dirRealCache.has(dir)) return dirRealCache.get(dir);
-    let real;
-    try { real = await fs.realpath(dir); } catch { real = undefined; }
-    dirRealCache.set(dir, real);
-    return real;
+    if (!dirRealCache.has(dir)) dirRealCache.set(dir, await safeRealpath(dir));
+    return dirRealCache.get(dir);
   };
   const startStat = options?.startStat ?? await fs.stat(start);
   if (startStat.isFile()) {
@@ -383,9 +380,8 @@ async function* iterateSafeFiles(root, start, pattern, options) {
       if (segmentStat.isSymbolicLink() || !segmentStat.isDirectory()) { prefixIsDirectory = false; break; }
     }
     if (!prefixIsDirectory) return;
-    let prefixReal;
-    try { prefixReal = await fs.realpath(cumulative); } catch { return; }
-    if (!isPathInsideRoot(root, prefixReal)) return;
+    const prefixReal = await safeRealpath(cumulative);
+    if (!prefixReal || !isPathInsideRoot(root, prefixReal)) return;
     if (isSensitiveEntry(path.relative(root, prefixReal), prefixReal)) return;
     walkStart = cumulative;
   }
@@ -553,23 +549,11 @@ function canonicalName(name) {
 }
 
 async function recoverCanonicalPath(root, absoluteLexical, options) {
-  const external = options?.external === true;
-  const base = path.basename(absoluteLexical);
-  const canonicalBase = canonicalName(base);
-  const parentAbsolute = path.dirname(absoluteLexical);
-  let parentReal;
-  try {
-    parentReal = await fs.realpath(parentAbsolute);
-  } catch { return undefined; }
-  if (!isPathInsideRoot(root, parentReal)) return undefined;
-  try {
-    if (!(await fs.stat(parentReal)).isDirectory()) return undefined;
-  } catch { return undefined; }
+  const external = options?.external === true, base = path.basename(absoluteLexical), canonicalBase = canonicalName(base);
+  const parentAbsolute = path.dirname(absoluteLexical), parentReal = await realDirectoryInsideRoot(root, parentAbsolute);
+  if (!parentReal) return undefined;
   const matches = [];
-  let dirents;
-  try {
-    dirents = await fs.readdir(parentReal, { withFileTypes: true });
-  } catch { return undefined; }
+  let dirents; try { dirents = await fs.readdir(parentReal, { withFileTypes: true }); } catch { return undefined; }
   for (const dirent of dirents) {
     if (canonicalName(dirent.name) !== canonicalBase) continue;
     const entryAbsolute = path.join(parentReal, dirent.name);
@@ -590,10 +574,8 @@ async function listSafeEntryNames(dirAbsolute, boundary, external) {
     const isSensitive = (target) => external ? isSensitiveExternalPath(target) : isSensitiveRelativePath(path.relative(boundary, target), SENSITIVE_PATH_OPTIONS);
     if (isSensitive(entryAbsolute)) return undefined;
     if (dirent.isSymbolicLink()) {
-      try {
-        const real = await fs.realpath(entryAbsolute);
-        if (!isPathInsideRoot(boundary, real) || isSensitive(real)) return undefined;
-      } catch { return undefined; }
+      const real = await safeRealpath(entryAbsolute);
+      if (!real || !isPathInsideRoot(boundary, real) || isSensitive(real)) return undefined;
     }
     return dirent.name;
   }));
@@ -604,17 +586,11 @@ async function buildMissingReadError(root, requested, absoluteLexical, options) 
   const external = options?.external === true;
   const requestedRel = external ? toPosixPath(absoluteLexical) : (toPosixPath(path.relative(root, absoluteLexical)) || requested);
   const parentAbsolute = path.dirname(absoluteLexical);
-  let parentExists = false;
-  try {
-    const parentReal = await fs.realpath(parentAbsolute);
-    parentExists = isPathInsideRoot(root, parentReal) && (await fs.stat(parentReal)).isDirectory();
-  } catch {}
+  const parentExists = Boolean(await realDirectoryInsideRoot(root, parentAbsolute));
   let nearestAbsolute = parentAbsolute, nearestReal;
   for (;;) {
-    try {
-      const candidate = await fs.realpath(nearestAbsolute);
-      if (isPathInsideRoot(root, candidate) && (await fs.stat(candidate)).isDirectory()) { nearestReal = candidate; break; }
-    } catch {}
+    nearestReal = await realDirectoryInsideRoot(root, nearestAbsolute);
+    if (nearestReal) break;
     if (path.resolve(nearestAbsolute) === path.resolve(root)) { nearestReal = root; break; }
     const parent = path.dirname(nearestAbsolute);
     if (parent === nearestAbsolute) { nearestReal = root; break; }
@@ -748,23 +724,19 @@ async function globTool(input, root, checkExternalPath) {
 const GREP_LONG_LINE_LIMIT = 1_000;
 
 const globalRegexCache = new WeakMap();
+const getGlobalRegex = (expr) => {
+  let re = globalRegexCache.get(expr);
+  if (!re) { re = new RegExp(expr.source, expr.flags.includes("g") ? expr.flags : `${expr.flags}g`); globalRegexCache.set(expr, re); }
+  return re;
+};
 
 function countMatchesInText(text, expr) {
   let re;
   try {
-    re = globalRegexCache.get(expr);
-    if (!re) {
-      const flags = expr.flags.includes("g") ? expr.flags : `${expr.flags}g`;
-      re = new RegExp(expr.source, flags);
-      globalRegexCache.set(expr, re);
-    }
+    re = getGlobalRegex(expr);
     re.lastIndex = 0;
     let count = 0, match;
-    while ((match = re.exec(text)) !== null) {
-      count += 1;
-      if (match[0].length === 0) re.lastIndex += 1;
-      if (count >= 10_000) break;
-    }
+    while ((match = re.exec(text)) !== null) { count += 1; if (match[0].length === 0) re.lastIndex += 1; if (count >= 10_000) break; }
     return count;
   } catch { return 1; }
   finally { if (re) re.lastIndex = 0; }
@@ -926,16 +898,10 @@ async function grepTool(input, root, limits, checkExternalPath) {
     if (truncated) return;
     if (!item.ok) { skippedFiles += 1; return; }
     if (filesOnly) {
-      if (item.count > 0) {
-        fileCounts.push({ path: item.rel, count: item.count });
-        if (fileCounts.length >= limit) truncated = true;
-      }
+      if (item.count > 0) { fileCounts.push({ path: item.rel, count: item.count }); if (fileCounts.length >= limit) truncated = true; }
       return;
     }
-    for (const entry of item.matches) {
-      matches.push(entry);
-      if (matches.length >= limit) { truncated = true; break; }
-    }
+    for (const entry of item.matches) { matches.push(entry); if (matches.length >= limit) { truncated = true; break; } }
   };
 
   const recordMultilineItem = (item) => {
@@ -1315,9 +1281,7 @@ async function fetchPinnedResponse({ url, method = "GET", headers, timeoutMs, si
       if (redirectCount >= 5) throw new Error(`${errorPrefix} redirect limit exceeded`);
       if (requestSignal.aborted) throw abortErrorFromSignal(requestSignal);
       const nextTarget = await resolvePinnedTarget(new URL(loc, target.url));
-      if (nextTarget.url.origin !== target.url.origin) {
-        requestHeaders = Object.fromEntries(Object.entries(requestHeaders ?? {}).filter(([name]) => SAFE_CROSS_ORIGIN_HEADERS.has(name.toLowerCase())));
-      }
+      if (nextTarget.url.origin !== target.url.origin) requestHeaders = Object.fromEntries(Object.entries(requestHeaders ?? {}).filter(([name]) => SAFE_CROSS_ORIGIN_HEADERS.has(name.toLowerCase())));
       target = nextTarget;
       redirectCount += 1;
     }
@@ -1342,11 +1306,7 @@ async function fetchPinnedResponse({ url, method = "GET", headers, timeoutMs, si
 
 function isTextualContentType(contentType) {
   const mime = String(contentType ?? "").split(";")[0].trim().toLowerCase();
-  if (!mime) return true;
-  if (mime.startsWith("text/")) return true;
-  if (mime === "application/json" || mime === "application/xml" || mime === "application/javascript" || mime === "application/x-javascript") return true;
-  if (mime.endsWith("+json") || mime.endsWith("+xml")) return true;
-  return false;
+  return !mime || mime.startsWith("text/") || mime === "application/json" || mime === "application/xml" || mime === "application/javascript" || mime === "application/x-javascript" || mime.endsWith("+json") || mime.endsWith("+xml");
 }
 
 export async function webfetchTool(input, limits, signal) {
@@ -1370,14 +1330,9 @@ export async function webfetchTool(input, limits, signal) {
   const contentType = firstHeaderValue(responseHeaders["content-type"]) ?? "";
   if (format === "json") {
     if (initialTruncated) throw new Error(`webfetch JSON response exceeded ${limits.maxFileBytes}-byte read limit`);
-    const scrubbed = scrubJsonValue(body);
-    const serialized = JSON.stringify(scrubbed) ?? "";
-    if (maxChars !== undefined && serialized.length > maxChars) {
-      throw new Error(`webfetch JSON response exceeded ${maxChars}-char maxChars limit`);
-    }
-    if (Buffer.byteLength(serialized, "utf8") > limits.maxOutputBytes) {
-      throw new Error(`webfetch JSON response exceeded ${limits.maxOutputBytes}-byte output limit`);
-    }
+    const scrubbed = scrubJsonValue(body), serialized = JSON.stringify(scrubbed) ?? "";
+    if (maxChars !== undefined && serialized.length > maxChars) throw new Error(`webfetch JSON response exceeded ${maxChars}-char maxChars limit`);
+    if (Buffer.byteLength(serialized, "utf8") > limits.maxOutputBytes) throw new Error(`webfetch JSON response exceeded ${limits.maxOutputBytes}-byte output limit`);
     return { url: target.url.href, status, contentType, json: scrubbed, truncated: false };
   }
   let content = body, truncated = initialTruncated;
@@ -1502,10 +1457,7 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
     const json = JSON.stringify(obj) ?? "{}";
     if (json.length <= maxChars) return obj;
     let preview = json.slice(0, Math.max(0, maxChars - 32)), out = { truncated: true, preview }, len = JSON.stringify(out)?.length ?? 0;
-    while (len > maxChars && preview.length > 0) {
-      preview = preview.slice(0, Math.max(0, preview.length - Math.max(1, len - maxChars)));
-      len = JSON.stringify(out = { truncated: true, preview })?.length ?? 0;
-    }
+    while (len > maxChars && preview.length > 0) { preview = preview.slice(0, Math.max(0, preview.length - Math.max(1, len - maxChars))); len = JSON.stringify(out = { truncated: true, preview })?.length ?? 0; }
     return out;
   };
   const summaryString = (value) => (typeof value === "string" ? scrubSecrets(value).slice(0, 400) : undefined);
@@ -1548,9 +1500,7 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
     return fields ? compactSummary(Object.fromEntries(fields.map(([key, summarize]) => [key, summarize(input[key])]))) : {};
   };
   const snapshotRecordedCalls = (abortInFlight = false) => recordedCalls.map(({ tool, status, input, durationMs, error }) => ({
-    tool, status: abortInFlight && status === "running" ? "aborted" : status, input: { ...input },
-    ...(durationMs !== undefined ? { durationMs } : {}),
-    ...(error !== undefined ? { error } : {}),
+    tool, status: abortInFlight && status === "running" ? "aborted" : status, input: { ...input }, ...(durationMs !== undefined ? { durationMs } : {}), ...(error !== undefined ? { error } : {}),
   }));
   const beginCall = (tool, input) => {
     const callId = ++nextCallId, record = { tool, status: "running", input };
@@ -1569,9 +1519,7 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
     if (depth > 64 || budget < 0) return Number.POSITIVE_INFINITY;
     if (value === null || value === undefined) return 4;
     const t = typeof value;
-    if (t === "string") return value.length * 6 + 2;
-    if (t === "boolean") return 5;
-    if (t === "number") return Number.isFinite(value) ? 24 : 4;
+    if (t === "string") return value.length * 6 + 2; if (t === "boolean") return 5; if (t === "number") return Number.isFinite(value) ? 24 : 4;
     if (t !== "object" || typeof value.toJSON === "function") return Number.POSITIVE_INFINITY;
     if (Array.isArray(value)) {
       let total = 2 + value.length;
@@ -1584,61 +1532,48 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
     return total;
   };
 
+  const invalidToolKind = (error) => error instanceof TypeError ? "InvalidToolInput" : "ToolFailure";
+  const runTracked = async (tool, summary, action, validate) => {
+    const tracked = beginCall(tool, summary);
+    if (limits.maxToolCalls !== undefined && ++toolCalls > limits.maxToolCalls) return failResult(tracked, "ToolCallLimitExceeded", "Tool call limit exceeded (" + limits.maxToolCalls + ")");
+    try {
+      const value = await action(), rejection = validate?.(value);
+      if (rejection) return failResult(tracked, rejection.kind, rejection.error);
+      endCall(tracked, "completed");
+      return { ok: true, value };
+    } catch (e) { return failResult(tracked, invalidToolKind(e), formatError(e)); }
+  };
+  const checkIntermediateLimit = (value) => {
+    if (20 + estimateMaxJsonBytes(value, limits.maxFileBytes - 20) <= limits.maxFileBytes) return undefined;
+    const serialized = JSON.stringify({ ok: true, value });
+    if (serialized.length <= limits.maxFileBytes && !(serialized.length * 3 > limits.maxFileBytes && Buffer.byteLength(serialized, "utf8") > limits.maxFileBytes)) return undefined;
+    return { kind: "Truncated", error: "Tool result exceeds the " + limits.maxFileBytes + "-byte intermediate limit" };
+  };
   const invoke = async (name, inputJson, signal) => {
     let input, inputError;
     try {
       const parsedInput = inputJson === null ? {} : JSON.parse(inputJson);
       input = assertObject(name === "__mcp_search" && typeof parsedInput === "string" ? { query: parsedInput } : parsedInput, name + " input");
     } catch (e) { inputError = e; }
-    const shaped = input ?? {};
-    const tracked = beginCall(callToolName(name, shaped), summarizeCallInput(name, shaped));
-    if (inputError) return failResult(tracked, inputError instanceof TypeError ? "InvalidToolInput" : "ToolFailure", formatError(inputError));
-    if (limits.maxToolCalls !== undefined && ++toolCalls > limits.maxToolCalls) return failResult(tracked, "ToolCallLimitExceeded", "Tool call limit exceeded (" + limits.maxToolCalls + ")");
-    if (name === "__mcp_search") {
-      try {
-        const value = await hostBridge.search(input, signal);
-        endCall(tracked, "completed");
-        return { ok: true, value };
-      } catch (e) { return failResult(tracked, e instanceof TypeError ? "InvalidToolInput" : "ToolFailure", formatError(e)); }
-    }
-    try {
-      const value = name === "__mcp_call" ? await hostBridge.call(input, signal)
-        : name === "read" ? await readTool(input, root, limits, hostBridge?.checkExternalPath)
-        : name === "glob" ? await globTool(input, root, hostBridge?.checkExternalPath)
-        : name === "grep" ? await grepTool(input, root, limits, hostBridge?.checkExternalPath)
-        : name === "webfetch" ? await webfetchTool(input, limits, signal)
-        : (() => { throw new Error("Unknown tool: " + name); })();
-      if (20 + estimateMaxJsonBytes(value, limits.maxFileBytes - 20) > limits.maxFileBytes) {
-        const serialized = JSON.stringify({ ok: true, value });
-        if (serialized.length > limits.maxFileBytes || (serialized.length * 3 > limits.maxFileBytes && Buffer.byteLength(serialized, "utf8") > limits.maxFileBytes)) return failResult(tracked, "Truncated", "Tool result exceeds the " + limits.maxFileBytes + "-byte intermediate limit");
-      }
-      endCall(tracked, "completed");
-      return { ok: true, value };
-    } catch (e) { return failResult(tracked, e instanceof TypeError ? "InvalidToolInput" : "ToolFailure", formatError(e)); }
+    const shaped = input ?? {}, meta = [callToolName(name, shaped), summarizeCallInput(name, shaped)];
+    if (inputError) return failResult(beginCall(...meta), invalidToolKind(inputError), formatError(inputError));
+    return runTracked(...meta, async () => {
+      if (name === "__mcp_search") return hostBridge.search(input, signal);
+      if (name === "__mcp_call") return hostBridge.call(input, signal);
+      if (name === "read") return readTool(input, root, limits, hostBridge?.checkExternalPath);
+      if (name === "glob") return globTool(input, root, hostBridge?.checkExternalPath);
+      if (name === "grep") return grepTool(input, root, limits, hostBridge?.checkExternalPath);
+      if (name === "webfetch") return webfetchTool(input, limits, signal);
+      throw new Error("Unknown tool: " + name);
+    }, name === "__mcp_search" ? undefined : checkIntermediateLimit);
   };
-
-  const invokeFetch = async (rawUrl, init, callSignal) => {
-    const methodForSummary = isPlainRecord(init) && typeof init.method === "string" ? init.method.toUpperCase() : undefined;
-    const tracked = beginCall("fetch", compactSummary({ url: summaryString(rawUrl), method: methodForSummary }));
-    if (limits.maxToolCalls !== undefined && ++toolCalls > limits.maxToolCalls) return failResult(tracked, "ToolCallLimitExceeded", "Tool call limit exceeded (" + limits.maxToolCalls + ")");
-    try {
-      const value = await fetchTool(rawUrl, init, limits, callSignal);
-      endCall(tracked, "completed");
-      return { ok: true, value };
-    } catch (e) { return failResult(tracked, e instanceof TypeError ? "InvalidToolInput" : "ToolFailure", formatError(e)); }
-  };
-  const fetchGlobal = Host.fn(async ([rawUrl, init], call) => {
-    const result = await invokeFetch(rawUrl, init, call?.signal);
-    if (!result.ok) throw Host.fail(result.kind ?? "ToolFailure", result.error);
-    return result.value;
-  }, { type: "async" });
-
-  const runStep = async (name, input, signal) => {
-    const raw = input === undefined ? null : JSON.stringify(input);
-    const payload = await invoke(name, raw ?? null, signal);
+  const invokeFetch = (rawUrl, init, callSignal) => runTracked("fetch", compactSummary({ url: summaryString(rawUrl), method: isPlainRecord(init) && typeof init.method === "string" ? init.method.toUpperCase() : undefined }), () => fetchTool(rawUrl, init, limits, callSignal));
+  const unwrapToolPayload = (payload) => {
     if (!payload.ok) throw Host.fail(payload.kind ?? "ToolFailure", payload.error);
     return payload.value;
   };
+  const fetchGlobal = Host.fn(async ([rawUrl, init], call) => unwrapToolPayload(await invokeFetch(rawUrl, init, call?.signal)), { type: "async" });
+  const runStep = async (name, input, signal) => { const raw = input === undefined ? null : JSON.stringify(input); return unwrapToolPayload(await invoke(name, raw ?? null, signal)); };
   const makeTool = (name) => Host.fn(async ([input], call) => runStep(name, input, call?.signal), { type: "async" });
   const normalizeSearchInput = (input) => (typeof input === "string" ? { query: input } : input ?? {});
   const searchTool = Host.fn(async ([input], call) => runStep("__mcp_search", normalizeSearchInput(input), call?.signal), { type: "async" });
@@ -1740,31 +1675,21 @@ function startCodeModeWorker() {
   };
   sanitizeProcessEnv(CODE_MODE_ENV_KEYS);
 
-  let canonicalWorkspaceRoot;
-  let canonicalWorkspaceRootPromise;
+  let canonicalWorkspaceRoot, canonicalWorkspaceRootPromise;
   const getCanonicalWorkspaceRoot = () => {
     if (canonicalWorkspaceRoot !== undefined) return Promise.resolve(canonicalWorkspaceRoot);
-    canonicalWorkspaceRootPromise ??= fs.realpath(workspaceRoot).then(
-      (real) => { canonicalWorkspaceRoot = real; return real; },
+    return (canonicalWorkspaceRootPromise ??= fs.realpath(workspaceRoot).then(
+      (real) => (canonicalWorkspaceRoot = real),
       (err) => { canonicalWorkspaceRootPromise = undefined; throw err; },
-    );
-    return canonicalWorkspaceRootPromise;
+    ));
   };
 
   let nextHostId = 1, running = false, runsCompleted = 0, stdinClosed = false, runReceived = false, warmPromise = null, activeRunAbort = null;
   const warmTimer = setImmediate(() => {
     if (runReceived || running || stdinClosed) return;
     warmPromise = (async () => {
-      try {
-        const canonicalRoot = await getCanonicalWorkspaceRoot();
-        await runCodeMode(
-          { code: "await search({ query: 'w' }); return 0;", workspaceRoot, canonicalWorkspaceRoot: canonicalRoot, timeoutMs: 2_000, maxOutputBytes: 4_096, maxFileBytes: 4_096 },
-          { search: async () => [], call: async () => null },
-        );
-      } catch {}
-      try {
-        stripErasableTypeScript("const x: number = 1; return x;");
-      } catch {}
+      try { await runCodeMode({ code: "await search({ query: 'w' }); return 0;", workspaceRoot, canonicalWorkspaceRoot: await getCanonicalWorkspaceRoot(), timeoutMs: 2_000, maxOutputBytes: 4_096, maxFileBytes: 4_096 }, { search: async () => [], call: async () => null }); } catch {}
+      try { stripErasableTypeScript("const x: number = 1; return x;"); } catch {}
     })().catch(() => {});
   });
   const pendingHost = new Map();
@@ -1772,8 +1697,7 @@ function startCodeModeWorker() {
     if (stdinClosed) return Promise.reject(new Error("Host closed worker stdin"));
     if (signal?.aborted) return Promise.reject(new Error("Code Mode request aborted"));
     return new Promise((resolve, reject) => {
-      const id = nextHostId++;
-      const onAbort = () => { pendingHost.delete(id); reject(new Error("Code Mode request aborted")); };
+      const id = nextHostId++, onAbort = () => { pendingHost.delete(id); reject(new Error("Code Mode request aborted")); };
       signal?.addEventListener?.("abort", onAbort, { once: true });
       pendingHost.set(id, { resolve: (v) => { signal?.removeEventListener?.("abort", onAbort); resolve(v); }, reject: (e) => { signal?.removeEventListener?.("abort", onAbort); reject(e); } });
       writeNdjson({ ...payload, id });
@@ -1786,8 +1710,7 @@ function startCodeModeWorker() {
       return requestHost({
         type: "mcp_search",
         ...Object.fromEntries([["query", "string"], ["server", "string"], ["namespace", "string"], ["tool", "string"], ["includeSchema", "boolean"]].flatMap(([key, kind]) => typeof input[key] === kind ? [[key, input[key]]] : [])),
-        ...(typeof input.limit === "number" && Number.isFinite(input.limit) ? { limit: Math.trunc(input.limit) } : {}),
-        ...(typeof input.offset === "number" && Number.isFinite(input.offset) ? { offset: input.offset } : {}),
+        ...(typeof input.limit === "number" && Number.isFinite(input.limit) ? { limit: Math.trunc(input.limit) } : {}), ...(typeof input.offset === "number" && Number.isFinite(input.offset) ? { offset: input.offset } : {}),
       }, signal);
     },
     call: (input, signal) => requestHost({ type: "mcp_call", server: input.server, tool: input.tool, args: input.args ?? {} }, signal),
@@ -1821,8 +1744,7 @@ function startCodeModeWorker() {
       if (Buffer.byteLength(msg.code, "utf8") > MAX_INPUT_BYTES) return writeNdjson({ type: "done", ok: false, reusable: false, error: "Code Mode input exceeds the 4 MB limit" }, () => process.exit(0));
       const mcpServerNames = Array.isArray(msg.mcpServerNames) ? msg.mcpServerNames.filter((s) => typeof s === "string" && s.length > 0) : [];
       const bareMcpToolNames = Array.isArray(msg.bareMcpToolNames) ? msg.bareMcpToolNames.filter((s) => typeof s === "string" && s.length > 0) : [];
-      let toolEventCount = 0;
-      const maxToolEvents = 256;
+      let toolEventCount = 0; const maxToolEvents = 256;
       const onToolEvent = (event) => { if (toolEventCount >= maxToolEvents) return; toolEventCount += 1; writeNdjson({ type: "tool_event", ...event }); };
       let outputJson;
       const runHostBridge = msg.allowExternalPaths === true
@@ -1837,12 +1759,8 @@ function startCodeModeWorker() {
           runsCompleted += 1;
           const reusable = msg.keepAlive === true && !stdinClosed && runsCompleted < MAX_WORKER_RUNS && process.memoryUsage().rss <= MAX_WORKER_RSS_BYTES;
           const settle = () => { if (reusable) running = false; else process.exit(0); };
-          if (typeof outputJson === "string") {
-            const line = `{"type":"done","ok":true,"reusable":${reusable},"output":${outputJson},"toolCalls":${JSON.stringify(toolCalls)}}\n`;
-            process.stdout.write(line, "utf8", settle);
-          } else {
-            writeNdjson({ type: "done", ok: true, reusable, output, toolCalls }, settle);
-          }
+          if (typeof outputJson === "string") process.stdout.write(`{"type":"done","ok":true,"reusable":${reusable},"output":${outputJson},"toolCalls":${JSON.stringify(toolCalls)}}\n`, "utf8", settle);
+          else writeNdjson({ type: "done", ok: true, reusable, output, toolCalls }, settle);
         },
         (error) => {
           if (activeRunAbort === runAbort) activeRunAbort = null;

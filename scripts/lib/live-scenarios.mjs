@@ -994,7 +994,7 @@ async function switchModel(ctx, sessionID, modelRefValue) {
 }
 
 async function runDelegatedTask(ctx, options) {
-  const { sessionID, prompt, nonce, label, onPermission, isRequiredPermission, requireChild = true } = options;
+  const { sessionID, prompt, nonce, label, onPermission, isRequiredPermission, requireChild = true, promptOptions } = options;
   return await withSoftMissRetry(async () => {
     const childCache = { at: 0, ids: [] };
     const extraSessionIds = async () => {
@@ -1007,7 +1007,7 @@ async function runDelegatedTask(ctx, options) {
     };
     const watcher = startInteractionWatcher(ctx, { sessionID, extraSessionIds, onPermission });
     try {
-      const turn = await runTurnAsserted(ctx, sessionID, prompt, {}, label);
+      const turn = await runTurnAsserted(ctx, sessionID, prompt, promptOptions ?? {}, label);
       let replyWithNonce = turn.reply.includes(nonce) ? turn.reply : "";
       const children = await waitForChildSessions(ctx, sessionID, 5000);
       if (!replyWithNonce) {
@@ -1610,16 +1610,48 @@ async function scenarioSubagents(ctx) {
 
   const permissions = [{ action: "opencode_agy_client.subagent", resource: "*", effect: "ask" }];
   const prompt = `Use the opencode-subagent run tool with agent "${agent}" to delegate this task in the background: read the workspace file ${relPath} and reply with the exact nonce it contains. Do not read the file yourself. In your final answer, include the nonce returned by the subagent.${modelInstruction}`;
-  return await withDelegatedTaskSession(ctx, { title: "[TEST] subagents", model, permissions }, {
+  return await withDelegatedTaskSession(ctx, { title: "[TEST] subagents", permissions }, {
     prompt,
     nonce,
     label: "subagents delegation",
+    promptOptions: { model },
     isRequiredPermission: isAgySubagentPermission,
     onPermission: allowAgySubagentOrRead,
   }, async (result, sessionID) => {
     const subagentPermission = result.infos.find(isAgySubagentPermission);
     if (subagentPermission && subagentPermission.agent && subagentPermission.agent !== agent) {
       throw new Error(`subagents: permission metadata.agent=${JSON.stringify(subagentPermission.agent)}; expected ${JSON.stringify(agent)}`);
+    }
+    const status = await rpcCall(ctx, "status", { sessionID });
+    if (!status || typeof status !== "object") throw new Error("subagents: AgyRpc.status returned no output");
+    assertStatusCooldowns(status, "subagents");
+    const structured = status.snapshot && typeof status.snapshot === "object" ? status.snapshot : status;
+    if (structured.session && typeof structured.session === "object" && structured.session.subagentsOmittedReason) {
+      throw new Error(`subagents: AgyRpc.status reported session.subagentsOmittedReason=${JSON.stringify(structured.session.subagentsOmittedReason)}`);
+    }
+    if (structured.bridges && typeof structured.bridges === "object") {
+      const subagentBridge = structured.bridges.subagents;
+      if (!subagentBridge || typeof subagentBridge !== "object") {
+        throw new Error("subagents: AgyRpc.status returned no bridges.subagents entry");
+      }
+      if (subagentBridge.state !== "ready") {
+        throw new Error(`subagents: AgyRpc.status bridges.subagents.state=${JSON.stringify(subagentBridge.state)}; expected "ready"`);
+      }
+      if (subagentBridge.warning) {
+        throw new Error(`subagents: AgyRpc.status reported bridges.subagents.warning: ${truncate(String(subagentBridge.warning), 200)}`);
+      }
+    }
+    const statusText = [
+      typeof status.summary === "string" ? status.summary : "",
+      typeof status.markdown === "string" ? status.markdown : "",
+    ].filter(Boolean).join("\n");
+    if (!statusText.trim()) throw new Error("subagents: AgyRpc.status returned no summary or markdown text");
+    const subagentWarning = statusText.match(/Subagents.*(?:unavailable|disabled|omitted)/i);
+    if (subagentWarning) {
+      throw new Error(`subagents: AgyRpc.status reported a subagent warning/unavailable/omitted message: ${truncate(subagentWarning[0], 200)}`);
+    }
+    if (/Parent session must use the agy-client provider/i.test(statusText)) {
+      throw new Error("subagents: AgyRpc.status reported Parent session must use the agy-client provider");
     }
     const followUp = await runTurnAsserted(ctx, sessionID, "Reply with exactly: SUBAGENT-FOLLOWUP-OK", {}, "subagents follow-up turn");
     return {

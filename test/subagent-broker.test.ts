@@ -72,6 +72,7 @@ interface HarnessOptions {
   readonly homeDir?: string;
   readonly onParentRunsDrained?: (parentSessionID: string) => void;
   readonly onPermissionAssert?: () => void;
+  readonly resolveSessionProviderID?: (sessionID: string) => Promise<string | undefined>;
 }
 
 function makeBrokerContext(harness: BrokerHarness, root = process.cwd(), options: HarnessOptions = {}): any {
@@ -286,6 +287,7 @@ function createHarness(rootOrOpts: string | HarnessOptions = process.cwd()): Bro
     ...(options.getChildAcpSessionID ? { getChildAcpSessionID: options.getChildAcpSessionID } : {}),
     ...(options.homeDir ? { homeDir: options.homeDir } : {}),
     ...(options.onParentRunsDrained ? { onParentRunsDrained: options.onParentRunsDrained } : {}),
+    ...(options.resolveSessionProviderID ? { resolveSessionProviderID: options.resolveSessionProviderID } : {}),
   });
   return harness;
 }
@@ -5848,5 +5850,87 @@ describe("SubagentBroker B33-B35 regressions", () => {
         expect(harness.store.has(storageKey)).toBe(false);
       }, root);
     });
+  });
+
+  test("activeTurnModelID attaches Turn-1 subagent capability and run accepts unset model while rejecting drift", async () => {
+    const providerCalls: string[] = [];
+    await withHarness(async (harness) => {
+      harness.sessions.get("p1").model = undefined;
+      const server = await harness.broker.buildMcpServer("p1", process.cwd(), "build", "gemini-4-neon");
+      expect(server).toBeDefined();
+      expect(brokerInternals(harness.broker).mcpServer.capabilities.get("p1")?.activeTurnModelID).toBe("gemini-4-neon");
+      expect(providerCalls).toEqual([]);
+    }, { resolveSessionProviderID: async (sessionID) => { providerCalls.push(sessionID); return "openai"; } });
+
+    await withHarness(async (harness) => {
+      harness.sessions.get("p1").model = { providerID: "openai", id: "gpt-5.4" };
+      const server = await harness.broker.buildMcpServer("p1", process.cwd(), "build", "gemini-4-neon");
+      expect(server).toBeDefined();
+      expect(brokerInternals(harness.broker).mcpServer.capabilities.get("p1")?.activeTurnModelID).toBe("gemini-4-neon");
+    }, { resolveSessionProviderID: async () => "openai" });
+
+    let runProviderCalls = 0;
+    await withHarness(async (harness) => {
+      harness.sessions.get("p1").model = undefined;
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build", "gemini-4-neon");
+      const outcome = await callSubagentTool(harness, "run", { description: "turn 1 unset model", prompt: "do work", agent: "explore" });
+      expect(outcome.ok).toBe(true);
+      expect(outcome.errorCode).toBeNull();
+      expect(runProviderCalls).toBe(0);
+    }, {
+      defaultModel: { providerID: "openai", id: "gpt-5.4" },
+      resolveSessionProviderID: async () => { runProviderCalls += 1; return "openai"; },
+    });
+
+    await withHarness(async (harness) => {
+      harness.sessions.get("p1").model = undefined;
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build", "gemini-4-neon");
+      harness.sessions.get("p1").model = { providerID: "openai", id: "gpt-5.4" };
+      const outcome = await callSubagentTool(harness, "run", { description: "explicit drift", prompt: "do work", agent: "explore" });
+      expect(outcome).toEqual({ ok: false, childSessionID: null, errorCode: "PROVIDER_MISMATCH" });
+    }, { resolveSessionProviderID: async () => "agy-client" });
+  });
+
+  test("buildMcpServer rejects Orchestrator activeTurnModelID with MODEL_UNSUPPORTED", async () => {
+    for (const model of [undefined, { providerID: "agy-client", id: "gemini-4-neon" }]) {
+      await withHarness(async (harness) => {
+        harness.sessions.get("p1").model = model;
+        let caught: any;
+        try {
+          await harness.broker.buildMcpServer("p1", process.cwd(), "build", "gemini-pro-orchestrator-neon");
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught?.code).toBe("MODEL_UNSUPPORTED");
+        expect(brokerInternals(harness.broker).mcpServer.capabilities.has("p1")).toBe(false);
+      }, { resolveSessionProviderID: async () => "agy-client" });
+    }
+  });
+
+  test("buildMcpServer without activeTurnModelID falls back to resolveSessionProviderID when session.model is unset", async () => {
+    await withHarness(async (harness) => {
+      harness.sessions.get("p1").model = undefined;
+      const server = await harness.broker.buildMcpServer("p1", process.cwd(), "build");
+      expect(server).toBeDefined();
+      expect(brokerInternals(harness.broker).mcpServer.capabilities.get("p1")?.activeTurnModelID).toBeUndefined();
+    }, { resolveSessionProviderID: async () => "agy-client" });
+
+    await withHarness(async (harness) => {
+      harness.sessions.get("p1").model = undefined;
+      let caught: any;
+      try { await harness.broker.buildMcpServer("p1", process.cwd(), "build"); } catch (err) { caught = err; }
+      expect(caught?.code).toBe("PROVIDER_MISMATCH");
+    }, { resolveSessionProviderID: async () => "openai" });
+
+    const providerCalls: string[] = [];
+    await withHarness(async (harness) => {
+      harness.sessions.get("p1").model = { providerID: "openai", id: "gpt-5.4" };
+      let caught: any;
+      try { await harness.broker.buildMcpServer("p1", process.cwd(), "build"); } catch (err) { caught = err; }
+      expect(caught?.code).toBe("PROVIDER_MISMATCH");
+      expect(providerCalls).toEqual([]);
+    }, { resolveSessionProviderID: async (sessionID) => { providerCalls.push(sessionID); return "agy-client"; } });
   });
 });

@@ -69,10 +69,13 @@ interface BrokerApp {
   revokeCapOnlyPreservesRunsIssue: string | null;
   restoredParentLifecycleOk: boolean;
   restoredParentLifecycleIssue: string | null;
+  unsetModelAttachIssue: string | null;
   activeInterruptedWrites: number;
   maxConcurrentInterruptedWrites: number;
   discoveryFaultIssue: string | null;
   discoveryFaultProbes: number;
+  discoveryFaultEpoch: number;
+  unsetModelAttachActive: boolean;
   readonly hookRefs: Partial<Record<"evaluate" | "context" | "beforeTool", (event: any) => any>>;
 }
 
@@ -110,6 +113,7 @@ interface BrokerSnapshot {
   readonly revokeCapOnlyPreservesRunsIssue: string | null;
   readonly restoredParentLifecycleOk: boolean;
   readonly restoredParentLifecycleIssue: string | null;
+  readonly unsetModelAttachIssue: string | null;
   readonly maxConcurrentInterruptedWrites: number;
   readonly discoveryFaultIssue: string | null;
 }
@@ -140,6 +144,7 @@ type Action =
   | { readonly op: "toggleAgentListFault" }
   | { readonly op: "probeRestrictedServer" }
   | { readonly op: "probeDiscoveryFaultServer" }
+  | { readonly op: "probeUnsetModelParentAttach" }
   | { readonly op: "persistInterrupted" }
   | { readonly op: "dispose" }
   | { readonly op: "reloadAfterDispose" };
@@ -190,6 +195,7 @@ type Reply =
   | { readonly op: "toggleAgentListFault" }
   | { readonly op: "probeRestrictedServer"; readonly gotServer: boolean }
   | { readonly op: "probeDiscoveryFaultServer"; readonly ok: boolean }
+  | { readonly op: "probeUnsetModelParentAttach"; readonly ok: boolean }
   | { readonly op: "persistInterrupted"; readonly ok: boolean }
   | { readonly op: "dispose" }
   | { readonly op: "reloadAfterDispose"; readonly restoredCount: number; readonly expectedCount: number };
@@ -521,10 +527,13 @@ function createBrokerApp(): BrokerApp {
     revokeCapOnlyPreservesRunsIssue: null,
     restoredParentLifecycleOk: false,
     restoredParentLifecycleIssue: null,
+    unsetModelAttachIssue: null,
     activeInterruptedWrites: 0,
     maxConcurrentInterruptedWrites: 0,
     discoveryFaultIssue: null,
     discoveryFaultProbes: 0,
+    discoveryFaultEpoch: 0,
+    unsetModelAttachActive: false,
     hookRefs: {},
   };
   app.broker = new SubagentBroker(makeBrokerContext(app), process.cwd());
@@ -1198,6 +1207,7 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
     }
 
     if (action.op === "toggleAgentListFault") {
+      app.discoveryFaultEpoch += 1;
       app.agentListFailing = !app.agentListFailing;
       await app.broker.handleEvent({ type: "agent.updated" });
       return { op: "toggleAgentListFault" };
@@ -1217,6 +1227,7 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       const mcp = (broker as any).mcpServer as { capabilities: Map<string, unknown> };
       let ok = false;
       app.discoveryFaultProbes += 1;
+      app.discoveryFaultEpoch += 1;
       try {
         await broker.issueCapability("p3", process.cwd(), "build");
         await broker.handleEvent({ type: "agent.updated" });
@@ -1231,6 +1242,103 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       }
       if (!ok && !app.discoveryFaultIssue) app.discoveryFaultIssue = "discovery fault revoked p3 capability or returned a server";
       return { op: "probeDiscoveryFaultServer", ok };
+    }
+
+    if (action.op === "probeUnsetModelParentAttach") {
+      const broker = app.broker;
+      const unavailable = () => app.disposed || !broker.isEnabled || broker !== app.broker || app.agentListFailing;
+      if (unavailable() || app.discoveryFaultProbes > 0 || app.unsetModelAttachActive) {
+        return { op: "probeUnsetModelParentAttach", ok: true };
+      }
+      const epoch = app.discoveryFaultEpoch;
+      const transient = () => app.discoveryFaultProbes > 0 || app.discoveryFaultEpoch !== epoch;
+      const fail = (message: string): { readonly op: "probeUnsetModelParentAttach"; readonly ok: boolean } => {
+        if (unavailable() || transient()) return { op: "probeUnsetModelParentAttach", ok: true };
+        app.unsetModelAttachIssue ??= message;
+        return { op: "probeUnsetModelParentAttach", ok: false };
+      };
+      const buildServer = async (modelID: string) => {
+        let server: Awaited<ReturnType<SubagentBroker["buildMcpServer"]>> | undefined = undefined;
+        for (let attempt = 0; attempt < 20; attempt += 1) {
+          if (unavailable() || transient()) return { skipped: true, server: undefined };
+          server = await broker.buildMcpServer("p-unset", process.cwd(), "build", modelID);
+          if (server !== undefined) return { skipped: false, server };
+          if (unavailable() || transient()) return { skipped: true, server: undefined };
+          await yieldTick();
+        }
+        return { skipped: false, server };
+      };
+      // SAFETY: tear probe inspects private mcpServer capabilities map to verify activeTurnModelID storage.
+      const mcp = (broker as any).mcpServer as { capabilities: Map<string, SubagentCapability> };
+      let childID: string | null = null;
+      let rpcId = 0;
+      app.unsetModelAttachActive = true;
+      try {
+        app.sessions.set("p-unset", {
+          id: "p-unset",
+          agent: "build",
+          model: undefined,
+          location: { directory: process.cwd() },
+          permissions: [],
+        });
+        const first = await buildServer("gemini-4-neon");
+        if (first.skipped) return { op: "probeUnsetModelParentAttach", ok: true };
+        const cap = mcp.capabilities.get("p-unset");
+        if (first.server === undefined || cap?.activeTurnModelID !== "gemini-4-neon") {
+          return fail(`server=${first.server !== undefined} activeTurnModelID=${String(cap?.activeTurnModelID)}`);
+        }
+        const target = { broker, cap, nextRpcId: rpcId };
+        const outcome = await callSubagentTool(target, "run", { description: "unset model attach task", prompt: "do work", agent: "explore" });
+        rpcId = target.nextRpcId;
+        childID = outcome.childSessionID;
+        if (!outcome.ok) return fail(`runOk=${outcome.ok} code=${outcome.errorCode}`);
+        const child = childID ? (app.sessions.get(childID) as ChildState | undefined) : undefined;
+        if (child) {
+          child.inFlightPrompts = 0;
+          flushWaiters(child);
+        }
+        let unsupportedCode = "RESOLVED";
+        try {
+          await broker.buildMcpServer("p-unset", process.cwd(), "build", "gemini-pro-orchestrator-neon");
+        } catch (error) {
+          unsupportedCode = errorCodeOf(error);
+        }
+        if (unsupportedCode !== "MODEL_UNSUPPORTED") return fail(`orchestratorCode=${unsupportedCode}`);
+        const reattach = await buildServer("gemini-4-neon");
+        if (reattach.skipped) return { op: "probeUnsetModelParentAttach", ok: true };
+        const reCap = mcp.capabilities.get("p-unset");
+        if (reattach.server === undefined || !reCap) {
+          return fail(`reattachServer=${reattach.server !== undefined} reCap=${Boolean(reCap)}`);
+        }
+        const parent = app.sessions.get("p-unset");
+        if (!parent) return fail("p-unset session missing before model mutation");
+        parent.model = { providerID: "openai", id: "gpt-5.4" };
+        const mismatchTarget = { broker, cap: reCap, nextRpcId: rpcId };
+        const mismatch = await callSubagentTool(mismatchTarget, "run", { description: "unset model mismatch task", prompt: "do work", agent: "explore" });
+        rpcId = mismatchTarget.nextRpcId;
+        if (mismatch.ok || mismatch.errorCode !== "PROVIDER_MISMATCH") {
+          return fail(`mismatchOk=${mismatch.ok} mismatchCode=${mismatch.errorCode}`);
+        }
+        return { op: "probeUnsetModelParentAttach", ok: true };
+      } catch (error) {
+        return fail(`threw=${errorCodeOf(error)}`);
+      } finally {
+        if (childID) {
+          const child = app.sessions.get(childID) as ChildState | undefined;
+          if (child) {
+            child.inFlightPrompts = 0;
+            flushWaiters(child);
+          }
+        }
+        await broker.revokeSession("p-unset").catch(() => {});
+        if (childID) {
+          const childIndex = app.knownChildren.indexOf(childID);
+          if (childIndex >= 0) app.knownChildren.splice(childIndex, 1);
+          app.sessions.delete(childID);
+        }
+        app.sessions.delete("p-unset");
+        app.unsetModelAttachActive = false;
+      }
     }
 
     if (action.op === "persistInterrupted") {
@@ -1341,6 +1449,7 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       revokeCapOnlyPreservesRunsIssue: app.revokeCapOnlyPreservesRunsIssue,
       restoredParentLifecycleOk: app.restoredParentLifecycleOk,
       restoredParentLifecycleIssue: app.restoredParentLifecycleIssue,
+      unsetModelAttachIssue: app.unsetModelAttachIssue,
       maxConcurrentInterruptedWrites: app.maxConcurrentInterruptedWrites,
       discoveryFaultIssue: app.discoveryFaultIssue,
     };
@@ -1395,6 +1504,7 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
     options.push(choice({ op: "probeRestrictedServer" }, 2));
     if (!snap.disposed) {
       options.push(choice({ op: "probeDiscoveryFaultServer" }, 2));
+      options.push(choice({ op: "probeUnsetModelParentAttach" }, 2));
       options.push(choice({ op: "persistInterrupted" }, 3));
     }
     if (!snap.disposed) options.push(choice({ op: "dispose" }, 1));
@@ -1483,6 +1593,9 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
     }
     if (sent.action.op === "probeDiscoveryFaultServer" && reply.op === "probeDiscoveryFaultServer") {
       assert(reply.ok, "discovery-fault-does-not-revoke", "discovery failure during buildMcpServer revoked an active capability or running subagent");
+    }
+    if (sent.action.op === "probeUnsetModelParentAttach" && reply.op === "probeUnsetModelParentAttach") {
+      assert(reply.ok, "unset-model-parent-attach-probe-succeeds", "probeUnsetModelParentAttach failed to exercise unset-model parent attach");
     }
     if (sent.action.op === "persistInterrupted" && reply.op === "persistInterrupted") {
       assert(reply.ok, "persist-interrupted-runs-resolves", "persistInterruptedRuns rejected during concurrent execution");
@@ -1646,6 +1759,11 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
       snap.restoredParentLifecycleIssue === null,
       "restored-parent-lifecycle-cancels-without-cap",
       `restoredParentLifecycleWithoutCap failed: ${snap.restoredParentLifecycleIssue ?? ""}`,
+    );
+    assert(
+      snap.unsetModelAttachIssue === null,
+      "unset-model-parent-attaches-with-turn-model",
+      `unsetModelParentAttach failed: ${snap.unsetModelAttachIssue ?? ""}`,
     );
   },
 });

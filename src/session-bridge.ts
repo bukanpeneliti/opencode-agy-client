@@ -2974,7 +2974,7 @@ export class AgySessionBridge {
     if (opts?.disposeProc !== false) await proc.dispose(opts?.graceMs).catch(() => {});
   }
 
-  private async buildMcpServers(sessionID: string, cwd: string, includeSubagents = true, parentAgent?: string, includeSkills = false, includeWorktrees = true, includeMcpForward = true) {
+  private async buildMcpServers(sessionID: string, cwd: string, includeSubagents = true, parentAgent?: string, includeSkills = false, includeWorktrees = true, includeMcpForward = true, activeModelID?: string) {
     if (this.codeModeEnabled && this.codeModeHost && !this.codeModeRuntimePrewarmed) {
       this.codeModeRuntimePrewarmed = true;
       void prewarmCodeModeRuntime().catch(() => {});
@@ -2994,7 +2994,7 @@ export class AgySessionBridge {
       attach(this.codeModeHost, this.codeModeEnabled, () => this.codeModeHost!.buildMcpServer(sessionID, cwd), (w) => { this.codeModeWarning = w; }),
       attach(this.skillBridgeHost, this.skillsEnabled && includeSkills, () => this.skillBridgeHost!.buildMcpServer(sessionID, cwd), (w) => { this.skillBridgeWarning = w; }),
       attach(this.worktreeBridgeHost, this.worktreesEnabled && includeWorktrees, () => this.worktreeBridgeHost!.buildMcpServer(sessionID, cwd), (w) => { this.worktreeBridgeWarning = w; }),
-      attach(this.bridgeOptions.subagentBroker, includeSubagents, () => this.bridgeOptions.subagentBroker!.buildMcpServer(sessionID, cwd, parentAgent), (w) => { subagentWarning = w ?? this.bridgeOptions.subagentWarning; this.subagentWarning = subagentWarning ? scrubSecrets(subagentWarning) : undefined; }),
+      attach(this.bridgeOptions.subagentBroker, includeSubagents, () => this.bridgeOptions.subagentBroker!.buildMcpServer(sessionID, cwd, parentAgent, activeModelID), (w) => { subagentWarning = w ?? this.bridgeOptions.subagentWarning; this.subagentWarning = subagentWarning ? scrubSecrets(subagentWarning) : undefined; }),
     ]);
     for (const res of [codeRes, skillRes, worktreeRes, subagentRes]) {
       if (res.srv) { servers.push(res.srv); eagerServerNames.push(res.srv.name); hasPluginHostedMcp = true; }
@@ -3434,7 +3434,7 @@ export class AgySessionBridge {
       const wantWt = this.worktreesEnabled && !s.isChildSession;
       assertActive();
       if (s.startLock) continue;
-      if (s.proc && !s.proc.isClosed && s.acpSessionId && s.authIdentity === auth.identity && s.codeModeDesired === this.codeModeEnabled && s.worktreeBridgeDesired === wantWt && s.skillBridgeDesired === wantSk && (wantSub === undefined || (s.subagentDesired === wantSub && (!wantSub || s.subagentAgent === s.agent)))) {
+      if (s.proc && !s.proc.isClosed && s.acpSessionId && s.authIdentity === auth.identity && s.codeModeDesired === this.codeModeEnabled && s.worktreeBridgeDesired === wantWt && s.skillBridgeDesired === wantSk && (wantSub === undefined || (s.subagentDesired === wantSub && (!wantSub || (s.subagentAgent === s.agent && (s.subagentAttached === true || s.subagentOmittedForCatalog === true)))))) {
         return { proc: s.proc, acpSessionId: s.acpSessionId, sessionState: "live" };
       }
 
@@ -3501,12 +3501,13 @@ export class AgySessionBridge {
           s.isChildSession = Boolean(s.isChildSession || infoIsChild || this.isBrokerChildSession(s.sessionID));
           const isBrokerReadOnlyChild = Boolean(this.bridgeOptions.subagentBroker?.isReadOnlyChildSession?.(s.sessionID));
           s.isReadOnlySubagentChild = Boolean(s.isReadOnlySubagentChild || infoIsReadOnlyChild || isBrokerReadOnlyChild);
-          includeSub = !s.isChildSession && this.isSubagentBrokerEnabled() && !isOrchestratorModel(knownModelId ?? infoModelId);
+          const resolvedModelId = knownModelId ?? infoModelId;
+          includeSub = !s.isChildSession && this.isSubagentBrokerEnabled() && !isOrchestratorModel(resolvedModelId);
           const includeWorktrees = !s.isChildSession, includeMcpForward = !s.isReadOnlySubagentChild;
           includeSk = await this.shouldEnableSkillBridge(s);
           assertActive();
           let mcp: Awaited<ReturnType<AgySessionBridge["buildMcpServers"]>>;
-          try { mcp = await this.buildMcpServers(s.sessionID, s.cwd, includeSub, s.agent, includeSk, includeWorktrees, includeMcpForward); }
+          try { mcp = await this.buildMcpServers(s.sessionID, s.cwd, includeSub, s.agent, includeSk, includeWorktrees, includeMcpForward, resolvedModelId); }
           catch (err) { await this.revokeSessionCapabilities(s.sessionID, { preserveSubagentRuns: true }).catch(() => {}); throw err; }
           if (setupAbort.signal.aborted || this.disposed || s.deleted || this.sessions.get(s.sessionID) !== s) await this.revokeSessionCapabilities(s.sessionID, { preserveSubagentRuns: true }).catch(() => {});
           assertActive();
@@ -3606,7 +3607,7 @@ export class AgySessionBridge {
               : await this.loadAgentSystem(s.cwd, activeAgent).catch(() => undefined);
             const customContained = Boolean(customAgentSys && isPromptTextAlreadyContained(customAgentSys, baseIns));
             if (customAgentSys && !customContained) {
-              agentAppendBlock = wrapActiveAgentInstructions(activeAgent, customAgentSys, includeSub);
+              agentAppendBlock = wrapActiveAgentInstructions(activeAgent, customAgentSys, subagentAttached);
             }
             nextAgentHash = customAgentSys && !customContained ? hashAgentSystemText(customAgentSys) : undefined;
           }

@@ -18,7 +18,7 @@ const SUBAGENT_PERMISSION_ACTION = "opencode_agy_client.subagent";
 
 interface SubagentModel { readonly providerID: string; readonly id: string; readonly variant?: string; }
 interface ChatModelInfo { readonly providerID: string; readonly id: string; readonly variants: readonly string[]; }
-export interface SubagentCapability extends McpSessionCapability { readonly parentSessionID: string; readonly parentAgent: string; readonly cwd: string; }
+export interface SubagentCapability extends McpSessionCapability { readonly parentSessionID: string; readonly parentAgent: string; readonly cwd: string; readonly activeTurnModelID?: string; }
 type Capability = SubagentCapability;
 interface SessionInfo {
   readonly id: string; readonly parentID?: string; readonly agent?: string;
@@ -1031,21 +1031,23 @@ export class SubagentBroker {
     try { await this.startPromise; } finally { this.startPromise = undefined; }
   }
 
-  private async resolveValidatedParent(parentSessionID: string, cwd: string, parentAgent?: string) {
+  private async resolveValidatedParent(parentSessionID: string, cwd: string, parentAgent?: string, activeModelID?: string) {
     if (!parentSessionID) throw new SubagentFailure("INVALID_PARENT", "A parent session ID is required");
     if (typeof cwd !== "string" || !cwd.trim()) throw new SubagentFailure("INVALID_WORKSPACE", "A workspace directory is required");
     const norm = await canonicalizePathAsync(cwd);
     if (!isPathInsideRoot(this.workspaceRoot, norm)) throw new SubagentFailure("INVALID_WORKSPACE", "SubagentRun directory is outside the plugin workspace");
-    const { info: parent, canonicalDir } = await this.revalidateParent({ parentSessionID, parentCwd: norm }, { parentCwdCanonical: true });
-    return { resolvedAgent: nonEmpty(parentAgent) || nonEmpty(parent.agent) || "build", boundCwd: canonicalDir };
+    const activeTurnModelID = nonEmpty(activeModelID);
+    const { info: parent, canonicalDir } = await this.revalidateParent({ parentSessionID, parentCwd: norm }, { parentCwdCanonical: true, ...(activeTurnModelID ? { resolvedProviderID: ACP_PROVIDER_ID, activeModelID: activeTurnModelID } : {}) });
+    return { resolvedAgent: nonEmpty(parentAgent) || nonEmpty(parent.agent) || "build", boundCwd: canonicalDir, activeTurnModelID };
   }
 
-  private capabilityOptions(parentSessionID: string, boundCwd: string, resolvedAgent: string) {
+  private capabilityOptions(parentSessionID: string, boundCwd: string, resolvedAgent: string, activeTurnModelID?: string) {
+    const activeModelID = nonEmpty(activeTurnModelID) || undefined;
     return {
       sessionID: parentSessionID, tokenEncoding: "base64url" as const,
-      canReuse: (ex: Capability) => normalizePathKey(ex.cwd) === normalizePathKey(boundCwd) && ex.parentAgent === resolvedAgent,
+      canReuse: (ex: Capability) => normalizePathKey(ex.cwd) === normalizePathKey(boundCwd) && ex.parentAgent === resolvedAgent && ex.activeTurnModelID === activeModelID,
       onBeforeRotate: async () => { await this.revokeSession(parentSessionID, { cancelActiveRuns: false }).catch(() => {}); },
-      create: (base: McpSessionCapability): Capability => ({ ...base, parentSessionID, parentAgent: resolvedAgent, cwd: boundCwd }),
+      create: (base: McpSessionCapability): Capability => ({ ...base, parentSessionID, parentAgent: resolvedAgent, cwd: boundCwd, ...(activeModelID ? { activeTurnModelID: activeModelID } : {}) }),
     };
   }
 
@@ -1062,21 +1064,21 @@ export class SubagentBroker {
     }
   }
 
-  async issueCapability(parentSessionID: string, cwd: string, parentAgent?: string): Promise<SubagentCapability> {
+  async issueCapability(parentSessionID: string, cwd: string, parentAgent?: string, activeModelID?: string): Promise<SubagentCapability> {
     if (this.disposed) throw new SubagentFailure("DISPOSED", "Subagent broker has been shut down");
-    const { resolvedAgent, boundCwd } = await this.resolveValidatedParent(parentSessionID, cwd, parentAgent);
-    return this.withDisposedGuard(async () => ({ ...(await this.mcpServer.issueCapability(this.capabilityOptions(parentSessionID, boundCwd, resolvedAgent))) }));
+    const { resolvedAgent, boundCwd, activeTurnModelID } = await this.resolveValidatedParent(parentSessionID, cwd, parentAgent, activeModelID);
+    return this.withDisposedGuard(async () => ({ ...(await this.mcpServer.issueCapability(this.capabilityOptions(parentSessionID, boundCwd, resolvedAgent, activeTurnModelID))) }));
   }
 
-  async buildMcpServer(parentSessionID: string, cwd: string, parentAgent?: string): Promise<AcpHttpMcpServer | undefined> {
+  async buildMcpServer(parentSessionID: string, cwd: string, parentAgent?: string, activeModelID?: string): Promise<AcpHttpMcpServer | undefined> {
     if (!this.isEnabled) return undefined;
-    const { resolvedAgent, boundCwd } = await this.resolveValidatedParent(parentSessionID, cwd, parentAgent);
+    const { resolvedAgent, boundCwd, activeTurnModelID } = await this.resolveValidatedParent(parentSessionID, cwd, parentAgent, activeModelID);
     const { subagents, failed } = await this.discoverSubagentsForParent(boundCwd, resolvedAgent);
     if (failed) return undefined;
     if (subagents.size === 0) { await this.revokeSession(parentSessionID).catch(() => {}); return undefined; }
     await this.start();
     if (!this.isEnabled) return undefined;
-    return this.mcpServer.issueSessionServer({ ...this.capabilityOptions(parentSessionID, boundCwd, resolvedAgent), serverName: SUBAGENT_SERVER_NAME, returnUndefinedOnDisposed: true });
+    return this.mcpServer.issueSessionServer({ ...this.capabilityOptions(parentSessionID, boundCwd, resolvedAgent, activeTurnModelID), serverName: SUBAGENT_SERVER_NAME, returnUndefinedOnDisposed: true });
   }
 
   consumeSettledChildIds(childSessionIDs: readonly string[]): Set<string> {
@@ -2239,7 +2241,7 @@ export class SubagentBroker {
 
   private async revalidateParent(
     ref: { readonly parentSessionID: string; readonly parentCwd: string },
-    options?: { readonly resolvedProviderID?: string; readonly revokeOnFailure?: boolean; readonly parentCwdCanonical?: boolean; readonly prefetchedInfo?: SessionInfo | null },
+    options?: { readonly resolvedProviderID?: string; readonly activeModelID?: string; readonly revokeOnFailure?: boolean; readonly parentCwdCanonical?: boolean; readonly prefetchedInfo?: SessionInfo | null },
   ): Promise<{ readonly info: SessionInfo; readonly canonicalDir: string }> {
     try {
       const info = options?.prefetchedInfo !== undefined ? options.prefetchedInfo : await this.ctx.session.get({ sessionID: ref.parentSessionID }).catch(() => undefined);
@@ -2249,9 +2251,15 @@ export class SubagentBroker {
       }
       if (info.time?.archived) throw new SubagentFailure("INVALID_PARENT", "Parent session is archived");
       const model = info.model ?? (info as any)?.data?.model;
-      const providerID = options?.resolvedProviderID ?? model?.providerID;
+      const activeCapModelID = nonEmpty(this.mcpServer.capabilities.get(ref.parentSessionID)?.activeTurnModelID);
+      let providerID = options?.resolvedProviderID ?? model?.providerID;
+      if (providerID === undefined) {
+        providerID = activeCapModelID
+          ? ACP_PROVIDER_ID
+          : this.resolveSessionProviderID ? await this.resolveSessionProviderID(ref.parentSessionID).catch(() => undefined) : undefined;
+      }
       if (providerID !== ACP_PROVIDER_ID) throw new SubagentFailure("PROVIDER_MISMATCH", `Parent session must use the ${ACP_PROVIDER_ID} provider`);
-      if (isOrchestratorModel(model?.id ?? model?.modelID)) throw new SubagentFailure("MODEL_UNSUPPORTED", "OpenCode subagent is disabled for Antigravity Orchestrator models");
+      if (isOrchestratorModel(options?.activeModelID ?? model?.id ?? model?.modelID ?? activeCapModelID)) throw new SubagentFailure("MODEL_UNSUPPORTED", "OpenCode subagent is disabled for Antigravity Orchestrator models");
       const dir = info.location?.directory;
       const [canonicalDir, canonicalParentCwd] = await Promise.all([
         typeof dir === "string" ? canonicalizePathAsync(dir) : Promise.resolve(""),

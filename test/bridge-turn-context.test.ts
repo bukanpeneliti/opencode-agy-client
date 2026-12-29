@@ -10569,4 +10569,81 @@ describe("session bridge regression fixes Bugs 31-32", () => {
     expect(outcome.rawFinish).toBe("refusal");
     expect(outcome.parked).toBe(false);
   });
+
+  test("root session recovers opencode-subagent attachment on Turn 2 after Turn-1 buildMcpServer failure", async () => {
+    await withTempDir("agy-turn2-subagent-attach-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge } = harness;
+      // SAFETY: test installs a fake subagent broker and inspects private session attachment state.
+      const anyBridge = bridge as any;
+      const sid = "ses_turn2_subagent_recover";
+      const readyStatus = {
+        state: "ready",
+        serverName: "opencode-subagent",
+        activeRuns: 0,
+        maxOutputBytes: 32_768,
+        modelResolution: "override > agent.model > OpenCode default (non-orchestrator)",
+      };
+      const buildArgs: any[][] = [];
+      const fakeBroker: any = {
+        isEnabled: true,
+        hasActiveRuns: () => false,
+        isChildSession: () => false,
+        ownsChildSession: () => false,
+        buildMcpServer: async (...args: any[]) => {
+          buildArgs.push(args);
+          if (buildArgs.length === 1) throw new Error("turn 1 subagent bridge failure");
+          return { type: "http", name: "opencode-subagent", url: "http://127.0.0.1:1/sub", headers: [] };
+        },
+        revokeSession: async () => {},
+        getStatusInfo: () => readyStatus,
+      };
+      anyBridge.bridgeOptions.subagentBroker = fakeBroker;
+      const model = bridge.createLanguageModel("gemini-4-neon");
+      await streamTurn(model, sid);
+      const s = anyBridge.sessions.get(sid);
+      expect(buildArgs).toHaveLength(1);
+      expect(buildArgs[0][3]).toBe("gemini-4-neon");
+      expect(s.subagentAttached).toBe(false);
+      expect(anyBridge.subagentWarning).toContain("turn 1 subagent bridge failure");
+      expect(bridge.getStatusSnapshot(sid).bridges.subagents).toEqual({
+        state: "unavailable",
+        warning: expect.stringContaining("turn 1 subagent bridge failure"),
+      });
+
+      const secondPrompt = [
+        ...userPrompt,
+        { role: "assistant", content: [{ type: "text", text: "Completed" }] },
+        { role: "user", content: [{ type: "text", text: "second turn" }] },
+      ];
+      await streamTurn(model, sid, { prompt: secondPrompt });
+      expect(buildArgs.length).toBeGreaterThanOrEqual(2);
+      expect(buildArgs[1][3]).toBe("gemini-4-neon");
+      expect(s.subagentAttached).toBe(true);
+      expect(anyBridge.subagentWarning).toBeUndefined();
+      expect(bridge.getStatusSnapshot(sid).bridges.subagents).toEqual(readyStatus);
+    });
+  });
+
+  test("root agent wrapper omits subagent instruction when subagent MCP is not attached", async () => {
+    for (const mode of ["throw", "undefined"] as const) {
+      await withHarness(`agy-agent-wrapper-unattached-${mode}-`, (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true, builtins: true }), async (directory, harness) => {
+        const rootID = `ses_agent_wrapper_unattached_${mode}`;
+        const sentence = `When launching OpenCode subagents, call the opencode-subagent MCP "run" tool.`;
+        // SAFETY: test overrides private subagentBroker.buildMcpServer and inspects private session attachment state.
+        const anyBridge = harness.bridge as any;
+        anyBridge.bridgeOptions.subagentBroker.buildMcpServer = mode === "throw"
+          ? async () => { throw new Error("subagent MCP failed"); }
+          : async () => undefined;
+        const model = harness.bridge.createLanguageModel("gemini-4-neon");
+        const alphaOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM" } };
+        await streamTurn(model, rootID, { agent: "alpha", providerOptions: alphaOptions });
+        const append = String(harness.newSessionCalls[0][1]?.antigravity?.systemPrompt?.append ?? "");
+        expect(append).toContain("[Active OpenCode agent: alpha]");
+        expect(append).toContain("ALPHA CUSTOM SYSTEM");
+        expect(append).not.toContain(sentence);
+        expect(anyBridge.sessions.get(rootID).subagentAttached).toBe(false);
+      });
+    }
+  });
 });

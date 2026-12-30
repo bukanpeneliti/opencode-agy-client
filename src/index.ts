@@ -7,7 +7,7 @@ import { abortError, clearAgyQuotaCache, fetchAgyQuotaStructured, formatAgyQuota
 import { isGeneratedQuotaBridgeToken, isValidQuotaBridgeToken, parseEnvQuotaBridgePort, QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV, startAgyQuotaBridge, toQuotaV1Payload, type AgyQuotaBridgeHandle } from "./quota-bridge.js";
 import { CODE_MODE_PLUGIN_TOOL_TARGET } from "./code-mode-config.js";
 import { setBoundedMapEntry } from "./mcp-http.js";
-import { ACP_PROVIDER_ID, defaultContextLimitForModel, flagAcpToolErrors, PLUGIN_ID, sanitizeForAcpModel, sanitizeForNonAcpModel, summarizeTitleFromMessages } from "./prompt-guard.js";
+import { ACP_PROVIDER_ID, defaultContextLimitForModel, extractCompactionCheckpointText, flagAcpToolErrors, PLUGIN_ID, sanitizeForAcpModel, sanitizeForNonAcpModel, summarizeTitleFromMessages } from "./prompt-guard.js";
 import { AgySessionBridge, clearReloadHandoverForLocation, extractOpenCodeDate, extractOpenCodeInstructionsAsync, handoverLocationKey, isTempDirectory, resolveAgentSystem, writeAcpTurnContext } from "./session-bridge.js";
 import { extractOpenCodeSkillEntries } from "./skill-bridge.js";
 import { AgyRpc, type AgyBlockState, type AgyResetSettingsInput, type AgySettingsSnapshot, type AgyUpdateSettingsInput } from "./rpc.js";
@@ -70,6 +70,17 @@ const extractProviderID = (model: unknown): string | undefined => {
   return model && typeof model === "object" && typeof (model as any).providerID === "string" ? (model as any).providerID.trim() || undefined : undefined;
 };
 const isLocalCommandReportMessage = (msg: any) => msg?.role === "user" && Boolean(msg?.metadata?.[ACP_PROVIDER_ID]?.localStatus);
+const isNativeCompactedCheckpointMessage = (msg: any): boolean =>
+  msg?.role === "user" && msg?.metadata?.[ACP_PROVIDER_ID]?.nativeCompacted === true && !msg?.metadata?.[ACP_PROVIDER_ID]?.compactionSkipped;
+const extractLatestCompactionSummary = (messages: unknown): string | undefined => {
+  if (!Array.isArray(messages)) return undefined;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (!isNativeCompactedCheckpointMessage(messages[i])) continue;
+    const summary = extractCompactionCheckpointText(messages[i]);
+    if (summary) return summary;
+  }
+  return undefined;
+};
 const stripLocalReports = (input: any): boolean => {
   if (!Array.isArray(input?.messages) || !input.messages.some(isLocalCommandReportMessage)) return false;
   input.messages = input.messages.filter((m: any) => !isLocalCommandReportMessage(m));
@@ -414,6 +425,7 @@ export default Plugin.define({
         ctx.aisdk.hook("sdk", (input) => { input.sdk = { languageModel: (id: string) => bridge.createLanguageModel(id) }; }, { providerID: ACP_PROVIDER_ID }),
         ctx.aisdk.hook("language", (input) => { input.language = bridge.createLanguageModel(String(input.model.modelID ?? input.model.id)); }, { providerID: ACP_PROVIDER_ID }),
         ctx.session.hook("context", async (input) => {
+          const compactionSummary = input.model?.providerID === ACP_PROVIDER_ID ? extractLatestCompactionSummary(input.messages) : undefined;
           stripLocalReports(input);
           if (input.model?.providerID !== ACP_PROVIDER_ID) { sanitizeForNonAcpModel(input.messages); return; }
           flagAcpToolErrors(input.messages);
@@ -429,7 +441,7 @@ export default Plugin.define({
           bridge.setSessionInstructions(sid, instructions);
           bridge.setSessionSkills(sid, skills);
           bridge.setSessionDate(sid, date);
-          writeAcpTurnContext(input.options, { ...(rawAgentID ? { agent: rawAgentID } : {}), agentSystem, instructions, skills, date });
+          writeAcpTurnContext(input.options, { ...(rawAgentID ? { agent: rawAgentID } : {}), agentSystem, instructions, skills, date, ...(compactionSummary ? { compactionSummary } : {}) });
           input.system = []; input.tools = {};
         }),
         ctx.session.hook("model.request", async (input) => {
@@ -447,10 +459,12 @@ export default Plugin.define({
           bridge.handlePromptAdmitted({ sessionID: input.sessionID, messageID: input.messageID, delivery: input.delivery });
         }),
         ctx.session.hook("generate", (input) => {
+          const compactionSummary = input.model?.providerID === ACP_PROVIDER_ID ? extractLatestCompactionSummary(input.messages) : undefined;
           stripLocalReports(input);
           if (input.model?.providerID !== ACP_PROVIDER_ID) { sanitizeForNonAcpModel(input.messages); return; }
           flagAcpToolErrors(input.messages);
           sanitizeForNonAcpModel(input.messages);
+          if (compactionSummary) writeAcpTurnContext(input.options, { compactionSummary });
           input.system = []; input.tools = {};
         }),
         (async () => {

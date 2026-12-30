@@ -3,7 +3,7 @@ import { APICallError } from "@ai-sdk/provider";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { ACP_PROVIDER_ID, buildHistoryCheckpointWindow, fingerprintPromptGroups, FULL_HANDOFF_MAX_CHARS } from "../src/prompt-guard.js";
+import { ACP_PROVIDER_ID, buildHistoryCheckpointWindow, fingerprintPromptGroups, FULL_HANDOFF_MAX_CHARS, MAX_ACP_PROMPT_BYTES, measureAcpPromptTextBytes } from "../src/prompt-guard.js";
 import { AcpProcess, AcpRpcError, AcpTimeoutError, buildModelCatalog, resolveAcpModelTarget } from "../src/acp-client.js";
 import { lintSourceText } from "../scripts/lint-changed.mjs";
 import { mapAcpStopReason, toUpstreamApiCallError } from "../src/session-errors.js";
@@ -7537,9 +7537,9 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
     });
   });
 
-  test("Fix 3C: full-mode fresh handoff uses FULL_HANDOFF_MAX_CHARS (256k) while delta stays at 64k", async () => {
+  test("Fix 3C: full-mode fresh handoff uses FULL_HANDOFF_MAX_CHARS (128k) while delta stays at 64k", async () => {
     await withHarness("agy-handoff-cap-", (directory) => createBridgeHarness(directory), async (_directory, harness) => {
-        expect(FULL_HANDOFF_MAX_CHARS).toBe(256_000);
+        expect(FULL_HANDOFF_MAX_CHARS).toBe(128_000);
         const largeHistoryPrompt = [
           { role: "user", content: [{ type: "text", text: `START-${"a".repeat(35_000)}` }] },
           { role: "assistant", content: [{ type: "text", text: `MIDDLE-${"b".repeat(40_000)}` }] },
@@ -7548,9 +7548,11 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
         ];
         const sidFresh = "ses_handoff_fresh";
         await streamTurn(harness.bridge.createLanguageModel("gemini-4-neon"), sidFresh, { prompt: largeHistoryPrompt });
-        const freshHandoffText = String(harness.promptCalls[0].blocks[0]?.text ?? "");
+        const freshPrompt = harness.promptCalls[0].blocks;
+        const freshHandoffText = String(freshPrompt[0]?.text ?? "");
         expect(freshHandoffText.length).toBeGreaterThan(64_000);
-        expect(freshHandoffText.length).toBeLessThanOrEqual(FULL_HANDOFF_MAX_CHARS);
+        expect(Buffer.byteLength(freshHandoffText, "utf8")).toBeLessThanOrEqual(FULL_HANDOFF_MAX_CHARS);
+        expect(measureAcpPromptTextBytes(freshPrompt)).toBeLessThanOrEqual(MAX_ACP_PROMPT_BYTES);
         expect(freshHandoffText).toContain("MIDDLE-");
 
         const sidDelta = "ses_handoff_delta";
@@ -10189,6 +10191,202 @@ describe("session bridge regression fixes B11 B12", () => {
       removeGate.release();
       await Promise.all([clearP, persistP]);
       expect(storage.data.get(key)).toEqual({ savedAt: expect.any(Number), reason: "reload", sessions: ["ses_b12_keep"] });
+    });
+  });
+});
+
+describe("Issue #9 fresh handoff byte budget, revival, compaction checkpoint, and /btw", () => {
+  const handoffHeader = "[Conversation handoff from earlier turns in this OpenCode session (plain text only)]";
+
+  test("aggregate 128 KiB UTF-8 budget protects trailing user message and instructions on fresh handoff", async () => {
+    await withHarness("agy-i9-budget-", (directory) => createBridgeHarness(directory), async (_directory, harness) => {
+      const instructionsText = `INS-CANARY-${"I".repeat(20_000)}`;
+      const canaryUser = "Reply ONLY with: CANARY-9481";
+      const agyBag: Record<string, unknown> = {};
+      writeAcpTurnContext(agyBag, { instructions: instructionsText });
+
+      const asciiPrompt = [
+        { role: "user", content: [{ type: "text", text: `HIST-A-${"a".repeat(120_000)}` }] },
+        { role: "assistant", content: [{ type: "text", text: `HIST-B-${"b".repeat(120_000)}` }] },
+        { role: "user", content: [{ type: "text", text: canaryUser }] },
+      ];
+      await streamTurn(harness.bridge.createLanguageModel("gemini-4-neon"), "ses_i9_ascii", {
+        prompt: asciiPrompt,
+        providerOptions: { [ACP_PROVIDER_ID]: agyBag },
+      });
+      const asciiBlocks = harness.promptCalls[0].blocks;
+      expect(measureAcpPromptTextBytes(asciiBlocks)).toBeLessThanOrEqual(MAX_ACP_PROMPT_BYTES);
+      expect(String(asciiBlocks[0]?.text ?? "")).toContain("INS-CANARY-");
+      expect(String(asciiBlocks[1]?.text ?? "")).toContain(handoffHeader);
+      expect(String(asciiBlocks[asciiBlocks.length - 1]?.text ?? "")).toContain("CANARY-9481");
+
+      const cjkPrompt = [
+        { role: "user", content: [{ type: "text", text: `CJK-H-${"中".repeat(60_000)}` }] },
+        { role: "assistant", content: [{ type: "text", text: `CJK-A-${"中".repeat(60_000)}` }] },
+        { role: "user", content: [{ type: "text", text: canaryUser }] },
+      ];
+      await streamTurn(harness.bridge.createLanguageModel("gemini-4-neon"), "ses_i9_cjk", {
+        prompt: cjkPrompt,
+        providerOptions: { [ACP_PROVIDER_ID]: agyBag },
+      });
+      const cjkBlocks = harness.promptCalls[1].blocks;
+      expect(measureAcpPromptTextBytes(cjkBlocks)).toBeLessThanOrEqual(MAX_ACP_PROMPT_BYTES);
+      expect(String(cjkBlocks[0]?.text ?? "")).toContain("INS-CANARY-");
+      expect(String(cjkBlocks[1]?.text ?? "")).toContain(handoffHeader);
+      expect(String(cjkBlocks[cjkBlocks.length - 1]?.text ?? "")).toContain("CANARY-9481");
+    });
+  });
+
+  test("omits fresh handoff cleanly when mandatory blocks exceed MAX_ACP_PROMPT_BYTES", async () => {
+    await withHarness("agy-i9-mandatory-overflow-", (directory) => createBridgeHarness(directory), async (_directory, harness) => {
+      const hugeUser = `USER-OVERFLOW-${"u".repeat(MAX_ACP_PROMPT_BYTES + 100)}`;
+      const prompt = [
+        { role: "user", content: [{ type: "text", text: "Old history that must be omitted" }] },
+        { role: "user", content: [{ type: "text", text: hugeUser }] },
+      ];
+      await streamTurn(harness.bridge.createLanguageModel("gemini-4-neon"), "ses_i9_overflow", { prompt });
+      const sentBlocks = harness.promptCalls[0].blocks;
+      expect(sentBlocks.some((b: any) => typeof b?.text === "string" && b.text.includes(handoffHeader))).toBe(false);
+      expect(String(sentBlocks[sentBlocks.length - 1]?.text ?? "")).toContain("USER-OVERFLOW-");
+    });
+  });
+
+  test("stale-target revival to a fresh ACP session emits one handoff block without duplication", async () => {
+    await withHarness("agy-i9-revive-", (directory) => createBridgeHarness(directory), async (_directory, harness) => {
+      const model = harness.bridge.createLanguageModel("gemini-4-neon");
+      const agyBag: Record<string, unknown> = {};
+      writeAcpTurnContext(agyBag, { instructions: "REVIVE-INS-OK" });
+      const prompt = [
+        { role: "user", content: [{ type: "text", text: `PRIOR-${"p".repeat(60_000)}` }] },
+        { role: "assistant", content: [{ type: "text", text: `REPLY-${"r".repeat(40_000)}` }] },
+        { role: "user", content: [{ type: "text", text: "REVIVE-CANARY-OK" }] },
+      ];
+
+      // SAFETY: test mutates private session target ID to exercise stale-target revival before stream read.
+      const internal = harness.bridge as any;
+      // Case 1: initial ensured.sessionState === "fresh"
+      const sidFresh = "ses_i9_revive_fresh";
+      const freshRes = await model.doStream({
+        headers: primaryHeaders(sidFresh, "build"),
+        prompt,
+        providerOptions: { [ACP_PROVIDER_ID]: agyBag },
+      } as never);
+      internal.sessions.get(sidFresh).acpSessionId = undefined;
+      await drainStream(freshRes.stream);
+      const freshBlocks = harness.promptCalls[0].blocks;
+      const freshHandoffs = freshBlocks.filter((b: any) => typeof b?.text === "string" && b.text.includes(handoffHeader));
+      expect(freshHandoffs).toHaveLength(1);
+      expect(String(freshBlocks[0]?.text ?? "")).toContain("REVIVE-INS-OK");
+      expect(String(freshBlocks[1]?.text ?? "")).toContain(handoffHeader);
+      expect(String(freshBlocks[freshBlocks.length - 1]?.text ?? "")).toContain("REVIVE-CANARY-OK");
+      expect(measureAcpPromptTextBytes(freshBlocks)).toBeLessThanOrEqual(MAX_ACP_PROMPT_BYTES);
+
+      // Case 2: initial ensured.sessionState === "live"
+      const sidLive = "ses_i9_revive_live";
+      await streamTurn(model, sidLive, { prompt: [{ role: "user", content: [{ type: "text", text: "warmup" }] }] });
+      const liveRes = await model.doStream({
+        headers: primaryHeaders(sidLive, "build"),
+        prompt,
+        providerOptions: { [ACP_PROVIDER_ID]: agyBag },
+      } as never);
+      internal.sessions.get(sidLive).acpSessionId = undefined;
+      await drainStream(liveRes.stream);
+      const liveBlocks = harness.promptCalls[2].blocks;
+      const liveHandoffs = liveBlocks.filter((b: any) => typeof b?.text === "string" && b.text.includes(handoffHeader));
+      expect(liveHandoffs).toHaveLength(1);
+      expect(String(liveBlocks[0]?.text ?? "")).toContain("REVIVE-INS-OK");
+      expect(String(liveBlocks[1]?.text ?? "")).toContain(handoffHeader);
+      expect(String(liveBlocks[liveBlocks.length - 1]?.text ?? "")).toContain("REVIVE-CANARY-OK");
+      expect(measureAcpPromptTextBytes(liveBlocks)).toBeLessThanOrEqual(MAX_ACP_PROMPT_BYTES);
+    });
+  });
+
+  test("fresh handoff preserves native compaction checkpoint once, falls back to session.context, and excludes compactionSkipped", async () => {
+    await withHarness("agy-i9-compact-", (directory) => createBridgeHarness(directory), async (_directory, harness) => {
+      const model = harness.bridge.createLanguageModel("gemini-4-neon");
+      let contextRows: any[] = [];
+      // SAFETY: test stubs private ctx.session.context to verify compaction checkpoint and fallback handling.
+      (harness.bridge as any).ctx.session.context = async () => contextRows;
+
+      const agyBag: Record<string, unknown> = {};
+      writeAcpTurnContext(agyBag, { compactionSummary: "COMPACT-CANARY-771" });
+
+      // Empty priorPrompt with matching native compaction record in session.context
+      contextRows = [
+        { type: "compaction", status: "completed", summary: "COMPACT-CANARY-771", metadata: { "agy-client": { localStatus: true, nativeCompacted: true } } },
+      ];
+      await streamTurn(model, "ses_i9_compact_empty", {
+        prompt: [{ role: "user", content: [{ type: "text", text: "Continue after compact" }] }],
+        providerOptions: { [ACP_PROVIDER_ID]: agyBag },
+      });
+      const emptyText = String(harness.promptCalls[0].blocks[0]?.text ?? "");
+      expect(emptyText.split("COMPACT-CANARY-771").length - 1).toBe(1);
+
+      // Post-compaction turns in priorPrompt with matching native compaction record
+      await streamTurn(model, "ses_i9_compact_turns", {
+        prompt: [
+          { role: "user", content: [{ type: "text", text: "Post-compact turn" }] },
+          { role: "assistant", content: [{ type: "text", text: "Post-compact reply" }] },
+          { role: "user", content: [{ type: "text", text: "Next question" }] },
+        ],
+        providerOptions: { [ACP_PROVIDER_ID]: agyBag },
+      });
+      const turnsText = String(harness.promptCalls[1].blocks[0]?.text ?? "");
+      expect(turnsText.split("COMPACT-CANARY-771").length - 1).toBe(1);
+      expect(turnsText).toContain("Post-compact turn");
+
+      // Local-status-only priorPrompt falls back to loadPriorMessagesFromContext when handoffBudget >= 160
+      contextRows = [
+        { type: "user", text: "CTX-FALLBACK-OK" },
+        { type: "assistant", content: [{ type: "text", text: "Noted" }] },
+        { type: "user", text: "Follow up" },
+      ];
+      await streamTurn(model, "ses_i9_ctx_fallback", {
+        prompt: [
+          { role: "assistant", providerMetadata: { "agy-client": { localStatus: true } }, content: [{ type: "text", text: "Local status only" }] },
+          { role: "user", content: [{ type: "text", text: "Follow up" }] },
+        ],
+      });
+      expect(String(harness.promptCalls[2].blocks[0]?.text ?? "")).toContain("CTX-FALLBACK-OK");
+
+      // compactionSkipped notice stays excluded when priorPrompt is empty
+      contextRows = [
+        { type: "compaction", status: "completed", summary: "Antigravity manages conversation context directly. Local compaction was skipped.", metadata: { "agy-client": { localStatus: true, compactionSkipped: true } } },
+      ];
+      await streamTurn(model, "ses_i9_compact_skipped", {
+        prompt: [{ role: "user", content: [{ type: "text", text: "After skipped compact" }] }],
+      });
+      const skippedBlocks = harness.promptCalls[3].blocks;
+      expect(skippedBlocks.some((b: any) => typeof b?.text === "string" && b.text.includes("Local compaction was skipped"))).toBe(false);
+    });
+  });
+
+  test("/btw generate respects MAX_ACP_PROMPT_BYTES and preserves compactionSummary on non-fork fresh handoff", async () => {
+    await withHarness("agy-i9-btw-", (directory) => createBridgeHarness(directory), async (_directory, harness) => {
+      const model = harness.bridge.createLanguageModel("gemini-4-neon");
+      const largeBtwQuestion = `BTW-TAIL-${"q".repeat(75_000)}`;
+      await streamTurn(model, "ses_i9_btw_budget", {
+        kind: "generate",
+        prompt: [
+          { role: "user", content: [{ type: "text", text: `BTW-PRIOR-${"p".repeat(120_000)}` }] },
+          { role: "assistant", content: [{ type: "text", text: `BTW-REPLY-${"r".repeat(60_000)}` }] },
+          { role: "user", content: [{ type: "text", text: largeBtwQuestion }] },
+        ],
+      });
+      const budgetBlocks = harness.promptCalls[0].blocks;
+      expect(measureAcpPromptTextBytes(budgetBlocks)).toBeLessThanOrEqual(MAX_ACP_PROMPT_BYTES);
+      expect(String(budgetBlocks[budgetBlocks.length - 1]?.text ?? "")).toContain("BTW-TAIL-");
+
+      const agyBag: Record<string, unknown> = {};
+      writeAcpTurnContext(agyBag, { compactionSummary: "BTW-COMPACT-CANARY-99" });
+      await streamTurn(model, "ses_i9_btw_compact", {
+        kind: "generate",
+        prompt: [{ role: "user", content: [{ type: "text", text: "Quick side question" }] }],
+        providerOptions: { [ACP_PROVIDER_ID]: agyBag },
+      });
+      const compactBlocks = harness.promptCalls[1].blocks;
+      expect(compactBlocks.some((b: any) => typeof b?.text === "string" && b.text.includes("BTW-COMPACT-CANARY-99"))).toBe(true);
+      expect(String(compactBlocks[compactBlocks.length - 1]?.text ?? "")).toContain("Quick side question");
     });
   });
 });

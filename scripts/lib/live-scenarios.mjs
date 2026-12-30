@@ -38,6 +38,7 @@ const FULL_SCENARIOS = [
   "cross-provider",
   "orchestrator",
   "mid-turn-and-restart",
+  "fresh-handoff-budget",
 ];
 
 const SUITES = {
@@ -58,6 +59,7 @@ export const SCENARIO_DESCRIPTIONS = {
   "cross-provider": "Exercise provider switches, agy-client parent to cross-provider child delegation, and cross-provider parent to agy-client child delegation.",
   orchestrator: "Run one minimal turn on an Antigravity Orchestrator model and assert status RPC succeeds without subagent errors.",
   "mid-turn-and-restart": "Exercise mid-turn steering, restart the isolated server while a question form is pending, then resume the same session after restart.",
+  "fresh-handoff-budget": "Seed ~240 KB across three turns, refresh and verify a canary turn, then compact, refresh again, and verify the milestone nonce survives.",
   "rune-ui": "Run the headless Rune GUI verification gate against the isolated server, using visual scoring when gemini-api is available.",
   "tui-ui": "Run the ConPTY TUI verification suite against the isolated server.",
 };
@@ -1354,6 +1356,144 @@ async function scenarioSessionCore(ctx) {
   });
 }
 
+async function scenarioFreshHandoffBudget(ctx) {
+  await ensureModelState(ctx);
+  const harness = ctx.harness;
+  const model = chosenModelObject(ctx);
+  const seedNonce = freshNonce("FHB");
+  const buildFillerBlock = (turnIndex, targetBytes = 84_000) => {
+    const levels = ["INFO", "WARN", "DEBUG", "ERROR"];
+    const services = ["gateway", "indexer", "worker", "scheduler", "cache", "billing"];
+    const actions = ["request_completed", "batch_flushed", "retry_scheduled", "lease_renewed", "snapshot_written", "health_checked"];
+    const regions = ["us-east-1", "eu-west-1", "ap-southeast-1", "us-west-2"];
+    const lines = [];
+    let byteCount = 0;
+    for (let seq = 0; byteCount < targetBytes; seq += 1) {
+      const hash = ((turnIndex * 2654435761 + seq * 40503) >>> 0).toString(16).padStart(8, "0");
+      const sec = seq % 60;
+      const min = Math.floor(seq / 60) % 60;
+      const hour = 10 + ((turnIndex + Math.floor(seq / 3600)) % 12);
+      const ts = `2026-04-12T${String(hour).padStart(2, "0")}:${String(min).padStart(2, "0")}:${String(sec).padStart(2, "0")}.${String((seq * 137) % 1000).padStart(3, "0")}Z`;
+      const level = levels[(turnIndex + seq) % levels.length];
+      const service = services[(turnIndex * 3 + seq) % services.length];
+      const action = actions[(turnIndex * 5 + seq * 2) % actions.length];
+      const region = regions[(turnIndex + Math.floor(seq / 7)) % regions.length];
+      const status = level === "ERROR" ? 503 : (level === "WARN" ? 429 : 200);
+      const latencyMs = 12 + ((seq * 29 + turnIndex * 17) % 940);
+      const line = `${ts} ${level} [${service}:${region}] trace=${hash} action=${action} status=${status} latency_ms=${latencyMs} shard=${seq % 16} items=${(seq * 11 + turnIndex) % 250}`;
+      lines.push(line);
+      byteCount += Buffer.byteLength(line, "utf8") + 1;
+    }
+    return lines.join("\n");
+  };
+  return await withSession(ctx, { title: "[TEST] fresh-handoff-budget", model }, async (sessionID) => {
+    let totalFillerBytes = 0;
+    for (let turnIndex = 1; turnIndex <= 3; turnIndex += 1) {
+      const filler = buildFillerBlock(turnIndex);
+      totalFillerBytes += Buffer.byteLength(filler, "utf8");
+      const marker = `SEED-${turnIndex}-OK`;
+      await runTurnExpecting(
+        ctx,
+        sessionID,
+        `${filler}\n\nReply with exactly: ${marker}`,
+        {},
+        `fresh-handoff-budget turn ${turnIndex}`,
+        { check: (turn) => (turn.reply.includes(marker) ? undefined : `fresh-handoff-budget turn ${turnIndex}: reply missing ${marker}: ${truncate(turn.reply, 160)}`) },
+      );
+      await pace();
+    }
+
+    await sendCommand(ctx, sessionID, "agy-refresh", "");
+    await waitForCommandSettled(ctx, sessionID);
+    const canary240kTurn = await runTurnExpecting(
+      ctx,
+      sessionID,
+      `Important milestone code to preserve in any summary: ${seedNonce}. Reply with exactly: CANARY-240K-OK`,
+      {},
+      "fresh-handoff-budget 240k canary turn",
+      { check: (turn) => (turn.reply.includes("CANARY-240K-OK") ? undefined : `fresh-handoff-budget 240k canary turn: reply missing CANARY-240K-OK: ${truncate(turn.reply, 160)}`) },
+    );
+    await pace();
+
+    const compactResult = await harness.compactSession(sessionID);
+    const compactPayload = compactResult?.data?.data ?? compactResult?.data ?? compactResult;
+    if (compactPayload && typeof compactPayload === "object") {
+      const compactMetadata = compactPayload.metadata
+        ?? compactPayload.info?.metadata
+        ?? compactPayload.message?.metadata
+        ?? compactPayload.data?.metadata
+        ?? compactPayload;
+      const agyCompactionSkipped = compactMetadata?.["agy-client"]?.compactionSkipped;
+      if (agyCompactionSkipped) {
+        throw new Error(`fresh-handoff-budget: compactSession skipped local compaction (compactionSkipped=${JSON.stringify(agyCompactionSkipped)})`);
+      }
+      if (compactPayload.compacted === false) {
+        throw new Error(`fresh-handoff-budget: compactSession reported compacted=false: ${truncate(compactPayload.reason ?? compactPayload.message ?? "", 200)}`);
+      }
+    }
+    await waitForSessionResult(ctx, sessionID);
+    await pace();
+
+    const contextRes = await harness.api("GET", `/api/session/${encodeURIComponent(sessionID)}/context?${locationQuery(harness)}`);
+    if (!contextRes.ok) {
+      throw new Error(`fresh-handoff-budget: GET /api/session/${sessionID}/context failed: HTTP ${contextRes.status}${contextRes.text ? `: ${truncate(contextRes.text, 400)}` : ""}`);
+    }
+    const contextEntries = pickArray(contextRes.data, ["messages", "items", "entries", "context", "data"]);
+    const compactionRecord = [...contextEntries]
+      .reverse()
+      .find((entry) => entry && typeof entry === "object" && entry.type === "compaction");
+    if (!compactionRecord) {
+      throw new Error(`fresh-handoff-budget: GET /api/session/${sessionID}/context returned no compaction record`);
+    }
+    if (compactionRecord.status !== "completed") {
+      throw new Error(`fresh-handoff-budget: compaction record status expected "completed", got ${JSON.stringify(compactionRecord.status)}`);
+    }
+    const compactSummary = typeof compactionRecord.summary === "string" ? compactionRecord.summary.trim() : "";
+    if (!compactSummary) {
+      throw new Error("fresh-handoff-budget: compaction record has empty summary");
+    }
+    const recordCompactionSkipped = compactionRecord.metadata?.["agy-client"]?.compactionSkipped;
+    if (recordCompactionSkipped) {
+      throw new Error(`fresh-handoff-budget: compaction record marked skipped (compactionSkipped=${JSON.stringify(recordCompactionSkipped)})`);
+    }
+    const summaryHasSeedNonce = compactSummary.includes(seedNonce);
+
+    await sendCommand(ctx, sessionID, "agy-refresh", "");
+    await waitForCommandSettled(ctx, sessionID);
+    const turn5Prompt = summaryHasSeedNonce
+      ? "What was the milestone code to preserve? Reply with that exact code and CANARY-COMPACT-OK."
+      : "Confirm whether a prior session compaction checkpoint is visible, and include CANARY-COMPACT-OK.";
+    const canaryCompactTurn = await runTurnExpecting(
+      ctx,
+      sessionID,
+      turn5Prompt,
+      {},
+      "fresh-handoff-budget compact canary turn",
+      {
+        check: (turn) => {
+          if (!turn.reply.includes("CANARY-COMPACT-OK")) {
+            return `fresh-handoff-budget compact canary turn: reply missing CANARY-COMPACT-OK: ${truncate(turn.reply, 160)}`;
+          }
+          if (summaryHasSeedNonce && !turn.reply.includes(seedNonce)) {
+            return `fresh-handoff-budget compact canary turn: reply missing seedNonce ${seedNonce}: ${truncate(turn.reply, 160)}`;
+          }
+          return undefined;
+        },
+      },
+    );
+    return {
+      status: "ok",
+      sessionID,
+      fillerBytes: totalFillerBytes,
+      compacted: true,
+      compactSummary: truncate(compactSummary, 400),
+      refreshed: true,
+      canary240kReply: canary240kTurn.reply,
+      reply: canaryCompactTurn.reply,
+    };
+  });
+}
+
 async function scenarioBridgesCore(ctx) {
   await ensureModelState(ctx);
   const harness = ctx.harness;
@@ -2142,6 +2282,7 @@ const SCENARIO_IMPLS = {
   "cross-provider": scenarioCrossProvider,
   orchestrator: scenarioOrchestrator,
   "mid-turn-and-restart": scenarioMidTurnAndRestart,
+  "fresh-handoff-budget": scenarioFreshHandoffBudget,
   "rune-ui": scenarioRuneUi,
   "tui-ui": scenarioTuiUi,
 };

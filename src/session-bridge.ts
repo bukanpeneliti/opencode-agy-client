@@ -26,8 +26,8 @@ import {
   ACP_UNKNOWN_MODEL_KEY_HINT, API_ERROR_ABORT_PATTERN, BACKGROUND_RESULT_RE, buildHistoryCheckpointWindow, buildPlainTextHandoffBlock, buildThinPromptBlocks,
   canonicalJson, capHistoryWindowAtToolBoundary, capSubagentBackgroundResults, classifyQuotaError, defaultContextLimitForModel,
   decideHistorySync, extendPromptGroupFingerprints, extractPriorPromptMessages, extractTrailingUserMessages, fingerprintPromptGroups, formatCooldownDuration, FULL_HANDOFF_MAX_CHARS, HISTORY_CHECKPOINT_MAX_PERSISTED,
-  hasNonAcpAssistantHistory, isAcpStreamApiErrorNotice, isAuthFailureText, isGlobalBreakerError, isLocalStatusMessage, isOrchestratorModel, isQuotaFailureError, isTosDisabledError, parseBackgroundResultAttrs, PLUGIN_VERSION, quotaBucketForModel,
-  sliceDeltaMessages, type HistoryCheckpoint, type PersistedHistoryWindow, type QuotaBucket, type QuotaErrorClassification, type QuotaErrorKind,
+  hasNonAcpAssistantHistory, isAcpStreamApiErrorNotice, isAuthFailureText, isGlobalBreakerError, isLocalStatusMessage, isOrchestratorModel, isQuotaFailureError, isTosDisabledError, MAX_ACP_PROMPT_BYTES, parseBackgroundResultAttrs, PLUGIN_VERSION, quotaBucketForModel,
+  remainingHandoffByteBudget, sliceDeltaMessages, type HistoryCheckpoint, type PersistedHistoryWindow, type QuotaBucket, type QuotaErrorClassification, type QuotaErrorKind,
 } from "./prompt-guard.js";
 import { createAcpApiCallError, mapAcpStopReason, toUpstreamApiCallError, type UnifiedFinishReason } from "./session-errors.js";
 import {
@@ -1163,8 +1163,8 @@ export function extractOpenCodeDate(system: unknown): string | undefined {
   return undefined;
 }
 
-export const ACP_TURN_CONTEXT_KEYS = { agent: "agent", agentSystem: "agentSystem", instructions: "instructions", skills: "skills", date: "date" } as const;
-export interface AcpTurnContext { readonly agent?: string; readonly agentSystem?: string; readonly instructions?: string; readonly skills?: readonly OpenCodeSkillEntry[]; readonly date?: string; }
+export const ACP_TURN_CONTEXT_KEYS = { agent: "agent", agentSystem: "agentSystem", instructions: "instructions", skills: "skills", date: "date", compactionSummary: "compactionSummary" } as const;
+export interface AcpTurnContext { readonly agent?: string; readonly agentSystem?: string; readonly instructions?: string; readonly skills?: readonly OpenCodeSkillEntry[]; readonly date?: string; readonly compactionSummary?: string; }
 export interface AgentSystemApi { get?(input: { readonly agentID: string; readonly location?: { readonly directory: string } }): Promise<any>; }
 
 const isAcpTextSpace = (code: number): boolean =>
@@ -1202,6 +1202,7 @@ export function writeAcpTurnContext(options: unknown, ctx: AcpTurnContext): void
     [ACP_TURN_CONTEXT_KEYS.instructions, readAcpTextOpt(ctx.instructions, 64_000)],
     [ACP_TURN_CONTEXT_KEYS.skills, readAcpSkillOpts(ctx.skills)],
     [ACP_TURN_CONTEXT_KEYS.date, readAcpTextOpt(ctx.date, 240)],
+    [ACP_TURN_CONTEXT_KEYS.compactionSummary, readAcpTextOpt(ctx.compactionSummary, FULL_HANDOFF_MAX_CHARS)],
   ] as const) if (v !== undefined) bag[k] = v;
 }
 
@@ -1211,7 +1212,8 @@ export function readAcpTurnContext(providerOptions: unknown): AcpTurnContext {
   const bag = raw as Record<string, unknown>;
   const agent = readAcpTextOpt(bag[ACP_TURN_CONTEXT_KEYS.agent], 200), agentSystem = readAcpTextOpt(bag[ACP_TURN_CONTEXT_KEYS.agentSystem], 64_000);
   const instructions = readAcpTextOpt(bag[ACP_TURN_CONTEXT_KEYS.instructions], 64_000), skills = readAcpSkillOpts(bag[ACP_TURN_CONTEXT_KEYS.skills]), date = readAcpTextOpt(bag[ACP_TURN_CONTEXT_KEYS.date], 240);
-  return { ...(agent ? { agent } : {}), ...(agentSystem ? { agentSystem } : {}), ...(instructions ? { instructions } : {}), ...(skills ? { skills } : {}), ...(date ? { date } : {}) };
+  const compactionSummary = readAcpTextOpt(bag[ACP_TURN_CONTEXT_KEYS.compactionSummary], FULL_HANDOFF_MAX_CHARS);
+  return { ...(agent ? { agent } : {}), ...(agentSystem ? { agentSystem } : {}), ...(instructions ? { instructions } : {}), ...(skills ? { skills } : {}), ...(date ? { date } : {}), ...(compactionSummary ? { compactionSummary } : {}) };
 }
 
 export const isPromptTextAlreadyContained = (text: string | undefined, container: string | undefined): boolean =>
@@ -5519,12 +5521,27 @@ export class AgySessionBridge {
     return { hasExternalHistory: true, trailingExternalAssistantCount: countTrailingExternalAssistants(priorPromptMessages), contextList };
   }
 
+  private formatCompactionSummaryMessage(summary: string): { role: "assistant"; content: string } {
+    const trimmed = summary.trim();
+    return { role: "assistant", content: trimmed.startsWith("[Prior conversation summary]") ? trimmed : `[Prior conversation summary]\n${trimmed}` };
+  }
+
+  private prependCompactionSummaryIfMissing(messages: readonly any[], summary: string | undefined): readonly any[] {
+    const trimmed = summary?.trim();
+    if (!trimmed) return messages;
+    const msg = this.formatCompactionSummaryMessage(trimmed);
+    const first = messages[0];
+    if (first?.role === "assistant" && typeof first.content === "string" && first.content.trim() === msg.content) return messages;
+    return [msg, ...messages];
+  }
+
   private async loadPriorMessagesFromContext(sessionID: string, preloaded?: ReadonlyArray<any>, suppressedCounts?: ReadonlyMap<string, number>): Promise<any[]> {
     let list = preloaded;
     if (!list) { try { list = await this.ctx.session.context({ sessionID }, { signal: this.disposeAbort.signal }); } catch { return []; } }
     const mapped = list.flatMap((m: any) =>
       !m || typeof m !== "object" ? [] : m.type === "user" && !isLocalStatusMessage(m) && typeof m.text === "string" && m.text.trim() ? [{ role: "user", content: m.text }]
-        : m.type === "assistant" && !isLocalStatusMessage(m) && Array.isArray(m.content) && m.content.length > 0 ? [{ role: "assistant", content: m.content }] : [],
+        : m.type === "assistant" && !isLocalStatusMessage(m) && Array.isArray(m.content) && m.content.length > 0 ? [{ role: "assistant", content: m.content }]
+          : m.type === "compaction" && m.status === "completed" && typeof m.summary === "string" && m.summary.trim() && !m.metadata?.[ACP_PROVIDER_ID]?.compactionSkipped ? [this.formatCompactionSummaryMessage(m.summary)] : [],
     );
     return extractPriorPromptMessages(suppressedCounts && suppressedCounts.size > 0 ? filterSettledBackgroundPrompt(mapped, undefined, suppressedCounts).prompt : mapped);
   }
@@ -5537,8 +5554,9 @@ export class AgySessionBridge {
     reconciledSubagents?: boolean,
     deferredRestartFlushNotice?: string,
     abortSignal?: AbortSignal,
+    overrideFlushed?: readonly string[],
   ) {
-    const flushed = s.bufferedBackgroundResults ? [...s.bufferedBackgroundResults] : [];
+    const flushed = overrideFlushed !== undefined ? [...overrideFlushed] : s.bufferedBackgroundResults ? [...s.bufferedBackgroundResults] : [];
     const flushedSet = flushed.length > 0 ? new Set(flushed) : undefined;
     const stripFlushedBackgroundResults = (msgs: readonly any[], set: ReadonlySet<string>): any[] => {
       const stripText = (text: string) => {
@@ -5569,30 +5587,25 @@ export class AgySessionBridge {
       }
       return out;
     };
-    let blocks: any[] = flushBufferedOnly ? [{ type: "text", text: flushed.join("\n\n") }] : buildThinPromptBlocks(effectivePrompt, { embeddedContext: s.supportsEmbeddedContext === true, image: s.supportsImage !== false, audio: s.supportsAudio === true });
+    let tailBlocks: any[] = flushBufferedOnly ? [{ type: "text", text: flushed.join("\n\n") }] : buildThinPromptBlocks(effectivePrompt, { embeddedContext: s.supportsEmbeddedContext === true, image: s.supportsImage !== false, audio: s.supportsAudio === true });
     if (!flushBufferedOnly && flushed.length > 0) {
       const present = new Set<string>();
-      for (const b of blocks) if (b?.type === "text" && typeof b.text === "string" && b.text.includes("<background-result")) {
+      for (const b of tailBlocks) if (b?.type === "text" && typeof b.text === "string" && b.text.includes("<background-result")) {
         BACKGROUND_RESULT_RE.lastIndex = 0;
         for (const m of b.text.matchAll(BACKGROUND_RESULT_RE)) { present.add(m[0]); present.add(capSubagentBackgroundResults(m[0])); }
       }
       const remaining = flushed.filter((b) => !present.has(b));
-      if (remaining.length > 0) blocks = [{ type: "text", text: remaining.join("\n\n") }, ...blocks];
+      if (remaining.length > 0) tailBlocks = [{ type: "text", text: remaining.join("\n\n") }, ...tailBlocks];
     }
-    if (deferredRestartFlushNotice && (flushBufferedOnly || flushed.length > 0)) blocks = [{ type: "text", text: deferredRestartFlushNotice }, ...blocks];
-    const filterFlushed = (msgs: readonly any[]) => (flushedSet ? stripFlushedBackgroundResults(msgs, flushedSet) : msgs);
-    const handoff = sessionState === "fresh"
-      ? (buildPlainTextHandoffBlock(filterFlushed(priorPrompt), { mode: "full", maxChars: FULL_HANDOFF_MAX_CHARS }) ?? buildPlainTextHandoffBlock(filterFlushed(await this.loadPriorMessagesFromContext(sessionID, history.contextList, s.suppressedBackgroundCounts)), { mode: "full", maxChars: FULL_HANDOFF_MAX_CHARS }))
-      : historyDecision.kind === "catch-up" ? buildPlainTextHandoffBlock(filterFlushed(priorPrompt.slice(historyDecision.deltaStart)), { mode: "delta" })
-        : historyDecision.kind === "untracked" && history.hasExternalHistory && history.trailingExternalAssistantCount > 0 ? buildPlainTextHandoffBlock(filterFlushed(sliceDeltaMessages(priorPrompt, history.trailingExternalAssistantCount)), { mode: "delta" }) : undefined;
-    if (handoff) blocks = [handoff, ...blocks];
+    if (deferredRestartFlushNotice && (flushBufferedOnly || flushed.length > 0)) tailBlocks = [{ type: "text", text: deferredRestartFlushNotice }, ...tailBlocks];
+    let headBlocks: any[] = [];
     const isRestartResumePrompt = extractTrailingUserMessages(effectivePrompt).some((m) => msgText(m).includes("The server restarted while you were working"));
     if (sessionState === "resumed" || sessionState === "fresh" || isRestartResumePrompt) {
       if (!reconciledSubagents) await this.bridgeOptions.subagentBroker?.reconcileActiveRuns?.(sessionID).catch(() => {});
       const activeRuns = this.bridgeOptions.subagentBroker?.listActiveRuns?.(sessionID) ?? [];
       if (activeRuns.length > 0) {
         const list = activeRuns.map((r) => `- ${r.sessionID} (${r.agent}): ${r.description}`).join("\n");
-        blocks = [{ type: "text", text: `[OpenCode active subagents: ${activeRuns.length} running]\nAntigravity server-restart notices apply only to Antigravity native subagents and background tasks. These OpenCode subagents are still running in OpenCode and will notify this session via <background-result kind="subagent"> when idle. Wait for their results and do not launch duplicates; use opencode-subagent cancel only if you need to stop one:\n${list}\n[End OpenCode active subagents]` }, ...blocks];
+        headBlocks = [{ type: "text", text: `[OpenCode active subagents: ${activeRuns.length} running]\nAntigravity server-restart notices apply only to Antigravity native subagents and background tasks. These OpenCode subagents are still running in OpenCode and will notify this session via <background-result kind="subagent"> when idle. Wait for their results and do not launch duplicates; use opencode-subagent cancel only if you need to stop one:\n${list}\n[End OpenCode active subagents]` }, ...headBlocks];
       }
     }
 
@@ -5617,9 +5630,9 @@ export class AgySessionBridge {
       const promptRemoved = Boolean(sameAgent && !nextAgentHash && baseInjectedAgentInstructionsHash && !contained);
       if (!sameAgent || promptAdded || promptUpdated || promptRemoved) {
         if (customSys && !contained) {
-          blocks = [{ type: "text", text: wrapActiveAgentInstructions(agentForTurn, customSys, s.subagentAttached === true) }, ...blocks];
+          headBlocks = [{ type: "text", text: wrapActiveAgentInstructions(agentForTurn, customSys, s.subagentAttached === true) }, ...headBlocks];
         } else if (!customSys && baseInjectedAgentInstructions !== undefined) {
-          blocks = [{ type: "text", text: `[Active OpenCode agent switched to: ${agentForTurn}. Previous custom agent restrictions no longer apply.]` }, ...blocks];
+          headBlocks = [{ type: "text", text: `[Active OpenCode agent switched to: ${agentForTurn}. Previous custom agent restrictions no longer apply.]` }, ...headBlocks];
         }
         agentStateUpdate = { kind: "persist", hash: nextAgentHash };
       }
@@ -5630,27 +5643,54 @@ export class AgySessionBridge {
     let instructionStateUpdate: { readonly ins: typeof ins | undefined; readonly updateChunks: boolean } | undefined;
     if (nextIns && baseInjectedOpenCodeInstructionsHash !== nextHash) {
       const delta = buildInstructionDeltaBody(ins, { fullHash: baseInjectedOpenCodeInstructionsHash, baseHash: baseInjectedBaseInstructionsHash, bridgeHash: baseInjectedBridgeInstructionsHash, baseChunkHashes: baseInjectedBaseChunkHashes });
-      if (delta.body) blocks = [{ type: "text", text: wrapOpenCodeInstructions(delta.body) }, ...blocks];
+      if (delta.body) headBlocks = [{ type: "text", text: wrapOpenCodeInstructions(delta.body) }, ...headBlocks];
       instructionStateUpdate = { ins, updateChunks: !delta.baseUnchanged || !baseInjectedBaseChunkHashes?.length };
     } else if (!nextIns && baseInjectedOpenCodeInstructionsHash) {
-      blocks = [{ type: "text", text: "[OpenCode session instructions cleared. Previous OpenCode session instructions no longer apply.]" }, ...blocks];
+      headBlocks = [{ type: "text", text: "[OpenCode session instructions cleared. Previous OpenCode session instructions no longer apply.]" }, ...headBlocks];
       instructionStateUpdate = { ins: undefined, updateChunks: true };
     }
     const nextDate = (turnCtx.date ?? storedCtx.date)?.trim() || undefined;
     let dateStateUpdate: string | undefined;
     if (nextDate) {
-      if (baseLastOpenCodeDate && baseLastOpenCodeDate !== nextDate) blocks = [{ type: "text", text: `[Current date updated: ${nextDate}]` }, ...blocks];
+      if (baseLastOpenCodeDate && baseLastOpenCodeDate !== nextDate) headBlocks = [{ type: "text", text: `[Current date updated: ${nextDate}]` }, ...headBlocks];
       if (baseLastOpenCodeDate !== nextDate) dateStateUpdate = nextDate;
     }
     if (shouldReplaySilentCompaction && sessionState !== "fresh" && !flushBufferedOnly) {
       const replayBlock = await extractSilentCompactionFileInstructionReplayAsync(priorPrompt, effectivePrompt, s.cwd, os.homedir());
-      if (replayBlock) blocks = [{ type: "text", text: replayBlock }, ...blocks];
+      if (replayBlock) headBlocks = [{ type: "text", text: replayBlock }, ...headBlocks];
     }
+    const mandatoryBlocks = [...headBlocks, ...tailBlocks];
+    const handoffBudget = remainingHandoffByteBudget(mandatoryBlocks, {
+      maxPromptBytes: MAX_ACP_PROMPT_BYTES,
+      maxHandoffBytes: sessionState === "fresh" ? FULL_HANDOFF_MAX_CHARS : 64_000,
+    });
+    const filterFlushed = (msgs: readonly any[]) => (flushedSet ? stripFlushedBackgroundResults(msgs, flushedSet) : msgs);
+    let handoff: ReturnType<typeof buildPlainTextHandoffBlock>;
+    if (handoffBudget > 0) {
+      if (sessionState === "fresh") {
+        const priorCandidate = this.prependCompactionSummaryIfMissing(filterFlushed(priorPrompt), turnCtx.compactionSummary);
+        handoff = buildPlainTextHandoffBlock(priorCandidate, { mode: "full", maxBytes: handoffBudget });
+        if (!handoff && handoffBudget >= 160) {
+          const ctxCandidate = this.prependCompactionSummaryIfMissing(
+            filterFlushed(await this.loadPriorMessagesFromContext(sessionID, history.contextList, s.suppressedBackgroundCounts)),
+            turnCtx.compactionSummary,
+          );
+          handoff = buildPlainTextHandoffBlock(ctxCandidate, { mode: "full", maxBytes: handoffBudget });
+        }
+      } else if (historyDecision.kind === "catch-up") {
+        handoff = buildPlainTextHandoffBlock(filterFlushed(priorPrompt.slice(historyDecision.deltaStart)), { mode: "delta", maxBytes: handoffBudget });
+      } else if (historyDecision.kind === "untracked" && history.hasExternalHistory && history.trailingExternalAssistantCount > 0) {
+        handoff = buildPlainTextHandoffBlock(filterFlushed(sliceDeltaMessages(priorPrompt, history.trailingExternalAssistantCount)), { mode: "delta", maxBytes: handoffBudget });
+      }
+    }
+    const blocks = handoff ? [...headBlocks, handoff, ...tailBlocks] : mandatoryBlocks;
     if (abortSignal?.aborted) return blocks;
-    clearTimeout(s.batchFlushTimer); s.batchFlushTimer = undefined; s.pendingBatchFlush = false;
-    if (s.bufferedBackgroundResults) {
-      const remaining = flushedSet ? s.bufferedBackgroundResults.filter((item) => !flushedSet.has(item)) : s.bufferedBackgroundResults;
-      s.bufferedBackgroundResults = remaining.length > 0 ? remaining : undefined;
+    if (overrideFlushed === undefined) {
+      clearTimeout(s.batchFlushTimer); s.batchFlushTimer = undefined; s.pendingBatchFlush = false;
+      if (s.bufferedBackgroundResults) {
+        const remaining = flushedSet ? s.bufferedBackgroundResults.filter((item) => !flushedSet.has(item)) : s.bufferedBackgroundResults;
+        s.bufferedBackgroundResults = remaining.length > 0 ? remaining : undefined;
+      }
     }
     if (sessionState === "fresh") {
       s.pendingSilentCompactionInstructionReplay = undefined;
@@ -5733,8 +5773,9 @@ export class AgySessionBridge {
     readonly headers: Record<string, string | undefined>;
     readonly prompt: readonly any[];
     readonly abortSignal?: AbortSignal;
+    readonly compactionSummary?: string;
   }): Promise<LanguageModelV3StreamResult> {
-    const { sessionID, modelID, headers, prompt, abortSignal } = args;
+    const { sessionID, modelID, headers, prompt, abortSignal, compactionSummary } = args;
     await this.loadPersistedCooldown();
     if (this.disposed) return { stream: this.immediateStream("plugin_disposed", PLUGIN_RELOADED_NOTICE) };
     if (abortSignal?.aborted) return { stream: this.immediateErrorStream(new Error("Aborted"), "error") };
@@ -5887,13 +5928,14 @@ export class AgySessionBridge {
 
             let blocks = buildThinPromptBlocks(prompt, { embeddedContext: proc.supportsEmbeddedContext(), image: proc.supportsImage(), audio: proc.supportsAudio() });
             const priorPrompt = extractPriorPromptMessages(prompt);
+            const handoffBudget = remainingHandoffByteBudget(blocks, { maxPromptBytes: MAX_ACP_PROMPT_BYTES, maxHandoffBytes: 64_000 });
             let handoff: ReturnType<typeof buildPlainTextHandoffBlock>;
             if (!usedFork) {
-              handoff = buildPlainTextHandoffBlock(priorPrompt, { mode: "full" });
+              handoff = buildPlainTextHandoffBlock(this.prependCompactionSummaryIfMissing(priorPrompt, compactionSummary), { mode: "full", maxBytes: handoffBudget });
             } else if (priorPrompt.length > 0) {
               const history = await raceAbort(this.inspectExternalHistory(sessionID, prompt, "resumed"));
               if (history.hasExternalHistory && history.trailingExternalAssistantCount > 0) {
-                handoff = buildPlainTextHandoffBlock(sliceDeltaMessages(priorPrompt, history.trailingExternalAssistantCount), { mode: "delta" });
+                handoff = buildPlainTextHandoffBlock(sliceDeltaMessages(priorPrompt, history.trailingExternalAssistantCount), { mode: "delta", maxBytes: handoffBudget });
               }
             }
             if (handoff) blocks = [handoff, ...blocks];
@@ -5976,7 +6018,7 @@ export class AgySessionBridge {
           }
           return { stream: bridge.immediateStream("plugin_disposed", PLUGIN_RELOADED_NOTICE) };
         }
-        if (kind === "generate") return !sessionID ? { stream: bridge.immediateStream("session_required", "Refused request: missing x-opencode-session-id header.") } : bridge.runEphemeralGenerate({ sessionID, modelID, headers: hdrs, prompt: options?.prompt ?? [], abortSignal });
+        if (kind === "generate") return !sessionID ? { stream: bridge.immediateStream("session_required", "Refused request: missing x-opencode-session-id header.") } : bridge.runEphemeralGenerate({ sessionID, modelID, headers: hdrs, prompt: options?.prompt ?? [], abortSignal, compactionSummary: readAcpTurnContext(options?.providerOptions)?.compactionSummary });
         if (!kind) return { stream: bridge.immediateErrorStream(createAcpApiCallError({ message: "Stateless and unhooked background requests are not supported on agy-client: Antigravity runs interactive OpenCode session messages only.", statusCode: 400, errorCode: "invalid_request_error" }), "auxiliary_refused") };
         if (kind !== "primary") return { stream: bridge.immediateStream("auxiliary_refused", `Blocked background request (${kind}): Antigravity runs user messages only.`) };
         if (!sessionID) return { stream: bridge.immediateStream("session_required", "Refused request: missing x-opencode-session-id header.") };
@@ -6151,7 +6193,7 @@ export class AgySessionBridge {
           acpSessionId: string;
           sessionState: "live" | "resumed" | "fresh";
           computedInstructions?: Awaited<ReturnType<AgySessionBridge["computeSessionInstructions"]>>;
-        }, promptBlocks: any[];
+        }, promptBlocks: any[], turnFlushed: string[] = [], history: Awaited<ReturnType<AgySessionBridge["inspectExternalHistory"]>>;
         try {
           while (s.cancelWaitLock) await raceAbort(s.cancelWaitLock);
           while (s.sessionOpLock) await raceAbort(s.sessionOpLock);
@@ -6176,8 +6218,9 @@ export class AgySessionBridge {
             return refuseText("model_select_failed", safeModelErr, s);
           }
           if (abortSignal?.aborted) throw new Error("Aborted");
-          const history = await raceAbort(bridge.inspectExternalHistory(sessionID, effectivePrompt, ensured.sessionState));
+          history = await raceAbort(bridge.inspectExternalHistory(sessionID, effectivePrompt, ensured.sessionState));
           if (abortSignal?.aborted) throw new Error("Aborted");
+          turnFlushed = s.bufferedBackgroundResults ? [...s.bufferedBackgroundResults] : [];
           promptBlocks = await raceAbort(bridge.assembleTurnContextBlocks(s, sessionID, agentForTurn, turnContext, storedCtx, ensured.sessionState, historyDecision, history, priorPrompt, effectivePrompt, flushBufferedOnly, ensured.computedInstructions, reconciledSubagentsThisTurn, deferredRestartFlushNotice, abortSignal));
           if (abortSignal?.aborted) throw new Error("Aborted");
         } catch (err) {
@@ -6263,7 +6306,15 @@ export class AgySessionBridge {
                     return;
                   }
                   liveProc = revived.proc; liveAcpSid = revived.acpSessionId;
-                  if (revived.sessionState === "fresh") { const h = buildPlainTextHandoffBlock(priorPrompt, { mode: "full", maxChars: FULL_HANDOFF_MAX_CHARS }); if (h) promptBlocks = [h, ...promptBlocks]; }
+                  if (revived.sessionState === "fresh") {
+                    promptBlocks = await raceAbort(bridge.assembleTurnContextBlocks(
+                      s, sessionID, agentForTurn, turnContext, storedCtx,
+                      "fresh", historyDecision, history, priorPrompt, effectivePrompt,
+                      flushBufferedOnly, revived.computedInstructions, reconciledSubagentsThisTurn,
+                      deferredRestartFlushNotice, abortSignal, turnFlushed,
+                    ));
+                    if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed || turn.cancelled || abortSignal?.aborted) { finishInterruptedTurn(); return; }
+                  }
                   let modelErr: string | undefined;
                   try { modelErr = await bridge.applyModelSelection(s, liveProc, liveAcpSid, target, raceAbort, abortSignal); }
                   catch (err) { if (!(turn.cancelled || abortSignal?.aborted)) throw err; }

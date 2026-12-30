@@ -8,7 +8,8 @@ export const ACP_PROVIDER_ID = "agy-client";
 export const PLUGIN_ID = "opencode-agy-client";
 export const PLUGIN_VERSION = "0.12.6";
 const DEFAULT_HANDOFF_MAX_CHARS = 64_000;
-export const FULL_HANDOFF_MAX_CHARS = 256_000;
+export const FULL_HANDOFF_MAX_CHARS = 128_000;
+export const MAX_ACP_PROMPT_BYTES = 131_072;
 const DEFAULT_BACKGROUND_RESULT_MAX_BYTES = 32_768;
 
 export const API_ERROR_ABORT_PATTERN =
@@ -769,6 +770,13 @@ const truncateHandoff = (text: string, maxLen: number) => {
   const suf = "... [truncated]";
   return maxLen <= suf.length ? text.slice(0, maxLen) : `${text.slice(0, maxLen - suf.length)}${suf}`;
 };
+const truncateHandoffUtf8 = (text: string, maxBytes: number): string => {
+  if (maxBytes <= 0) return "";
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  const suf = "... [truncated]";
+  const sufBytes = Buffer.byteLength(suf, "utf8");
+  return maxBytes <= sufBytes ? trimUtf8(text, maxBytes) : `${trimUtf8(text, maxBytes - sufBytes)}${suf}`;
+};
 const truncateWithCount = (raw: string, maxLen: number) => raw.length <= maxLen ? raw : `${raw.slice(0, maxLen)}\n... [truncated ${raw.length - maxLen} chars]`;
 const stringifyCompact = (v: unknown, maxLen = 2000) => truncateWithCount(typeof v === "string" ? v : JSON.stringify(v) ?? String(v), maxLen);
 function summarizeToolResultValue(result: any, maxLen = 6000): string {
@@ -780,24 +788,92 @@ function summarizeToolResultValue(result: any, maxLen = 6000): string {
   return stringifyCompact("value" in result ? result.value : result, maxLen);
 }
 
-function fitTailEntries(entries: readonly string[], start: number, budget: number) {
+/** Measures UTF-8 bytes of text-bearing ACP prompt blocks including `"\n\n"` inter-block separators. */
+export function measureAcpPromptTextBytes(blocks: readonly AcpContentBlock[]): number {
+  let bytes = 0;
+  let count = 0;
+  for (const b of blocks) {
+    if (b.type === "text") {
+      bytes += Buffer.byteLength(b.text, "utf8");
+      count += 1;
+    } else if (b.type === "resource" && typeof b.resource?.text === "string") {
+      bytes += Buffer.byteLength(b.resource.text, "utf8");
+      count += 1;
+    }
+  }
+  return bytes + (count > 1 ? (count - 1) * 2 : 0);
+}
+
+/** Returns remaining UTF-8 byte budget for a prepended handoff block after reserving mandatory prompt blocks. */
+export function remainingHandoffByteBudget(
+  mandatoryBlocks: readonly AcpContentBlock[],
+  options?: { readonly maxPromptBytes?: number; readonly maxHandoffBytes?: number },
+): number {
+  const envelope = Math.max(0, Math.floor(options?.maxPromptBytes ?? MAX_ACP_PROMPT_BYTES));
+  const hasTextBlock = mandatoryBlocks.some((b) => b.type === "text" || (b.type === "resource" && typeof b.resource?.text === "string"));
+  const mandatoryBytes = measureAcpPromptTextBytes(mandatoryBlocks) + (hasTextBlock ? 2 : 0);
+  const raw = envelope - mandatoryBytes;
+  const capped = options?.maxHandoffBytes !== undefined ? Math.min(raw, Math.floor(options.maxHandoffBytes)) : raw;
+  return Math.max(0, capped);
+}
+
+/** Extracts trimmed summary text from an OpenCode user compaction checkpoint message. */
+export function extractCompactionCheckpointText(msg: any): string | undefined {
+  let raw = "";
+  if (typeof msg?.content === "string") raw = msg.content;
+  else if (Array.isArray(msg?.content)) {
+    raw = msg.content
+      .filter((p: any) => p?.type === "text" && typeof p.text === "string")
+      .map((p: any) => p.text)
+      .join("\n");
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const match = /<summary>\s*([\s\S]*?)\s*<\/summary>/i.exec(trimmed);
+  const extracted = match ? match[1].trim() : trimmed;
+  return extracted || undefined;
+}
+
+function fitTailEntries(
+  entries: readonly string[],
+  start: number,
+  budget: number,
+  measure: (text: string) => number,
+  truncate: (text: string, maxLen: number) => string,
+) {
   const tail: string[] = [];
   let len = 0, first = entries.length, truncatedLast = false;
   for (let i = entries.length - 1; i >= start; i--) {
-    const add = (tail.length > 0 ? 1 : 0) + entries[i].length;
+    const add = (tail.length > 0 ? 1 : 0) + measure(entries[i]);
     if (len + add <= budget) { tail.unshift(entries[i]); len += add; first = i; }
-    else { if (tail.length === 0) { tail.unshift(truncateHandoff(entries[i], budget)); first = i; truncatedLast = true; } break; }
+    else { if (tail.length === 0) { tail.unshift(truncate(entries[i], budget)); first = i; truncatedLast = true; } break; }
   }
   return { tail, omitted: first > start, truncatedLast };
 }
 
 /** Formats prior user and assistant text turns into a capped plain-text ACP handoff block. */
-export function buildPlainTextHandoffBlock(messages: readonly any[], options: { readonly mode: "delta" | "full"; readonly maxChars?: number }): AcpContentBlock | undefined {
+export function buildPlainTextHandoffBlock(
+  messages: readonly any[],
+  options: { readonly mode: "delta" | "full"; readonly maxChars?: number; readonly maxBytes?: number },
+): AcpContentBlock | undefined {
   const isDelta = options.mode === "delta";
   const header = isDelta ? "[Context from external-provider turns since your last Antigravity reply (plain text only)]" : "[Conversation handoff from earlier turns in this OpenCode session (plain text only)]";
   const footer = isDelta ? "[End external-provider context]" : "[End conversation handoff]";
   const marker = isDelta ? "[... earlier external turns omitted to stay within handoff budget ...]" : "[... earlier turns omitted to stay within handoff budget ...]";
-  const budget = Math.max(header.length + footer.length + 32, Math.floor(options.maxChars ?? DEFAULT_HANDOFF_MAX_CHARS)) - (header.length + footer.length + 2);
+  const useBytes = options.maxBytes !== undefined;
+  const measure = useBytes ? (s: string) => Buffer.byteLength(s, "utf8") : (s: string) => s.length;
+  const truncate = useBytes ? truncateHandoffUtf8 : truncateHandoff;
+  const headerLen = measure(header), footerLen = measure(footer), markerLen = measure(marker);
+  let budget: number;
+  if (useBytes) {
+    const effectiveMaxBytes = options.maxChars !== undefined
+      ? Math.min(Math.floor(options.maxBytes!), Math.floor(options.maxChars))
+      : Math.floor(options.maxBytes!);
+    if (!Number.isFinite(effectiveMaxBytes) || effectiveMaxBytes < headerLen + footerLen + 32) return undefined;
+    budget = effectiveMaxBytes - (headerLen + footerLen + 2);
+  } else {
+    budget = Math.max(headerLen + footerLen + 32, Math.floor(options.maxChars ?? DEFAULT_HANDOFF_MAX_CHARS)) - (headerLen + footerLen + 2);
+  }
   const rendered = new Map<number, string>();
   const renderEntry = (index: number): string => {
     const cached = rendered.get(index);
@@ -834,7 +910,7 @@ export function buildPlainTextHandoffBlock(messages: readonly any[], options: { 
   for (let index = messages.length - 1; index >= 0; index--) {
     const text = renderEntry(index);
     if (!text) continue;
-    suffixLength += (suffix.length > 0 ? 1 : 0) + text.length;
+    suffixLength += (suffix.length > 0 ? 1 : 0) + measure(text);
     suffix.push({ index, text });
     if (suffixLength > budget) { stoppedEarly = true; break; }
   }
@@ -845,21 +921,21 @@ export function buildPlainTextHandoffBlock(messages: readonly any[], options: { 
   const withMarker = (head: string | undefined, tail: readonly string[], omitted: boolean) => [...(head === undefined ? [] : [head]), ...(omitted ? [marker] : []), ...tail].join("\n");
   if (!stoppedEarly) return block(texts.join("\n"));
   const soleFirst = suffix.length === 1 ? findFirstNonEmpty() : undefined;
-  if (soleFirst && soleFirst.index === suffix[0].index) return block(truncateHandoff(texts[0], budget));
+  if (soleFirst && soleFirst.index === suffix[0].index) return block(truncate(texts[0], budget));
   if (isDelta) {
-    const tb = budget - (marker.length + 1);
-    return block(tb <= 20 ? truncateHandoff(lastText, budget) : withMarker(undefined, fitTailEntries(texts, 0, tb).tail, true));
+    const tb = budget - (markerLen + 1);
+    return block(tb <= 20 ? truncate(lastText, budget) : withMarker(undefined, fitTailEntries(texts, 0, tb, measure, truncate).tail, true));
   }
   const first = soleFirst ?? findFirstNonEmpty();
   if (!first) return undefined;
-  const head = truncateHandoff(first.text, Math.max(1, Math.floor(budget * 0.25)));
-  const tb = budget - (head.length + marker.length + 2);
-  if (tb <= 20) return block(truncateHandoff(lastText, budget));
+  const head = truncate(first.text, Math.max(1, Math.floor(budget * 0.25)));
+  const tb = budget - (measure(head) + markerLen + 2);
+  if (tb <= 20) return block(truncate(lastText, budget));
   if (first.index === suffix[0].index) {
-    const { tail, omitted } = fitTailEntries(texts, 1, tb);
+    const { tail, omitted } = fitTailEntries(texts, 1, tb, measure, truncate);
     return block(withMarker(head, tail, omitted));
   }
-  const { tail, truncatedLast } = fitTailEntries(texts, 0, tb);
+  const { tail, truncatedLast } = fitTailEntries(texts, 0, tb, measure, truncate);
   let omitted = true;
   if (truncatedLast && texts.length === 1) {
     omitted = false;

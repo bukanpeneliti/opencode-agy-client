@@ -19,6 +19,7 @@ import {
   classifyQuotaError,
   decideHistorySync,
   extendPromptGroupFingerprints,
+  extractCompactionCheckpointText,
   extractPriorPromptMessages,
   extractTrailingUserMessages,
   findSafeSyncBoundary,
@@ -32,7 +33,10 @@ import {
   isGlobalBreakerError,
   isQuotaFailureError,
   isTosDisabledError,
+  MAX_ACP_PROMPT_BYTES,
+  measureAcpPromptTextBytes,
   parseQuotaRetrySeconds,
+  remainingHandoffByteBudget,
   sanitizeForAcpModel,
   sanitizeForNonAcpModel,
   sliceDeltaMessages,
@@ -3258,8 +3262,9 @@ describe("buildPlainTextHandoffBlock backward assembly", () => {
     expect(text).not.toContain("message-100");
   });
 
-  test("FULL_HANDOFF_MAX_CHARS is 256_000 and full mode retains >64k while capping at 256k", () => {
-    expect(FULL_HANDOFF_MAX_CHARS).toBe(256_000);
+  test("FULL_HANDOFF_MAX_CHARS is 128_000 and full mode retains >64k while capping at 128k", () => {
+    expect(FULL_HANDOFF_MAX_CHARS).toBe(128_000);
+    expect(MAX_ACP_PROMPT_BYTES).toBe(131_072);
     const mediumMessages = [userMessage(`START-${"a".repeat(30_000)}`), acpReplyText(`MIDDLE-${"b".repeat(40_000)}`), userMessage(`END-${"c".repeat(30_000)}`)];
     const medium = render(mediumMessages, { mode: "full", maxChars: FULL_HANDOFF_MAX_CHARS });
     expect(medium.length).toBeGreaterThan(64_000);
@@ -5169,5 +5174,129 @@ describe("B30/B31 prompt scrubbing and structured upstream error regressions", (
       isRetryable: out.isRetryable,
       errorCode: responseErrorCode(out),
     }).toEqual({ statusCode: 429, isRetryable: false, errorCode: "rate_limit_exceeded" });
+  });
+});
+
+describe("Issue #9 UTF-8 handoff byte budgets and compaction checkpoint extraction", () => {
+  const hasLoneSurrogate = (text: string): boolean => {
+    for (let i = 0; i < text.length; i += 1) {
+      const code = text.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = text.charCodeAt(i + 1);
+        if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+        i += 1;
+      } else if (code >= 0xdc00 && code <= 0xdfff) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  test.each([
+    ["ASCII", "a", 240],
+    ["3-byte CJK", "中", 240],
+    ["3-byte CJK odd byte cap", "中", 241],
+    ["4-byte emoji", "🚀", 240],
+    ["4-byte emoji off-by-1", "🚀", 241],
+    ["4-byte emoji off-by-2", "🚀", 242],
+    ["4-byte emoji off-by-3", "🚀", 243],
+  ])("buildPlainTextHandoffBlock enforces maxBytes on %s without splitting code points", (_label, unit, maxBytes) => {
+    const block = buildPlainTextHandoffBlock(
+      [userMessage(unit.repeat(200)), acpReplyText(unit.repeat(200))],
+      { mode: "full", maxBytes },
+    ) as { type: "text"; text: string } | undefined;
+    expect(block).toBeDefined();
+    expect(Buffer.byteLength(block!.text, "utf8")).toBeLessThanOrEqual(maxBytes);
+    expect(hasLoneSurrogate(block!.text)).toBe(false);
+    expect(Buffer.from(block!.text, "utf8").toString("utf8")).toBe(block!.text);
+  });
+
+  test("buildPlainTextHandoffBlock returns undefined when maxBytes is below header + footer + 32", () => {
+    const fullHeader = "[Conversation handoff from earlier turns in this OpenCode session (plain text only)]";
+    const fullFooter = "[End conversation handoff]";
+    const deltaHeader = "[Context from external-provider turns since your last Antigravity reply (plain text only)]";
+    const deltaFooter = "[End external-provider context]";
+    const fullMin = Buffer.byteLength(fullHeader, "utf8") + Buffer.byteLength(fullFooter, "utf8") + 32;
+    const deltaMin = Buffer.byteLength(deltaHeader, "utf8") + Buffer.byteLength(deltaFooter, "utf8") + 32;
+    const messages = [userMessage("hello"), acpReplyText("world")];
+
+    expect(buildPlainTextHandoffBlock(messages, { mode: "full", maxBytes: 0 })).toBeUndefined();
+    expect(buildPlainTextHandoffBlock(messages, { mode: "full", maxBytes: -10 })).toBeUndefined();
+    expect(buildPlainTextHandoffBlock(messages, { mode: "full", maxBytes: fullMin - 1 })).toBeUndefined();
+    expect(buildPlainTextHandoffBlock(messages, { mode: "full", maxBytes: fullMin })).toBeDefined();
+    expect(buildPlainTextHandoffBlock(messages, { mode: "delta", maxBytes: deltaMin - 1 })).toBeUndefined();
+    expect(buildPlainTextHandoffBlock(messages, { mode: "delta", maxBytes: deltaMin })).toBeDefined();
+  });
+
+  test("measureAcpPromptTextBytes counts text and text-resource blocks plus separators while ignoring binary media", () => {
+    const blocks = [
+      { type: "text" as const, text: "abc" },
+      { type: "image" as const, mimeType: "image/png", data: "AAAA".repeat(100) },
+      { type: "resource" as const, resource: { uri: "file:///a.txt", text: "中" } },
+      { type: "audio" as const, mimeType: "audio/wav", data: "BBBB".repeat(100) },
+      { type: "text" as const, text: "🚀" },
+    ];
+    expect(measureAcpPromptTextBytes(blocks)).toBe(3 + 3 + 4 + 4);
+    expect(measureAcpPromptTextBytes([{ type: "image", mimeType: "image/png", data: "AAAA" }])).toBe(0);
+    expect(measureAcpPromptTextBytes([{ type: "text", text: "" }])).toBe(0);
+  });
+
+  test("remainingHandoffByteBudget reserves separator bytes for empty text blocks and clamps at zero", () => {
+    expect(remainingHandoffByteBudget([{ type: "text", text: "" }], { maxPromptBytes: 500 })).toBe(498);
+    expect(remainingHandoffByteBudget([{ type: "resource", resource: { uri: "file:///empty", text: "" } }], { maxPromptBytes: 500 })).toBe(498);
+    expect(remainingHandoffByteBudget([{ type: "image", mimeType: "image/png", data: "AAAA" }], { maxPromptBytes: 500 })).toBe(500);
+    expect(remainingHandoffByteBudget([], { maxPromptBytes: 500 })).toBe(500);
+    expect(remainingHandoffByteBudget([{ type: "text", text: "a".repeat(500) }], { maxPromptBytes: 500 })).toBe(0);
+    expect(remainingHandoffByteBudget([{ type: "text", text: "a".repeat(700) }], { maxPromptBytes: 500 })).toBe(0);
+    expect(remainingHandoffByteBudget([{ type: "text", text: "a".repeat(10) }], { maxPromptBytes: 500, maxHandoffBytes: 200 })).toBe(200);
+  });
+
+  const blockGen = gen.oneOf(
+    gen.constantFrom("", "hello", "中文测试", "🚀✨").map((text) => ({ type: "text" as const, text })),
+    gen.int({ min: 0, max: 300 }).map((n) => ({ type: "text" as const, text: "x".repeat(n) })),
+    gen.constantFrom("", "ctx", "中🚀").map((text) => ({ type: "resource" as const, resource: { uri: "file:///ctx", text } })),
+    gen.constant({ type: "image" as const, mimeType: "image/png", data: "AAAA" }),
+    gen.constant({ type: "audio" as const, mimeType: "audio/wav", data: "BBBB" }),
+  );
+  const envelopeCase = gen.tuple(
+    gen.array(blockGen, { minLength: 0, maxLength: 5 }),
+    gen.constantFrom("full" as const, "delta" as const),
+    gen.constantFrom(200, 350, 800, MAX_ACP_PROMPT_BYTES),
+  );
+  propTest(
+    "handoff built from remainingHandoffByteBudget always fits within the prompt byte envelope",
+    property(envelopeCase, ([mandatory, mode, envelope]) => {
+      const budget = remainingHandoffByteBudget(mandatory, { maxPromptBytes: envelope, maxHandoffBytes: FULL_HANDOFF_MAX_CHARS });
+      const handoff = buildPlainTextHandoffBlock(
+        [userMessage("HEAD 中 🚀 ".repeat(40)), acpReplyText("TAIL 中 🚀 ".repeat(40))],
+        { mode, maxBytes: budget },
+      );
+      if (handoff && measureAcpPromptTextBytes(mandatory) <= envelope) {
+        expect(measureAcpPromptTextBytes([handoff, ...mandatory])).toBeLessThanOrEqual(envelope);
+      }
+      if (handoff && handoff.type === "text") {
+        expect(hasLoneSurrogate(handoff.text)).toBe(false);
+        expect(Buffer.from(handoff.text, "utf8").toString("utf8")).toBe(handoff.text);
+      }
+    }),
+  );
+
+  test("extractCompactionCheckpointText parses summary tags, falls back to trimmed raw text, and rejects blanks", () => {
+    expect(extractCompactionCheckpointText({
+      role: "user",
+      content: "<conversation-checkpoint>\n<summary>\n  Kept decision A.\n  Kept decision B.  \n</summary>\n</conversation-checkpoint>",
+    })).toBe("Kept decision A.\n  Kept decision B.");
+    expect(extractCompactionCheckpointText({
+      role: "user",
+      content: [{ type: "text", text: "Prefix " }, { type: "text", text: "<summary>Part summary</summary>" }],
+    })).toBe("Part summary");
+    expect(extractCompactionCheckpointText({
+      role: "user",
+      content: "  Plain checkpoint text without tags.  ",
+    })).toBe("Plain checkpoint text without tags.");
+    expect(extractCompactionCheckpointText({ role: "user", content: "   \n\t  " })).toBeUndefined();
+    expect(extractCompactionCheckpointText({ role: "user", content: "<summary>   </summary>" })).toBeUndefined();
+    expect(extractCompactionCheckpointText({ role: "user", content: [{ type: "image", data: "AAAA" }] })).toBeUndefined();
+    expect(extractCompactionCheckpointText(null)).toBeUndefined();
   });
 });

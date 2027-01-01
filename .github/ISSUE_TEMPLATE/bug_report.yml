@@ -31,7 +31,7 @@ body:
       label: Versions
       description: Provide your installed versions.
       placeholder: |
-        opencode-agy-client: 0.12.6
+        opencode-agy-client: 0.12.7
         OpenCode: 2.7.0
         agy --version: 1.6.6
         Node or Bun: node v22+ (v24+ for Code Mode) / bun 1.4+

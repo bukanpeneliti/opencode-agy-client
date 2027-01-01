@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import type { AcpHttpMcpServer } from "./code-mode-config.js";
 import { fitsUtf8Bytes, scrubDeepValue, scrubSecrets } from "./security.mjs";
 
-export const MCP_SERVER_VERSION = "0.12.6";
+export const MCP_SERVER_VERSION = "0.12.7";
 const MCP_MAX_STRING_ARG_CHARS = 512;
 const ALLOWED_LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
 const MCP_CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;

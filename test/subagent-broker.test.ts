@@ -784,6 +784,35 @@ describe("SubagentBroker node tests", () => {
     });
   });
 
+  const legacy = (effect: string, resource = "*", action = "opencode_agy_client.subagent") => ({ action, resource, effect });
+  const legacyCases = [
+    { name: "an agent deny", agent: [legacy("deny")], session: [], blocked: true },
+    { name: "a session deny", agent: [], session: [legacy("deny")], blocked: true },
+    { name: "a wildcard action deny", agent: [legacy("deny", "*", "opencode_*")], session: [], blocked: false },
+  ];
+  for (const item of legacyCases) {
+    test(`${item.blocked ? "blocks" : "does not block"} a launch on ${item.name} under the old permission name`, async () => {
+      const harness = createHarness({
+        agents: [
+          { id: "build", mode: "primary", permissions: item.agent },
+          { id: "explore", mode: "subagent", model: { providerID: "openai", id: "gpt-5.4" }, permissions: [] },
+        ],
+      });
+      try {
+        harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+        harness.sessions.get("p1")!.permissions = item.session;
+        let asserted = 0;
+        ctxOf(harness.broker).permission.assert = async () => { asserted += 1; };
+        const outcome = await callSubagentTool(harness, "run", { description: "legacy rule", prompt: "inspect", agent: "explore" });
+        expect(outcome.ok).toBe(!item.blocked);
+        if (item.blocked) expect(outcome.errorCode).toBe("APPROVAL_DENIED");
+        expect(asserted).toBe(item.blocked ? 0 : 1);
+      } finally {
+        await harness.broker.dispose();
+      }
+    });
+  }
+
   test("registered hook callbacks enforce child restrictions and workspace rules", async () => {
     await withGatedChildRun({ description: "hook probe task", prompt: "do work", agent: "explore" }, async ({ harness, childID, run, release }) => {
       const evaluate = harness.hookRefs.evaluate;

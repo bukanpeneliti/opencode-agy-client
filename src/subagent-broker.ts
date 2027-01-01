@@ -17,6 +17,7 @@ const SUBAGENT_TOOL_NAME = "run";
 const SUBAGENT_CANCEL_TOOL_NAME = "cancel";
 // OpenCode's native action, so the parent's own `subagent` rules and saved approvals apply per target agent.
 const SUBAGENT_PERMISSION_ACTION = "subagent";
+const LEGACY_SUBAGENT_PERMISSION_ACTION = "opencode_agy_client.subagent";
 
 interface SubagentModel { readonly providerID: string; readonly id: string; readonly variant?: string; }
 interface ChatModelInfo { readonly providerID: string; readonly id: string; readonly variants: readonly string[]; }
@@ -2468,6 +2469,10 @@ export class SubagentBroker {
       if (!isAllowedSubagentModel(run.model)) throw new SubagentFailure("MODEL_INVALID", "Subagent model must not use an Antigravity Orchestrator model. Choose a standard chat model from tools.opencode.models.");
       const blocked = run.model.providerID.toLowerCase() === ACP_PROVIDER_ID ? this.checkAgyModelBlocked?.(run.model.id) : undefined;
       if (blocked) throw new SubagentFailure("MODEL_BLOCKED", blocked);
+      // `deny` rules written for the former permission name stay effective; wildcard actions do not count.
+      const { primary, failed } = await this.discoverSubagentsForParent(run.parentCwd, run.parentAgent);
+      const legacyRules = [...(primary?.permissions ?? []), ...(Array.isArray(initialParent.info.permissions) ? initialParent.info.permissions : [])];
+      if (failed || evaluateExplicitPermission(legacyRules, LEGACY_SUBAGENT_PERMISSION_ACTION, run.agent) === "deny") throw new SubagentFailure("APPROVAL_DENIED", `Permission denied: ${LEGACY_SUBAGENT_PERMISSION_ACTION}`);
       const waitedForPermission = await this.requestApproval(run);
       const { info: parent } = waitedForPermission ? await this.revalidateParent(run, { parentCwdCanonical: true }) : initialParent;
       this.throwIfAborted(run);

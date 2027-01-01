@@ -123,7 +123,7 @@ Bridge tools use dedicated permissions:
 - Code Mode `execute` -> `antigravity.opencode_execute`
 - OpenCode skills -> `skill`
 - OpenCode worktrees -> `worktree_list` (`read`), `worktree_create` (`antigravity.opencode_worktree`), `worktree_remove` (`edit`), `session_move` (`antigravity.opencode_session_move`)
-- OpenCode subagents -> `subagent` (OpenCode's native action; the resource is the target agent ID)
+- OpenCode subagents -> `subagent` (OpenCode's native action; the resource is the target agent ID). Agent and session `deny` rules written for the former `opencode_agy_client.subagent` name are still honored
 
 Scoped "Always Allow" (`save`) pattern rules are documented under [Instructions, prompts, and checkpoints](#instructions-prompts-and-checkpoints).
 

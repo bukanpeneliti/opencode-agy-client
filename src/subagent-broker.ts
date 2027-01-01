@@ -2714,7 +2714,7 @@ export class SubagentBroker {
     this.throwIfAborted(run);
     run.askedUserForApproval = false;
     const approval = Promise.resolve().then(() =>
-      this.ctx.permission.assert({ sessionID: run.parentSessionID, agent: run.parentAgent, action: SUBAGENT_PERMISSION_ACTION, resources: [run.agent], metadata: { runID: run.runID, description: run.description, agent: run.agent, model: formatModel(run.model), cwd: run.parentCwd } }),
+      this.ctx.permission.assert({ sessionID: run.parentSessionID, agent: run.parentAgent, action: SUBAGENT_PERMISSION_ACTION, resources: [run.agent], save: [run.agent], metadata: { runID: run.runID, description: run.description, agent: run.agent, model: formatModel(run.model), cwd: run.parentCwd } }),
     );
     try { await this.waitWithAbort(approval, run); } catch (error) {
       if (run.abortCode) await this.rejectPendingPermissions(run.parentSessionID, "OpenCode subagent approval window ended", run.runID);

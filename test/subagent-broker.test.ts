@@ -745,6 +745,7 @@ describe("SubagentBroker node tests", () => {
       expect(requests).toHaveLength(1);
       expect(requests[0].action).toBe("subagent");
       expect(requests[0].resources).toEqual(["explore"]);
+      expect(requests[0].save).toEqual(["explore"]);
       expect(typeof requests[0].metadata?.runID).toBe("string");
     });
   });

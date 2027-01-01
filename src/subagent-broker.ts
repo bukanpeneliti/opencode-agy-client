@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type { Plugin } from "@opencode/plugin";
 import type { AcpHttpMcpServer } from "./code-mode-config.js";
 import {
@@ -994,6 +995,17 @@ function evaluateExplicitPermission(permissions: ReadonlyArray<AgentPermissionRu
   return matched;
 }
 
+/**
+ * Current parent session rules for a child, in parent order because the last match wins.
+ * Writable children skip parent `edit` and `subagent` denies so read-only planner agents can still delegate edits.
+ */
+function inheritedChildPermissions(parent: SessionInfo, readOnly: boolean): any[] {
+  const rules = (Array.isArray(parent.permissions) ? parent.permissions : [])
+    .filter((rule: unknown) => isPlainRecord(rule))
+    .map((rule: any) => (typeof rule.effect === "string" ? { ...rule, effect: nonEmpty(rule.effect).toLowerCase() } : rule));
+  return readOnly ? rules : rules.filter((rule: any) => !(rule.effect === "deny" && ["edit", "subagent"].includes(nonEmpty(rule.action).toLowerCase())));
+}
+
 function buildSubagentInstructions(subagents: readonly SubagentTarget[], options?: { readonly isCustomSubagentPolicy?: boolean }): string {
   const sorted = [...subagents].sort((a, b) => a.id.localeCompare(b.id));
   const summary = sorted.map((a) => `- ${a.id}${a.readOnly ? " [read-only]" : ""}${a.model ? "" : " [requires model]"}${a.description ? `: ${a.description}` : ""}`).join("\n");
@@ -1514,6 +1526,7 @@ export class SubagentBroker {
       if (parentAborted()) return { listed: sessions, listAttempted: true };
       const candidates = await this.filterWorkspaceChildCandidates(sessions, parentSessionID, (child) => isChildSessionBusy(child) && !this.childRuns.has(child.id));
       if (parentAborted()) return { listed: sessions, listAttempted: true };
+      const adoptedSyncs: Promise<void>[] = [];
       let parentResultPromise: Promise<{ readonly info: SessionInfo; readonly canonicalDir: string } | undefined> | undefined;
       for (const { child, subMeta, canonicalDir } of candidates) {
         const agent = nonEmpty(subMeta.agent) || nonEmpty(child.agent);
@@ -1555,7 +1568,9 @@ export class SubagentBroker {
         }
         this.pendingReloadRuns.delete(child.id);
         run.completionPromise = this.completeBackgroundRun(run, child.id, 0);
+        adoptedSyncs.push(this.syncAdoptedChild(run, child, parentInfo));
       }
+      await Promise.all(adoptedSyncs);
       return { listed: sessions, listAttempted: true };
     })().finally(() => {
       if (this.reconcileInFlight.get(parentSessionID) === task) this.reconcileInFlight.delete(parentSessionID);
@@ -2267,6 +2282,7 @@ export class SubagentBroker {
             run.resumedAnnounced = priorPending?.resumedAnnounced === true;
             dropItem(item);
             run.completionPromise = this.completeBackgroundRun(run, childSessionID, priorCount, priorLastText);
+            await this.syncAdoptedChild(run, latestChild ?? child);
             continue;
           }
           if (isChildSessionBusy(latestChild)) {
@@ -2274,6 +2290,7 @@ export class SubagentBroker {
             run.resumedAnnounced = priorPending?.resumedAnnounced === true;
             dropItem(item);
             run.completionPromise = this.completeBackgroundRun(run, childSessionID, 0);
+            await this.syncAdoptedChild(run, latestChild ?? child);
             continue;
           }
           if (typeof latestChild?.time?.idle === "number" && Number.isFinite(latestChild.time.idle) && latestChild.time.idle > itemSavedAt && latestChild?.outcome === "succeeded") {
@@ -2287,8 +2304,17 @@ export class SubagentBroker {
           const resumeText = awaitingBackground && isShutdown
             ? "[OpenCode server restarted; previous background jobs were terminated. Check current state, re-run any unfinished background work, and complete your subagent task.]"
             : "[OpenCode plugin reloaded; continue your subagent task from where you left off.]";
-          try { if (typeof this.ctx.session.synthetic === "function") await this.ctx.session.synthetic({ sessionID: childSessionID, text: resumeText, description: "opencode-agy-client subagent reload resume", delivery: "queue", resume: true }); else await this.ctx.session.prompt({ sessionID: childSessionID, text: resumeText, delivery: "steer" }); }
-          catch { this.reloadCancelledChildren.delete(childSessionID); this.finishRun(run); await this.persistReloadCancelledChildren(); dropItem(item); continue; }
+          try {
+            await this.syncChildSession(latestChild ?? child, inheritedChildPermissions(await this.fetchCurrentParent(parentSessionID), run.readOnly));
+            if (itemInvalidated({ afterClaim: true }) || run.controller.signal.aborted || run.childSettled) { this.finishRun(run); if (this.disposed) return; dropItem(item); continue; }
+            if (typeof this.ctx.session.synthetic === "function") await this.ctx.session.synthetic({ sessionID: childSessionID, text: resumeText, description: "opencode-agy-client subagent reload resume", delivery: "queue", resume: true });
+            else await this.ctx.session.prompt({ sessionID: childSessionID, text: resumeText, delivery: "steer" });
+          }
+          catch (error) {
+            // Nothing reached the child when permission sync fails, so its reload cancellation notice stays suppressed.
+            if (error instanceof SubagentFailure) { this.finishRun(run); dropItem(item, { preserveReloadCancellation: true }); continue; }
+            this.reloadCancelledChildren.delete(childSessionID); this.finishRun(run); await this.persistReloadCancelledChildren(); dropItem(item); continue;
+          }
           if (itemInvalidated({ afterClaim: true }) || run.controller.signal.aborted || run.childSettled) { this.finishRun(run); if (this.disposed) return; dropItem(item); continue; }
           dropItem(item, { preserveReloadCancellation: true });
           run.resumedFrom = isShutdown ? "restart" : "reload";
@@ -2447,13 +2473,12 @@ export class SubagentBroker {
 
       const nextTitle = Array.from(run.description).slice(0, 120).join("");
       const nextSubagentMeta = { runID: run.runID, parentSessionID: run.parentSessionID, agent: run.agent, model: formatModel(run.model), description: run.description, readOnly: run.readOnly, ...(run.promptHash ? { promptHash: run.promptHash } : {}) };
+      const childPermissions = inheritedChildPermissions(parent, run.readOnly);
       let child: SessionInfo, priorAssistantCount = 0;
       if (run.continueSessionID) {
         child = verifiedChild?.id === run.continueSessionID ? verifiedChild : await this.verifyOwnedChildSession(run.parentSessionID, run.continueSessionID, run);
         priorAssistantCount = scanLatestAssistant((await this.ctx.session.context({ sessionID: child.id }).catch(() => [])) as any[], 0).assistantCount;
       } else {
-        const rawPerms = Array.isArray(parent.permissions) ? parent.permissions : [];
-        const childPermissions = run.readOnly ? rawPerms : rawPerms.filter((p: any) => !(nonEmpty(p?.effect).toLowerCase() === "deny" && ["edit", "subagent"].includes(nonEmpty(p?.action).toLowerCase())));
         child = await this.ctx.session.create({
           parentID: run.parentSessionID, title: nextTitle, agent: run.agent, model: run.model, permissions: childPermissions,
           metadata: { ...(isPlainRecord(parent.metadata) ? parent.metadata : {}), opencodeAgyClientSubagent: nextSubagentMeta },
@@ -2469,8 +2494,8 @@ export class SubagentBroker {
       this.childRuns.set(child.id, run);
       this.checkChildModel(run, child);
       this.throwIfAborted(run);
-      if (run.continueSessionID && typeof this.ctx.session.update === "function") {
-        await this.withTimeout(Promise.resolve(this.ctx.session.update({ sessionID: child.id, title: nextTitle, metadata: { ...(isPlainRecord(child.metadata) ? child.metadata : {}), opencodeAgyClientSubagent: nextSubagentMeta } })), CHILD_SETTLE_MS).catch(() => {});
+      if (run.continueSessionID) {
+        await this.syncChildSession(child, childPermissions, { title: nextTitle, metadata: { ...(isPlainRecord(child.metadata) ? child.metadata : {}), opencodeAgyClientSubagent: nextSubagentMeta } }).catch((error) => { run.preserveUnsettled = true; throw error; });
         this.throwIfAborted(run);
       }
       await this.waitWithAbort(Promise.resolve(this.ctx.session.prompt({ sessionID: child.id, text: prompt, delivery: "steer" })), run);
@@ -2479,6 +2504,48 @@ export class SubagentBroker {
     } catch (error) {
       if (run.childSessionID && !run.childSettled) await this.settleChild(run).catch(() => {});
       throw error;
+    }
+  }
+
+  /**
+   * Replaces the child's session permissions, plus optional title and metadata, in one update.
+   * Throws `SubagentFailure` when changed permissions could not be applied; failures that only affect title or metadata are ignored.
+   */
+  private async syncChildSession(child: SessionInfo, permissions: any[], details?: { readonly title: string; readonly metadata: Record<string, any> }): Promise<void> {
+    const inSync = Array.isArray(child.permissions) && isDeepStrictEqual(child.permissions, permissions);
+    if (inSync && !details) return;
+    if (typeof this.ctx.session.update === "function") {
+      const updated = await this.withTimeout(
+        Promise.resolve().then(() => this.ctx.session.update({ sessionID: child.id, ...details, permissions })).then(() => true),
+        CHILD_SETTLE_MS,
+      ).catch(() => false);
+      if (updated) return;
+    }
+    if (!inSync) throw new SubagentFailure("CHILD_FAILED", "Could not synchronize parent permissions before continuing the subagent");
+  }
+
+  /** Reads the parent session now, so rules added since an earlier snapshot apply. Throws `SubagentFailure` when it cannot be read. */
+  private async fetchCurrentParent(parentSessionID: string): Promise<SessionInfo> {
+    const parent = await this.withTimeout(Promise.resolve().then(() => this.ctx.session.get({ sessionID: parentSessionID })), CHILD_SETTLE_MS).catch(() => undefined);
+    if (!parent || parent.id !== parentSessionID) throw new SubagentFailure("INVALID_PARENT", "Could not read parent permissions before resuming the subagent");
+    return parent;
+  }
+
+  /**
+   * Applies the parent's rules to a child whose session was already active when this broker adopted it.
+   * Fails closed without throwing: if the rules cannot be applied, the child is stopped and its cancellation notice stays suppressed.
+   */
+  private async syncAdoptedChild(run: SubagentRun, child: SessionInfo, currentParent?: SessionInfo): Promise<void> {
+    try {
+      const parent = currentParent ?? await this.fetchCurrentParent(run.parentSessionID);
+      // Listed sessions may omit permissions; treating them as empty could skip a needed update.
+      const current = Array.isArray(child.permissions) ? child : await this.ctx.session.get({ sessionID: child.id }).catch(() => undefined) ?? child;
+      await this.syncChildSession(current, inheritedChildPermissions(parent, run.readOnly));
+    } catch (error) {
+      if (this.disposed || run.controller.signal.aborted || run.succeeded || run.childSettled) return;
+      this.reloadCancelledChildren.set(child.id, Date.now());
+      await this.cancelRun(run, error instanceof SubagentFailure ? error.code : "CHILD_FAILED", errorText(error));
+      await this.persistReloadCancelledChildren();
     }
   }
 

@@ -1382,12 +1382,16 @@ function inspectBackgroundOnlyPrompt(prompt: readonly any[], trailing = extractT
 
 const OPENCODE_SESSION_ID_RE = /^ses_[A-Za-z0-9]{20,32}$/;
 
+// OpenCode Web/Mobile, Rune Desktop, and TUI rewrite lone inline-code `ses_...`
+// tokens into clickable native `@<title>` session chips and skip Markdown links,
+// so emit valid `sessionID` chips before falling back to plain-text titles.
 function formatTaskBullets(
   header: string,
   tasks: ReadonlyArray<{ readonly sessionID?: string; readonly agent?: string; readonly description?: string }>,
   totalCount = tasks.length,
 ): string {
   const items = tasks.flatMap((task) => {
+    if (typeof task.sessionID === "string" && OPENCODE_SESSION_ID_RE.test(task.sessionID)) return [`> - \`${task.sessionID}\``];
     const desc = typeof task.description === "string" ? task.description.replace(/\s+/g, " ").trim() : "";
     const agent = typeof task.agent === "string" ? task.agent.replace(/\s+/g, " ").trim() : "";
     const rawTitle = desc && agent ? `${agent}: ${desc}` : desc || agent;
@@ -1396,7 +1400,6 @@ function formatTaskBullets(
       const safeTitle = (chars.length > 60 ? `${chars.slice(0, 59).join("")}…` : rawTitle).replace(/([\\`*_[\]<>#~|!$])/g, "\\$1");
       return [`> - ${safeTitle}`];
     }
-    if (typeof task.sessionID === "string" && OPENCODE_SESSION_ID_RE.test(task.sessionID)) return [`> - \`${task.sessionID}\``];
     return [];
   });
   if (items.length === 0) return header;

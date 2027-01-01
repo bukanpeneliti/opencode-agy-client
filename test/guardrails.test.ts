@@ -5941,9 +5941,9 @@ describe("subagent batch idle-drain flush", () => {
       expect(result.text).toBe([
         "> **Background tasks** · `2 done` · `3 running`",
         ">",
-        `> - explore: Trace auth flow`,
-        `> - explore: Inspect config`,
-        `> - explore: Check tests`,
+        `> - \`${task3}\``,
+        `> - \`${task4}\``,
+        `> - \`${task5}\``,
       ].join("\n"));
       const s = (bridge as any).sessions.get(sessionID);
       expect(s.batchFlushTimer).toBeUndefined();
@@ -6205,9 +6205,9 @@ describe("subagent batch waiting status blockquote", () => {
       lines: [
         header(2, 3),
         ">",
-        "> - explore: Trace auth flow",
-        "> - explore: Inspect config",
-        "> - general: Check tests",
+        "> - `ses_d6454e598ffe37QvTqLesuvW01`",
+        "> - `ses_d6454e598ffe37QvTqLesuvW02`",
+        "> - `ses_d6454e598ffe37QvTqLesuvW03`",
       ],
     },
     {
@@ -6256,7 +6256,7 @@ describe("subagent batch waiting status blockquote", () => {
     expect(result.text).toBe([
       header(2, 7),
       ">",
-      ...tasks.slice(0, 5).map((task) => `> - ${task.agent}: ${task.description}`),
+      ...tasks.slice(0, 5).map((task) => `> - \`${task.sessionID}\``),
       "> - + 2 more",
     ].join("\n"));
   });
@@ -6428,14 +6428,14 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
           reasons: [["ses_d6454e598ffe37QvTqLesuvS01", "reload"]],
           messages: [bgBlock('sessionID="ses_d6454e598ffe37QvTqLesuvS01" state="cancelled" description="Fix (parens) [b] *e* _u_ `c` $100 \\ <t #1 ~a~ | !"')],
           expectedFinish: "subagent_background_suppressed",
-          expectedText: "> **Background task** · `resuming`\n> Interrupted by a plugin reload or server restart; resuming automatically.\n>\n> - Fix (parens) \\[b\\] \\*e\\* \\_u\\_ \\`c\\` \\$100 \\\\ \\<t \\#1 \\~a\\~ \\| \\!",
+          expectedText: "> **Background task** · `resuming`\n> Interrupted by a plugin reload or server restart; resuming automatically.\n>\n> - `ses_d6454e598ffe37QvTqLesuvS01`",
         },
         {
           sessionID: "ses_q_active_with_desc",
           reasons: [["ses_d6454e598ffe37QvTqLesuvS02", "active"]],
           messages: [bgBlock('sessionID="ses_d6454e598ffe37QvTqLesuvS02" state="cancelled" description="Inspect config"')],
           expectedFinish: "subagent_background_suppressed",
-          expectedText: "> **Background task** · `running`\n> Still running in the background.\n>\n> - Inspect config",
+          expectedText: "> **Background task** · `running`\n> Still running in the background.\n>\n> - `ses_d6454e598ffe37QvTqLesuvS02`",
         },
         {
           sessionID: "ses_q_cancelled_with_desc",
@@ -6445,7 +6445,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
             bgBlock('sessionID="ses_d6454e598ffe37QvTqLesuvS04" state="cancelled" description="Fix (parens) [b]"'),
           ],
           expectedFinish: "subagent_background_suppressed",
-          expectedText: "> **Background tasks** · `cancelled`\n> Cancelled earlier.\n>\n> - Trace auth flow\n> - Fix (parens) \\[b\\]",
+          expectedText: "> **Background tasks** · `cancelled`\n> Cancelled earlier.\n>\n> - `ses_d6454e598ffe37QvTqLesuvS03`\n> - `ses_d6454e598ffe37QvTqLesuvS04`",
         },
         {
           sessionID: "ses_q_cancelled_dedupe",
@@ -6455,14 +6455,14 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
             bgBlock('sessionID="ses_d6454e598ffe37QvTqLesuvS05" state="cancelled" description="Second ignored"'),
           ],
           expectedFinish: "subagent_background_suppressed",
-          expectedText: "> **Background task** · `cancelled`\n> Cancelled earlier.\n>\n> - Only once",
+          expectedText: "> **Background task** · `cancelled`\n> Cancelled earlier.\n>\n> - `ses_d6454e598ffe37QvTqLesuvS05`",
         },
         {
           sessionID: "ses_q_duplicate_with_desc",
           settled: ["ses_d6454e598ffe37QvTqLesuvS06"],
           messages: [bgBlock('sessionID="ses_d6454e598ffe37QvTqLesuvS06" state="completed" description="Already done"')],
           expectedFinish: "subagent_background_suppressed",
-          expectedText: "> **Background task** · `already shown`\n> Update was already shown above.\n>\n> - Already done",
+          expectedText: "> **Background task** · `already shown`\n> Update was already shown above.\n>\n> - `ses_d6454e598ffe37QvTqLesuvS06`",
         },
         {
           sessionID: "ses_q_without_description",
@@ -7104,7 +7104,7 @@ describe("subagent restored context and suppressed background counts", () => {
       expect(finish?.finishReason?.unified).toBe("stop");
       expect(finish?.usage?.totalTokens ?? 0).toBe(0);
       expect(firstText).toContain("> **Background task** · `1 running`");
-      expect(firstText).toContain("> - explore: Trace auth flow");
+      expect(firstText).toContain(`> - \`${childID}\``);
       expect(state.ensureCalls).toBe(0);
       expect(sentPrompts.length).toBe(0);
       const liveSession = (bridge as any).sessions.get(parentID);

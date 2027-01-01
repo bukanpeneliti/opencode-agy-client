@@ -212,9 +212,12 @@ function summarizeFailureOutput(res) {
     .map((line) => line.trimEnd())
     .filter((line) => line.trim().length > 0);
   if (lines.length === 0) return "";
-  const interesting = lines.filter((line) =>
-    /(\(fail\)|\bFAIL\b|\berror:|Expected:|Received:|assert:|replay\b)/i.test(line),
+  const nonWitness = lines.filter((line) => !/\bwitness:/i.test(line));
+  const failures = nonWitness.filter((line) =>
+    /(\(fail\)|\bFAIL\b|\berror:|Expected:|Received:|assert:)/i.test(line),
   );
+  const replays = nonWitness.filter((line) => /\breplay\b/i.test(line) && !failures.includes(line));
+  const interesting = [...failures, ...replays];
   const picked = interesting.length > 0 ? interesting.slice(0, 15) : lines.slice(-10);
   return picked.join(" | ");
 }

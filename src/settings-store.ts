@@ -43,6 +43,7 @@ const SETTING_FIELDS: readonly SettingFieldSpec[] = [
   { key: "codeMode.enabled", section: "codeMode", field: "enabled", kind: "boolean", requiresRefresh: true },
   { key: "codeMode.mcpAllow", section: "codeMode", field: "mcpAllow", kind: "stringList", requiresRefresh: true },
   { key: "codeMode.mcpDeny", section: "codeMode", field: "mcpDeny", kind: "stringList", requiresRefresh: true },
+  { key: "codeMode.mcpAllowlistOnly", section: "codeMode", field: "mcpAllowlistOnly", kind: "boolean", requiresRefresh: true },
   { key: "skills", section: "skills", kind: "boolean", requiresRefresh: true },
   { key: "worktrees", section: "worktrees", kind: "boolean", requiresRefresh: true },
   { key: "quotaBridge.enabled", section: "quotaBridge", field: "enabled", kind: "boolean" },
@@ -69,7 +70,7 @@ export type StoredSettingsOverrides = Omit<AgySettingsOverrides, "quotaBridge"> 
 /** Built-in defaults used whenever `ctx.storage` holds no override for a field. */
 export const DEFAULT_EFFECTIVE_SETTINGS: AgyEffectiveSettings = {
   tui: { quotaIndicator: "auto", sidebar: true, commands: true }, gui: { quotaPill: "auto", commands: true }, updates: { autoCheck: true },
-  codeMode: { enabled: true, mcpAllow: [], mcpDeny: [] }, skills: true, worktrees: true, quotaBridge: { enabled: true, port: 0 }, authMethod: "",
+  codeMode: { enabled: true, mcpAllow: [], mcpDeny: [], mcpAllowlistOnly: false }, skills: true, worktrees: true, quotaBridge: { enabled: true, port: 0 }, authMethod: "",
   mcpForward: { enabled: true, allow: [], deny: [] },
 };
 
@@ -369,7 +370,7 @@ export function buildAvailableMcpServers(
     });
 }
 
-export const toBridgeCodeModeOptions = (s: AgyEffectiveSettings): CodeModeOptions => ({ enabled: s.codeMode.enabled, mcpAllow: [...s.codeMode.mcpAllow], mcpDeny: [...s.codeMode.mcpDeny] });
+export const toBridgeCodeModeOptions = (s: AgyEffectiveSettings): CodeModeOptions => ({ enabled: s.codeMode.enabled, mcpAllow: [...s.codeMode.mcpAllow], mcpDeny: [...s.codeMode.mcpDeny], mcpAllowlistOnly: s.codeMode.mcpAllowlistOnly });
 export const toBridgeMcpForwardOptions = (s: AgyEffectiveSettings): McpForwardOptions => ({ enabled: s.mcpForward.enabled, allow: [...s.mcpForward.allow], deny: [...s.mcpForward.deny] });
 
 export function createSettingsMutationQueue(): { readonly enqueue: <T>(fn: () => Promise<T>) => Promise<T>; readonly drain: () => Promise<void> } {

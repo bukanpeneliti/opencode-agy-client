@@ -72,12 +72,15 @@ export interface CodeModeOptions {
   readonly enabled?: boolean;
   readonly mcpAllow?: readonly string[];
   readonly mcpDeny?: readonly string[];
+  /** Restrict Code Mode to `mcpAllow` even when that list is empty. A non-empty `mcpAllow` implies it. */
+  readonly mcpAllowlistOnly?: boolean;
 }
 
 export interface NormalizedCodeModeOptions {
   readonly enabled: boolean;
   readonly mcpAllow: readonly string[];
   readonly mcpDeny: readonly string[];
+  readonly mcpAllowlistOnly: boolean;
 }
 
 export interface CodeModeStdioMcpTarget {
@@ -383,7 +386,8 @@ function filterNonEmptyStrings(values: unknown): string[] {
 }
 
 export function normalizeCodeModeOptions(options?: CodeModeOptions): NormalizedCodeModeOptions {
-  return { enabled: options?.enabled !== false, mcpAllow: filterNonEmptyStrings(options?.mcpAllow), mcpDeny: filterNonEmptyStrings(options?.mcpDeny) };
+  const mcpAllow = filterNonEmptyStrings(options?.mcpAllow);
+  return { enabled: options?.enabled !== false, mcpAllow, mcpDeny: filterNonEmptyStrings(options?.mcpDeny), mcpAllowlistOnly: options?.mcpAllowlistOnly === true || mcpAllow.length > 0 };
 }
 
 function recordFromConfigMap(raw: unknown): Record<string, string> {
@@ -486,7 +490,7 @@ export function resolveCodeModeMcpTargets(
 ): CodeModeProxiedMcpTarget[] {
   const norm = normalizeCodeModeOptions(options);
   if (!norm.enabled) return [];
-  const allowAll = norm.mcpAllow.length === 0, allowSet = new Set(norm.mcpAllow), denySet = new Set(norm.mcpDeny);
+  const allowAll = !norm.mcpAllowlistOnly, allowSet = new Set(norm.mcpAllow), denySet = new Set(norm.mcpDeny);
   const staticTargets = collectEligibleMcpEntries(entries, allowSet, denySet, { remoteCodeMode: true, respectCodeModeFlag: true, allowAll }).filter((t) => !isReservedOrBuiltinMcpName(t.name));
 
   const configuredNames = new Set<string>();

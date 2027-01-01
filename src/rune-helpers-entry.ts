@@ -28,6 +28,7 @@ export {
   formatSettingsError,
   formatUpdateAvailableMessage,
   isBlockActive,
+  isCodeModeAllowlistActive,
   nextBlockAlertState,
   normalizeGuiQuotaPillSetting,
   parseQuotaResponse,

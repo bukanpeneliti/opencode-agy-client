@@ -30,6 +30,7 @@
 
 #### Bug fixes
 
+- Added `codeMode.mcpAllowlistOnly` so removing the last allowed MCP server in Code Mode no longer turns the other servers back on, and added **Allow all servers** to the TUI MCP picker. ([#28](https://github.com/bukanpeneliti/opencode-agy-client/pull/28))
 - Scrubbed before grep windowing and code-mode output capping, fixed nested HTML conversion, re-verified capability/token identity after `mcp-http` body streaming, fixed NDJSON tail buffering and `splitToolWords` edge cases, surfaced stale stdio catalog fallback warnings, and routed `mcp-http` unexpected 500 errors through scrubbed formatting. ([`cd4099d`](https://github.com/bukanpeneliti/opencode-agy-client/commit/cd4099d), [`83ddf76`](https://github.com/bukanpeneliti/opencode-agy-client/commit/83ddf76), [`0ebf657`](https://github.com/bukanpeneliti/opencode-agy-client/commit/0ebf657), [`5223152`](https://github.com/bukanpeneliti/opencode-agy-client/commit/5223152), [`94f12ac`](https://github.com/bukanpeneliti/opencode-agy-client/commit/94f12ac), [`c480a8d`](https://github.com/bukanpeneliti/opencode-agy-client/commit/c480a8d))
 
 ### Subagents

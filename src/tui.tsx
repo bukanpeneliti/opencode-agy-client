@@ -10,7 +10,7 @@ import {
   formatRpcError, formatSettingsError, formatUpdateAvailableMessage, getAgyControlByRowId, hasAnySettingsOverride, hasOpencodeQuotaPlugin,
   isBlockActive, isRecord, nextBlockAlertState, parseQuotaResponse, parseSettingsChangedEvent,
   parseSettingsSnapshot, parseStatusResponse, quotaEntriesEqual, resolveTuiOptions, runAgyUpdateFlow, scheduleAutoUpdateCheck,
-  removeMcpServerFromLists, settingsContentSignature, shouldRunAutoUpdateCheck, shouldShowQuotaIndicator, stableStringify, subscribeAgyRpcEvents, subscribePluginUpdated, subscribeServerReconnect, toggleMcpServerAccess,
+  isCodeModeAllowlistActive, removeMcpServerFromLists, settingsContentSignature, shouldRunAutoUpdateCheck, shouldShowQuotaIndicator, stableStringify, subscribeAgyRpcEvents, subscribePluginUpdated, subscribeServerReconnect, toggleMcpServerAccess,
   validateQuotaBridgePortInput, validateQuotaBridgeTokenInput,
   type AgyCommandId, type AgyMcpListKind, type AgyTuiOptions, type ComposerTopBannerView, type PluginUpdateStatus, type QuotaBadgeLevel, type QuotaBadgeView,
   type QuotaEntryLike, type QuotaSidebarAlert, type QuotaSidebarRow, type QuotaSidebarView, type SettingsRowId,
@@ -19,6 +19,8 @@ import {
 const PROVIDER_ID = AGY_RPC_ID;
 const RECONNECT_DEBOUNCE_MS = 2_000;
 
+// Server names are trimmed, so the leading space cannot collide with one.
+const MCP_ALLOW_ALL_VALUE = " allow-all";
 const MCP_LIST_META: Record<AgyMcpListKind, { readonly title: string }> = { codeMode: { title: "Code Mode MCP servers" }, mcpForward: { title: "MCP forwarding servers" } };
 
 interface ScrollBoxLike {
@@ -596,32 +598,43 @@ export default Plugin.define({
     async function openMcpPicker(scope: AgyMcpListKind): Promise<void> {
       const meta = MCP_LIST_META[scope];
       const listsFor = (snap: AgySettingsSnapshot) => scope === "codeMode"
-        ? { allow: snap.effective.codeMode.mcpAllow, deny: snap.effective.codeMode.mcpDeny }
-        : { allow: snap.effective.mcpForward.allow, deny: snap.effective.mcpForward.deny };
+        ? { allow: snap.effective.codeMode.mcpAllow, deny: snap.effective.codeMode.mcpDeny, allowlistOnly: isCodeModeAllowlistActive(snap.effective.codeMode) }
+        : { allow: snap.effective.mcpForward.allow, deny: snap.effective.mcpForward.deny, allowlistOnly: false };
+      const patchFor = (next: { readonly allow: string[]; readonly deny: string[] }, allowlistOnly: boolean): AgyUpdateSettingsInput => scope === "codeMode"
+        ? { codeMode: { mcpAllow: next.allow, mcpDeny: next.deny, ...(allowlistOnly ? { mcpAllowlistOnly: true } : {}) } }
+        : { mcpForward: { allow: next.allow, deny: next.deny } };
       let currentName: string | undefined;
       while (!disposed) {
         const snap = settingsSnapshot();
         if (!snap) return;
-        const { allow, deny } = listsFor(snap);
-        const items = buildMcpServerPickerItems(snap.availableMcpServers, allow, deny, scope);
-        if (items.length === 0) { toast(meta.title, "No OpenCode MCP servers found. Add MCP servers in opencode.json(c) to manage them here.", "info"); return; }
+        const { allow, deny, allowlistOnly } = listsFor(snap);
+        const items = buildMcpServerPickerItems(snap.availableMcpServers, allow, deny, scope, allowlistOnly);
+        if (items.length === 0 && !allowlistOnly) { toast(meta.title, "No OpenCode MCP servers found. Add MCP servers in opencode.json(c) to manage them here.", "info"); return; }
         const picking = context.ui.dialog.select<string>({
           title: meta.title, placeholder: "Filter MCP servers...", current: currentName, search: filterSelectOptions,
-          options: items.map((item) => ({ value: item.name, title: `${item.enabled ? "[x] " : "[ ] "}${item.name}`, footer: item.stale ? "Remove" : item.enabled ? "On" : "Off", description: item.detail })),
+          options: [
+            ...items.map((item) => ({ value: item.name, title: `${item.enabled ? "[x] " : "[ ] "}${item.name}`, footer: item.stale ? "Remove" : item.enabled ? "On" : "Off", description: item.detail })),
+            ...(allowlistOnly ? [{ value: MCP_ALLOW_ALL_VALUE, title: "Allow all servers", description: "Only selected servers are turned on. Select to follow all connected MCP servers again." }] : []),
+          ],
         });
         context.ui.dialog.set({ size: "large" });
         const picked = await picking;
         if (!picked || disposed) return;
+        if (picked === MCP_ALLOW_ALL_VALUE) {
+          currentName = undefined;
+          await commitSettingsPatch({ codeMode: { mcpAllow: [], mcpDeny: [], mcpAllowlistOnly: false } });
+          continue;
+        }
         const latestSnap = settingsSnapshot();
         if (!latestSnap) return;
         const latestLists = listsFor(latestSnap);
-        const latestItems = buildMcpServerPickerItems(latestSnap.availableMcpServers, latestLists.allow, latestLists.deny, scope);
+        const latestItems = buildMcpServerPickerItems(latestSnap.availableMcpServers, latestLists.allow, latestLists.deny, scope, latestLists.allowlistOnly);
         const item = latestItems.find((x) => x.name === picked);
         currentName = picked;
         if (!item) continue;
         if (item.stale) {
           const next = removeMcpServerFromLists(latestLists.allow, latestLists.deny, picked);
-          await commitSettingsPatch(scope === "codeMode" ? { codeMode: { mcpAllow: next.allow, mcpDeny: next.deny } } : { mcpForward: { allow: next.allow, deny: next.deny } });
+          await commitSettingsPatch(patchFor(next, latestLists.allowlistOnly));
           continue;
         }
         if (!item.eligible) {
@@ -634,8 +647,8 @@ export default Plugin.define({
           );
           continue;
         }
-        const next = toggleMcpServerAccess(latestLists.allow, latestLists.deny, picked, !item.enabled, scope);
-        await commitSettingsPatch(scope === "codeMode" ? { codeMode: { mcpAllow: next.allow, mcpDeny: next.deny } } : { mcpForward: { allow: next.allow, deny: next.deny } });
+        const next = toggleMcpServerAccess(latestLists.allow, latestLists.deny, picked, !item.enabled, scope, latestLists.allowlistOnly);
+        await commitSettingsPatch(patchFor(next, latestLists.allowlistOnly));
       }
     }
 

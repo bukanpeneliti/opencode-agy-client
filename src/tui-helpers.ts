@@ -634,7 +634,7 @@ function parseEffectiveSettings(raw: unknown): AgyEffectiveSettings | undefined 
   return {
     tui: { quotaIndicator: isQuotaIndicatorSetting(tui.quotaIndicator) ? tui.quotaIndicator : "auto", sidebar: tui.sidebar !== false, commands: tui.commands !== false },
     gui: { quotaPill: normalizeGuiQuotaPillSetting(gui.quotaPill), commands: gui.commands !== false }, updates: { autoCheck: upd.autoCheck !== false },
-    codeMode: { enabled: cm.enabled !== false, mcpAllow: strArr(cm.mcpAllow), mcpDeny: strArr(cm.mcpDeny) }, skills: raw.skills !== false, worktrees: raw.worktrees !== false,
+    codeMode: { enabled: cm.enabled !== false, mcpAllow: strArr(cm.mcpAllow), mcpDeny: strArr(cm.mcpDeny), mcpAllowlistOnly: cm.mcpAllowlistOnly === true }, skills: raw.skills !== false, worktrees: raw.worktrees !== false,
     quotaBridge: { enabled: qb.enabled !== false, port: typeof qb.port === "number" ? qb.port : 0 }, authMethod: isAuthMethodSetting(raw.authMethod) ? raw.authMethod : "",
     mcpForward: { enabled: mf.enabled !== false, allow: strArr(mf.allow), deny: strArr(mf.deny) },
   };
@@ -678,19 +678,32 @@ const formatBooleanLabel = (v: boolean) => (v ? "On" : "Off");
 export const formatMcpListSummary = (names: readonly string[], emptyLabel = "None"): string =>
   names.length === 0 ? emptyLabel : names.length <= 2 ? names.join(", ") : `${names.length} selected (${names.slice(0, 2).join(", ")}, …)`;
 
-function isMcpServerEnabled(allow: readonly string[], deny: readonly string[], serverName: string, scope: "codeMode" | "mcpForward"): boolean {
-  if (deny.includes(serverName)) return false;
-  if (allow.includes(serverName)) return true;
-  return scope === "codeMode" ? !allow.some((x) => x.trim().length > 0) : false;
+/**
+ * Reports whether Code Mode is restricted to `mcpAllow`.
+ * @param codeMode Effective Code Mode settings.
+ * @returns True when `mcpAllowlistOnly` is set or `mcpAllow` names at least one server.
+ */
+export function isCodeModeAllowlistActive(codeMode: { readonly mcpAllow: readonly string[]; readonly mcpAllowlistOnly?: boolean }): boolean {
+  return codeMode.mcpAllowlistOnly === true || codeMode.mcpAllow.some((x) => x.trim().length > 0);
 }
 
-export function toggleMcpServerAccess(allow: readonly string[], deny: readonly string[], serverName: string, enabled: boolean, scope: "codeMode" | "mcpForward"): { readonly allow: string[]; readonly deny: string[] } {
+function isMcpServerEnabled(allow: readonly string[], deny: readonly string[], serverName: string, scope: "codeMode" | "mcpForward", allowlistOnly: boolean): boolean {
+  if (deny.includes(serverName)) return false;
+  if (allow.includes(serverName)) return true;
+  return scope === "codeMode" && !isCodeModeAllowlistActive({ mcpAllow: allow, mcpAllowlistOnly: allowlistOnly });
+}
+
+/**
+ * Computes the allow/deny lists after switching one MCP server on or off.
+ * @param allowlistOnly Current `codeMode.mcpAllowlistOnly`; ignored for `mcpForward`.
+ * @returns New lists; the inputs are not mutated.
+ */
+export function toggleMcpServerAccess(allow: readonly string[], deny: readonly string[], serverName: string, enabled: boolean, scope: "codeMode" | "mcpForward", allowlistOnly = false): { readonly allow: string[]; readonly deny: string[] } {
   const target = serverName.trim();
   const { allow: nextAllow, deny: nextDeny } = removeMcpServerFromLists(allow, deny, target);
-  const hadExplicitAllow = allow.some((x) => x.trim().length > 0);
   if (target) {
     if (scope === "codeMode") {
-      if (enabled) { if (hadExplicitAllow) nextAllow.push(target); }
+      if (enabled) { if (isCodeModeAllowlistActive({ mcpAllow: allow, mcpAllowlistOnly: allowlistOnly })) nextAllow.push(target); }
       else nextDeny.push(target);
     } else if (enabled) {
       nextAllow.push(target);
@@ -718,8 +731,8 @@ export function formatMcpServerDetail(server: AgyAvailableMcpServer, scope: "cod
   return parts.join(" · ");
 }
 
-export function buildMcpServerRowModels(availableServers: readonly AgyAvailableMcpServer[], allow: readonly string[], deny: readonly string[], scope: "codeMode" | "mcpForward") {
-  const allowSet = new Set(allow), denySet = new Set(deny), seen = new Set<string>(), hasExplicitAllow = allow.length > 0;
+export function buildMcpServerRowModels(availableServers: readonly AgyAvailableMcpServer[], allow: readonly string[], deny: readonly string[], scope: "codeMode" | "mcpForward", allowlistOnly = false) {
+  const allowSet = new Set(allow), denySet = new Set(deny), seen = new Set<string>(), hasExplicitAllow = isCodeModeAllowlistActive({ mcpAllow: allow, mcpAllowlistOnly: allowlistOnly });
   const rows: Array<{ name: string; enabled: boolean; available: boolean; eligible: boolean; stale: boolean; type: AgyAvailableMcpServer["type"] | "unknown"; status: AgyAvailableMcpServer["status"] | "unknown"; detail: string }> = [];
   const pushRow = (name: string, server?: AgyAvailableMcpServer) => {
     if (!name.trim() || seen.has(name)) return;
@@ -729,15 +742,15 @@ export function buildMcpServerRowModels(availableServers: readonly AgyAvailableM
       return;
     }
     const eligible = scope === "codeMode" ? server.codeModeEligible : server.forwardEligible;
-    rows.push({ name, enabled: eligible && isMcpServerEnabled(allow, deny, name, scope), available: true, eligible, stale: false, type: server.type, status: server.status, detail: formatMcpServerDetail(server, scope, hasExplicitAllow, allowSet.has(name), denySet.has(name)) });
+    rows.push({ name, enabled: eligible && isMcpServerEnabled(allow, deny, name, scope, allowlistOnly), available: true, eligible, stale: false, type: server.type, status: server.status, detail: formatMcpServerDetail(server, scope, hasExplicitAllow, allowSet.has(name), denySet.has(name)) });
   };
   for (const s of availableServers) pushRow(s.name.trim(), s);
   for (const name of new Set([...allow, ...deny])) pushRow(name);
   return rows;
 }
 
-export function buildMcpServerPickerItems(availableServers: readonly AgyAvailableMcpServer[], allow: readonly string[], deny: readonly string[], scope: "codeMode" | "mcpForward") {
-  return buildMcpServerRowModels(availableServers, allow, deny, scope).map((m) => ({
+export function buildMcpServerPickerItems(availableServers: readonly AgyAvailableMcpServer[], allow: readonly string[], deny: readonly string[], scope: "codeMode" | "mcpForward", allowlistOnly = false) {
+  return buildMcpServerRowModels(availableServers, allow, deny, scope, allowlistOnly).map((m) => ({
     name: m.name, enabled: m.enabled, selected: m.enabled, stale: m.stale, eligible: m.eligible, type: m.type, status: m.status, detail: m.detail,
   }));
 }
@@ -918,14 +931,15 @@ function formatMcpSummary(snapshot: AgySettingsSnapshot, scope: "codeMode" | "mc
   const eff = snapshot.effective;
   const allow = scope === "codeMode" ? eff.codeMode.mcpAllow : eff.mcpForward.allow;
   const deny = scope === "codeMode" ? eff.codeMode.mcpDeny : eff.mcpForward.deny;
+  const allowlistActive = scope === "codeMode" && isCodeModeAllowlistActive(eff.codeMode);
   if (scope === "mcpForward" && snapshot.availableMcpServers.length === 0) return formatMcpListSummary(allow, "None") + " ▸";
   const eligible: string[] = [], enabledNames: string[] = [];
-  for (const row of buildMcpServerRowModels(snapshot.availableMcpServers, allow, deny, scope)) if (!row.stale && row.eligible) { eligible.push(row.name); if (row.enabled) enabledNames.push(row.name); }
+  for (const row of buildMcpServerRowModels(snapshot.availableMcpServers, allow, deny, scope, allowlistActive)) if (!row.stale && row.eligible) { eligible.push(row.name); if (row.enabled) enabledNames.push(row.name); }
   if (scope === "codeMode" && eligible.length === 0) {
-    const fallback = allow.length > 0 ? formatMcpListSummary(allow) : deny.length > 0 ? `${deny.length} blocked` : "All connected";
+    const fallback = allowlistActive ? formatMcpListSummary(allow) : deny.length > 0 ? `${deny.length} blocked` : "All connected";
     return fallback + " ▸";
   }
-  if (scope === "codeMode" && allow.length === 0 && enabledNames.length === eligible.length) return "All connected ▸";
+  if (scope === "codeMode" && !allowlistActive && enabledNames.length === eligible.length) return "All connected ▸";
   return `${formatMcpListSummary(enabledNames, "None")} ▸`;
 }
 
@@ -949,7 +963,7 @@ export function buildSettingsMenuRows(snapshot: AgySettingsSnapshot): SettingsMe
     ...(tokenView.canClear ? [row("quotaBridge.token.clear", "Clear saved token", "Clear", "Remove the saved token and use a temporary session token.")] : []),
     { kind: "section", title: "MCP Servers" },
     ctrl("codeMode.enabled"),
-    row("codeMode.mcpServers", "Code Mode MCP servers", formatMcpSummary(snapshot, "codeMode"), "Choose which MCP servers Antigravity can use in Code Mode.", { overridden: overrides.codeMode?.mcpAllow !== undefined || overrides.codeMode?.mcpDeny !== undefined }),
+    row("codeMode.mcpServers", "Code Mode MCP servers", formatMcpSummary(snapshot, "codeMode"), "Choose which MCP servers Antigravity can use in Code Mode.", { overridden: overrides.codeMode?.mcpAllow !== undefined || overrides.codeMode?.mcpDeny !== undefined || overrides.codeMode?.mcpAllowlistOnly !== undefined }),
     ctrl("mcpForward.enabled"),
     row("mcpForward.servers", "MCP forwarding servers", formatMcpSummary(snapshot, "mcpForward"), "Choose which MCP servers connect directly to Antigravity.", { overridden: overrides.mcpForward?.allow !== undefined || overrides.mcpForward?.deny !== undefined }),
   ];

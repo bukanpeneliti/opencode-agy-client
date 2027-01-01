@@ -137,8 +137,8 @@ export function buildModelQuotaBadges(
   });
 }
 
-export function buildMcpServerRows(availableServers: readonly AgyAvailableMcpServer[], allow: readonly string[], deny: readonly string[], scope: "codeMode" | "mcpForward") {
-  return buildMcpServerRowModels(availableServers, allow, deny, scope).map((row) => ({
+export function buildMcpServerRows(availableServers: readonly AgyAvailableMcpServer[], allow: readonly string[], deny: readonly string[], scope: "codeMode" | "mcpForward", allowlistOnly = false) {
+  return buildMcpServerRowModels(availableServers, allow, deny, scope, allowlistOnly).map((row) => ({
     name: row.name, enabled: row.enabled, available: row.available, eligible: row.eligible,
     description: row.available ? row.detail : "Not in OpenCode MCP settings (click to remove)",
   }));

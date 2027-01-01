@@ -779,7 +779,7 @@ module.exports = plugin.defineWindow((ctx) => {
     function renderMcpSection(opts) {
         const snap = state.snapshot;
         const lists = opts.lists(snap.effective);
-        const serverRows = helpers.buildMcpServerRows(snap.availableMcpServers, lists.allow, lists.deny, opts.scope);
+        const serverRows = helpers.buildMcpServerRows(snap.availableMcpServers, lists.allow, lists.deny, opts.scope, lists.allowlistOnly);
         const rows = opts.leadingRows(serverRows);
         const keyFor = (/** @type {any} */ row) => "agy-mcp-" + opts.scope + "-" + row.name;
         if (serverRows.length === 0) {
@@ -787,12 +787,12 @@ module.exports = plugin.defineWindow((ctx) => {
         } else {
             const scopeLabel = opts.scope === "codeMode" ? "Code Mode" : "MCP forwarding";
             const liveLists = () => opts.lists(state.snapshot.effective);
-            const removeRow = (/** @type {any} */ row) => { const live = liveLists(); void mutateSettings(opts.patch(helpers.removeMcpServerFromLists(live.allow, live.deny, row.name))); };
-            const toggleRow = (/** @type {any} */ row, /** @type {boolean} */ next) => { const live = liveLists(); void mutateSettings(opts.patch(helpers.toggleMcpServerAccess(live.allow, live.deny, row.name, next, opts.scope))); };
+            const removeRow = (/** @type {any} */ row) => { const live = liveLists(); void mutateSettings(opts.patch(helpers.removeMcpServerFromLists(live.allow, live.deny, row.name), live.allowlistOnly)); };
+            const toggleRow = (/** @type {any} */ row, /** @type {boolean} */ next) => { const live = liveLists(); void mutateSettings(opts.patch(helpers.toggleMcpServerAccess(live.allow, live.deny, row.name, next, opts.scope, live.allowlistOnly), live.allowlistOnly)); };
             rows.push(...ui.each(
                 serverRows,
                 keyFor,
-                (row) => [row.name, String(row.enabled), row.description, String(row.available), String(row.eligible), String(state.saving), lists.allow.join(","), lists.deny.join(",")].join("|"),
+                (row) => [row.name, String(row.enabled), row.description, String(row.available), String(row.eligible), String(state.saving), lists.allow.join(","), lists.deny.join(","), String(lists.allowlistOnly)].join("|"),
                 (row) => {
                     const rowKey = keyFor(row);
                     return ui.settingsRow(
@@ -839,7 +839,7 @@ module.exports = plugin.defineWindow((ctx) => {
             const available = helpers.stableStringify(snap.availableMcpServers);
             base = settingsBaseKeysCache = {
                 snap, "desktop-tui": controlRowsVersion("desktop-tui", e), updates: controlRowsVersion("updates", e), bridges: controlRowsVersion("bridges", e),
-                "code-mode": `${controlRowsVersion("code-mode", e)}|${helpers.stableStringify([e.codeMode.mcpAllow, e.codeMode.mcpDeny])}|${available}`,
+                "code-mode": `${controlRowsVersion("code-mode", e)}|${helpers.stableStringify([e.codeMode.mcpAllow, e.codeMode.mcpDeny, e.codeMode.mcpAllowlistOnly])}|${available}`,
                 "mcp-forward": `${controlRowsVersion("mcp-forward", e)}|${helpers.stableStringify([e.mcpForward.allow, e.mcpForward.deny])}|${available}`,
                 "quota-bridge-base": `${controlRowsVersion("quota-bridge", e)}|${helpers.stableStringify([port, token, overrides.quotaBridge])}`,
                 "port-info": helpers.stableStringify(port), "token-info": helpers.stableStringify(token),
@@ -899,17 +899,18 @@ module.exports = plugin.defineWindow((ctx) => {
         );
         const codeModeSection = view.Memo("agy-settings-code-mode-section", sectionKeys["code-mode"], () => renderMcpSection({
             key: "agy-section-code-mode", title: "Code Mode", footer: CODE_MODE_FOOTER, scope: "codeMode",
-            lists: (/** @type {any} */ e) => ({ allow: e.codeMode.mcpAllow, deny: e.codeMode.mcpDeny }), patch: (/** @type {any} */ u) => ({ codeMode: { mcpAllow: u.allow, mcpDeny: u.deny } }),
+            lists: (/** @type {any} */ e) => ({ allow: e.codeMode.mcpAllow, deny: e.codeMode.mcpDeny, allowlistOnly: helpers.isCodeModeAllowlistActive(e.codeMode) }),
+            patch: (/** @type {any} */ u, /** @type {boolean} */ allowlistOnly) => ({ codeMode: { mcpAllow: u.allow, mcpDeny: u.deny, ...(allowlistOnly ? { mcpAllowlistOnly: true } : {}) } }),
             leadingRows: () => {
                 const rows = [...renderControlRows("code-mode", effective)];
-                if (effective.codeMode.mcpAllow.length > 0) rows.push(ui.settingsRow({ id: "agy-codemode-allowlist", key: "agy-codemode-allowlist", title: "Custom server list active", description: "Only selected servers are turned on. New servers start off until you turn them on." }, ui.button({ key: "agy-codemode-allow-all", text: "Allow all servers", variant: "neutral", size: "small", disabled: state.saving, onPress: () => { void mutateSettings({ codeMode: { mcpAllow: [] } }, "Code Mode now follows all connected MCP servers."); } })));
+                if (helpers.isCodeModeAllowlistActive(effective.codeMode)) rows.push(ui.settingsRow({ id: "agy-codemode-allowlist", key: "agy-codemode-allowlist", title: "Custom server list active", description: "Only selected servers are turned on. New servers start off until you turn them on." }, ui.button({ key: "agy-codemode-allow-all", text: "Allow all servers", variant: "neutral", size: "small", disabled: state.saving, onPress: () => { void mutateSettings({ codeMode: { mcpAllow: [], mcpDeny: [], mcpAllowlistOnly: false } }, "Code Mode now follows all connected MCP servers."); } })));
                 return rows;
             },
             emptyRow: () => ui.settingsRow({ id: "agy-codemode-mcp-empty", key: "agy-codemode-mcp-empty", title: "No MCP servers found", description: "Add MCP servers in opencode.json(c) to manage them here." }),
         }));
         const forwardSection = view.Memo("agy-settings-forward-section", sectionKeys["mcp-forward"], () => renderMcpSection({
             key: "agy-section-forward", title: "MCP Forwarding", footer: FORWARD_FOOTER, scope: "mcpForward",
-            lists: (/** @type {any} */ e) => ({ allow: e.mcpForward.allow, deny: e.mcpForward.deny }), patch: (/** @type {any} */ u) => ({ mcpForward: { allow: u.allow, deny: u.deny } }),
+            lists: (/** @type {any} */ e) => ({ allow: e.mcpForward.allow, deny: e.mcpForward.deny, allowlistOnly: false }), patch: (/** @type {any} */ u) => ({ mcpForward: { allow: u.allow, deny: u.deny } }),
             leadingRows: () => renderControlRows("mcp-forward", effective),
             emptyRow: () => ui.settingsRow({ id: "agy-mcp-forward-empty", key: "agy-mcp-forward-empty", title: "No MCP servers found", description: "Add MCP servers in opencode.json(c) to manage forwarding here." }),
         }));

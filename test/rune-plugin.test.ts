@@ -123,7 +123,7 @@ describe("Rune helper units", () => {
       tui: { quotaIndicator: true, sidebar: false, commands: true },
       gui: { quotaPill: "off", commands: true },
       updates: { autoCheck: false },
-      codeMode: { enabled: false, mcpAllow: [" a ", "a", "b"], mcpDeny: ["c"] },
+      codeMode: { enabled: false, mcpAllow: [" a ", "a", "b"], mcpDeny: ["c"], mcpAllowlistOnly: false },
       skills: false,
       worktrees: true,
       quotaBridge: { enabled: false, port: 8123 },
@@ -856,7 +856,7 @@ describe("Rune host runtime", () => {
     expect(allowAll.props).toMatchObject({ text: "Allow all servers" });
     allowAll.props.onPress();
     await flushMicrotasks();
-    expect(lastInput(bannerHarness, "updateSettings")).toEqual({ codeMode: { mcpAllow: [] } });
+    expect(lastInput(bannerHarness, "updateSettings")).toEqual({ codeMode: { mcpAllow: [], mcpDeny: [], mcpAllowlistOnly: false } });
 
     const staleHarness = await bootWithSettings(custom);
     staleHarness.rpcHandlers.set("updateSettings", async () => rpcOutput(settingsPayload()));
@@ -865,19 +865,71 @@ describe("Rune host runtime", () => {
     expect(findByKey(staleTree, "agy-mcp-codeMode-blocked-ghost-remove")).toBeDefined();
     findByKey(staleTree, "agy-mcp-codeMode-ghost-remove").props.onPress();
     await flushMicrotasks();
-    expect(lastInput(staleHarness, "updateSettings")).toEqual({ codeMode: { mcpAllow: ["fs"], mcpDeny: ["blocked-ghost"] } });
+    expect(lastInput(staleHarness, "updateSettings")).toEqual({ codeMode: { mcpAllow: ["fs"], mcpDeny: ["blocked-ghost"], mcpAllowlistOnly: true } });
 
     const toggleHarness = await bootWithSettings(custom);
     toggleHarness.rpcHandlers.set("updateSettings", async () => rpcOutput(settingsPayload()));
     findByKey(toggleHarness.settingsPages[0].render(toggleHarness.view), "agy-mcp-codeMode-fs-switch").props.onChange({ checked: false });
     await flushMicrotasks();
-    expect(lastInput(toggleHarness, "updateSettings")).toEqual({ codeMode: { mcpAllow: ["ghost"], mcpDeny: ["blocked-ghost", "fs"] } });
+    expect(lastInput(toggleHarness, "updateSettings")).toEqual({ codeMode: { mcpAllow: ["ghost"], mcpDeny: ["blocked-ghost", "fs"], mcpAllowlistOnly: true } });
 
     // Without an explicit allowlist there is no banner row.
     const normalHarness = await bootWithSettings({ availableMcpServers: [fsServer] });
     const normalNodes = collectNodes(normalHarness.settingsPages[0].render(normalHarness.view));
     expect(normalNodes.some((node) => node.props?.id === "agy-codemode-allowlist")).toBe(false);
     expect(normalNodes.some((node) => node.props?.key === "agy-codemode-allow-all")).toBe(false);
+  });
+
+  test("removing the last allowed Code Mode server keeps the others off until Allow all servers", async () => {
+    let availableMcpServers = [mcpServer("fs"), mcpServer("gh")];
+    let codeMode: Record<string, any> = { enabled: true, mcpAllow: ["fs"], mcpDeny: [] };
+    const harness = await bootWithSettings({ availableMcpServers, effective: { codeMode } });
+    harness.rpcHandlers.set("updateSettings", async (input: any) => {
+      codeMode = { ...codeMode, ...input.codeMode };
+      return rpcOutput(settingsPayload({ availableMcpServers, effective: { codeMode } }));
+    });
+    const page = harness.settingsPages[0];
+    findByKey(page.render(harness.view), "agy-mcp-codeMode-fs-switch").props.onChange({ checked: false });
+    await flushMicrotasks();
+    expect(lastInput(harness, "updateSettings")).toEqual({ codeMode: { mcpAllow: [], mcpDeny: ["fs"], mcpAllowlistOnly: true } });
+
+    const emptied = page.render(harness.view);
+    expect(findByKey(emptied, "agy-mcp-codeMode-gh-switch").props.checked).toBe(false);
+    expect(collectNodes(emptied).some((node) => String(node.props?.key ?? "").includes("opencode-plugin-tools"))).toBe(false);
+    expect(collectNodes(emptied).some((node) => node.props?.id === "agy-codemode-allowlist")).toBe(true);
+
+    availableMcpServers = [...availableMcpServers, mcpServer("added-later")];
+    findByKey(emptied, "agy-mcp-codeMode-gh-switch").props.onChange({ checked: true });
+    await flushMicrotasks();
+    expect(lastInput(harness, "updateSettings")).toEqual({ codeMode: { mcpAllow: ["gh"], mcpDeny: ["fs"], mcpAllowlistOnly: true } });
+    const regrown = page.render(harness.view);
+    expect(findByKey(regrown, "agy-mcp-codeMode-gh-switch").props.checked).toBe(true);
+    expect(findByKey(regrown, "agy-mcp-codeMode-added-later-switch").props.checked).toBe(false);
+
+    findByKey(regrown, "agy-codemode-allow-all").props.onPress();
+    await flushMicrotasks();
+    expect(lastInput(harness, "updateSettings")).toEqual({ codeMode: { mcpAllow: [], mcpDeny: [], mcpAllowlistOnly: false } });
+    const reopened = page.render(harness.view);
+    expect(findByKey(reopened, "agy-mcp-codeMode-fs-switch").props.checked).toBe(true);
+    expect(findByKey(reopened, "agy-mcp-codeMode-gh-switch").props.checked).toBe(true);
+    expect(findByKey(reopened, "agy-mcp-codeMode-added-later-switch").props.checked).toBe(true);
+    expect(collectNodes(reopened).some((node) => node.props?.id === "agy-codemode-allowlist")).toBe(false);
+  });
+
+  test("Code Mode allowlist banner persists after removing a stale-only entry with no known servers", async () => {
+    let codeMode: Record<string, any> = { enabled: true, mcpAllow: ["ghost"], mcpDeny: [] };
+    const harness = await bootWithSettings({ availableMcpServers: [], effective: { codeMode } });
+    harness.rpcHandlers.set("updateSettings", async (input: any) => {
+      codeMode = { ...codeMode, ...input.codeMode };
+      return rpcOutput(settingsPayload({ availableMcpServers: [], effective: { codeMode } }));
+    });
+    const page = harness.settingsPages[0];
+    findByKey(page.render(harness.view), "agy-mcp-codeMode-ghost-remove").props.onPress();
+    await flushMicrotasks();
+    expect(lastInput(harness, "updateSettings")).toEqual({ codeMode: { mcpAllow: [], mcpDeny: [], mcpAllowlistOnly: true } });
+    const ids = collectNodes(page.render(harness.view)).map((node) => node.props?.id);
+    expect(ids).toContain("agy-codemode-allowlist");
+    expect(ids).toContain("agy-codemode-mcp-empty");
   });
 
   test("settings select rows show dynamic descriptions for the effective value", async () => {

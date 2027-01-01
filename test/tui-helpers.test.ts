@@ -606,7 +606,7 @@ function makeSettingsSnapshot(overrides?: Partial<AgySettingsSnapshot>): AgySett
       tui: { quotaIndicator: "auto", sidebar: true, commands: true },
       gui: { quotaPill: "auto", commands: true },
       updates: { autoCheck: true },
-      codeMode: { enabled: true, mcpAllow: ["docs"], mcpDeny: [] },
+      codeMode: { enabled: true, mcpAllow: ["docs"], mcpDeny: [], mcpAllowlistOnly: false },
       skills: true,
       worktrees: true,
       quotaBridge: { enabled: true, port: 0 },
@@ -730,6 +730,22 @@ describe("TUI settings helpers", () => {
     expect(formatQuotaIndicatorLabel(false)).toBe("Off");
     expect(formatAuthMethodLabel("")).toBe("Automatic");
     expect(formatAuthMethodLabel("oauth-personal")).toBe("Google login (personal, Work, or Enterprise)");
+  });
+
+  test("Code Mode MCP summary and picker honor allowlist mode with an empty list", () => {
+    const base = makeSettingsSnapshot();
+    const row = (codeMode: Partial<AgySettingsSnapshot["effective"]["codeMode"]>, patch: Partial<AgySettingsSnapshot> = {}) =>
+      buildSettingsMenuRows({ ...base, ...patch, effective: { ...base.effective, codeMode: { enabled: true, mcpAllow: [], mcpDeny: [], mcpAllowlistOnly: false, ...codeMode } } })
+        .find((item) => item.kind === "row" && item.id === "codeMode.mcpServers") as { value: string; overridden?: boolean };
+    expect(row({}).value).toStartWith("All connected");
+    expect(row({ mcpAllowlistOnly: true }).value).toStartWith("None");
+    expect(row({}, { availableMcpServers: [] }).value).toStartWith("All connected");
+    expect(row({ mcpAllowlistOnly: true, mcpDeny: ["docs"] }, { availableMcpServers: [] }).value).toStartWith("None");
+    expect(row({}, { overrides: {} }).overridden).toBe(false);
+    expect(row({}, { overrides: { codeMode: { mcpAllowlistOnly: false } } }).overridden).toBe(true);
+    const docs = buildMcpServerPickerItems(base.availableMcpServers, [], [], "codeMode", true).find((item) => item.name === "docs");
+    expect(docs?.enabled).toBe(false);
+    expect(docs?.detail).toContain("not included in your custom server list");
   });
 
   test("MCP server picker includes discovered servers, eligibility notes, and stale configured entries", () => {

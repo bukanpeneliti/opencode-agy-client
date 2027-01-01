@@ -364,7 +364,7 @@ describe("server settings persistence and RPC handlers", () => {
       expect(harness.storageMap.get(SETTINGS_STORAGE_KEY)).toEqual({ ...base, quotaBridge: { enabled: false, port: 43210, token: legacyToken } });
       expect(harness.storageMap.has(SETTINGS_MIGRATED_STORAGE_KEY)).toBe(true);
       const snap = await harness.callRpc("getSettings");
-      expect(snap.effective).toEqual(base);
+      expect(snap.effective).toEqual({ ...base, codeMode: { ...base.codeMode, mcpAllowlistOnly: false } });
       expect(snap.overrides).toEqual({ ...base, quotaBridge: { enabled: false, port: 43210, hasTokenOverride: true } });
       expect(snap.quotaBridgeToken).toEqual({ configured: true, source: "storage", readOnly: false, masked: "••••••••4242" });
       expect(snap.quotaBridgePort).toEqual({ port: 43210, source: "storage", readOnly: false });
@@ -1550,24 +1550,25 @@ describe("TOS-5: agy usage failures trip the server breaker", () => {
 const TRACK_A_SECTIONS = ["tui", "gui", "updates", "codeMode", "skills", "worktrees", "quotaBridge", "authMethod", "mcpForward"] as const;
 const TRACK_A_SETTING_KEYS = [
   "tui.quotaIndicator", "tui.sidebar", "tui.commands", "gui.quotaPill", "gui.commands", "updates.autoCheck",
-  "codeMode.enabled", "codeMode.mcpAllow", "codeMode.mcpDeny", "skills", "worktrees",
+  "codeMode.enabled", "codeMode.mcpAllow", "codeMode.mcpDeny", "codeMode.mcpAllowlistOnly", "skills", "worktrees",
   "quotaBridge.enabled", "quotaBridge.port", "authMethod", "mcpForward.enabled", "mcpForward.allow", "mcpForward.deny",
 ] as const;
 const TRACK_A_REFRESH_KEYS = [
-  "codeMode.enabled", "codeMode.mcpAllow", "codeMode.mcpDeny", "skills", "worktrees", "authMethod",
+  "codeMode.enabled", "codeMode.mcpAllow", "codeMode.mcpDeny", "codeMode.mcpAllowlistOnly", "skills", "worktrees", "authMethod",
   "mcpForward.enabled", "mcpForward.allow", "mcpForward.deny",
 ] as const;
 const TRACK_A_KEY_PATHS: Record<string, readonly string[]> = {
   "tui.quotaIndicator": ["tui", "quotaIndicator"], "tui.sidebar": ["tui", "sidebar"], "tui.commands": ["tui", "commands"],
   "gui.quotaPill": ["gui", "quotaPill"], "gui.commands": ["gui", "commands"], "updates.autoCheck": ["updates", "autoCheck"],
   "codeMode.enabled": ["codeMode", "enabled"], "codeMode.mcpAllow": ["codeMode", "mcpAllow"], "codeMode.mcpDeny": ["codeMode", "mcpDeny"],
+  "codeMode.mcpAllowlistOnly": ["codeMode", "mcpAllowlistOnly"],
   skills: ["skills"], worktrees: ["worktrees"], "quotaBridge.enabled": ["quotaBridge", "enabled"],
   "quotaBridge.port": ["quotaBridge", "port"], authMethod: ["authMethod"],
   "mcpForward.enabled": ["mcpForward", "enabled"], "mcpForward.allow": ["mcpForward", "allow"], "mcpForward.deny": ["mcpForward", "deny"],
 };
 const TRACK_A_SECTION_FIELDS: Record<string, readonly string[]> = {
   tui: ["quotaIndicator", "sidebar", "commands"], gui: ["quotaPill", "commands"], updates: ["autoCheck"],
-  codeMode: ["enabled", "mcpAllow", "mcpDeny"], quotaBridge: ["enabled", "port", "token"],
+  codeMode: ["enabled", "mcpAllow", "mcpDeny", "mcpAllowlistOnly"], quotaBridge: ["enabled", "port", "token"],
   mcpForward: ["enabled", "allow", "deny"],
 };
 const TRACK_A_INTERNAL_MCP_SERVERS = ["code", "opencode", "opencode-code-mode", "opencode-skill", "opencode-subagent", "opencode-delegate", "opencode-worktree"];
@@ -1589,7 +1590,7 @@ const trackAValidOverridesGen = gen
     tui: trackAOpt(gen.record({ quotaIndicator: trackAOpt(gen.oneOf(gen.constant("auto" as const), gen.bool())), sidebar: trackAOpt(gen.bool()), commands: trackAOpt(gen.bool()) })),
     gui: trackAOpt(gen.record({ quotaPill: trackAOpt(gen.oneOf(gen.constant("auto" as const), gen.constant("always" as const), gen.constant("off" as const), gen.bool())), commands: trackAOpt(gen.bool()) })),
     updates: trackAOpt(gen.record({ autoCheck: trackAOpt(gen.bool()) })),
-    codeMode: trackAOpt(gen.record({ enabled: trackAOpt(gen.bool()), mcpAllow: trackAOpt(trackAListGen), mcpDeny: trackAOpt(trackAListGen) })),
+    codeMode: trackAOpt(gen.record({ enabled: trackAOpt(gen.bool()), mcpAllow: trackAOpt(trackAListGen), mcpDeny: trackAOpt(trackAListGen), mcpAllowlistOnly: trackAOpt(gen.bool()) })),
     skills: trackAOpt(gen.bool()), worktrees: trackAOpt(gen.bool()),
     quotaBridge: trackAOpt(gen.record({
       enabled: trackAOpt(gen.bool()), port: trackAOpt(gen.oneOf(gen.int({ min: 1, max: 65535 }), gen.constant(0), gen.constant(65536))), token: trackAOpt(validTokenGen),
@@ -1632,7 +1633,8 @@ const trackADirtyOverridesGen = gen.record({
   updates: gen.oneOf(trackAConst(undefined), gen.record({ autoCheck: gen.oneOf(gen.bool(), trackAConst("false"), trackAConst(1)), extraField: gen.constant("drop-me") })),
   codeMode: gen.oneOf(trackAConst(undefined), trackAConst("bad"), gen.record({
     enabled: gen.oneOf(gen.bool(), trackAConst("yes"), trackAConst(0)),
-    mcpAllow: trackADirtyRpcListGen, mcpDeny: trackADirtyRpcListGen, extraField: gen.constant(true),
+    mcpAllow: trackADirtyRpcListGen, mcpDeny: trackADirtyRpcListGen,
+    mcpAllowlistOnly: gen.oneOf(gen.bool(), trackAConst("yes"), trackAConst(1), trackAConst(null)), extraField: gen.constant(true),
   })),
   skills: gen.oneOf(gen.bool(), trackAConst("false"), trackAConst(0), trackAConst(null)),
   worktrees: gen.oneOf(gen.bool(), trackAConst("true"), trackAConst(1)),
@@ -1771,7 +1773,7 @@ const trackAPatchGen: Gen<unknown> = gen.oneOf(
     tui: trackAOpt(trackAPatchSectionGen(gen.record({ quotaIndicator: trackAPatchScalarGen, sidebar: trackAPatchScalarGen, commands: trackAPatchScalarGen }))),
     gui: trackAOpt(trackAPatchSectionGen(gen.record({ quotaPill: trackAPatchScalarGen, commands: trackAPatchScalarGen }))),
     updates: trackAOpt(trackAPatchSectionGen(gen.record({ autoCheck: trackAPatchScalarGen }))),
-    codeMode: trackAOpt(trackAPatchSectionGen(gen.record({ enabled: trackAPatchScalarGen, mcpAllow: trackAPatchScalarGen, mcpDeny: trackAPatchScalarGen }))),
+    codeMode: trackAOpt(trackAPatchSectionGen(gen.record({ enabled: trackAPatchScalarGen, mcpAllow: trackAPatchScalarGen, mcpDeny: trackAPatchScalarGen, mcpAllowlistOnly: trackAPatchScalarGen }))),
     skills: trackAOpt(trackAPatchScalarGen),
     worktrees: trackAOpt(trackAPatchScalarGen),
     quotaBridge: trackAOpt(trackAPatchSectionGen(gen.record({ enabled: trackAPatchScalarGen, port: trackAPatchScalarGen, token: trackAPatchScalarGen }))),

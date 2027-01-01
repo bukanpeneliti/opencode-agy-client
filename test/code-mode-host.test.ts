@@ -6799,6 +6799,17 @@ describe("namespace-less OpenCode plugin tools", () => {
     ]);
   });
 
+  test("resolveCodeModeMcpTargets blocks every target when mcpAllowlistOnly is set with an empty mcpAllow", () => {
+    const entries: ReadonlyArray<readonly [string, Record<string, unknown>]> = [["docs", { type: "local", command: ["node", "srv.js"] }], ["added-later", { type: "remote", url: "https://later.example.com/mcp" }]];
+    const namespaces = [CODE_MODE_PLUGIN_TOOL_TARGET, "darkline"];
+    const names = (options: Record<string, unknown>) => resolveCodeModeMcpTargets(entries, { enabled: true, ...options }, namespaces).map((target) => target.name).sort();
+    expect(names({ mcpAllow: [], mcpAllowlistOnly: true })).toEqual([]);
+    expect(names({ mcpAllow: ["docs"], mcpAllowlistOnly: true })).toEqual(["docs"]);
+    expect(names({ mcpAllow: ["docs"], mcpAllowlistOnly: false })).toEqual(["docs"]);
+    expect(names({ mcpAllow: [], mcpAllowlistOnly: false })).toEqual(names({}));
+    expect(names({})).toEqual(["added-later", "darkline", "docs", CODE_MODE_PLUGIN_TOOL_TARGET].sort());
+  });
+
   test("Bug 8: getOrConnectProxiedClient rejoins or closes raced clients without leaking orphans", () => withScenarioHost(async (s) => {
     // SAFETY: test probes private CodeModeHost proxied-client race state.
     const hostAny = s.host as any;

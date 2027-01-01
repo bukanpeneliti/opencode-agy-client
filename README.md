@@ -156,7 +156,7 @@ To change settings, open **Settings → Antigravity** in Desktop or Web, or run 
 | --- | --- | --- |
 | **Fallback sign-in method** | `Automatic` | Sign-in method when no OpenCode connection is set (takes precedence over `ANTIGRAVITY_ACP_AUTH_METHOD`, falling back to your saved `agy` login): `oauth-personal` (legacy `oauth-business` normalizes to `oauth-personal`), `gemini-api-key`, or `agent-platform`. |
 | **Code Mode** | on | Enables the Code Mode runner. |
-| **Code Mode MCP servers** | `All connected` | Turn individual OpenCode MCP servers on or off for Code Mode (shown as per-server switches in Desktop and a toggle picker in TUI). |
+| **Code Mode MCP servers** | `All connected` | Turn individual OpenCode MCP servers on or off for Code Mode (shown as per-server switches in Desktop and a toggle picker in TUI). With a custom server list, only selected servers stay on, even if the list is empty; use **Allow all servers** to go back to all connected servers. |
 | **MCP forwarding** | on | Enables passing selected OpenCode MCP servers directly to Antigravity sessions. |
 | **MCP forwarding servers** | `None` | Choose OpenCode MCP servers to connect directly to Antigravity's built-in tool loop (shown as per-server switches in Desktop and a toggle picker in TUI). |
 | **OpenCode skills** | on | Makes OpenCode skills available to Antigravity. |

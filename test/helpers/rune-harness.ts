@@ -84,7 +84,7 @@ function effectiveSettings(patch: Record<string, any> = {}) {
     tui: { quotaIndicator: "auto", sidebar: true, commands: true, ...(patch.tui ?? {}) },
     gui: { quotaPill: "auto", commands: true, ...(patch.gui ?? {}) },
     updates: { autoCheck: true, ...(patch.updates ?? {}) },
-    codeMode: { enabled: true, mcpAllow: [], mcpDeny: [], ...(patch.codeMode ?? {}) },
+    codeMode: { enabled: true, mcpAllow: [], mcpDeny: [], mcpAllowlistOnly: false, ...(patch.codeMode ?? {}) },
     skills: patch.skills ?? true,
     worktrees: patch.worktrees ?? true,
     quotaBridge: { enabled: true, port: 0, ...(patch.quotaBridge ?? {}) },

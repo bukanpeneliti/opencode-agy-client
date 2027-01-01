@@ -60,7 +60,7 @@ export interface AgyEffectiveSettings {
   readonly tui: AgyTuiSettings;
   readonly gui: { readonly quotaPill: AgyGuiQuotaPillSetting; readonly commands: boolean };
   readonly updates: { readonly autoCheck: boolean };
-  readonly codeMode: { readonly enabled: boolean; readonly mcpAllow: readonly string[]; readonly mcpDeny: readonly string[] };
+  readonly codeMode: { readonly enabled: boolean; readonly mcpAllow: readonly string[]; readonly mcpDeny: readonly string[]; readonly mcpAllowlistOnly: boolean };
   readonly skills: boolean;
   readonly worktrees: boolean;
   readonly quotaBridge: { readonly enabled: boolean; readonly port: number };
@@ -150,7 +150,7 @@ const TUI_PROPS = { quotaIndicator: QUOTA_INDICATOR_SCHEMA, sidebar: bool, comma
 const GUI_PROPS = { quotaPill: GUI_QUOTA_PILL_SCHEMA, commands: bool } as const;
 const GUI_INPUT_PROPS = { quotaPill: GUI_QUOTA_PILL_INPUT_SCHEMA, commands: bool } as const;
 const UPDATES_PROPS = { autoCheck: bool } as const;
-const CODE_MODE_PROPS = { enabled: bool, mcpAllow: strArr, mcpDeny: strArr } as const;
+const CODE_MODE_PROPS = { enabled: bool, mcpAllow: strArr, mcpDeny: strArr, mcpAllowlistOnly: bool } as const;
 const QUOTA_BRIDGE_BASE_PROPS = { enabled: bool, port: QUOTA_BRIDGE_PORT_SCHEMA } as const;
 const MCP_FORWARD_PROPS = { enabled: bool, allow: strArr, deny: strArr } as const;
 
@@ -159,7 +159,7 @@ const EFFECTIVE_SETTINGS_SCHEMA = obj(
     tui: obj(TUI_PROPS, ["quotaIndicator", "sidebar", "commands"]),
     gui: obj(GUI_PROPS, ["quotaPill", "commands"]),
     updates: obj(UPDATES_PROPS, ["autoCheck"]),
-    codeMode: obj(CODE_MODE_PROPS, ["enabled", "mcpAllow", "mcpDeny"]),
+    codeMode: obj(CODE_MODE_PROPS, ["enabled", "mcpAllow", "mcpDeny", "mcpAllowlistOnly"]),
     skills: bool,
     worktrees: bool,
     quotaBridge: obj(QUOTA_BRIDGE_BASE_PROPS, ["enabled", "port"]),

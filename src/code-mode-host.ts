@@ -742,13 +742,13 @@ class StdioMcpProxyClient {
     });
   }
 
-  private async requestReadOnlyWithRetry(method: "tools/list", params: unknown, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
+  private async requestReadOnlyWithRetry(method: "tools/list", params: unknown, timeoutMs: number, signal?: AbortSignal, displayTimeoutMs = timeoutMs): Promise<unknown> {
     const startedAt = Date.now(); let lastError: unknown;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       if (signal?.aborted) throw this.requestError(method, "was aborted");
       const remaining = timeoutMs - (Date.now() - startedAt);
-      if (remaining <= 0) throw lastError instanceof Error ? lastError : this.requestError(method, `timed out after ${timeoutMs}ms`);
-      try { return await this.request(method, params, remaining, signal); } catch (error) {
+      if (remaining <= 0) throw lastError instanceof Error ? lastError : this.requestError(method, `timed out after ${displayTimeoutMs}ms`);
+      try { return await this.request(method, params, remaining, signal, displayTimeoutMs); } catch (error) {
         lastError = error;
         if (signal?.aborted || attempt >= 2 || !isTransientMcpError(error)) throw error;
         const elapsed = Date.now() - startedAt, backoff = Math.min(250 * 2 ** attempt, Math.max(0, timeoutMs - elapsed));
@@ -763,7 +763,7 @@ class StdioMcpProxyClient {
     for (let page = 0; page < 50; page += 1) {
       if (signal?.aborted) throw this.requestError("tools/list", "was aborted");
       const remaining = deadline - Date.now(); if (remaining <= 0) throw this.requestError("tools/list", `timed out after ${timeoutMs}ms`);
-      const res = (await this.requestReadOnlyWithRetry("tools/list", cursor === undefined ? {} : { cursor }, remaining, signal)) as { readonly tools?: unknown; readonly nextCursor?: unknown } | undefined;
+      const res = (await this.requestReadOnlyWithRetry("tools/list", cursor === undefined ? {} : { cursor }, remaining, signal, timeoutMs)) as { readonly tools?: unknown; readonly nextCursor?: unknown } | undefined;
       if (Array.isArray(res?.tools)) tools.push(...res.tools);
       const nextCursor = typeof res?.nextCursor === "string" && res.nextCursor.length > 0 ? res.nextCursor : undefined;
       if (!nextCursor || seenCursors.has(nextCursor)) break;
@@ -793,7 +793,7 @@ class StdioMcpProxyClient {
     }
   }
 
-  private request(method: string, params: unknown, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
+  private request(method: string, params: unknown, timeoutMs: number, signal?: AbortSignal, displayTimeoutMs = timeoutMs): Promise<unknown> {
     if (this.closed || !this.proc.stdin.writable) return Promise.reject(new Error(`MCP server "${this.target.name}" is closed`));
     if (signal?.aborted) return Promise.reject(this.requestError(method, "was aborted"));
     const id = this.nextId++;
@@ -801,7 +801,7 @@ class StdioMcpProxyClient {
       const onAbort = () => { const e = this.takePending(id); if (!e) return; this.writeJson({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id, reason: "Request aborted" } }); e.reject(this.requestError(method, "was aborted")); };
       const cleanup = () => signal?.removeEventListener("abort", onAbort);
       const failWrite = (err: unknown) => this.takePending(id)?.reject(new Error(scrubSecrets(`${this.target.name} stdin write failed: ${err instanceof Error ? err.message : String(err)}`, this.envSecrets)));
-      const timer = setTimeout(() => { const e = this.takePending(id); if (e) reject(this.requestError(method, `timed out after ${timeoutMs}ms`)); }, timeoutMs);
+      const timer = setTimeout(() => { const e = this.takePending(id); if (e) reject(this.requestError(method, `timed out after ${displayTimeoutMs}ms`)); }, timeoutMs);
       timer.unref?.(); this.pending.set(id, { resolve, reject, timer, cleanup });
       signal?.addEventListener("abort", onAbort, { once: true });
       try { this.proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`, (err) => { if (err) failWrite(err); }); } catch (err) { failWrite(err); }

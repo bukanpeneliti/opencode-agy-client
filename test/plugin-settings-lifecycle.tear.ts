@@ -1,7 +1,13 @@
 import net from "node:net";
 import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt";
 import plugin from "../src/index.js";
-import { DEFAULT_EFFECTIVE_SETTINGS, SETTINGS_MIGRATED_STORAGE_KEY, SETTINGS_STORAGE_KEY } from "../src/settings-store.js";
+import {
+  DEFAULT_EFFECTIVE_SETTINGS,
+  SETTINGS_MIGRATED_STORAGE_KEY,
+  SETTINGS_STORAGE_KEY,
+  mergeEffectiveSettings,
+  sanitizeStoredOverrides,
+} from "../src/settings-store.js";
 
 const TOKEN_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN";
 const PORT_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_PORT";
@@ -75,6 +81,7 @@ const TRACKED_KEYS = [
   "worktrees",
   "quotaBridge.enabled",
 ] as const;
+const SETTINGS_DISPOSING_MESSAGE = "Antigravity plugin is shutting down. Try again after reload.";
 
 const valueAtKey = (root: any, key: string): unknown =>
   key.split(".").reduce((obj: any, part) => (obj === undefined || obj === null ? undefined : obj[part]), root);
@@ -597,17 +604,35 @@ const validateMutations = (app: App, currentEffective: any): void => {
   // effective value of each tracked key must equal the value reported by the
   // last accepted mutation snapshot for that key.
   if (currentEffective) {
+    const hasB14ShutdownDisposingError =
+      app.disposed &&
+      resolvedRecords.some(
+        (record) =>
+          record.error?.code === "storage_failed" && record.error?.message === SETTINGS_DISPOSING_MESSAGE,
+      );
+    const persistedEffective = hasB14ShutdownDisposingError
+      ? mergeEffectiveSettings(
+          sanitizeStoredOverrides(app.storageMap.get(SETTINGS_STORAGE_KEY)),
+          app.envPortLock ? ENV_PORT : undefined,
+        )
+      : undefined;
     for (const key of TRACKED_KEYS) {
       if (!(key in lastObservedByKey)) continue;
-      if (canonicalize(valueAtKey(currentEffective, key)) !== canonicalize(lastObservedByKey[key])) {
+      const current = canonicalize(valueAtKey(currentEffective, key));
+      const matchesLastObserved = current === canonicalize(lastObservedByKey[key]);
+      const matchesPersisted =
+        persistedEffective !== undefined && current === canonicalize(valueAtKey(persistedEffective, key));
+      if (!matchesLastObserved && !matchesPersisted) {
         app.flags.lostUpdate = true;
       }
     }
     if (lastSuccessfulAction?.op === "resetSettings" && lastSuccessfulAction.variant === "all") {
       for (const key of TRACKED_KEYS) {
-        if (
-          canonicalize(valueAtKey(currentEffective, key)) !== canonicalize(valueAtKey(DEFAULT_EFFECTIVE_SETTINGS, key))
-        ) {
+        const current = canonicalize(valueAtKey(currentEffective, key));
+        const matchesDefault = current === canonicalize(valueAtKey(DEFAULT_EFFECTIVE_SETTINGS, key));
+        const matchesPersisted =
+          persistedEffective !== undefined && current === canonicalize(valueAtKey(persistedEffective, key));
+        if (!matchesDefault && !matchesPersisted) {
           app.flags.lostUpdate = true;
         }
       }

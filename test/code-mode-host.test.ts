@@ -7455,6 +7455,51 @@ describe("Bugs B34-B35 regressions", () => {
     expect(Date.now() - sharedStartedAt).toBeLessThan(500);
   }, fakeMcpSpec("fake")));
 
+  test("B34(c) fetchAllTools reports configured timeout while enforcing remaining budget", () => withTempDir("agy-mcp-display-timeout-", async (root) => {
+    const slowToolsScript = path.join(root, "slow-tools-mcp.cjs");
+    fs.writeFileSync(slowToolsScript, stdioMcpServerScript({
+      name: "slow-tools",
+      prelude: "let listCalls = 0;",
+      handlerBody: String.raw`
+if (msg.method === "tools/list") {
+  listCalls += 1;
+  if (listCalls > 1) {
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [] } }) + "\n");
+    }, 2000);
+    return;
+  }
+}
+`.trim(),
+    }), "utf8");
+    await withHost(async (host) => {
+      // SAFETY: test exercises the private stdio proxy client timeout path directly.
+      const client: any = await (host as any).getOrConnectProxiedClient({ type: "stdio", name: "slow-tools", command: process.execPath, args: [slowToolsScript] });
+      const realNow = Date.now.bind(Date);
+      const base = realNow();
+      let firstCall = true;
+      const nowSpy = spyOn(Date, "now").mockImplementation(() => {
+        if (firstCall) { firstCall = false; return base; }
+        return base + 1 + (realNow() - base);
+      });
+      const startedAt = realNow();
+      let caught: unknown;
+      try {
+        await client.fetchAllTools(1_000);
+      } catch (error) {
+        caught = error;
+      } finally {
+        nowSpy.mockRestore();
+      }
+      const elapsed = realNow() - startedAt;
+      expect(caught).toBeInstanceOf(Error);
+      expect((caught as Error).message).toContain("slow-tools.tools/list timed out after 1000ms");
+      expect((caught as Error).message).not.toContain("timed out after 999ms");
+      expect(elapsed).toBeGreaterThanOrEqual(900);
+      expect(elapsed).toBeLessThan(1_800);
+    }, { cwd: root, options: { enabled: true, mcpAllow: ["slow-tools"] }, servers: () => [["slow-tools", { type: "local", enabled: true, command: [process.execPath, slowToolsScript] }]] });
+  }, 15_000));
+
   const setupAbortCases = [
     {
       label: "abortSignal",

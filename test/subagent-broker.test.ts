@@ -732,6 +732,58 @@ describe("SubagentBroker node tests", () => {
     });
   });
 
+  test("asks OpenCode for the native subagent action with the target agent as resource", async () => {
+    await withBrokerHarness(async (harness, ctx) => {
+      const requests: any[] = [];
+      // Stands in for an agent rule such as `opencode_*` deny.
+      ctx.permission.assert = async (request: any) => {
+        requests.push(request);
+        if (String(request.action).startsWith("opencode_")) throw new Error(`Permission denied: ${request.action}`);
+      };
+      const outcome = await callSubagentTool(harness, "run", { description: "native action", prompt: "inspect", agent: "explore" });
+      expect(outcome.ok).toBe(true);
+      expect(requests).toHaveLength(1);
+      expect(requests[0].action).toBe("subagent");
+      expect(requests[0].resources).toEqual(["explore"]);
+      expect(typeof requests[0].metadata?.runID).toBe("string");
+    });
+  });
+
+  test("evaluatePermission leaves native subagent requests and OpenCode decisions untouched", async () => {
+    await withGatedChildRun({ description: "scope probe", prompt: "do work", agent: "explore" }, async ({ harness, run, release }) => {
+      const evaluate = harness.hookRefs.evaluate!;
+      const [runID, active] = [...brokerInternals(harness.broker).runs.entries()][0] as [string, any];
+      for (const metadata of [undefined, { runID: "not-a-broker-run" }]) {
+        for (const effect of ["ask", "allow"]) {
+          const native: any = { sessionID: "p1", action: "subagent", resources: ["general"], metadata, effect };
+          await evaluate(native);
+          expect(native.effect).toBe(effect);
+          expect(native.message).toBeUndefined();
+        }
+      }
+      const otherSession: any = { sessionID: "p2", action: "subagent", metadata: { runID }, effect: "ask" };
+      await evaluate(otherSession);
+      expect(otherSession.message).toBeUndefined();
+
+      active.askedUserForApproval = false;
+      const allowed: any = { sessionID: "p1", action: "subagent", metadata: { runID }, effect: "allow" };
+      await evaluate(allowed);
+      expect(allowed.effect).toBe("allow");
+      expect(active.askedUserForApproval).toBe(false);
+
+      const autoAllowedRun: any = { ...active, autoAllowedByParentAgent: true };
+      brokerInternals(harness.broker).runs.set(runID, autoAllowedRun);
+      const asked: any = { sessionID: "p1", action: "subagent", metadata: { runID }, effect: "ask" };
+      await evaluate(asked);
+      expect(asked.effect).toBe("ask");
+      expect(autoAllowedRun.askedUserForApproval).toBe(true);
+      brokerInternals(harness.broker).runs.set(runID, active);
+
+      release();
+      expect((await run).ok).toBe(true);
+    });
+  });
+
   test("registered hook callbacks enforce child restrictions and workspace rules", async () => {
     await withGatedChildRun({ description: "hook probe task", prompt: "do work", agent: "explore" }, async ({ harness, childID, run, release }) => {
       const evaluate = harness.hookRefs.evaluate;
@@ -741,7 +793,7 @@ describe("SubagentBroker node tests", () => {
       expect(typeof prepareContext).toBe("function");
       expect(typeof beforeTool).toBe("function");
 
-      const childSubagentEvent: any = { sessionID: childID, action: "opencode_agy_client.subagent", effect: undefined };
+      const childSubagentEvent: any = { sessionID: childID, action: "subagent", effect: "allow" };
       await evaluate!(childSubagentEvent);
       expect(childSubagentEvent.effect).toBe("deny");
       expect(String(childSubagentEvent.message ?? "")).toMatch(/cannot start another subagent/);
@@ -760,7 +812,8 @@ describe("SubagentBroker node tests", () => {
       await evaluate!(allowedReadEvent);
       expect(allowedReadEvent.effect).toBe("allow");
 
-      const parentSubagentEvent: any = { sessionID: "p1", action: "opencode_agy_client.subagent", metadata: { description: "probe" }, effect: undefined };
+      const runID = [...brokerInternals(harness.broker).runs.keys()][0];
+      const parentSubagentEvent: any = { sessionID: "p1", action: "subagent", metadata: { runID, description: "probe" }, effect: "ask" };
       await evaluate!(parentSubagentEvent);
       expect(parentSubagentEvent.effect).toBe("ask");
       expect(String(parentSubagentEvent.message ?? "")).toMatch(/Approve one OpenCode subagent/);
@@ -1839,6 +1892,7 @@ describe("SubagentBroker node tests", () => {
           "antigravity.run_workflow",
           "antigravity.mcp_opencode-subagent_deadbeef_run",
           "opencode_agy_client.subagent",
+          "subagent",
         ]) {
           const evt: any = { sessionID: agyChildId, action: blockedAction, effect: undefined };
           await evaluate(evt);
@@ -2654,7 +2708,8 @@ describe('SubagentBroker mode: "all" and session.agent.selected drift', () => {
               action: req.action,
               resources: req.resources,
               metadata: req.metadata,
-              effect: undefined,
+              // OpenCode resolves the parent's rules before the hook runs; restricted-all allows reviewer.
+              effect: req.agent === "restricted-all" && req.resources?.[0] === "reviewer" ? "allow" : "ask",
             };
             await evaluateHook?.(event);
             permissionEffects.push({ agent: req.agent, target: req.resources?.[0], effect: event.effect });

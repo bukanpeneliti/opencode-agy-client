@@ -15,7 +15,8 @@ import { ANSI_ESCAPE_RE, CONTROL_CHAR_RE, SENSITIVE_GLOB_NAMES, isPathInsideRoot
 const SUBAGENT_SERVER_NAME = "opencode-subagent";
 const SUBAGENT_TOOL_NAME = "run";
 const SUBAGENT_CANCEL_TOOL_NAME = "cancel";
-const SUBAGENT_PERMISSION_ACTION = "opencode_agy_client.subagent";
+// OpenCode's native action, so the parent's own `subagent` rules and saved approvals apply per target agent.
+const SUBAGENT_PERMISSION_ACTION = "subagent";
 
 interface SubagentModel { readonly providerID: string; readonly id: string; readonly variant?: string; }
 interface ChatModelInfo { readonly providerID: string; readonly id: string; readonly variants: readonly string[]; }
@@ -2962,9 +2963,10 @@ export class SubagentBroker {
       if (event.action === SUBAGENT_PERMISSION_ACTION) {
         if (run) { event.effect = "deny"; event.message = "OpenCode subagent child sessions cannot start another subagent."; }
         else if (event.effect !== "deny" && event.effect !== "allow") {
+          // Only the bridge's own requests carry a run ID; OpenCode's native subagent requests stay untouched.
           const active = typeof event.metadata?.runID === "string" ? this.runs.get(event.metadata.runID) : undefined;
-          if (active?.parentSessionID === event.sessionID && active.autoAllowedByParentAgent) { event.effect = "allow"; return; }
-          if (active) active.askedUserForApproval = true;
+          if (active?.parentSessionID !== event.sessionID) return;
+          active.askedUserForApproval = true;
           event.effect = "ask";
           const desc = typeof event.metadata?.description === "string" ? sanitizeText(event.metadata.description, [], 200) : "";
           const agentLabel = sanitizeText(nonEmpty(event.metadata?.agent) || nonEmpty(active?.agent) || "subagent", [], 64) || "subagent";

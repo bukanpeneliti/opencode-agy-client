@@ -2471,8 +2471,12 @@ export class SubagentBroker {
       if (blocked) throw new SubagentFailure("MODEL_BLOCKED", blocked);
       // `deny` rules written for the former permission name stay effective; wildcard actions do not count.
       const { primary, failed } = await this.discoverSubagentsForParent(run.parentCwd, run.parentAgent);
-      const legacyRules = [...(primary?.permissions ?? []), ...(Array.isArray(initialParent.info.permissions) ? initialParent.info.permissions : [])];
-      if (failed || evaluateExplicitPermission(legacyRules, LEGACY_SUBAGENT_PERMISSION_ACTION, run.agent) === "deny") throw new SubagentFailure("APPROVAL_DENIED", `Permission denied: ${LEGACY_SUBAGENT_PERMISSION_ACTION}`);
+      if (failed) throw new SubagentFailure("APPROVAL_DENIED", "Unable to verify subagent permissions");
+      const sessionRules = Array.isArray(initialParent.info.permissions) ? initialParent.info.permissions : undefined;
+      if (
+        evaluateExplicitPermission(primary?.permissions, LEGACY_SUBAGENT_PERMISSION_ACTION, run.agent) === "deny" ||
+        evaluateExplicitPermission(sessionRules, LEGACY_SUBAGENT_PERMISSION_ACTION, run.agent) === "deny"
+      ) throw new SubagentFailure("APPROVAL_DENIED", `Permission denied: ${LEGACY_SUBAGENT_PERMISSION_ACTION}`);
       const waitedForPermission = await this.requestApproval(run);
       const { info: parent } = waitedForPermission ? await this.revalidateParent(run, { parentCwdCanonical: true }) : initialParent;
       this.throwIfAborted(run);

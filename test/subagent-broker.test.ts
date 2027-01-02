@@ -788,6 +788,8 @@ describe("SubagentBroker node tests", () => {
   const legacy = (effect: string, resource = "*", action = "opencode_agy_client.subagent") => ({ action, resource, effect });
   const legacyCases = [
     { name: "an agent deny", agent: [legacy("deny")], session: [], blocked: true },
+    { name: "an agent deny with a session allow", agent: [legacy("deny")], session: [legacy("allow")], blocked: true },
+    { name: "an agent deny with a session ask", agent: [legacy("deny")], session: [legacy("ask")], blocked: true },
     { name: "a session deny", agent: [], session: [legacy("deny")], blocked: true },
     { name: "a wildcard action deny", agent: [legacy("deny", "*", "opencode_*")], session: [], blocked: false },
   ];
@@ -813,6 +815,30 @@ describe("SubagentBroker node tests", () => {
       }
     });
   }
+
+  test("fails closed when the agent catalog becomes unavailable before launch", async () => {
+    await withBrokerHarness(async (harness, ctx) => {
+      const reconcile = harness.broker.reconcileActiveRuns.bind(harness.broker);
+      spyOn(harness.broker, "reconcileActiveRuns").mockImplementationOnce(async (parentSessionID) => {
+        await reconcile(parentSessionID);
+        ctx.agent.list = async () => { throw new Error("transient agent registry outage"); };
+        await harness.broker.handleEvent({ type: "agent.updated" });
+      });
+      const assertPermission = spyOn(ctx.permission, "assert");
+      const createChild = spyOn(ctx.session, "create");
+
+      const result = await callSubagentRaw(brokerInternals(harness.broker), harness.cap, "run", {
+        description: "catalog lookup failure", prompt: "inspect", agent: "explore",
+      }, { id: ++harness.nextRpcId });
+
+      expect(result.isError).toBe(true);
+      expect(JSON.parse(result.content[0].text)).toEqual({
+        error: { code: "APPROVAL_DENIED", message: "Unable to verify subagent permissions" },
+      });
+      expect(assertPermission).not.toHaveBeenCalled();
+      expect(createChild).not.toHaveBeenCalled();
+    });
+  });
 
   test("registered hook callbacks enforce child restrictions and workspace rules", async () => {
     await withGatedChildRun({ description: "hook probe task", prompt: "do work", agent: "explore" }, async ({ harness, childID, run, release }) => {

@@ -15,7 +15,9 @@ import { ANSI_ESCAPE_RE, CONTROL_CHAR_RE, SENSITIVE_GLOB_NAMES, isPathInsideRoot
 const SUBAGENT_SERVER_NAME = "opencode-subagent";
 const SUBAGENT_TOOL_NAME = "run";
 const SUBAGENT_CANCEL_TOOL_NAME = "cancel";
-const SUBAGENT_PERMISSION_ACTION = "opencode_agy_client.subagent";
+// OpenCode's native action, so the parent's own `subagent` rules and saved approvals apply per target agent.
+const SUBAGENT_PERMISSION_ACTION = "subagent";
+const LEGACY_SUBAGENT_PERMISSION_ACTION = "opencode_agy_client.subagent";
 
 interface SubagentModel { readonly providerID: string; readonly id: string; readonly variant?: string; }
 interface ChatModelInfo { readonly providerID: string; readonly id: string; readonly variants: readonly string[]; }
@@ -2467,6 +2469,14 @@ export class SubagentBroker {
       if (!isAllowedSubagentModel(run.model)) throw new SubagentFailure("MODEL_INVALID", "Subagent model must not use an Antigravity Orchestrator model. Choose a standard chat model from tools.opencode.models.");
       const blocked = run.model.providerID.toLowerCase() === ACP_PROVIDER_ID ? this.checkAgyModelBlocked?.(run.model.id) : undefined;
       if (blocked) throw new SubagentFailure("MODEL_BLOCKED", blocked);
+      // `deny` rules written for the former permission name stay effective; wildcard actions do not count.
+      const { primary, failed } = await this.discoverSubagentsForParent(run.parentCwd, run.parentAgent);
+      if (failed) throw new SubagentFailure("APPROVAL_DENIED", "Unable to verify subagent permissions");
+      const sessionRules = Array.isArray(initialParent.info.permissions) ? initialParent.info.permissions : undefined;
+      if (
+        evaluateExplicitPermission(primary?.permissions, LEGACY_SUBAGENT_PERMISSION_ACTION, run.agent) === "deny" ||
+        evaluateExplicitPermission(sessionRules, LEGACY_SUBAGENT_PERMISSION_ACTION, run.agent) === "deny"
+      ) throw new SubagentFailure("APPROVAL_DENIED", `Permission denied: ${LEGACY_SUBAGENT_PERMISSION_ACTION}`);
       const waitedForPermission = await this.requestApproval(run);
       const { info: parent } = waitedForPermission ? await this.revalidateParent(run, { parentCwdCanonical: true }) : initialParent;
       this.throwIfAborted(run);
@@ -2708,7 +2718,7 @@ export class SubagentBroker {
     this.throwIfAborted(run);
     run.askedUserForApproval = false;
     const approval = Promise.resolve().then(() =>
-      this.ctx.permission.assert({ sessionID: run.parentSessionID, agent: run.parentAgent, action: SUBAGENT_PERMISSION_ACTION, resources: [run.agent], metadata: { runID: run.runID, description: run.description, agent: run.agent, model: formatModel(run.model), cwd: run.parentCwd } }),
+      this.ctx.permission.assert({ sessionID: run.parentSessionID, agent: run.parentAgent, action: SUBAGENT_PERMISSION_ACTION, resources: [run.agent], save: [run.agent], metadata: { runID: run.runID, description: run.description, agent: run.agent, model: formatModel(run.model), cwd: run.parentCwd } }),
     );
     try { await this.waitWithAbort(approval, run); } catch (error) {
       if (run.abortCode) await this.rejectPendingPermissions(run.parentSessionID, "OpenCode subagent approval window ended", run.runID);
@@ -2962,9 +2972,10 @@ export class SubagentBroker {
       if (event.action === SUBAGENT_PERMISSION_ACTION) {
         if (run) { event.effect = "deny"; event.message = "OpenCode subagent child sessions cannot start another subagent."; }
         else if (event.effect !== "deny" && event.effect !== "allow") {
+          // Only the bridge's own requests carry a run ID; OpenCode's native subagent requests stay untouched.
           const active = typeof event.metadata?.runID === "string" ? this.runs.get(event.metadata.runID) : undefined;
-          if (active?.parentSessionID === event.sessionID && active.autoAllowedByParentAgent) { event.effect = "allow"; return; }
-          if (active) active.askedUserForApproval = true;
+          if (active?.parentSessionID !== event.sessionID) return;
+          active.askedUserForApproval = true;
           event.effect = "ask";
           const desc = typeof event.metadata?.description === "string" ? sanitizeText(event.metadata.description, [], 200) : "";
           const agentLabel = sanitizeText(nonEmpty(event.metadata?.agent) || nonEmpty(active?.agent) || "subagent", [], 64) || "subagent";

@@ -123,9 +123,9 @@ Bridge tools use dedicated permissions:
 - Code Mode `execute` -> `antigravity.opencode_execute`
 - OpenCode skills -> `skill`
 - OpenCode worktrees -> `worktree_list` (`read`), `worktree_create` (`antigravity.opencode_worktree`), `worktree_remove` (`edit`), `session_move` (`antigravity.opencode_session_move`)
-- OpenCode subagents -> `opencode_agy_client.subagent`
+- OpenCode subagents -> `subagent` (OpenCode's native action; the resource is the target agent ID). Agent and session `deny` rules written for the former `opencode_agy_client.subagent` name are still honored
 
-Scoped "Always Allow" (`save`) pattern rules are documented under [Instructions, prompts, and checkpoints](#instructions-prompts-and-checkpoints).
+Subagent approvals use `[agent]` as the scoped "Always Allow" (`save`) pattern for the native `subagent` action. Other scoped patterns are documented under [Instructions, prompts, and checkpoints](#instructions-prompts-and-checkpoints).
 
 ### Code Mode worker and diagnostics
 
@@ -158,7 +158,7 @@ Scoped "Always Allow" (`save`) pattern rules are documented under [Instructions,
 ### Subagents and ACP concurrency
 
 - Subagent broker sessions run at depth one, support both `mode: "subagent"` and `mode: "all"` agents with non-`agy-client` or non-Orchestrator `agy-client/*` models for child discovery and parent `subagent` permission policies, exclude Antigravity Orchestrator models as both parents and children, and subscribe to `session.agent.selected` to abort child runs immediately on real-time agent drift (`AGENT_DRIFT`).
-- Child models follow OpenCode v2 resolution order (explicit `model` override, then the subagent's configured model, then OpenCode's default non-Orchestrator model), and each child session requests `opencode_agy_client.subagent` permission unless the parent agent policy allows it.
+- Child models follow OpenCode v2 resolution order (explicit `model` override, then the subagent's configured model, then OpenCode's default non-Orchestrator model), and each child session requests the native `subagent` permission for the target agent, so the parent's agent and session rules and saved approvals apply. OpenCode `execute.before` hooks on the native `subagent` tool do not run for these calls.
 - Built-in model-less subagents (`explore`, `general`) remain callable when eligible chat models exist (non-`agy-client` or non-Orchestrator `agy-client/*`), even if OpenCode's default model is an Antigravity Orchestrator or unset; callers can also configure `explore` or `general` directly with a non-Orchestrator `agy-client/*` model.
 - `agy-client/*` child sessions enforce depth-1 isolation: they omit `opencode-subagent` and `opencode-worktree`, omit forwarded MCP servers on read-only children, block `antigravity.*` subagent/worktree/workflow, flattened `opencode_worktree`/`opencode_subagent`/`opencode_delegate`/`opencode_session`/`opencode-session` tool names, and read-only write permissions while allowing Code Mode (`antigravity.opencode_execute`) and reads of their own Antigravity `.system_generated/steps/*/output.txt` step outputs, persist updated titles and metadata when reusing a child session, fail fast on active cooldowns or ToS blocks before approval, and are excluded from bridge reload recovery so only `SubagentBroker` manages child resumes and active background shell job tracking across reloads and restarts. `waitForChild` fetches `session.get` first, calls `session.context` only on timestamp changes, final attempts, or error outcomes, and scans for the latest assistant message in one reverse pass.
 - Running the `orchestrator` agent on Antigravity Orchestrator models is refused (`src/session-bridge.ts`) because OpenCode subagents are disabled on those models; standard Antigravity models are permitted.

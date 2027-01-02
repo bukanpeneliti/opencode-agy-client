@@ -1001,7 +1001,8 @@ async function runDelegatedTask(ctx, options) {
   });
 }
 
-const isAgySubagentPermission = (info) => info.action === "opencode_agy_client.subagent" || info.action.includes("opencode_agy_client.subagent");
+// The bridge asserts the native `subagent` action; its run ID tells it apart from OpenCode's own requests.
+const isAgySubagentPermission = (info) => info.action === "subagent" && typeof info.metadata?.runID === "string";
 
 const allowAgySubagentOrRead = (permission) => { const info = permissionInfo(permission); return isAgySubagentPermission(info) || info.action.includes("read") ? "once" : null; };
 
@@ -1642,7 +1643,7 @@ async function scenarioSubagents(ctx) {
   const agent = await resolveAgentName(ctx, "probe-agy-reader", "explore");
   const modelInstruction = agent !== "probe-agy-reader" && state.chosenModelRef ? ` Configure the subagent to use model "${state.chosenModelRef}".` : "";
 
-  const permissions = [{ action: "opencode_agy_client.subagent", resource: "*", effect: "ask" }];
+  const permissions = [{ action: "subagent", resource: "*", effect: "ask" }];
   const prompt = `Use the opencode-subagent run tool with agent "${agent}" to delegate this task in the background: read the workspace file ${relPath} and reply with the exact nonce it contains. Do not read the file yourself. In your final answer, include the nonce returned by the subagent.${modelInstruction}`;
   return await withDelegatedTaskSession(ctx, { title: "[TEST] subagents", permissions }, {
     prompt,
@@ -1755,7 +1756,7 @@ async function scenarioPermissionGuards(ctx) {
     { action: "shell", resource: "*", effect: "ask" },
     { action: "grep", resource: "*", effect: "ask" },
     { action: "glob", resource: "*", effect: "ask" },
-    { action: "opencode_agy_client.subagent", resource: "*", effect: "ask" },
+    { action: "subagent", resource: "*", effect: "ask" },
   ];
 
   return await withSession(ctx, { title: "[TEST] permission-guards", model, permissions }, async (sessionID) => {
@@ -1955,7 +1956,7 @@ async function scenarioCrossProvider(ctx) {
   await withDelegatedTaskSession(ctx, {
     title: "[TEST] cross-provider agy parent",
     model: agyModel,
-    permissions: [{ action: "opencode_agy_client.subagent", resource: "*", effect: "ask" }],
+    permissions: [{ action: "subagent", resource: "*", effect: "ask" }],
   }, {
     prompt: promptB,
     nonce: nonceB,
@@ -1976,8 +1977,7 @@ async function scenarioCrossProvider(ctx) {
     onPermission: (permission) => {
       const info = permissionInfo(permission);
       const flat = `${info.action} ${info.tool} ${info.server}`.toLowerCase();
-      return info.action === "opencode_agy_client.subagent"
-        || info.action === "read" || flat.includes("read")
+      return info.action === "read" || flat.includes("read")
         || flat.includes("subagent") || flat.includes("task") || flat.includes("agent") ? "once" : null;
     },
   }, (result) => assertChildProvider(ctx, result.children, "agy-client", "cross-provider Turn C"));
